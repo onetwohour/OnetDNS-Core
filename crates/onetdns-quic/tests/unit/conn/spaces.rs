@@ -4,33 +4,33 @@ use crate::conn::recovery::ack_ranges;
 #[test]
 fn packet_number_window_accepts_reordering_once_and_drops_stale_packets() {
     let mut space = SpaceState::default();
-    assert!(space.accept_packet_number(10));
-    assert!(space.accept_packet_number(8));
-    assert!(!space.accept_packet_number(8));
-    assert!(space.accept_packet_number(200));
-    assert!(space.accept_packet_number(199));
-    assert!(!space.accept_packet_number(10));
+    assert!(space.accept_packet_number(10, 0));
+    assert!(space.accept_packet_number(8, 0));
+    assert!(!space.accept_packet_number(8, 0));
+    assert!(space.accept_packet_number(200, 0));
+    assert!(space.accept_packet_number(199, 0));
+    assert!(!space.accept_packet_number(10, 0));
 }
 
 #[test]
 fn the_replay_window_holds_128_numbers() {
     let mut space = SpaceState::default();
-    assert!(space.accept_packet_number(200));
-    assert!(space.accept_packet_number(73));
-    assert!(!space.accept_packet_number(73));
-    assert!(!space.accept_packet_number(72));
+    assert!(space.accept_packet_number(200, 0));
+    assert!(space.accept_packet_number(73, 0));
+    assert!(!space.accept_packet_number(73, 0));
+    assert!(!space.accept_packet_number(72, 0));
 
-    assert!(space.accept_packet_number(328));
-    assert!(space.accept_packet_number(201));
-    assert!(!space.accept_packet_number(200));
+    assert!(space.accept_packet_number(328, 0));
+    assert!(space.accept_packet_number(201, 0));
+    assert!(!space.accept_packet_number(200, 0));
 }
 
 #[test]
 fn ack_build_encodes_disjoint_received_ranges() {
     let mut space = SpaceState::default();
-    assert_eq!(space.ack(), None);
+    assert_eq!(space.ack(0), None);
     for pn in [9, 1, 5, 2, 8] {
-        assert!(space.accept_packet_number(pn));
+        assert!(space.accept_packet_number(pn, 0));
     }
 
     let Some(Frame::Ack {
@@ -38,7 +38,7 @@ fn ack_build_encodes_disjoint_received_ranges() {
         first_range,
         ranges,
         ..
-    }) = space.ack()
+    }) = space.ack(0)
     else {
         panic!("ACK frame expected");
     };
@@ -53,16 +53,16 @@ fn ack_build_encodes_disjoint_received_ranges() {
 #[test]
 fn an_ack_that_does_not_fit_stays_owed() {
     let mut space = SpaceState::default();
-    assert!(space.accept_packet_number(7));
-    space.ack_pending = true;
-    let need = frame::encoded_len(&space.ack().unwrap());
+    assert!(space.accept_packet_number(7, 0));
+    space.owe_ack(7, 0, 0);
+    let need = frame::encoded_len(&space.ack(0).unwrap());
     let mut buf = Vec::new();
-    space.append_ack(&mut buf, need - 1);
+    space.append_ack(&mut buf, 0, need - 1);
     assert!(
         buf.is_empty() && space.ack_pending,
         "들어가지 않는 ACK 를 버렸습니다"
     );
-    space.append_ack(&mut buf, need);
+    space.append_ack(&mut buf, 0, need);
     assert!(buf.len() == need && !space.ack_pending);
 }
 
@@ -80,4 +80,15 @@ fn a_discarded_space_takes_its_state_along_and_never_returns() {
     assert!(spaces.get(INITIAL).is_some() && spaces.get(APP).is_some());
     assert_eq!(spaces.iter_mut().count(), 2);
     assert_eq!(whole - spaces.retained_bytes(), size_of::<SpaceState>());
+}
+
+#[test]
+fn the_ack_of_a_first_packet_waits_unless_one_before_it_is_missing() {
+    let (now, delay) = (5, 9);
+    for (first, due) in [(0, now + delay), (1, now)] {
+        let mut space = SpaceState::default();
+        assert!(space.accept_packet_number(first, now));
+        space.owe_ack(first, now, delay);
+        assert_eq!(space.ack_by_ms(), Some(due), "{first}");
+    }
 }

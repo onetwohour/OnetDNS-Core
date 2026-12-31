@@ -1,122 +1,124 @@
-//! A byte that names a static entry decodes to all of it, so a caller limits what it keeps.
-
-use onetdns_http2::fields::Coded;
-use onetdns_http2::Fields;
+use onetdns_http2::line::position;
+use onetdns_http2::{Coded, Line, Named};
 
 /// RFC 9204.
-pub static STATIC: &[(&str, &str)] = &[
-    (":authority", ""),
-    (":path", "/"),
-    ("age", "0"),
-    ("content-disposition", ""),
-    ("content-length", "0"),
-    ("cookie", ""),
-    ("date", ""),
-    ("etag", ""),
-    ("if-modified-since", ""),
-    ("if-none-match", ""),
-    ("last-modified", ""),
-    ("link", ""),
-    ("location", ""),
-    ("referer", ""),
-    ("set-cookie", ""),
-    (":method", "CONNECT"),
-    (":method", "DELETE"),
-    (":method", "GET"),
-    (":method", "HEAD"),
-    (":method", "OPTIONS"),
-    (":method", "POST"),
-    (":method", "PUT"),
-    (":scheme", "http"),
-    (":scheme", "https"),
-    (":status", "103"),
-    (":status", "200"),
-    (":status", "304"),
-    (":status", "404"),
-    (":status", "503"),
-    ("accept", "*/*"),
-    ("accept", "application/dns-message"),
-    ("accept-encoding", "gzip, deflate, br"),
-    ("accept-ranges", "bytes"),
-    ("access-control-allow-headers", "cache-control"),
-    ("access-control-allow-headers", "content-type"),
-    ("access-control-allow-origin", "*"),
-    ("cache-control", "max-age=0"),
-    ("cache-control", "max-age=2592000"),
-    ("cache-control", "max-age=604800"),
-    ("cache-control", "no-cache"),
-    ("cache-control", "no-store"),
-    ("cache-control", "public, max-age=31536000"),
-    ("content-encoding", "br"),
-    ("content-encoding", "gzip"),
-    ("content-type", "application/dns-message"),
-    ("content-type", "application/javascript"),
-    ("content-type", "application/json"),
-    ("content-type", "application/x-www-form-urlencoded"),
-    ("content-type", "image/gif"),
-    ("content-type", "image/jpeg"),
-    ("content-type", "image/png"),
-    ("content-type", "text/css"),
-    ("content-type", "text/html; charset=utf-8"),
-    ("content-type", "text/plain"),
-    ("content-type", "text/plain;charset=utf-8"),
-    ("range", "bytes=0-"),
-    ("strict-transport-security", "max-age=31536000"),
-    (
+static STATIC: [Line<'static>; 99] = [
+    Line::known(":authority", ""),
+    Line::known(":path", "/"),
+    Line::known("age", "0"),
+    Line::known("content-disposition", ""),
+    Line::known("content-length", "0"),
+    Line::known("cookie", ""),
+    Line::known("date", ""),
+    Line::known("etag", ""),
+    Line::known("if-modified-since", ""),
+    Line::known("if-none-match", ""),
+    Line::known("last-modified", ""),
+    Line::known("link", ""),
+    Line::known("location", ""),
+    Line::known("referer", ""),
+    Line::known("set-cookie", ""),
+    Line::known(":method", "CONNECT"),
+    Line::known(":method", "DELETE"),
+    Line::known(":method", "GET"),
+    Line::known(":method", "HEAD"),
+    Line::known(":method", "OPTIONS"),
+    Line::known(":method", "POST"),
+    Line::known(":method", "PUT"),
+    Line::known(":scheme", "http"),
+    Line::known(":scheme", "https"),
+    Line::known(":status", "103"),
+    Line::known(":status", "200"),
+    Line::known(":status", "304"),
+    Line::known(":status", "404"),
+    Line::known(":status", "503"),
+    Line::known("accept", "*/*"),
+    Line::known("accept", "application/dns-message"),
+    Line::known("accept-encoding", "gzip, deflate, br"),
+    Line::known("accept-ranges", "bytes"),
+    Line::known("access-control-allow-headers", "cache-control"),
+    Line::known("access-control-allow-headers", "content-type"),
+    Line::known("access-control-allow-origin", "*"),
+    Line::known("cache-control", "max-age=0"),
+    Line::known("cache-control", "max-age=2592000"),
+    Line::known("cache-control", "max-age=604800"),
+    Line::known("cache-control", "no-cache"),
+    Line::known("cache-control", "no-store"),
+    Line::known("cache-control", "public, max-age=31536000"),
+    Line::known("content-encoding", "br"),
+    Line::known("content-encoding", "gzip"),
+    Line::known("content-type", "application/dns-message"),
+    Line::known("content-type", "application/javascript"),
+    Line::known("content-type", "application/json"),
+    Line::known("content-type", "application/x-www-form-urlencoded"),
+    Line::known("content-type", "image/gif"),
+    Line::known("content-type", "image/jpeg"),
+    Line::known("content-type", "image/png"),
+    Line::known("content-type", "text/css"),
+    Line::known("content-type", "text/html; charset=utf-8"),
+    Line::known("content-type", "text/plain"),
+    Line::known("content-type", "text/plain;charset=utf-8"),
+    Line::known("range", "bytes=0-"),
+    Line::known("strict-transport-security", "max-age=31536000"),
+    Line::known(
         "strict-transport-security",
         "max-age=31536000; includesubdomains",
     ),
-    (
+    Line::known(
         "strict-transport-security",
         "max-age=31536000; includesubdomains; preload",
     ),
-    ("vary", "accept-encoding"),
-    ("vary", "origin"),
-    ("x-content-type-options", "nosniff"),
-    ("x-xss-protection", "1; mode=block"),
-    (":status", "100"),
-    (":status", "204"),
-    (":status", "206"),
-    (":status", "302"),
-    (":status", "400"),
-    (":status", "403"),
-    (":status", "421"),
-    (":status", "425"),
-    (":status", "500"),
-    ("accept-language", ""),
-    ("access-control-allow-credentials", "FALSE"),
-    ("access-control-allow-credentials", "TRUE"),
-    ("access-control-allow-headers", "*"),
-    ("access-control-allow-methods", "get"),
-    ("access-control-allow-methods", "get, post, options"),
-    ("access-control-allow-methods", "options"),
-    ("access-control-expose-headers", "content-length"),
-    ("access-control-request-headers", "content-type"),
-    ("access-control-request-method", "get"),
-    ("access-control-request-method", "post"),
-    ("alt-svc", "clear"),
-    ("authorization", ""),
-    (
+    Line::known("vary", "accept-encoding"),
+    Line::known("vary", "origin"),
+    Line::known("x-content-type-options", "nosniff"),
+    Line::known("x-xss-protection", "1; mode=block"),
+    Line::known(":status", "100"),
+    Line::known(":status", "204"),
+    Line::known(":status", "206"),
+    Line::known(":status", "302"),
+    Line::known(":status", "400"),
+    Line::known(":status", "403"),
+    Line::known(":status", "421"),
+    Line::known(":status", "425"),
+    Line::known(":status", "500"),
+    Line::known("accept-language", ""),
+    Line::known("access-control-allow-credentials", "FALSE"),
+    Line::known("access-control-allow-credentials", "TRUE"),
+    Line::known("access-control-allow-headers", "*"),
+    Line::known("access-control-allow-methods", "get"),
+    Line::known("access-control-allow-methods", "get, post, options"),
+    Line::known("access-control-allow-methods", "options"),
+    Line::known("access-control-expose-headers", "content-length"),
+    Line::known("access-control-request-headers", "content-type"),
+    Line::known("access-control-request-method", "get"),
+    Line::known("access-control-request-method", "post"),
+    Line::known("alt-svc", "clear"),
+    Line::known("authorization", ""),
+    Line::known(
         "content-security-policy",
         "script-src 'none'; object-src 'none'; base-uri 'none'",
     ),
-    ("early-data", "1"),
-    ("expect-ct", ""),
-    ("forwarded", ""),
-    ("if-range", ""),
-    ("origin", ""),
-    ("purpose", "prefetch"),
-    ("server", ""),
-    ("timing-allow-origin", "*"),
-    ("upgrade-insecure-requests", "1"),
-    ("user-agent", ""),
-    ("x-forwarded-for", ""),
-    ("x-frame-options", "deny"),
-    ("x-frame-options", "sameorigin"),
+    Line::known("early-data", "1"),
+    Line::known("expect-ct", ""),
+    Line::known("forwarded", ""),
+    Line::known("if-range", ""),
+    Line::known("origin", ""),
+    Line::known("purpose", "prefetch"),
+    Line::known("server", ""),
+    Line::known("timing-allow-origin", "*"),
+    Line::known("upgrade-insecure-requests", "1"),
+    Line::known("user-agent", ""),
+    Line::known("x-forwarded-for", ""),
+    Line::known("x-frame-options", "deny"),
+    Line::known("x-frame-options", "sameorigin"),
 ];
 
-fn static_entry(idx: u64) -> Option<(&'static str, &'static str)> {
-    STATIC.get(usize::try_from(idx).ok()?).copied()
+fn static_line(index: u64) -> Option<Line<'static>> {
+    STATIC.get(usize::try_from(index).ok()?).copied()
+}
+
+pub(crate) const fn index_of(name: &str, value: &str) -> u8 {
+    position(&STATIC, name, value) as u8
 }
 
 /// Continuation bytes could otherwise go on for ever.
@@ -185,63 +187,32 @@ fn push_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-pub fn decode(buf: &[u8], out: &mut Fields, mut keep: impl FnMut(&Fields) -> bool) -> Option<bool> {
-    out.clear();
-    let mut kept = true;
-    each_line(buf, out, |out| {
-        kept = kept && keep(out);
-        if !kept {
-            out.clear();
-        }
-    })?;
-    Some(kept)
-}
-
-pub fn decode_each(
-    buf: &[u8],
-    scratch: &mut Fields,
-    mut each: impl FnMut(&[u8], &[u8]) -> bool,
-) -> Option<bool> {
-    scratch.clear();
-    let mut took = true;
-    each_line(buf, scratch, |scratch| {
-        if let Some((name, value)) = scratch.last() {
-            took &= each(name, value);
-        }
-        scratch.clear();
-    })?;
-    Some(took)
-}
-
-fn each_line(buf: &[u8], out: &mut Fields, mut after: impl FnMut(&mut Fields)) -> Option<()> {
+pub fn decode(section: &[u8], scratch: &mut Vec<u8>, mut each: impl FnMut(Line<'_>)) -> Option<()> {
     let mut pos = 0;
     // RFC 9204 rejects the negative Base that a sign bit would give.
-    if read_int(buf, &mut pos, 8)? != 0 || buf.get(pos)? & 0x80 != 0 {
+    if read_int(section, &mut pos, 8)? != 0 || section.get(pos)? & 0x80 != 0 {
         return None;
     }
-    read_int(buf, &mut pos, 7)?;
-    while pos < buf.len() {
-        read_line(out, buf, &mut pos)?;
-        after(out);
+    read_int(section, &mut pos, 7)?;
+    while pos < section.len() {
+        each(read_line(section, &mut pos, scratch)?);
     }
     Some(())
 }
 
-fn read_line(fields: &mut Fields, buf: &[u8], pos: &mut usize) -> Option<()> {
+fn read_line<'a>(buf: &'a [u8], pos: &mut usize, scratch: &'a mut Vec<u8>) -> Option<Line<'a>> {
     let first = *buf.get(*pos)?;
     if first & 0xc0 == 0xc0 {
-        let (name, value) = static_entry(read_int(buf, pos, 6)?)?;
-        fields.push(name.as_bytes(), value.as_bytes());
-    } else if first & 0xd0 == 0x50 {
-        let name = static_entry(read_int(buf, pos, 4)?)?.0;
-        fields.push_coded(Coded::Plain(name.as_bytes()), read_coded(buf, pos, 7)?)?;
+        return static_line(read_int(buf, pos, 6)?);
+    }
+    let named = if first & 0xd0 == 0x50 {
+        Named::known(static_line(read_int(buf, pos, 4)?)?.name, scratch)
     } else if first & 0xe0 == 0x20 {
-        let name = read_coded(buf, pos, 3)?;
-        fields.push_coded(name, read_coded(buf, pos, 7)?)?;
+        Named::coded(read_coded(buf, pos, 3)?, scratch)?
     } else {
         return None;
-    }
-    Some(())
+    };
+    named.with(read_coded(buf, pos, 7)?)
 }
 
 pub fn encode_field_section<T: AsRef<[u8]>>(
@@ -278,9 +249,9 @@ pub(crate) fn max_field_section_len<T: AsRef<[u8]>>(
 
 fn static_index(name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
     let mut name_only = None;
-    for (index, (n, v)) in (0..).zip(STATIC) {
-        if n.as_bytes() == name {
-            if v.as_bytes() == value {
+    for (index, line) in (0..).zip(&STATIC) {
+        if line.name == name {
+            if line.value == value {
                 return Some((index, true));
             }
             name_only.get_or_insert((index, false));

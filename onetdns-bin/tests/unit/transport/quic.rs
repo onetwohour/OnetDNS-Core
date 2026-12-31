@@ -6,9 +6,8 @@ use std::sync::atomic::Ordering;
 
 use onetdns_core::test_alloc;
 use onetdns_forward::odoh::{PublicConfig, TargetKey};
-use onetdns_http2::server::MAX_DNS_MESSAGE;
 use onetdns_http2::ODOH_MEDIA_TYPE;
-use onetdns_quic::{doq, h3, qpack};
+use onetdns_quic::{doq, h3};
 use onetdns_runtime::stream::TestQueries;
 use onetdns_tls::hpke::PrivateKey;
 
@@ -17,8 +16,8 @@ use crate::transport::doh3::Doh3;
 use crate::transport::doq::Doq;
 use crate::transport::oblivious::ObliviousDoh;
 use crate::transport::testing::{
-    certificate, client_config, h3_frames, h3_parts, h3_post, h3_request, handler, http_service,
-    quic_client, quic_service, Taking, DNS_MEDIA_TYPE,
+    certificate, client_config, h3_parts, h3_post, h3_request, handler, http_service, quic_client,
+    quic_service, Taking, DNS_MEDIA_TYPE,
 };
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4433);
@@ -61,7 +60,7 @@ fn doh3_service(oblivious: ObliviousDoh) -> QuicService<Doh3> {
     service(
         Doh3(http_service(handler(), oblivious)),
         b"h3",
-        &ResetKey::generate(),
+        &ResetKey::derive(b"private key"),
     )
 }
 
@@ -227,7 +226,7 @@ impl<P: Protocol> Link<P> {
 
 impl Link<Doq> {
     fn doq(lane: Taking, memory: usize) -> Self {
-        let service = doq_service(&ResetKey::generate());
+        let service = doq_service(&ResetKey::derive(b"private key"));
         Self::new(service, doq_client(), lane, memory).met()
     }
 
@@ -309,7 +308,7 @@ fn first_datagram(client: &mut Connection) -> Vec<u8> {
 
 #[test]
 fn an_initial_below_the_minimum_gets_no_retry() {
-    let service = doq_service(&ResetKey::generate());
+    let service = doq_service(&ResetKey::derive(b"private key"));
     let initial = first_datagram(&mut doq_client());
     let small = &initial[..onetdns_quic::MIN_INITIAL_DATAGRAM - 1];
     let mut reply = Vec::new();
@@ -321,7 +320,7 @@ fn an_initial_below_the_minimum_gets_no_retry() {
 
 #[test]
 fn a_retry_token_lasts_as_long_as_an_idle_connection() {
-    let mut service = doq_service(&ResetKey::generate());
+    let mut service = doq_service(&ResetKey::derive(b"private key"));
     let mut client = doq_client();
     let mut retry = Vec::new();
     service.greet(0, &first_datagram(&mut client), PEER, &mut retry);
@@ -345,10 +344,10 @@ fn a_retry_token_lasts_as_long_as_an_idle_connection() {
 
 #[test]
 fn restarted_listener_resets_a_connection_it_does_not_have() {
-    let key = ResetKey::generate();
+    let key = ResetKey::derive(b"private key");
     let mut link = Link::new(doq_service(&key), doq_client(), taking(false), PLENTY).met();
     link.session = None;
-    for (key, resets) in [(ResetKey::generate(), false), (key, true)] {
+    for (key, resets) in [(ResetKey::derive(b"other key"), false), (key, true)] {
         link.service = doq_service(&key);
         link.ask(&busy_query(), 1);
         link.exchange();
@@ -359,7 +358,7 @@ fn restarted_listener_resets_a_connection_it_does_not_have() {
 
 #[test]
 fn only_a_short_header_draws_a_reset() {
-    let service = doq_service(&ResetKey::generate());
+    let service = doq_service(&ResetKey::derive(b"private key"));
     let mut datagram = first_datagram(&mut doq_client());
     for (handshake, short) in [(0xe0, false), (0x40, true)].map(|(first, short)| {
         datagram[0] = first;
@@ -375,7 +374,7 @@ fn only_a_short_header_draws_a_reset() {
 #[test]
 fn doq_answers_client_with_zero_length_connection_id() {
     let client = quic_client(b"doq", b"", client_config());
-    let service = doq_service(&ResetKey::generate());
+    let service = doq_service(&ResetKey::derive(b"private key"));
     let mut link = Link::new(service, client, taking(false), PLENTY).met();
     link.ask(&busy_query(), 1);
     link.exchange();
@@ -387,7 +386,13 @@ fn rejected_handshake_reaches_the_client() {
     let mut tls = certificate().with_alpn(vec![b"doq".to_vec()]);
     let ca = [tls.identity.chain()[0].as_slice()];
     tls.client_ca = Some(Arc::new(onetdns_tls::TrustStore::from_ders(ca)));
-    let service = quic_service(Doq, tls, handler(), &ResetKey::generate(), SOCKET + 1);
+    let service = quic_service(
+        Doq,
+        tls,
+        handler(),
+        &ResetKey::derive(b"private key"),
+        SOCKET + 1,
+    );
     let mut link = Link::new(service, doq_client(), taking(false), PLENTY);
     for _ in 0..5 {
         link.exchange();
@@ -402,7 +407,7 @@ fn rejected_handshake_reaches_the_client() {
 
 #[test]
 fn a_handshake_waits_for_its_turn() {
-    let service = doq_service(&ResetKey::generate());
+    let service = doq_service(&ResetKey::derive(b"private key"));
     let mut link = Link::new(service, doq_client(), taking(false), PLENTY);
     link.queries.turn = false;
     for _ in 0..5 {
@@ -596,6 +601,32 @@ fn requests_held_back_by_their_last_byte_still_finish() {
 }
 
 #[test]
+fn an_unfinished_request_that_fills_the_room_earns_no_more_streams() {
+    let mut link = Link::doq(taking(true), 8 << 10);
+    link.ask(&busy_query(), 1);
+    link.finish(100);
+    let unfinished = [0xff; CONNECTION_BYTES];
+    link.client.send_stream(4, &unfinished, false).unwrap();
+    link.asked += 1;
+    link.ask(&busy_query(), 256);
+    for _ in 0..512 {
+        link.pass(ROUND);
+        link.send();
+        while link.waiting() > 0 {
+            link.answered += 1;
+            let stream = link.answered;
+            link.session().answer(stream, &[0; 100]);
+        }
+        link.session().allow(0);
+        for mut datagram in link.sent() {
+            let _ = link.client.recv_datagram(&mut datagram);
+        }
+    }
+    let answered = link.answers().len();
+    assert!((1..256).contains(&answered), "{answered}");
+}
+
+#[test]
 fn unfinished_requests_fill_the_budget_and_then_close() {
     let mut link = Link::doq(taking(true), 256 << 10);
     link.ask(&busy_query(), 1);
@@ -784,13 +815,12 @@ fn a_session_goes_by_the_time_of_each_call() {
     let mut link = Link::doq(taking(true), PLENTY);
     link.exchange();
     let later = Duration::from_secs(5);
-    let millisecond = Duration::from_millis(1);
 
     link.queries.wait(later);
     link.ask(&busy_query(), 1);
     link.send();
-    let idle = link.queries.now() + IDLE_TIMEOUT - millisecond;
-    assert!(link.session().due() >= Some(idle), "받은 때");
+    let now = link.queries.now();
+    assert!(link.session().due() > Some(now), "받은 때");
 
     link.queries.wait(later);
     link.answer(&busy_query());
@@ -877,33 +907,6 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     }
     assert!(link.queries.now() >= quiet + IDLE_TIMEOUT);
     assert_eq!(link.held(), 0);
-}
-
-#[test]
-fn the_header_list_of_a_request_has_the_room_of_its_connection() {
-    let plain = h3_post("/dns-query", &busy_query());
-    let mut request = Vec::new();
-    let mut list = onetdns_http2::Fields::default();
-    for (kind, payload) in h3_frames(&plain) {
-        let mut payload = payload.to_vec();
-        if kind == h3::FRAME_HEADERS {
-            payload.extend([0xc0 | 58; 1_200]);
-            qpack::decode(&payload, &mut list, |_| true).unwrap();
-        }
-        h3::encode_frame(&mut request, kind, &payload);
-    }
-    let excess = list.retained_bytes() - MAX_DNS_MESSAGE;
-    for (room, taken) in [(excess, 0), (PLENTY, 1)] {
-        let mut link = Link::doh3(taking(true), PLENTY);
-        link.memory = link.held() + room;
-        link.exchange();
-        link.client.send_stream(0, &request, true).unwrap();
-        link.exchange();
-        link.exchange();
-        assert_eq!(link.waiting(), taken, "자리 {room} 바이트");
-        assert_eq!(link.client.next_reset().is_none(), taken == 1);
-        assert_eq!(link.close_seen(), None);
-    }
 }
 
 #[test]

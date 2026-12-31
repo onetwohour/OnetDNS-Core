@@ -219,6 +219,29 @@ fn client_config(target: &TargetKey) -> PublicConfig {
     PublicConfig::from_configs(&target.configs()).unwrap()
 }
 
+/// RFC 9230 has no vectors; these come from Node's crypto.
+#[test]
+fn messages_of_another_implementation_open() {
+    let target = TargetKey::new(PrivateKey::from_bytes(&[0x11; 32]));
+    let [query, response] = [
+        "0100207bfc17d5bd835c1ae6fd2a78a9a5572f8867328f58cae661a00900e681\
+         42c84b003c0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf\
+         2678570f200f49676dda9775cf0639e65adc3758f269e0473f1589f71a2e830cee",
+        "020010000102030405060708090a0b0c0d0e0f001c08e26d5198a0eeb09739c6\
+         069a2a69c93b6b3b8481ac9e0e5209680b",
+    ]
+    .map(|message| onetdns_core::from_hex(message).unwrap());
+    assert_eq!(**target.open_query(&query).unwrap().0, *b"query");
+
+    let (_, aad, encrypted) = parse_message(&query, QUERY).unwrap();
+    let (enc, sealed) = encrypted.split_first_chunk().unwrap();
+    let mut context = hpke::setup_receiver(enc, &target.secret, QUERY_INFO).unwrap();
+    let asked = context.open(aad, sealed).unwrap();
+    let (nonce, aad, sealed) = parse_message(&response, RESPONSE).unwrap();
+    let key = response_key(context.export(RESPONSE_LABEL), &asked, nonce);
+    assert_eq!(key.open(aad, sealed).unwrap(), b"\0\x06answer\0\x02\0\0");
+}
+
 #[test]
 fn a_query_and_its_response_round_trip() {
     let target = target();
@@ -256,11 +279,10 @@ fn plaintexts_are_padded_to_the_rfc_8467_blocks() {
 #[test]
 fn a_message_is_sealed_with_its_own_head_in_one_buffer() {
     let target = target();
-    let (query, _) = client_config(&target).seal_query(&[1; 20]).unwrap();
+    let (query, pending) = client_config(&target).seal_query(&[1; 20]).unwrap();
     assert_eq!(query.capacity(), query.len());
 
     let (_, key) = target.open_query(&query).unwrap();
-    let (secret, aead_nonce) = (key.key.clone(), key.aead_nonce);
     let sealed = key.seal(&[2; 30]).unwrap();
     assert_eq!(sealed.capacity(), sealed.len());
     let (nonce, rest) = sealed[3..].split_at(RESPONSE_NONCE_LEN);
@@ -269,7 +291,12 @@ fn a_message_is_sealed_with_its_own_head_in_one_buffer() {
         usize::from(rest[0]) << 8 | usize::from(rest[1]),
         rest.len() - 2
     );
-    let plaintext = hpke::open(&secret, &aead_nonce, &aad, &rest[2..]).unwrap();
+    let key = response_key(
+        pending.context.export(RESPONSE_LABEL),
+        &pending.plaintext,
+        nonce,
+    );
+    let plaintext = key.open(&aad, &rest[2..]).unwrap();
     assert_eq!(plaintext.len(), 4 + RESPONSE_PADDING_BLOCK);
     assert_eq!(plaintext[..32], [&[0, 30][..], &[2; 30]].concat());
     assert_eq!(plaintext[32..34], 438u16.to_be_bytes());
@@ -313,12 +340,8 @@ fn config_publishes_the_key_and_its_id() {
     assert_eq!(parsed.public_key, target.public_key());
     assert_eq!(parsed.key_id, target.config.key_id);
     let mut expected_id = [0u8; N_H];
-    hpke::expand(
-        &hpke::extract(b"", &configs[6..]),
-        b"odoh key id",
-        &mut expected_id,
-    )
-    .unwrap();
+    let (_, kdf) = Kdf::extract(Hash::Sha256, b"", &[&configs[6..]]);
+    kdf.expand(&[b"odoh key id"], &mut expected_id);
     assert_eq!(
         parsed.key_id, expected_id,
         "Expand(Extract(\"\", contents))"
@@ -383,6 +406,10 @@ fn tampering_and_wrong_types_are_rejected() {
         target.open_query(&flipped),
         Err(OdohError::Decrypt)
     ));
+
+    let (mut cut, _) = begin_message(QUERY, &config.key_id, N_ENC + N_T - 1);
+    cut.extend_from_slice(&message[cut.len()..][..N_ENC + N_T - 1]);
+    assert!(matches!(target.open_query(&cut), Err(OdohError::Decrypt)));
 
     let mut as_response = message.clone();
     as_response[0] = RESPONSE;

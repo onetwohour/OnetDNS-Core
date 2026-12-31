@@ -375,7 +375,7 @@ fn reset_qpack_stream_closes_with_closed_critical_stream() {
         server.recv_copy(&dg).unwrap();
     }
     assert_eq!(
-        server.next_request("/dns-query", usize::MAX).err(),
+        server.next_request("/dns-query").err(),
         Some(H3Error::ClosedCriticalStream.into())
     );
     while let Some(dg) = server.take_datagram() {
@@ -707,5 +707,24 @@ fn an_oblivious_message_goes_out_as_it_is() {
             [(sent, sealed.to_vec())],
             "{payload:?}"
         );
+    }
+}
+
+#[test]
+fn a_request_goes_under_its_own_head_whatever_went_before() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    for (authority, path, payload) in [
+        ("dns.example", "/dns-query", Payload::Dns),
+        ("dns.example", "/dns-query", Payload::Dns),
+        ("dns.example", "/other", Payload::Dns),
+        ("other.example", "/other", Payload::Dns),
+        ("other.example", "/other", Payload::Odoh),
+    ] {
+        client
+            .send_request(authority, path, b"query", payload)
+            .unwrap();
+        let sent = &client.head.as_ref().unwrap().section;
+        assert_eq!(*sent, Head::new(payload, authority, path).section);
     }
 }

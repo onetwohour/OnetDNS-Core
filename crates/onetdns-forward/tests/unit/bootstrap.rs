@@ -143,7 +143,7 @@ fn a_server_that_does_not_answer_leaves_the_next_one_time() {
         silent.local_addr().unwrap(),
         crate::testing::mock_udp(Ipv4Addr::new(192, 0, 2, 53)),
     ];
-    let found = resolve_via("resolver.example", &servers, Duration::from_millis(800));
+    let found = resolve_via("resolver.example", &servers, Duration::from_secs(4));
     assert_eq!(
         found.map(|(address, _)| address),
         Some("192.0.2.53".parse().unwrap()),

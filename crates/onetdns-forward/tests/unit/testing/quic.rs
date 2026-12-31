@@ -90,11 +90,9 @@ impl Server {
     fn take_queries(&mut self) -> Vec<(u64, Vec<u8>)> {
         match self {
             Server::Doq(conn) => std::iter::from_fn(|| conn.next_stream_request()).collect(),
-            Server::Doh3(h3c) => {
-                std::iter::from_fn(|| h3c.next_request("/dns-query", usize::MAX).unwrap())
-                    .map(|request| (request.stream, request.body))
-                    .collect()
-            }
+            Server::Doh3(h3c) => std::iter::from_fn(|| h3c.next_request("/dns-query").unwrap())
+                .map(|request| (request.stream, request.body))
+                .collect(),
         }
     }
 
@@ -149,6 +147,7 @@ impl Server {
         let conn = self.conn_mut();
         conn.allow_peer_streams(first.initial_max_streams_bidi);
         conn.allow_peer_data(first.initial_max_data);
+        conn.hurry_ack();
         let mut datagram = Vec::new();
         while conn.next_datagram(&mut datagram) {
             let _ = sock.send_to(&datagram, peer);

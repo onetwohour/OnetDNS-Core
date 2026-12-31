@@ -1,6 +1,107 @@
 use super::*;
 use crate::server::ALLOWED_METHODS;
 
+#[test]
+fn a_query_gets_one_answer_wherever_its_frames_are_cut() {
+    let dns = [("content-type", "application/dns-message")];
+    let padded = [&[2][..], b"query", &[0; 2]].concat();
+    let mut input = frame::PREFACE.to_vec();
+    write_frame(&mut input, frame_type::SETTINGS, 0, 0, &[]);
+    let requests = [
+        ("/dns-query", flags::END_STREAM, &b"query"[..]),
+        ("/dns-query/token", flags::END_STREAM, b"query"),
+        ("/dns-query", flags::END_STREAM | flags::PADDED, &padded),
+    ];
+    for (sid, (path, flags, body)) in (1..).step_by(2).zip(requests) {
+        let block = request_block("POST", path, &dns);
+        let (first, rest) = block.split_at(4);
+        write_frame(&mut input, frame_type::HEADERS, 0, sid, first);
+        write_frame(
+            &mut input,
+            frame_type::CONTINUATION,
+            flags::END_HEADERS,
+            sid,
+            rest,
+        );
+        write_frame(&mut input, frame_type::DATA, flags, sid, body);
+    }
+
+    for cut in 0..=input.len() {
+        let mut conn = driven_within(usize::MAX);
+        let told = |query: &[u8], token: Option<&str>| {
+            answer([query, token.unwrap_or("nobody").as_bytes()].concat())
+        };
+        let mut site = TestServer::new("/dns-query", told);
+        let (now, mut out) = (Instant::now(), Vec::new());
+        let (used, _) = conn
+            .receive(&input[..cut], &mut site, now, &mut out)
+            .unwrap();
+        conn.receive(&input[used..], &mut site, now, &mut out)
+            .unwrap();
+        let answers = frames_in(&out).into_iter();
+        let answers = answers.filter(|(kind, ..)| *kind == frame_type::DATA);
+        let expected = [&b"querynobody"[..], b"querytoken", b"querynobody"];
+        let expected = (1..).step_by(2).zip(expected);
+        let expected = expected.map(|(sid, body)| (frame_type::DATA, sid, body.to_vec()));
+        assert!(answers.eq(expected), "{cut}");
+    }
+}
+
+#[test]
+fn a_body_is_taken_alike_beside_its_head_and_after_it() {
+    let (headers, data) = (frame_type::HEADERS, frame_type::DATA);
+    let (head, last) = (flags::END_HEADERS, flags::END_STREAM);
+    let kind = ("content-type", "application/dns-message");
+    let post = request_block("POST", "/dns-query", &[kind]);
+    let longer = request_block("POST", "/dns-query", &[kind, ("content-length", "99")]);
+    let page = request_block("POST", "/upload", &[]);
+    let mut full = vec![0; DEFAULT_MAX_FRAME];
+    full[0] = u8::MAX;
+    let padded = last | flags::PADDED;
+    let cases: [&[(u8, u8, u32, &[u8])]; 5] = [
+        &[
+            (headers, head, 1, &post),
+            (data, padded, 1, &full),
+            (headers, head, 3, &post),
+            (data, padded, 3, &full),
+        ],
+        &[
+            (headers, head, 1, &post),
+            (headers, head, 3, &post),
+            (data, last, 1, b"first"),
+            (data, last, 3, b"second"),
+        ],
+        &[
+            (headers, head, 1, &post),
+            (data, 0, 1, b"first"),
+            (data, last, 1, b"second"),
+        ],
+        &[(headers, head, 1, &longer), (data, last, 1, QUERY)],
+        &[(headers, head, 1, &page), (data, last, 1, b"typed")],
+    ];
+    for (case, frames) in cases.into_iter().enumerate() {
+        let [apart, at_once] = [1, frames.len()].map(|at_once| {
+            let web = fixed_web(b"HTTP/1.1 200 OK\r\n\r\n".to_vec());
+            let site = TestServer::new("/dns-query", |query, _| answer(query.to_vec()));
+            let mut site = site.web_by(&*web);
+            let (mut conn, now, mut out) = (driven(), Instant::now(), Vec::new());
+            let mut input = frame::PREFACE.to_vec();
+            write_frame(&mut input, frame_type::SETTINGS, 0, 0, &[]);
+            for frames in frames.chunks(at_once) {
+                for &(kind, flags, sid, payload) in frames {
+                    write_frame(&mut input, kind, flags, sid, payload);
+                }
+                let taken = conn.receive(&input, &mut site, now, &mut out).unwrap();
+                assert_eq!(taken, (input.len(), Need::Input), "{case}");
+                input.clear();
+            }
+            let seen = web.seen.lock().unwrap().clone();
+            (frames_in(&out), seen)
+        });
+        assert_eq!(apart, at_once, "{case}");
+    }
+}
+
 fn waiting() -> H2<()> {
     let mut conn = driven();
     let block = doh_post_header_block();

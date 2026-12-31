@@ -267,7 +267,13 @@ pub(super) fn listen_quic(
     handler: Arc<NativeServer>,
 ) -> StreamListener<UdpSocket> {
     let socket = udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let service = quic_service(protocol, tls, handler.clone(), &ResetKey::generate(), 1);
+    let service = quic_service(
+        protocol,
+        tls,
+        handler.clone(),
+        &ResetKey::derive(b"private key"),
+        1,
+    );
     one_loop(handler).listen_udp(vec![socket], service).unwrap()
 }
 
@@ -367,7 +373,10 @@ pub(super) fn h3_parts(stream: &[u8]) -> (Fields, Vec<u8>) {
     for (kind, payload) in h3_frames(stream) {
         match kind {
             h3::FRAME_HEADERS => {
-                qpack::decode(payload, &mut fields, |_| true).expect("응답 헤더를 읽지 못했습니다");
+                qpack::decode(payload, &mut Vec::new(), |line| {
+                    fields.push(line.name, line.value)
+                })
+                .expect("응답 헤더를 읽지 못했습니다");
             }
             h3::FRAME_DATA => body.extend_from_slice(payload),
             _ => {}

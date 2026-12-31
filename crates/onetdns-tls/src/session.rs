@@ -1,6 +1,8 @@
 use zeroize::Zeroizing;
 
 use crate::aead::{aead_open, aead_seal, Aead};
+use crate::kdf::{Derived, Hash};
+use crate::keyschedule::{resumption_psk, suite_params};
 use crate::sys::fill_random;
 
 /// Seven days, the most TLS 1.3 allows.
@@ -59,33 +61,21 @@ impl TlsSession {
     }
 
     /// RFC 8446 lets a PSK go with another suite of the same hash.
-    pub(crate) fn hash(&self) -> Option<crate::keyschedule::Hash> {
-        crate::keyschedule::suite_params(self.suite).map(|(hash, _)| hash)
+    pub(crate) fn hash(&self) -> Option<Hash> {
+        suite_params(self.suite).map(|(hash, _)| hash)
     }
 }
 
 pub(crate) struct ClientResumption {
     server_name: String,
-    hash: crate::keyschedule::Hash,
+    hash: Hash,
     suite: u16,
-    master: Vec<u8>,
+    master: Derived,
     ticket: Option<(crate::msg::NewSessionTicket, u64)>,
 }
 
-impl Drop for ClientResumption {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.master.zeroize();
-    }
-}
-
 impl ClientResumption {
-    pub(crate) fn new(
-        server_name: String,
-        hash: crate::keyschedule::Hash,
-        suite: u16,
-        master: Vec<u8>,
-    ) -> Self {
+    pub(crate) fn new(server_name: String, hash: Hash, suite: u16, master: Derived) -> Self {
         Self {
             server_name,
             hash,
@@ -111,7 +101,7 @@ impl ClientResumption {
         Some(TlsSession {
             server_name: self.server_name.clone(),
             suite: self.suite,
-            psk: crate::keyschedule::resumption_psk(self.hash, &self.master, &ticket.nonce),
+            psk: resumption_psk(self.hash, &self.master, &ticket.nonce).to_vec(),
             lifetime_secs: ticket.lifetime_secs.min(MAX_TICKET_LIFETIME_SECS),
             age_add: ticket.age_add,
             max_early_data: ticket.max_early_data(),
@@ -146,8 +136,8 @@ impl Drop for ResumptionState {
 
 impl ResumptionState {
     /// RFC 8446 lets a PSK go with another suite of the same hash.
-    pub(crate) fn hash(&self) -> Option<crate::keyschedule::Hash> {
-        crate::keyschedule::suite_params(self.suite).map(|(hash, _)| hash)
+    pub(crate) fn hash(&self) -> Option<Hash> {
+        suite_params(self.suite).map(|(hash, _)| hash)
     }
 
     /// RFC 8446: the reported ticket age serves only 0-RTT freshness checks.

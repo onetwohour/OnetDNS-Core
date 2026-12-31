@@ -1,40 +1,10 @@
-use std::ops::Deref;
-
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128Enc, Aes256Enc};
-use onetdns_tls::aead::{aead_for_suite, Aead, AeadKey, TAG_LEN};
-use onetdns_tls::keyschedule::{hkdf_expand_label_into, suite_params, Hash};
+use onetdns_tls::aead::{aead_for_suite, Aead, AeadKey, MAX_KEY_LEN, TAG_LEN};
+use onetdns_tls::kdf::{Hash, Kdf};
+use onetdns_tls::keyschedule::suite_params;
 use zeroize::{Zeroize, Zeroizing};
-
-/// AES-256-GCM and ChaCha20-Poly1305.
-const MAX_KEY_LEN: usize = 32;
-
-const MAX_SECRET_LEN: usize = Hash::Sha384.len();
-
-pub struct TrafficSecret {
-    bytes: Zeroizing<[u8; MAX_SECRET_LEN]>,
-    len: u8,
-}
-
-impl TrafficSecret {
-    pub(crate) fn new(secret: &[u8]) -> Self {
-        let mut bytes = Zeroizing::new([0; MAX_SECRET_LEN]);
-        bytes[..secret.len()].copy_from_slice(secret);
-        Self {
-            bytes,
-            len: secret.len() as u8,
-        }
-    }
-}
-
-impl Deref for TrafficSecret {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Suite {
@@ -60,14 +30,14 @@ impl Suite {
         })
     }
 
-    fn expand(self, secret: &[u8], label: &str, out: &mut [u8]) {
-        hkdf_expand_label_into(self.hash, secret, label, b"", out);
+    pub fn kdf(self, secret: &[u8]) -> Kdf {
+        Kdf::new(self.hash, secret)
     }
 
-    pub fn keys(self, secret: &[u8]) -> PacketKeys {
+    pub fn keys(self, secret: &Kdf) -> PacketKeys {
         let mut header = Zeroizing::new([0u8; MAX_KEY_LEN]);
         let header = &mut header[..self.key_len];
-        self.expand(secret, "quic hp", header);
+        secret.expand_label("quic hp", b"", header);
         PacketKeys {
             packet: self.packet_key(secret),
             header: HeaderKey::new(self.aead, header),
@@ -75,19 +45,13 @@ impl Suite {
     }
 
     /// A key update keeps the header protection key.
-    pub fn packet_key(self, secret: &[u8]) -> PacketKey {
+    pub fn packet_key(self, secret: &Kdf) -> PacketKey {
         let mut key = Zeroizing::new([0u8; MAX_KEY_LEN]);
         let key = &mut key[..self.key_len];
         let mut iv = Zeroizing::new([0u8; 12]);
-        self.expand(secret, "quic key", key);
-        self.expand(secret, "quic iv", &mut iv[..]);
+        secret.expand_label("quic key", b"", key);
+        secret.expand_label("quic iv", b"", &mut iv[..]);
         PacketKey::new(self.aead, key, &iv[..])
-    }
-
-    pub fn next_secret(self, secret: &[u8]) -> TrafficSecret {
-        let mut next = TrafficSecret::new(secret);
-        self.expand(secret, "quic ku", &mut next.bytes[..secret.len()]);
-        next
     }
 
     /// RFC 9001. ChaCha20-Poly1305's limit is above the 2^62 packet numbers.

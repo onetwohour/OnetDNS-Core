@@ -1,4 +1,4 @@
-use crate::retry::hmac_sha256;
+use onetdns_tls::kdf::{Hash, Kdf};
 
 pub const TOKEN_LEN: usize = 16;
 /// RFC 9000: a header byte, 38 unpredictable bits, and the token.
@@ -8,27 +8,24 @@ const MAX_RESET_LEN: usize = 43;
 
 /// Clients from before a restart accept a reset only if the key is the same.
 #[derive(Clone)]
-pub struct ResetKey([u8; 32]);
+pub struct ResetKey(Kdf);
 
 impl ResetKey {
     pub fn derive(secret: &[u8]) -> Self {
-        Self(hmac_sha256(secret, b"OnetDNS QUIC stateless reset key"))
-    }
-
-    pub fn generate() -> Self {
-        let mut key = [0u8; 32];
-        onetdns_tls::sys::fill_random(&mut key);
-        Self(key)
+        const SALT: &[u8] = b"OnetDNS QUIC stateless reset key";
+        Self(Kdf::extract(Hash::Sha256, SALT, &[secret]).1)
     }
 
     /// A packet that reaches another socket than its own draws a reset nobody accepts.
     pub fn for_socket(&self, socket: usize) -> Self {
-        Self(hmac_sha256(&self.0, &(socket as u64).to_be_bytes()))
+        let mut key = [0; Hash::Sha256.len()];
+        self.0.expand(&[&(socket as u64).to_be_bytes()], &mut key);
+        Self(Kdf::new(Hash::Sha256, &key))
     }
 
     pub fn token(&self, cid: &[u8]) -> [u8; TOKEN_LEN] {
-        let mut token = [0u8; TOKEN_LEN];
-        token.copy_from_slice(&hmac_sha256(&self.0, cid)[..TOKEN_LEN]);
+        let mut token = [0; TOKEN_LEN];
+        self.0.expand(&[cid], &mut token);
         token
     }
 

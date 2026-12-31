@@ -41,7 +41,7 @@ impl Connection {
         };
         let has_frames = (window_open || self.probes > 0)
             && !(state.rtx.is_empty() && state.out_crypto.is_empty());
-        if state.send_keys.is_none() || !(state.ack_pending || has_frames) {
+        if state.send_keys.is_none() || !(state.owes_ack(self.now_ms) || has_frames) {
             return false;
         }
         let kind = if space == INITIAL {
@@ -58,7 +58,7 @@ impl Connection {
         let Some(state) = self.spaces.get_mut(space) else {
             return dg.abandon(start);
         };
-        state.append_ack(dg.buf, FRAMES_END);
+        state.append_ack(dg.buf, 0, FRAMES_END);
         if has_frames {
             append_queued_frames(
                 &mut state.rtx,
@@ -94,7 +94,7 @@ impl Connection {
                 && self.out_limits.is_empty()
                 && self.out_frames_app.is_empty()
                 && !stream_turn);
-        if state.send_keys.is_none() || !(state.ack_pending || has_frames) {
+        if state.send_keys.is_none() || !(state.owes_ack(self.now_ms) || has_frames) {
             return false;
         }
         if !self.one_rtt_key_ready() {
@@ -112,7 +112,8 @@ impl Connection {
         };
         let mut ack_eliciting = false;
         let state = &mut self.spaces.app;
-        state.append_ack(dg.buf, FRAMES_END);
+        let delay = state.ack_delay(self.now_ms);
+        state.append_ack(dg.buf, delay, FRAMES_END);
         if has_frames {
             append_queued_frames(
                 &mut state.rtx,
@@ -260,6 +261,10 @@ impl Connection {
             dg.buf.resize(MIN_INITIAL_DATAGRAM, 0);
         }
         true
+    }
+
+    pub fn hurry_ack(&mut self) {
+        self.spaces.app.hurry_ack();
     }
 
     pub fn ping(&mut self) {

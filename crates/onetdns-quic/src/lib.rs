@@ -23,7 +23,7 @@ pub use conn::{
 pub use doq::{DoqClient, DoqResponse};
 pub use h3::{H3Client, H3Connection, H3Error, H3Request};
 
-use onetdns_tls::keyschedule::{hkdf_expand_label_into, hkdf_extract, Hash};
+use onetdns_tls::kdf::{Derived, Hash, Kdf};
 
 /// RFC 9001.
 pub const INITIAL_SALT: [u8; 20] = [
@@ -32,11 +32,7 @@ pub const INITIAL_SALT: [u8; 20] = [
 ];
 
 /// Anyone who sees the first connection ID can derive these.
-pub fn initial_secrets(dcid: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let prk = hkdf_extract(Hash::Sha256, &INITIAL_SALT, dcid);
-    let mut client = [0; 32];
-    let mut server = [0; 32];
-    hkdf_expand_label_into(Hash::Sha256, &prk, "client in", b"", &mut client);
-    hkdf_expand_label_into(Hash::Sha256, &prk, "server in", b"", &mut server);
-    (client, server)
+pub fn initial_secrets(dcid: &[u8]) -> [Derived; 2] {
+    let (_, initial) = Kdf::extract(Hash::Sha256, &INITIAL_SALT, &[dcid]);
+    ["client in", "server in"].map(|label| initial.derive(label, b""))
 }

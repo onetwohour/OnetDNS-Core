@@ -4,7 +4,7 @@ fn after(payload: Payload, fields: &[(&str, &str)]) -> Option<After> {
     let mut head = ResponseHead::new(payload);
     let valid = fields
         .iter()
-        .all(|(name, value)| head.field(name.as_bytes(), value.as_bytes()));
+        .all(|(name, value)| head.field(Line::new(name.as_bytes(), value.as_bytes())));
     head.after().filter(|_| valid)
 }
 
@@ -36,6 +36,7 @@ fn heads_that_break_a_rule_are_malformed() {
         &[OK, DNS, (":path", "/")],
         &[(":status", "101")],
         &[(":status", "20")],
+        &[(":status", "0200")],
         &[(":status", "2x0")],
         &[(":status", "600")],
     ] {

@@ -4,6 +4,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 
 use onetdns_core::fuzz::{havoc, Rng};
+use onetdns_http2::server::RequestHead;
 
 static CAP: Mutex<String> = Mutex::new(String::new());
 
@@ -414,10 +415,10 @@ fn parsers_never_panic_on_malformed_input() {
             rec.run("quic", qq, || {
                 onetdns_quic::frame::frames(qq).for_each(drop);
                 let _ = onetdns_quic::varint::read(qq);
-                let _ =
-                    onetdns_quic::qpack::decode(qq, &mut onetdns_http2::Fields::default(), |_| {
-                        true
-                    });
+                let _ = RequestHead::lend(|head| {
+                    onetdns_quic::qpack::decode(qq, &mut Vec::new(), |line| head.read(line))?;
+                    head.content().ok()
+                });
                 let _ = onetdns_quic::params::TransportParams::decode(qq);
             });
         }
@@ -434,7 +435,10 @@ fn parsers_never_panic_on_malformed_input() {
                 let _ = onetdns_http2::hpack::decode_int(hh, 5);
                 let _ = onetdns_http2::huffman::decode(&mut Vec::new(), hh);
                 let mut d = onetdns_http2::hpack::Decoder::new(4096);
-                let _ = d.decode(hh, &mut onetdns_http2::Fields::default(), |_| true);
+                let _ = RequestHead::lend(|head| {
+                    d.decode(hh, &mut Vec::new(), |line| head.read(line))?;
+                    head.content().ok()
+                });
             });
         }
 

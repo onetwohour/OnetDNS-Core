@@ -221,30 +221,37 @@ fn a_query_without_room_is_kept_whole_however_it_came() {
             ],
         ),
     ];
-    for (way, (kept, frames)) in ways.into_iter().enumerate() {
+    let cuts = ways.iter().enumerate().flat_map(|(way, (kept, frames))| {
+        [1, frames.len()].map(|at_once| ((way, at_once), *kept, *frames, at_once))
+    });
+    for (way, kept, frames, at_once) in cuts {
         let send = |limit: usize| {
             let mut client = Client::on(driven_within(limit), &[]);
             client.lane.room = false;
             let mut resets = Vec::new();
-            for &(kind, flags, payload) in frames {
-                resets.extend(resets_in(&client.frame(kind, flags, 1, payload).0));
+            for frames in frames.chunks(at_once) {
+                let mut sent = Vec::new();
+                for &(kind, flags, payload) in frames {
+                    write_frame(&mut sent, kind, flags, 1, payload);
+                }
+                resets.extend(resets_in(&client.send(&sent).0));
             }
             client.lane.room = true;
             let (_, need) = client.send(&[]);
-            assert_eq!(need, Need::Input, "{way}");
+            assert_eq!(need, Need::Input, "{way:?}");
             (client, resets)
         };
         let (mut client, resets) = send(kept);
-        assert_eq!(resets, [], "{way}");
-        assert_eq!(client.lane.asked, [(1, QUERY.to_vec())], "{way}");
-        assert_eq!(client.conn.paid.held(), 0, "{way}");
-        assert_eq!(data_on(&client.answer(1, QUERY).0, 1), QUERY, "{way}");
+        assert_eq!(resets, [], "{way:?}");
+        assert_eq!(client.lane.asked, [(1, QUERY.to_vec())], "{way:?}");
+        assert_eq!(client.conn.paid.held(), 0, "{way:?}");
+        assert_eq!(data_on(&client.answer(1, QUERY).0, 1), QUERY, "{way:?}");
 
         let (mut client, resets) = send(kept - 1);
-        assert_eq!(resets, [(1, error_code::REFUSED_STREAM)], "{way}");
-        assert_eq!(client.lane.asked, [], "{way}");
+        assert_eq!(resets, [(1, error_code::REFUSED_STREAM)], "{way:?}");
+        assert_eq!(client.lane.asked, [], "{way:?}");
         client.post(3, QUERY);
-        assert_eq!(client.lane.asked, [(3, QUERY.to_vec())], "{way}");
+        assert_eq!(client.lane.asked, [(3, QUERY.to_vec())], "{way:?}");
     }
 }
 

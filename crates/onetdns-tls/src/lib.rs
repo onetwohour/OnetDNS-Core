@@ -7,6 +7,7 @@ pub mod engine;
 pub mod handshake;
 pub mod hpke;
 mod identity;
+pub mod kdf;
 pub mod keyschedule;
 pub mod kx;
 pub mod msg;
@@ -33,7 +34,8 @@ pub use conn::{
 pub use engine::{Handshake, Level, Output, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
 pub use handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 pub use identity::{p256_from_pem, p256_to_pem, Identity, IdentityError};
-pub use keyschedule::{Hash, KeySchedule, Transcript};
+pub use kdf::{Hash, Kdf};
+pub use keyschedule::{KeySchedule, Transcript};
 pub use kx::KeyExchange;
 pub use msg::{ClientHello, Extension, ServerHello, HRR_RANDOM};
 pub use negotiate::KeyExchangePolicy;

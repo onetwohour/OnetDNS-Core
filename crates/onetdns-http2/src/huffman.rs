@@ -315,37 +315,61 @@ static CANONICAL: Canonical = {
     }
 };
 
-pub fn decode(out: &mut Vec<u8>, input: &[u8]) -> Option<()> {
+static SHORT: [(u8, u8); 256] = {
+    let mut short = [(0, 0); 256];
+    let mut s = 0;
+    while s < 256 {
+        let (code, len) = CODES[s];
+        if len <= 8 {
+            let first = (code << (8 - len)) as usize;
+            let mut at = first;
+            while at < first + (1 << (8 - len)) {
+                short[at] = (s as u8, len);
+                at += 1;
+            }
+        }
+        s += 1;
+    }
+    short
+};
+
+fn long(window: u64) -> (u16, usize) {
     let table = &CANONICAL;
-    let (mut acc, mut bits) = (0u64, 0u32);
-    let mut bytes = input.iter();
+    let len = (SHORTEST..LONGEST)
+        .find(|&len| window < table.limit[len])
+        .unwrap_or(LONGEST);
+    let rank = (window >> (32 - len)) as usize - table.first[len] as usize;
+    (table.symbols[usize::from(table.offset[len]) + rank], len)
+}
+
+pub fn decode(out: &mut Vec<u8>, mut input: &[u8]) -> Option<()> {
+    let (mut acc, mut bits) = (0u64, 0usize);
     loop {
-        while bits <= 56 {
-            let Some(&byte) = bytes.next() else {
-                break;
-            };
-            acc |= u64::from(byte) << (56 - bits);
-            bits += 8;
+        if bits < LONGEST {
+            if let Some(word) = input.first_chunk() {
+                acc |= u64::from_be_bytes(*word) >> bits;
+                let whole = (63 - bits) / 8;
+                input = &input[whole..];
+                bits += 8 * whole;
+            } else {
+                while let Some((&byte, rest)) = input.split_first().filter(|_| bits <= 56) {
+                    acc |= u64::from(byte) << (56 - bits);
+                    input = rest;
+                    bits += 8;
+                }
+            }
         }
-        if bits == 0 {
-            return Some(());
-        }
-        let window = acc >> 32;
-        let len = (SHORTEST..LONGEST)
-            .find(|&len| window < table.limit[len])
-            .unwrap_or(LONGEST);
-        if len > bits as usize {
+        let (symbol, len) = match SHORT[(acc >> 56) as usize] {
+            (_, 0) => long(acc >> 32),
+            (symbol, len) => (u16::from(symbol), usize::from(len)),
+        };
+        if len > bits {
             // RFC 7541: padding is at most 7 bits, all ones.
-            return (bits <= 7 && acc >> (64 - bits) == (1 << bits) - 1).then_some(());
+            return (bits <= 7 && acc | (u64::MAX >> bits) == u64::MAX).then_some(());
         }
-        let rank = (window >> (32 - len)) as usize - table.first[len] as usize;
-        let symbol = table.symbols[usize::from(table.offset[len]) + rank];
-        if symbol == 256 {
-            return None;
-        }
-        out.push(symbol as u8);
+        out.push(u8::try_from(symbol).ok()?);
         acc <<= len;
-        bits -= len as u32;
+        bits -= len;
     }
 }
 
@@ -379,6 +403,72 @@ pub fn encode(out: &mut Vec<u8>, input: &[u8]) {
         let pad = 8 - nbits;
         acc = (acc << pad) | ((1u64 << pad) - 1);
         out.push(acc as u8);
+    }
+}
+
+pub struct Numbered<const N: usize> {
+    whole: [u8; N],
+    rest: u64,
+    bits: u32,
+}
+
+pub const fn whole_bytes(text: &str) -> usize {
+    let (mut at, mut bits) = (0, 0);
+    while at < text.len() {
+        bits += CODES[text.as_bytes()[at] as usize].1 as usize;
+        at += 1;
+    }
+    bits / 8
+}
+
+impl<const N: usize> Numbered<N> {
+    const DIGIT_BITS: u32 = 10 * 6;
+
+    pub const fn new(text: &str) -> Self {
+        let (mut whole, mut rest, mut bits) = ([0; N], 0, 0);
+        let (mut at, mut written) = (0, 0);
+        while at < text.len() {
+            let (code, len) = CODES[text.as_bytes()[at] as usize];
+            rest = (rest << len) | code as u64;
+            bits += len as u32;
+            while bits >= 8 {
+                bits -= 8;
+                whole[written] = (rest >> bits) as u8;
+                rest &= (1 << bits) - 1;
+                written += 1;
+            }
+            at += 1;
+        }
+        assert!(written == N && bits + Self::DIGIT_BITS < u64::BITS);
+        Self { whole, rest, bits }
+    }
+
+    pub const fn max_len(&self) -> usize {
+        1 + N + (self.bits + Self::DIGIT_BITS).div_ceil(8) as usize
+    }
+
+    pub fn write(&self, out: &mut Vec<u8>, number: u32) {
+        let mut digits = [0; 10];
+        let (mut left, mut first) = (number, digits.len());
+        loop {
+            first -= 1;
+            digits[first] = (left % 10) as u8;
+            left /= 10;
+            if left == 0 {
+                break;
+            }
+        }
+        let (mut acc, mut bits) = (self.rest, self.bits);
+        for &digit in &digits[first..] {
+            let (code, len) = CODES[usize::from(b'0' + digit)];
+            acc = acc << len | u64::from(code);
+            bits += u32::from(len);
+        }
+        let padded = acc << (u64::BITS - bits) | u64::MAX >> bits;
+        let last = bits.div_ceil(8) as usize;
+        out.push(0x80 | (N + last) as u8);
+        out.extend_from_slice(&self.whole);
+        out.extend_from_slice(&padded.to_be_bytes()[..last]);
     }
 }
 

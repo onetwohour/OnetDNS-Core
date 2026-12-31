@@ -1128,7 +1128,6 @@ dependencies = [
  "onetdns-tls",
  "p256",
  "rcgen",
- "sha2 0.10.9",
  "zeroize",
 ]
 

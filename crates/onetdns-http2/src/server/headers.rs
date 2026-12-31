@@ -1,95 +1,144 @@
-use super::{
-    Media, STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED,
-    STATUS_UNSUPPORTED_MEDIA_TYPE,
-};
-use crate::{is_connection_specific_field, valid_header_field, Fields};
+use std::cell::Cell;
+use std::mem::replace;
 
-pub(super) struct RequestHead<'a> {
-    pub(super) method: &'a [u8],
-    pub(super) path: &'a [u8],
-    pub(super) authority: &'a [u8],
-    pub(super) content_length: Option<usize>,
-    pub(super) media: Option<Media>,
-}
+use super::{
+    Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE,
+    STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
+};
+use crate::line::{Kind, Line, Method};
+use crate::{decimal, Fields};
 
 /// RFC 9113: before the regular fields, once each. Leniency here smuggles requests.
-pub(super) fn request_head(headers: &Fields) -> Result<RequestHead<'_>, &'static str> {
-    let mut method = None;
-    let mut scheme = None;
-    let mut authority = None;
-    let mut host = None;
-    let mut path = None;
-    let mut content_length = None;
-    let mut media = None;
-    let mut regular_seen = false;
+pub struct RequestHead {
+    method: Option<Method>,
+    https: bool,
+    path: Vec<u8>,
+    authority: Vec<u8>,
+    host_seen: bool,
+    content_length: Option<usize>,
+    media: Option<Media>,
+    regular_seen: bool,
+    malformed: bool,
+    lines: Option<Fields>,
+}
 
-    for (name, value) in headers.iter() {
-        if !valid_header_field(name, value) {
-            return Err(STATUS_BAD_REQUEST);
-        }
-        if name.starts_with(b":") {
-            if regular_seen {
-                return Err(STATUS_BAD_REQUEST);
-            }
-            let target = match name {
-                b":method" => &mut method,
-                b":scheme" => &mut scheme,
-                b":authority" => &mut authority,
-                b":path" => &mut path,
-                _ => return Err(STATUS_BAD_REQUEST),
-            };
-            if target.replace(value).is_some() {
-                return Err(STATUS_BAD_REQUEST);
-            }
-            continue;
-        }
+impl RequestHead {
+    const EMPTY: Self = Self {
+        method: None,
+        https: false,
+        path: Vec::new(),
+        authority: Vec::new(),
+        host_seen: false,
+        content_length: None,
+        media: None,
+        regular_seen: false,
+        malformed: false,
+        lines: None,
+    };
 
-        regular_seen = true;
-        if is_connection_specific_field(name) {
-            return Err(STATUS_BAD_REQUEST);
+    pub fn lend<T>(with: impl FnOnce(&mut Self) -> T) -> T {
+        thread_local! {
+            static HEAD: Cell<RequestHead> = const { Cell::new(RequestHead::EMPTY) };
         }
-        if name == b"content-length" {
-            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return Err(STATUS_BAD_REQUEST);
+        let mut head = HEAD.replace(Self::EMPTY);
+        let result = with(&mut head);
+        head.lines = None;
+        if head.held() <= MAX_DNS_MESSAGE {
+            head.path.clear();
+            head.authority.clear();
+            HEAD.set(Self {
+                path: head.path,
+                authority: head.authority,
+                ..Self::EMPTY
+            });
+        }
+        result
+    }
+
+    pub(super) fn keep_lines(&mut self) {
+        self.lines = Some(Fields::default());
+    }
+
+    pub(super) fn lines(&self) -> Option<&Fields> {
+        self.lines.as_ref()
+    }
+
+    pub(super) fn held(&self) -> usize {
+        let lines = self.lines.as_ref().map_or(0, Fields::retained_bytes);
+        self.path.capacity() + self.authority.capacity() + lines
+    }
+
+    pub fn read(&mut self, line: Line<'_>) {
+        if let Some(lines) = &mut self.lines {
+            lines.push(line.name, line.value);
+        }
+        self.malformed |= !self.takes(line);
+    }
+
+    fn takes(&mut self, Line { kind, value, .. }: Line<'_>) -> bool {
+        let pseudo = matches!(
+            kind,
+            Kind::Method(_) | Kind::Scheme { .. } | Kind::Authority | Kind::Path
+        );
+        if pseudo && self.regular_seen {
+            return false;
+        }
+        self.regular_seen |= !pseudo;
+        match kind {
+            Kind::Method(method) => self.method.replace(method).is_none(),
+            Kind::Scheme { https } => https && !replace(&mut self.https, true),
+            Kind::Authority => fill(&mut self.authority, value),
+            Kind::Path => fill(&mut self.path, value),
+            Kind::Host => value == self.authority && !replace(&mut self.host_seen, true),
+            Kind::ContentLength => {
+                decimal(value).is_some_and(|length| self.content_length.replace(length).is_none())
             }
-            let length = std::str::from_utf8(value)
-                .ok()
-                .and_then(|text| text.parse::<usize>().ok())
-                .ok_or(STATUS_BAD_REQUEST)?;
-            if content_length.replace(length).is_some() {
-                return Err(STATUS_BAD_REQUEST);
-            }
-        } else if name == b"content-type" {
             // A second one could smuggle a request, so that is 400; another type is 415.
-            if media.replace(Media::of(value)).is_some() {
-                return Err(STATUS_BAD_REQUEST);
-            }
-        } else if name == b"host" {
-            if host.replace(value).is_some() {
-                return Err(STATUS_BAD_REQUEST);
-            }
-        } else if name == b"te" && value != b"trailers" {
-            return Err(STATUS_BAD_REQUEST);
+            Kind::ContentType(media) => self.media.replace(media).is_none(),
+            Kind::Te { trailers } => trailers,
+            Kind::Age | Kind::Other => true,
+            Kind::Status | Kind::Connection | Kind::Malformed => false,
         }
     }
 
-    let method = method.ok_or(STATUS_BAD_REQUEST)?;
-    let path = path.ok_or(STATUS_BAD_REQUEST)?;
-    let authority = authority.ok_or(STATUS_BAD_REQUEST)?;
-    if scheme.ok_or(STATUS_BAD_REQUEST)? != b"https"
-        || path.is_empty()
-        || authority.is_empty()
-        || host.is_some_and(|host| host != authority)
-    {
-        return Err(STATUS_BAD_REQUEST);
+    pub(super) fn method(&self) -> Result<Method, &'static str> {
+        let whole = self.https && !self.path.is_empty() && !self.authority.is_empty();
+        self.method
+            .filter(|_| whole && !self.malformed)
+            .ok_or(STATUS_BAD_REQUEST)
     }
-    Ok(RequestHead {
-        method,
-        path,
-        authority,
-        content_length,
-        media,
-    })
+
+    pub(super) fn media(&self) -> Option<Media> {
+        self.media
+    }
+
+    pub(super) fn content_length(&self) -> Option<usize> {
+        self.content_length
+    }
+
+    pub fn target(&self) -> &[u8] {
+        &self.path
+    }
+
+    pub fn content(&self) -> Result<Content, &'static str> {
+        Content::of(self.method()?, self.media, self.content_length)
+    }
+}
+
+impl<'a> FromIterator<Line<'a>> for RequestHead {
+    fn from_iter<I: IntoIterator<Item = Line<'a>>>(lines: I) -> Self {
+        let mut head = Self::EMPTY;
+        lines.into_iter().for_each(|line| head.read(line));
+        head
+    }
+}
+
+fn fill(place: &mut Vec<u8>, value: &[u8]) -> bool {
+    let first = place.is_empty() && !value.is_empty();
+    if first {
+        place.extend_from_slice(value);
+    }
+    first
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,18 +150,20 @@ pub struct Content {
 
 impl Content {
     pub(crate) fn of(
-        method: &[u8],
+        method: Method,
         media: Option<Media>,
         declared: Option<usize>,
     ) -> Result<Self, &'static str> {
         let media = match method {
-            b"GET" if declared.is_some_and(|length| length > 0) => return Err(STATUS_BAD_REQUEST),
-            b"GET" => None,
-            b"POST" if matches!(media, None | Some(Media::Other)) => {
+            Method::Get if declared.is_some_and(|length| length > 0) => {
+                return Err(STATUS_BAD_REQUEST)
+            }
+            Method::Get => None,
+            Method::Post if matches!(media, None | Some(Media::Other)) => {
                 return Err(STATUS_UNSUPPORTED_MEDIA_TYPE)
             }
-            b"POST" => media,
-            _ => return Err(STATUS_METHOD_NOT_ALLOWED),
+            Method::Post => media,
+            Method::Other => return Err(STATUS_METHOD_NOT_ALLOWED),
         };
         let most = media.map_or(0, Media::max_body);
         if declared.is_some_and(|length| length > most) {
@@ -143,12 +194,6 @@ impl Content {
             Err(STATUS_CONTENT_TOO_LARGE)
         }
     }
-}
-
-pub fn doh_request(headers: &Fields) -> Result<(&[u8], Content), &'static str> {
-    let head = request_head(headers)?;
-    let content = Content::of(head.method, head.media, head.content_length)?;
-    Ok((head.path, content))
 }
 
 #[cfg(test)]

@@ -1,76 +1,127 @@
 use super::*;
 use crate::handshake::HandshakeType;
 
-fn hx(s: &str) -> Vec<u8> {
-    onetdns_core::from_hex(s).unwrap()
+fn hex(text: &str) -> Vec<u8> {
+    onetdns_core::from_hex(text).unwrap()
 }
 
-#[test]
-fn rfc5869_hkdf_sha256_vector() {
-    let ikm = vec![0x0b; 22];
-    let salt = hx("000102030405060708090a0b0c");
-    let info = hx("f0f1f2f3f4f5f6f7f8f9");
-    let prk = hkdf_extract(Hash::Sha256, &salt, &ikm);
-    assert_eq!(
-        prk,
-        hx("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
-    );
-    let okm = hkdf_expand(Hash::Sha256, &prk, &info, 42);
-    assert_eq!(
-        okm,
-        hx("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
-    );
-}
+const EXCHANGED: &str = "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d";
+const RESUMPTION_PSK: &str = "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3";
 
 #[test]
-fn expand_label_info_layout() {
-    let secret = vec![0xABu8; 32];
-    let got = hkdf_expand_label(Hash::Sha256, &secret, "key", &[], 4);
-    let mut info = Vec::new();
-    info.extend_from_slice(&4u16.to_be_bytes());
-    let full = b"tls13 key";
-    info.push(full.len() as u8);
-    info.extend_from_slice(full);
-    info.push(0);
-    let expect = hkdf_expand(Hash::Sha256, &secret, &info, 4);
-    assert_eq!(got, expect);
-    assert_eq!(got.len(), 4);
-}
-
-#[test]
-fn key_schedule_progression_deterministic() {
+fn the_application_secrets_match_rfc_8448() {
     let hash = Hash::Sha256;
-    let mut ks = KeySchedule::new(hash);
-    let early = ks.current_secret().to_vec();
-    assert_eq!(early.len(), 32);
+    let (mut schedule, _) = KeySchedule::new(hash, None, &hex(EXCHANGED), &[]);
+    let flight = hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13");
+    let [client, server] = schedule.enter_master(&flight);
+    assert_eq!(
+        client[..],
+        hex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+    );
+    assert_eq!(
+        server[..],
+        hex("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+    );
+    let whole = hex("209145a96ee8e2a122ff810047cc952684658d6049e86429426db87c54ad143d");
+    let resumption = schedule.resumption_master_secret(&whole);
+    assert_eq!(
+        resumption[..],
+        hex("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c")
+    );
+    assert_eq!(
+        resumption_psk(hash, &resumption, &[0, 0])[..],
+        hex(RESUMPTION_PSK)
+    );
+}
 
-    ks.enter_handshake(&[0x07; 32]);
-    let hs_secret = ks.current_secret().to_vec();
-    assert_ne!(hs_secret, early);
+#[test]
+fn the_early_secrets_match_rfc_8448() {
+    let early = EarlySecrets::new(Hash::Sha256, &hex(RESUMPTION_PSK));
+    assert_eq!(early.hash(), Hash::Sha256);
+    let truncated = hex("63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14");
+    assert_eq!(
+        early.binder(&truncated)[..],
+        hex("3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d")
+    );
+    let hello = hex("08ad0fa05d7c7233b1775ba2ff9f4c5b8b59276b7f227f13a976245f5d960913");
+    assert_eq!(
+        early.client_traffic_secret(&hello)[..],
+        hex("3fbbe6a60deb66c30a32795aba0eff7eaa10105586e7be5c09678d63b6caab62")
+    );
+}
 
-    let th = hash.digest(b"transcript-up-to-serverhello");
-    let chs = ks.client_handshake_traffic_secret(&th);
-    let shs = ks.server_handshake_traffic_secret(&th);
-    assert_eq!(chs.len(), 32);
-    assert_ne!(chs, shs);
+/// From Python's hashlib.
+#[test]
+fn both_hashes_schedule_with_and_without_a_psk() {
+    for (hash, resumes, want) in [
+        (
+            Hash::Sha256,
+            false,
+            [
+                "e346d92d1d7d4dd514452aec51595bb7b22b322b579db08bbc63b555c595b5ce",
+                "bfba9a8ec1851f07aba05c6ab42fd4ab31604f0a592afa7a9f4a1e8fd846d394",
+                "9cf231bdabd21226bca7130d305f752fbb9364547bd54c7374fe3a997dfb6a85",
+            ],
+        ),
+        (
+            Hash::Sha256,
+            true,
+            [
+                "9d5bca16d4e894f354666bd7a256338d66cfc5b90b557683e97614205c96df1c",
+                "f2531d3c32fcc10f4197ece038192c426252b6e30b609c732bf43bebe8aa781c",
+                "f8fd71974a5573d86a56daccfb2c15ff88fd008d6e1e7272c5cf9972070c11e2",
+            ],
+        ),
+        (
+            Hash::Sha384,
+            false,
+            [
+                "f694d59708b79b9cccd2a5d194e8975889c75ee31d46a520e4990ed018f110c0\
+                 20abfecf54aed29952a2a9dbcb55417e",
+                "173b455116aa5c3f714615039a0487c59c91466c7ee2ce7980db1d0901a7deb3\
+                 abf7880decc0cda6853e0153a51b8e9f",
+                "b1bc4ff50d4f7ccb6b877f1739c987276eb6feea680b5c777450a7233b37036a\
+                 ccf91a24462da45123fbac6356631f6a",
+            ],
+        ),
+        (
+            Hash::Sha384,
+            true,
+            [
+                "a9750d9da04fb0fd384ad75c2cc6bf6d5f9d0056338bf6668077ca683156f2db\
+                 e5f14adc76ff0ceb9c65b2149b8be0d8",
+                "50eef618f3aa4a37c54444f9c9cdb1736a515ec1fe612b43539931f9d6feb604\
+                 57b4b457cee7e45ed858736cf7ce625a",
+                "dc2c7db67bd5cc86b08c4e94a4c6336f7ee26bb4d2c4a34711ca8ab30e24fdc8\
+                 9e82e5a21ef93fb211ec10718e660e09",
+            ],
+        ),
+    ] {
+        let transcript: Vec<u8> = (0..hash.len() as u8).collect();
+        let early = resumes.then(|| EarlySecrets::new(hash, &vec![7; hash.len()]));
+        let (mut schedule, [client, server]) =
+            KeySchedule::new(hash, early.as_ref(), &hex(EXCHANGED), &transcript);
+        assert_eq!(schedule.hash(), hash);
+        let [_, application] = schedule.enter_master(&transcript);
+        for (secret, want) in [client, server, application].iter().zip(want) {
+            assert_eq!(secret[..], hex(want), "{hash:?}, PSK {resumes}");
+        }
+    }
+}
 
-    let (key, iv) = traffic_keys(hash, &chs, 16);
-    assert_eq!(key.len(), 16);
-    assert_ne!(iv, [0; 12]);
-
-    let fk = finished_key(hash, &shs);
-    let vd1 = finished_verify_data(hash, &fk, &th);
-    let vd2 = finished_verify_data(hash, &fk, &th);
-    assert_eq!(vd1, vd2);
-    assert_eq!(vd1.len(), 32);
-
-    let vd3 = finished_verify_data(hash, &fk, &hash.digest(b"other"));
-    assert_ne!(vd1, vd3);
-
-    ks.enter_master();
-    let cap = ks.client_application_traffic_secret(&th);
-    assert_eq!(cap.len(), 32);
-    assert_ne!(cap, chs);
+#[test]
+fn a_schedule_lives_on_the_stack() {
+    let psk = [7; 48];
+    let run = || {
+        let early = EarlySecrets::new(Hash::Sha384, &psk);
+        let (mut schedule, [client, _]) =
+            KeySchedule::new(Hash::Sha384, Some(&early), &[1; 64], &[2; 48]);
+        finished_verify_data(Hash::Sha384, &client, &[2; 48]);
+        schedule.enter_master(&[3; 48]);
+        schedule.resumption_master_secret(&[4; 48]);
+    };
+    run();
+    assert_eq!(onetdns_core::test_alloc::peak(run), 0);
 }
 
 #[test]
@@ -81,7 +132,7 @@ fn a_retry_replaces_the_first_hello_with_its_hash() {
     for hash in [Hash::Sha256, Hash::Sha384] {
         let mut transcript = Transcript::new(hash);
         transcript.add(&first);
-        assert_eq!(transcript.hash(), hash.digest(&first.encode()));
+        assert_eq!(transcript.hash()[..], hash.digest(&first.encode())[..]);
         transcript.replace_with_message_hash();
         transcript.add(&retry);
         let replaced = [254, 0, 0, hash.len() as u8];
@@ -90,7 +141,7 @@ fn a_retry_replaces_the_first_hello_with_its_hash() {
             &hash.digest(&first.encode()),
             &retry.encode(),
         ];
-        assert_eq!(transcript.hash(), hash.digest(&whole.concat()));
+        assert_eq!(transcript.hash()[..], hash.digest(&whole.concat())[..]);
     }
 }
 

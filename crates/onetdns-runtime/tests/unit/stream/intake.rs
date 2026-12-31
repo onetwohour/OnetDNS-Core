@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use super::*;
 use crate::stream::batch::Outgoing;
 use crate::stream::inbox::Inbox;
 use crate::stream::spare::Spare;
-use crate::stream::{EachQuery, Listener, PlainUdp, StreamListener, MAX_UDP_REQUEST};
+use crate::stream::{EachQuery, Listener, PlainUdp, StreamListener, MAX_UDP_REQUEST, UDP_BATCH};
 use crate::testing::{
     datagram_loops, datagrams, echo, error_count, id, loopback_client, query_wire, seen,
     unparsable, wait_until, EchoA, Finish, Rounds, Script, Spot, LOOPBACK,
@@ -278,6 +278,7 @@ mod room {
             spares: &spares,
             connections: ConnectionLimiter::of_process(),
             out: Vec::new(),
+            landed: Vec::new(),
             outgoing: Outgoing::default(),
             now: Now::read(),
             idle: None,
@@ -471,9 +472,11 @@ mod sockets {
     struct RoundsByLoop {
         woken: Loops,
         read: Loops,
-        held: Mutex<bool>,
-        let_go: Condvar,
+        held: AtomicBool,
+        moved: Condvar,
     }
+
+    const TWO_LOOPS_FROM: u16 = 2 * UDP_BATCH as u16;
 
     fn note(loops: &Loops) {
         loops.lock().unwrap().insert(std::thread::current().id());
@@ -485,8 +488,18 @@ mod sockets {
 
     impl RoundsByLoop {
         fn hold(&self, held: bool) {
-            *self.held.lock().unwrap() = held;
-            self.let_go.notify_all();
+            let _read = self.read.lock().unwrap();
+            self.held.store(held, Ordering::Relaxed);
+            self.moved.notify_all();
+        }
+
+        fn wait(&self, id: u16) {
+            let read = self.read.lock().unwrap();
+            let waits = |read: &mut HashSet<_>| {
+                self.held.load(Ordering::Relaxed) || id >= TWO_LOOPS_FROM && read.len() < 2
+            };
+            let limit = Duration::from_secs(5);
+            drop(self.moved.wait_timeout_while(read, limit, waits));
         }
     }
 
@@ -494,9 +507,8 @@ mod sockets {
         fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
             let lane = EachQuery(move |packet: &[u8], _: &RequestCtx<'_>, out: &mut Writer| {
                 note(&self.read);
-                let held = self.held.lock().unwrap();
-                let wait = Duration::from_secs(5);
-                drop(self.let_go.wait_timeout_while(held, wait, |held| *held));
+                self.moved.notify_all();
+                self.wait(id(packet));
                 echo(packet, out)
             });
             Box::new(Rounds {
@@ -529,7 +541,7 @@ mod sockets {
 
     #[test]
     fn a_backlog_calls_the_other_loops_and_quiet_sends_them_off() {
-        const QUERIES: u16 = 100;
+        const QUERIES: u16 = 2 * TWO_LOOPS_FROM;
         let readers = Arc::new(RoundsByLoop::default());
         let (_listener, client, addr) = datagrams(readers.clone(), 2);
         let ask = |id| {
@@ -556,7 +568,7 @@ mod sockets {
 
         wait_until("한가해졌는데 여러 루프가 깹니다", || {
             take(&readers.woken);
-            for id in 0..50 {
+            for id in 0..TWO_LOOPS_FROM {
                 ask(id);
                 assert_eq!(answered(&client), Some(id));
             }

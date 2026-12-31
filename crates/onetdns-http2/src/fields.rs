@@ -1,8 +1,5 @@
-use std::cell::Cell;
 use std::fmt;
 
-use crate::huffman;
-use crate::server::MAX_DNS_MESSAGE;
 use crate::table::ENTRY_OVERHEAD;
 
 /// One buffer, where a vector per name and value would allocate twice a line.
@@ -12,42 +9,12 @@ pub struct Fields {
     ends: Vec<(usize, usize)>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Coded<'a> {
-    Plain(&'a [u8]),
-    Huffman(&'a [u8]),
-}
-
-impl Coded<'_> {
-    fn append_to(self, out: &mut Vec<u8>) -> Option<()> {
-        match self {
-            Coded::Plain(bytes) => {
-                out.extend_from_slice(bytes);
-                Some(())
-            }
-            Coded::Huffman(bytes) => huffman::decode(out, bytes),
-        }
-    }
-}
-
 impl Fields {
     pub const fn new() -> Self {
         Self {
             bytes: Vec::new(),
             ends: Vec::new(),
         }
-    }
-
-    pub fn lend<T>(with: impl FnOnce(&mut Self) -> T) -> T {
-        thread_local! {
-            static LIST: Cell<Fields> = const { Cell::new(Fields::new()) };
-        }
-        let mut list = LIST.take();
-        let result = with(&mut list);
-        if list.retained_bytes() <= MAX_DNS_MESSAGE {
-            LIST.set(list);
-        }
-        result
     }
 
     pub fn clear(&mut self) {
@@ -60,19 +27,6 @@ impl Fields {
         let name_end = self.bytes.len();
         self.bytes.extend_from_slice(value);
         self.ends.push((name_end, self.bytes.len()));
-    }
-
-    pub fn push_coded(&mut self, name: Coded<'_>, value: Coded<'_>) -> Option<()> {
-        let start = self.bytes.len();
-        if name.append_to(&mut self.bytes).is_some() {
-            let name_end = self.bytes.len();
-            if value.append_to(&mut self.bytes).is_some() {
-                self.ends.push((name_end, self.bytes.len()));
-                return Some(());
-            }
-        }
-        self.bytes.truncate(start);
-        None
     }
 
     pub fn is_empty(&self) -> bool {

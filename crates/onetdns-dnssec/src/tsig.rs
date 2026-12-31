@@ -72,7 +72,7 @@ fn rdata_bytes(mac: usize, other: usize) -> usize {
 
 impl PartialEq for TsigKey {
     fn eq(&self, other: &Self) -> bool {
-        self.name.eq_ignore_case(&other.name) && ct_eq(&self.secret, &other.secret)
+        self.name.eq_ignore_case(&other.name) && onetdns_core::ct_eq(&self.secret, &other.secret)
     }
 }
 
@@ -854,22 +854,10 @@ fn read_time48(bytes: &[u8]) -> u64 {
         .fold(0, |time, &byte| (time << 8) | u64::from(byte))
 }
 
-/// No early return: timing would give the MAC away byte by byte.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut d = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        d |= x ^ y;
-    }
-    d == 0
-}
-
 fn mac_matches(expected: &[u8], received: &[u8]) -> bool {
     !received.is_empty()
         && received.len() <= expected.len()
-        && ct_eq(&expected[..received.len()], received)
+        && onetdns_core::ct_eq(&expected[..received.len()], received)
 }
 
 fn read_uncompressed_name(buf: &[u8], mut i: usize) -> Option<(Name, usize)> {

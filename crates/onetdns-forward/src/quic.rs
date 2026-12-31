@@ -310,8 +310,11 @@ impl QuicConn {
         self.read_datagrams().is_ok() && self.drive(now, |_, _| {}).is_ok() && self.takes_queries()
     }
 
-    pub(crate) fn rest(&mut self) {
+    pub(crate) fn rest(&mut self, now: Instant) -> bool {
+        self.client.conn_mut().hurry_ack();
+        let sent = self.flush(now).is_ok();
         self.out = Vec::new();
+        sent
     }
 
     pub(crate) fn drive(

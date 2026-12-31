@@ -23,6 +23,22 @@ mod frames;
 mod later;
 mod memory;
 
+impl H2<()> {
+    fn frame_alone(
+        &mut self,
+        site: &mut impl Site<Envelope = ()>,
+        out: &mut Vec<u8>,
+        h: FrameHeader,
+        payload: &[u8],
+    ) -> Flow {
+        let mut nothing = Arrived {
+            input: &[],
+            used: &mut 0,
+        };
+        self.frame(site, out, h, payload, &mut nothing)
+    }
+}
+
 fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) -> Vec<u8> {
     let mut c = deadline_connect(addr);
     c.write_all(frame::PREFACE).unwrap();
@@ -587,7 +603,7 @@ fn hand(
         flags,
         stream_id: sid,
     };
-    conn.frame(&mut echo(), out, h, payload)
+    conn.frame_alone(&mut echo(), out, h, payload)
 }
 
 type Frames = Vec<(u8, u32, Vec<u8>)>;
@@ -866,6 +882,7 @@ fn a_bodiless_response_stops_a_request_still_arriving() {
 /// RFC 8484.
 fn doh_responses_declare_their_freshness() {
     let mut conn = driven();
+    let mut client = Decoder::new(4096);
     for (max_age, cache_control) in [
         (42, "private, max-age=42"),
         (u32::MAX, "private, max-age=4294967295"),
@@ -887,7 +904,7 @@ fn doh_responses_declare_their_freshness() {
             (b"content-length", b"3"),
         ];
         assert_eq!(
-            Decoder::new(4096).decoded(block).unwrap(),
+            client.decoded(block).unwrap(),
             expected.into_iter().collect(),
             "HTTP/2 응답이 공유 캐시를 막고 신선도와 길이를 알려야 합니다"
         );

@@ -1,8 +1,9 @@
-use hmac::Mac;
+use std::iter::once;
+
 use zeroize::Zeroizing;
 
-use crate::aead::{self, Aead, AeadKey, TAG_LEN};
-use crate::keyschedule::Hash;
+use crate::aead::{self, Aead, AeadKey, MAX_KEY_LEN, TAG_LEN};
+use crate::kdf::{Hash, Mac};
 use crate::msg::consts::{SECP256R1, X25519};
 use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::wire::{Reader, Writer};
@@ -29,7 +30,7 @@ pub const TLS_EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
 pub const CERT_TYPE_RSA_SIGN: u8 = 1;
 pub const CERT_TYPE_ECDSA_SIGN: u8 = 64;
 
-const VERIFY_DATA_LEN: usize = 12;
+pub const VERIFY_DATA_LEN: usize = 12;
 
 /// RFC 8422 counts EdDSA keys as ECDSA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,53 +134,31 @@ pub fn group_supported(g: u16) -> bool {
     g == X25519 || g == SECP256R1
 }
 
-fn hmac(hash: Hash, key: &[u8], data: &[u8]) -> Vec<u8> {
-    match hash {
-        Hash::Sha256 => {
-            let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(key)
-                .expect("HMAC key length must match the algorithm");
-            m.update(data);
-            m.finalize().into_bytes().to_vec()
-        }
-        Hash::Sha384 => {
-            let mut m = hmac::Hmac::<sha2::Sha384>::new_from_slice(key)
-                .expect("HMAC key length must match the algorithm");
-            m.update(data);
-            m.finalize().into_bytes().to_vec()
+pub struct Prf(Mac);
+
+impl Prf {
+    pub fn new(hash: Hash, secret: &[u8]) -> Self {
+        Self(Mac::new(hash, secret))
+    }
+
+    pub fn fill(&self, label: &str, seed: &[&[u8]], out: &mut [u8]) {
+        let seed = || once(label.as_bytes()).chain(seed.iter().copied());
+        let mut a = Zeroizing::new(self.0.sign(seed()));
+        for (index, chunk) in out.chunks_mut(self.0.hash().len()).enumerate() {
+            if index > 0 {
+                *a = self.0.sign(once(&a[..]));
+            }
+            let block = Zeroizing::new(self.0.sign(once(&a[..]).chain(seed())));
+            chunk.copy_from_slice(&block[..chunk.len()]);
         }
     }
-}
-
-fn p_hash(hash: Hash, secret: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(out_len);
-    let mut a = Zeroizing::new(hmac(hash, secret, seed));
-    while out.len() < out_len {
-        let mut input = Zeroizing::new(a.to_vec());
-        input.extend_from_slice(seed);
-        let block = Zeroizing::new(hmac(hash, secret, &input));
-        out.extend_from_slice(&block);
-        a = Zeroizing::new(hmac(hash, secret, &a));
-    }
-    out.truncate(out_len);
-    out
-}
-
-pub fn prf(hash: Hash, secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> {
-    let mut ls = label.as_bytes().to_vec();
-    ls.extend_from_slice(seed);
-    p_hash(hash, secret, &ls, out_len)
 }
 
 /// RFC 7627.
-pub fn extended_master_secret(hash: Hash, pms: &[u8], session_hash: &[u8]) -> Vec<u8> {
-    prf(hash, pms, "extended master secret", session_hash, 48)
-}
-
-pub struct KeyMaterial {
-    pub client_key: Zeroizing<Vec<u8>>,
-    pub server_key: Zeroizing<Vec<u8>>,
-    pub client_iv: Zeroizing<Vec<u8>>,
-    pub server_iv: Zeroizing<Vec<u8>>,
+pub fn extended_master_secret(hash: Hash, agreed: &[u8], session_hash: &[u8]) -> Prf {
+    let mut master = Zeroizing::new([0; 48]);
+    Prf::new(hash, agreed).fill("extended master secret", &[session_hash], &mut *master);
+    Prf::new(hash, &*master)
 }
 
 /// RFC 5288 has 8 explicit bytes; RFC 7905 XORs the sequence number in instead.
@@ -195,37 +174,34 @@ fn fixed_iv_len(aead: Aead) -> usize {
     }
 }
 
-pub fn key_material(
+pub fn record_keys(
     suite: &Suite12,
-    master: &[u8],
+    master: &Prf,
     client_random: &[u8],
     server_random: &[u8],
-) -> KeyMaterial {
-    let mut seed = server_random.to_vec();
-    seed.extend_from_slice(client_random);
-    let key_len = suite.key_len;
+) -> Result<[Tls12RecordCrypto; 2], TlsError> {
     let iv_len = fixed_iv_len(suite.aead);
-    let need = 2 * key_len + 2 * iv_len;
-    let kb = Zeroizing::new(prf(suite.hash, master, "key expansion", &seed, need));
-    let (client_key, rest) = kb.split_at(key_len);
-    let (server_key, rest) = rest.split_at(key_len);
-    let (client_iv, server_iv) = rest.split_at(iv_len);
-    let own = |part: &[u8]| Zeroizing::new(part.to_vec());
-    KeyMaterial {
-        client_key: own(client_key),
-        server_key: own(server_key),
-        client_iv: own(client_iv),
-        server_iv: own(server_iv),
-    }
+    let mut block = Zeroizing::new([0; 2 * (MAX_KEY_LEN + 12)]);
+    let block = &mut block[..2 * (suite.key_len + iv_len)];
+    master.fill("key expansion", &[server_random, client_random], block);
+    let (keys, ivs) = block.split_at(2 * suite.key_len);
+    let (client_key, server_key) = keys.split_at(suite.key_len);
+    let (client_iv, server_iv) = ivs.split_at(iv_len);
+    Ok([
+        Tls12RecordCrypto::new(suite.aead, client_key, client_iv)?,
+        Tls12RecordCrypto::new(suite.aead, server_key, server_iv)?,
+    ])
 }
 
-pub fn finished_verify_data(
-    hash: Hash,
-    master: &[u8],
-    label: &str,
-    transcript_hash: &[u8],
-) -> Vec<u8> {
-    prf(hash, master, label, transcript_hash, VERIFY_DATA_LEN)
+pub fn verify_data(master: &Prf, of_client: bool, transcript_hash: &[u8]) -> [u8; VERIFY_DATA_LEN] {
+    let label = if of_client {
+        "client finished"
+    } else {
+        "server finished"
+    };
+    let mut out = [0; VERIFY_DATA_LEN];
+    master.fill(label, &[transcript_hash], &mut out);
+    out
 }
 
 pub struct Tls12RecordCrypto {

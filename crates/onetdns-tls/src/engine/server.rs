@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use zeroize::Zeroizing;
-
 use super::{psk_binder, Common, Keys, Level, Output, Secret, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::cert::{
     certificate_request_message, certificate_verify_content, certificate_verify_message,
@@ -9,7 +7,7 @@ use crate::cert::{
 };
 use crate::config::ServerConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
-use crate::keyschedule::{ct_eq, resumption_psk, suite_params, KeySchedule, Transcript};
+use crate::keyschedule::{resumption_psk, suite_params, EarlySecrets, Transcript};
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, NewSessionTicket};
 use crate::negotiate::{
@@ -188,22 +186,19 @@ impl Server {
         }
         common.resumed = session.is_some();
         transcript.add(message);
-        let schedule = match session {
-            Some((state, schedule)) => {
-                if self.takes_early_data(&hello, &state, suite) {
-                    let secret = schedule.client_early_traffic_secret(&transcript.hash());
-                    common.early_secret = Some(Secret { suite, secret });
-                    common.early_accepted = true;
-                }
-                schedule
+        let early = session.map(|(state, early)| {
+            if self.takes_early_data(&hello, &state, suite) {
+                let secret = early.client_traffic_secret(&transcript.hash());
+                common.early_secret = Some(Secret { suite, secret });
+                common.early_accepted = true;
             }
-            None => KeySchedule::new(transcript.algorithm()),
-        };
+            early
+        });
 
         let (reply, exchanged) = server_hello(&hello, suite, group, &client_share, common.resumed)?;
         common.send(Level::Initial, &reply);
         transcript.add(&reply);
-        let mut keys = Keys::new(suite, schedule, transcript, &exchanged, common);
+        let mut keys = Keys::new(suite, early.as_ref(), transcript, &exchanged, common);
         self.send_flight(&mut keys, common);
         let answered = Answered {
             keys,
@@ -240,7 +235,7 @@ impl Server {
         before: &Transcript,
         server_name: Option<&str>,
         alpn: Option<&[u8]>,
-    ) -> Result<Option<(ResumptionState, KeySchedule)>, TlsError> {
+    ) -> Result<Option<(ResumptionState, EarlySecrets)>, TlsError> {
         let offer = hello
             .ext(EXT_PRE_SHARED_KEY)
             .and_then(Extension::as_pre_shared_key_client);
@@ -260,14 +255,14 @@ impl Server {
         {
             return Ok(None);
         }
-        let schedule = KeySchedule::new_with_psk(hash, &state.psk);
+        let early = EarlySecrets::new(hash, &state.psk);
         let binders_len = 2 + binders.iter().map(|binder| 1 + binder.len()).sum::<usize>();
-        let expected = psk_binder(&schedule, before.clone(), message, binders_len)?;
-        if !ct_eq(&expected, binder) {
+        let expected = psk_binder(&early, before.clone(), message, binders_len)?;
+        if !onetdns_core::ct_eq(&expected, binder) {
             return Err(TlsError::BadSignature);
         }
         let expired = state.expired(onetdns_core::unix_now_ms());
-        Ok((!expired).then_some((state, schedule)))
+        Ok((!expired).then_some((state, early)))
     }
 
     fn takes_early_data(&self, hello: &ClientHello, state: &ResumptionState, suite: u16) -> bool {
@@ -306,9 +301,7 @@ impl Server {
                 common,
             );
         }
-        let finished = keys.verify_data(&keys.handshake.server);
-        let finished = HandshakeMsg::new(HandshakeType::Finished, finished);
-        keys.send(&finished, common);
+        keys.send(&keys.finished(&keys.handshake.server), common);
         let application = keys.application_secrets();
         common.output.push(Output::Secrets(application));
     }
@@ -333,7 +326,7 @@ impl Server {
         let state = ResumptionState {
             server_name: answered.server_name,
             suite: keys.suite,
-            psk: resumption_psk(keys.schedule.hash(), &Zeroizing::new(master), &nonce),
+            psk: resumption_psk(keys.schedule.hash(), &master, &nonce).to_vec(),
             alpn: alpn.map(<[u8]>::to_vec),
             issued_ms: onetdns_core::unix_now_ms(),
             age_add: u32::from_be_bytes(age_add),
@@ -370,9 +363,7 @@ impl Server {
 
     pub(super) fn retained_payload_bytes(&self) -> usize {
         let text = |text: &Option<String>| text.as_ref().map_or(0, String::capacity);
-        let kept = |answered: &Answered| {
-            answered.keys.retained_payload_bytes() + text(&answered.server_name)
-        };
+        let kept = |answered: &Answered| text(&answered.server_name);
         let state = match &self.state {
             State::Certificate(answered) => kept(answered),
             State::CertificateVerify(answered, leaf) => {

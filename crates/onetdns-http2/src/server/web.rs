@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Buffer, Share};
 
-use super::headers::request_head;
+use super::headers::RequestHead;
 use super::oblivious::{ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
 use super::target::{get_dns_param, match_doh_path, path_of};
 use super::{find_sub, AppResponse, HttpReply, Media, STATUS_BAD_GATEWAY};
-use crate::{token_byte, valid_header_field, Fields};
+use crate::line::{Kind, Line, Method};
+use crate::{scratch, token_byte, Fields};
 
 pub trait Web {
     fn requests(&self) -> &Arc<Budget>;
@@ -29,7 +30,7 @@ pub(super) enum NotRelayed {
 
 /// `/` is the web server's too, so only a DoH request there is DNS.
 pub(super) fn serves_dns(
-    method: &[u8],
+    method: Method,
     target: &[u8],
     media: Option<Media>,
     doh_path: &str,
@@ -38,9 +39,9 @@ pub(super) fn serves_dns(
     let path_only = path_of(target);
     if path_only == b"/" {
         return match method {
-            b"GET" => get_dns_param(target).is_some(),
-            b"POST" => media == Some(Media::Dns),
-            _ => false,
+            Method::Get => scratch::lend(|query| get_dns_param(target, query).is_some()),
+            Method::Post => media == Some(Media::Dns),
+            Method::Other => false,
         };
     }
     path_only == ODOH_CONFIGS_PATH.as_bytes()
@@ -73,24 +74,21 @@ pub(super) fn web_request(
     mut body: Buffer,
     limit: usize,
 ) -> Result<Buffer, NotRelayed> {
-    let head = request_head(headers).map_err(|_| NotRelayed::Malformed)?;
-    if head
-        .content_length
-        .is_some_and(|length| length != body.len())
-        || !head.method.iter().all(|&byte| token_byte(byte))
-        || !head.path.starts_with(b"/")
-        || !head.path.iter().all(u8::is_ascii_graphic)
+    let lines = headers.iter().map(|(name, value)| Line::new(name, value));
+    let head = lines.collect::<RequestHead>();
+    head.method().map_err(|_| NotRelayed::Malformed)?;
+    let length = head.content_length();
+    let pseudo = [b":method".as_slice(), b":path", b":authority"];
+    let [method, path, authority] = pseudo.map(|name| headers.get(name).unwrap_or_default());
+    if length.is_some_and(|length| length != body.len())
+        || !method.iter().all(|&byte| token_byte(byte))
+        || !path.starts_with(b"/")
+        || !path.iter().all(u8::is_ascii_graphic)
     {
         return Err(NotRelayed::Malformed);
     }
     let mut out = Vec::new();
-    for part in [
-        head.method,
-        b" ",
-        head.path,
-        b" HTTP/1.1\r\nhost: ",
-        head.authority,
-    ] {
+    for part in [method, b" ", path, b" HTTP/1.1\r\nhost: ", authority] {
         out.extend_from_slice(part);
     }
     out.extend_from_slice(b"\r\n");
@@ -116,7 +114,7 @@ pub(super) fn web_request(
             out.extend_from_slice(part);
         }
     }
-    if !body.is_empty() || head.content_length.is_some() {
+    if !body.is_empty() || length.is_some() {
         out.extend_from_slice(format!("content-length: {}\r\n", body.len()).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
@@ -151,7 +149,7 @@ pub(super) fn web_reply(response: &[u8]) -> Option<HttpReply> {
         let (name, value) = line.split_once(':')?;
         let name = name.to_ascii_lowercase();
         let value = value.trim_matches([' ', '\t']);
-        if !valid_header_field(name.as_bytes(), value.as_bytes()) {
+        if Line::new(name.as_bytes(), value.as_bytes()).kind == Kind::Malformed {
             return None;
         }
         match name.as_str() {

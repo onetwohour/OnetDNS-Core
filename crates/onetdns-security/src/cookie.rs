@@ -136,7 +136,7 @@ impl CookieKeeper {
         if !(-ACCEPT_FUTURE_SECS..=ACCEPT_PAST_SECS).contains(&age) {
             return false;
         }
-        ct_eq(server, &self.server_cookie_at(client, ip, stamp))
+        onetdns_core::ct_eq(server, &self.server_cookie_at(client, ip, stamp))
     }
 }
 
@@ -149,18 +149,6 @@ impl Drop for CookieKeeper {
 
 fn unix_now() -> u32 {
     onetdns_core::unix_now() as u32
-}
-
-/// Constant time: an early exit would give the cookie away byte by byte.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut d = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        d |= x ^ y;
-    }
-    d == 0
 }
 
 #[cfg(test)]

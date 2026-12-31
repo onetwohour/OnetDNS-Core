@@ -249,7 +249,6 @@ fn parser_rejects_varint_lengths_wider_than_usize() {
 
 #[test]
 fn quic_parsers_no_panic_on_adversarial_input() {
-    let mut fields = onetdns_http2::Fields::default();
     let mut seed: u32 = 0x1357_9bdf;
     let mut rng = || {
         seed ^= seed << 13;
@@ -262,7 +261,7 @@ fn quic_parsers_no_panic_on_adversarial_input() {
         let v: Vec<u8> = (0..len).map(|_| (rng() & 0xff) as u8).collect();
         let _ = parse_frames(&v);
         let _ = crate::varint::read(&v);
-        let _ = crate::qpack::decode(&v, &mut fields, |_| true);
+        let _ = crate::qpack::decode(&v, &mut Vec::new(), |_| {});
         let _ = crate::params::TransportParams::decode(&v);
     }
 }

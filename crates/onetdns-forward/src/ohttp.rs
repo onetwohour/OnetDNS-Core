@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use onetdns_http2::bhttp::{self, Control, Message as Bhttp};
 use onetdns_http2::server::OHTTP_GATEWAY_PATH;
-use onetdns_tls::hpke::{self, HpkeError, PrivateKey, SenderContext, N_ENC, N_K, N_N, N_PK, N_T};
+use onetdns_tls::hpke::{self, HpkeError, MessageKey, PrivateKey, SenderContext, N_ENC, N_PK, N_T};
 use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
 
@@ -103,7 +103,9 @@ impl GatewayKey {
         if header != self.header {
             return Err(GatewayError::UnknownKey);
         }
-        let (enc, ciphertext) = rest.split_at(N_ENC);
+        let (enc, ciphertext) = rest
+            .split_first_chunk::<N_ENC>()
+            .ok_or(GatewayError::Malformed)?;
         self.decrypt(nonce, enc, ciphertext)
             .map_err(|_| GatewayError::Decrypt)
     }
@@ -111,41 +113,34 @@ impl GatewayKey {
     fn decrypt(
         &self,
         nonce: [u8; RESPONSE_NONCE_LEN],
-        enc: &[u8],
+        enc: &[u8; N_ENC],
         ciphertext: &[u8],
     ) -> Result<(Zeroizing<Vec<u8>>, ResponseKey), HpkeError> {
         let mut context = hpke::setup_receiver(enc, &self.secret, &request_info(&self.header))?;
         let request = Zeroizing::new(context.open(b"", ciphertext)?);
-        let mut secret = Zeroizing::new([0u8; RESPONSE_NONCE_LEN]);
-        context.export(RESPONSE_LABEL, &mut *secret)?;
-        let (key, aead_nonce) = response_key(&secret, enc, &nonce)?;
-        let response = ResponseKey {
-            nonce,
-            key,
-            aead_nonce,
-        };
-        Ok((request, response))
+        let key = response_key(context.export(RESPONSE_LABEL), enc, &nonce);
+        Ok((request, ResponseKey { nonce, key }))
     }
 }
 
 pub struct ResponseKey {
     nonce: [u8; RESPONSE_NONCE_LEN],
-    key: Zeroizing<[u8; N_K]>,
-    aead_nonce: [u8; N_N],
+    key: MessageKey,
 }
 
 impl ResponseKey {
     pub fn seal(self, answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
-        self.finish(bhttp::doh_response(answer, |len| self.begin(len)))
+        let response = bhttp::doh_response(answer, |len| self.begin(len));
+        self.finish(response)
     }
 
     fn begin(&self, response: usize) -> Vec<u8> {
         buffer(&[&self.nonce], response)
     }
 
-    fn finish(&self, mut sealed: Vec<u8>) -> Vec<u8> {
+    fn finish(self, mut sealed: Vec<u8>) -> Vec<u8> {
         let response = &mut sealed[RESPONSE_NONCE_LEN..];
-        let tag = hpke::seal(&self.key, &self.aead_nonce, b"", response);
+        let tag = self.key.seal(b"", response);
         sealed.extend_from_slice(&tag);
         sealed
     }
@@ -218,10 +213,8 @@ impl PendingRequest {
         let (nonce, sealed) = response
             .split_at_checked(RESPONSE_NONCE_LEN)
             .ok_or(HpkeError::Open)?;
-        let mut secret = Zeroizing::new([0u8; RESPONSE_NONCE_LEN]);
-        self.context.export(RESPONSE_LABEL, &mut *secret)?;
-        let (key, aead_nonce) = response_key(&secret, &self.enc, nonce)?;
-        hpke::open(&key, &aead_nonce, b"", sealed).map(Zeroizing::new)
+        let key = response_key(self.context.export(RESPONSE_LABEL), &self.enc, nonce);
+        key.open(b"", sealed).map(Zeroizing::new)
     }
 }
 
@@ -248,16 +241,11 @@ fn request_info(header: &[u8; HEADER_LEN]) -> Vec<u8> {
 }
 
 fn response_key(
-    secret: &[u8; RESPONSE_NONCE_LEN],
-    enc: &[u8],
+    secret: Zeroizing<[u8; RESPONSE_NONCE_LEN]>,
+    enc: &[u8; N_ENC],
     nonce: &[u8],
-) -> Result<(Zeroizing<[u8; N_K]>, [u8; N_N]), HpkeError> {
-    let prk = hpke::extract(&[enc, nonce].concat(), secret);
-    let mut key = Zeroizing::new([0u8; N_K]);
-    let mut aead_nonce = [0u8; N_N];
-    hpke::expand(&prk, b"key", &mut *key)?;
-    hpke::expand(&prk, b"nonce", &mut aead_nonce)?;
-    Ok((key, aead_nonce))
+) -> MessageKey {
+    MessageKey::derive(&[enc, nonce].concat(), &*secret, b"key", b"nonce")
 }
 
 pub(crate) struct Gateway {

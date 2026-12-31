@@ -4,7 +4,8 @@ use super::oblivious::{oblivious, Oblivious};
 use super::target::{get_dns_param, match_doh_path};
 use super::web::{extend_body, relayed, serves_dns, web_request, NotRelayed, Web};
 use super::{AppResponse, Media, STATUS_BAD_REQUEST};
-use crate::Fields;
+use crate::line::Method;
+use crate::{scratch, Fields};
 
 pub trait Site {
     /// What turns the answer that comes later into the response.
@@ -54,7 +55,7 @@ pub enum Need {
 
 pub(super) fn is_for_web(
     site: &impl Site,
-    method: &[u8],
+    method: Method,
     target: &[u8],
     media: Option<Media>,
 ) -> bool {
@@ -88,17 +89,17 @@ pub fn ask<'s, S: Site>(
         None if target.is_empty() => None,
         None => return Reply::status("404"),
     };
-    let from_target;
-    let query = if media.is_some() {
-        body
-    } else {
-        from_target = get_dns_param(target).unwrap_or_default();
-        &from_target
-    };
-    if query.is_empty() {
-        return Reply::status(STATUS_BAD_REQUEST);
-    }
-    site.ask(stream, Request::Dns { query, token })
+    scratch::lend(|decoded| {
+        let query = if media.is_some() {
+            Some(body).filter(|body| !body.is_empty())
+        } else {
+            get_dns_param(target, decoded)
+        };
+        match query {
+            Some(query) => site.ask(stream, Request::Dns { query, token }),
+            None => Reply::status(STATUS_BAD_REQUEST),
+        }
+    })
 }
 
 pub(super) fn ask_web<'s, S: Site>(

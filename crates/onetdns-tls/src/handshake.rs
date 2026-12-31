@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Buffer, Holder, Share};
 
-use crate::keyschedule::Hash;
+use crate::kdf::Hash;
 use crate::TlsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +109,7 @@ impl HandshakeMsg {
         if self.body.len() != expected.len() {
             return Err(TlsError::Decode);
         }
-        if !crate::keyschedule::ct_eq(&self.body, expected) {
+        if !onetdns_core::ct_eq(&self.body, expected) {
             return Err(TlsError::BadSignature);
         }
         Ok(())

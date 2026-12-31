@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use onetdns_http2::server::Framing;
-use onetdns_http2::{valid_trailer_field, AppResponse, Fields};
+use onetdns_http2::server::{Framing, DNS_MEDIA_TYPE, MAX_AGE_VALUE};
+use onetdns_http2::{scratch, AppResponse, Line};
 
 use super::frames::{
     encode_frame, frame_header, frame_header_len, is_reserved_http2_frame, FRAME_CANCEL_PUSH,
@@ -59,8 +59,9 @@ impl From<H3Error> for Broken {
 }
 
 /// RFC 9204: a section that does not decode is a connection error.
-pub(super) fn decoded(outcome: Option<bool>) -> Result<bool, Broken> {
-    outcome.ok_or(H3Error::DecompressionFailed.into())
+pub(super) fn decode(section: &[u8], each: impl FnMut(Line<'_>)) -> Result<(), Broken> {
+    scratch::lend(|scratch| qpack::decode(section, scratch, each))
+        .ok_or(H3Error::DecompressionFailed.into())
 }
 
 impl At {
@@ -172,11 +173,9 @@ impl Message {
             return Ok(());
         }
         self.part = Part::Trailers;
-        let valid = Fields::lend(|list| qpack::decode_each(section, list, valid_trailer_field));
-        match decoded(valid)? {
-            true => Ok(()),
-            false => Err(Broken::Message.into()),
-        }
+        let mut valid = true;
+        decode(section, |line| valid &= line.kind.may_trail())?;
+        valid.then_some(()).ok_or(Broken::Message.into())
     }
 }
 
@@ -190,34 +189,52 @@ fn pull(buf: &mut [u8], from: Range<usize>, to: usize) {
 pub(super) type FieldLine<'a> = (&'a str, &'a str);
 
 /// The length is known only once the section is written, so it is rotated in front.
-fn push_headers_frame<'f>(out: &mut Vec<u8>, fields: impl Iterator<Item = FieldLine<'f>>) {
+fn push_headers_frame(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
     varint::write(out, FRAME_HEADERS);
     let start = out.len();
-    qpack::encode_field_section(out, fields);
+    write(out);
     let len = (out.len() - start) as u64;
     varint::write(out, len);
     out[start..].rotate_right(varint::len(len));
 }
 
-pub(super) fn encode_message<'f>(
-    fields: impl Iterator<Item = FieldLine<'f>> + Clone,
+pub(super) fn encode_message(
+    section: usize,
+    write: impl FnOnce(&mut Vec<u8>),
     body: &[u8],
 ) -> Vec<u8> {
-    let section = qpack::max_field_section_len(fields.clone());
     let head = frame_header_len(FRAME_HEADERS, section) + section;
     let frames = head + frame_header_len(FRAME_DATA, body.len()) + body.len();
     let mut message = Vec::with_capacity(frames);
-    push_headers_frame(&mut message, fields);
+    push_headers_frame(&mut message, write);
     if !body.is_empty() {
         encode_frame(&mut message, FRAME_DATA, body);
     }
     message
 }
 
+const ANSWER: [u8; 6] = [
+    0,
+    0,
+    0xc0 | qpack::index_of(":status", "200"),
+    0xc0 | qpack::index_of("content-type", DNS_MEDIA_TYPE),
+    0x5f,
+    qpack::index_of("cache-control", "max-age=0") - 15,
+];
+
 struct Encoding;
 
 impl Framing for Encoding {
     type Sent = Option<Vec<u8>>;
+
+    fn answer(self, wire: &[u8], max_age: u32) -> Self::Sent {
+        let write = |out: &mut Vec<u8>| {
+            out.extend_from_slice(&ANSWER);
+            MAX_AGE_VALUE.write(out, max_age);
+        };
+        let section = ANSWER.len() + MAX_AGE_VALUE.max_len();
+        Some(encode_message(section, write, wire))
+    }
 
     fn reply<'f>(
         self,
@@ -225,8 +242,10 @@ impl Framing for Encoding {
         fields: impl Iterator<Item = FieldLine<'f>> + Clone,
         body: Cow<'_, [u8]>,
     ) -> Self::Sent {
-        let status = std::iter::once((":status", status));
-        Some(encode_message(status.chain(fields), &body))
+        let fields = std::iter::once((":status", status)).chain(fields);
+        let section = qpack::max_field_section_len(fields.clone());
+        let write = |out: &mut Vec<u8>| qpack::encode_field_section(out, fields);
+        Some(encode_message(section, write, &body))
     }
 
     fn reset(self) -> Self::Sent {

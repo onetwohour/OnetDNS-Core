@@ -250,6 +250,18 @@ fn a_query_is_a_dns_message_post_with_id_zero() {
 }
 
 #[test]
+fn a_server_without_a_table_is_sent_nothing_to_look_up_in_it() {
+    let mut conn = connected(&[(settings::HEADER_TABLE_SIZE, 0)]);
+    let mut server = Decoder::new(0);
+    for _ in 0..3 {
+        conn.output().clear();
+        query(&mut conn);
+        let head = &frames(conn.output())[0].3;
+        assert!(server.decoded(head).is_some());
+    }
+}
+
+#[test]
 fn a_page_in_place_of_an_answer_ends_only_its_stream() {
     let mut conn = connected(&[]);
     let [page, asked] = [(); 2].map(|()| query(&mut conn));
@@ -435,26 +447,35 @@ fn frames_for_a_stream_given_up_are_dropped_in_step() {
 }
 
 #[test]
-fn the_server_may_not_refer_to_a_dynamic_table() {
+fn an_answer_may_refer_to_what_an_earlier_one_added() {
     let mut conn = connected(&[]);
+    let mut status = hpack::encode_response(&[(":status", "200")]);
+    let mut first = status.clone();
+    first.extend_from_slice(&[0x40 | 31, 23]);
+    first.extend_from_slice(b"application/dns-message");
+    status.push(0x80 | 62);
+    for block in [first, status] {
+        let stream = query(&mut conn);
+        let headers = feed(
+            &mut conn,
+            frame_type::HEADERS,
+            flags::END_HEADERS,
+            stream,
+            &block,
+        );
+        assert!(headers.unwrap().is_empty());
+        let answered = feed(&mut conn, frame_type::DATA, flags::END_STREAM, stream, b"a");
+        assert_eq!(answered.unwrap(), [(stream, fresh(b"a"))]);
+    }
     let stream = query(&mut conn);
-    let mut block = head("200");
-    block.extend_from_slice(&[0x40, 1, b'x', 1, b'y']);
-    let indexed = feed(
+    let never_added = feed(
         &mut conn,
         frame_type::HEADERS,
         flags::END_HEADERS,
         stream,
-        &block,
+        &[0x80 | 63],
     );
-    assert!(indexed.unwrap().is_empty());
-    let trailers = [0x80 | 62];
-    let flags = flags::END_HEADERS | flags::END_STREAM;
-    let referred = feed(&mut conn, frame_type::HEADERS, flags, stream, &trailers);
-    assert!(
-        matches!(referred, Err(H2Error::Protocol)),
-        "남기지 않은 항목을 읽었습니다"
-    );
+    assert!(matches!(never_added, Err(H2Error::Protocol)));
 }
 
 #[test]

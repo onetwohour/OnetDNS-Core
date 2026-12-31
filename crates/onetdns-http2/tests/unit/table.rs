@@ -31,7 +31,7 @@ fn the_table_matches_a_list_of_separate_entries() {
             while model_size(&model) > room - size {
                 model.pop_front();
             }
-            table.push(&name, &value);
+            table.push(Line::new(&name, &value));
             model.push_back((name, value));
         } else {
             table.evict_to(room);
@@ -43,7 +43,7 @@ fn the_table_matches_a_list_of_separate_entries() {
         assert_eq!(table.size(), model_size(&model));
         assert_eq!(table.len(), model.len());
         for (index, (name, value)) in model.iter().enumerate() {
-            assert_eq!(table.get(index), Some((name.as_slice(), value.as_slice())));
+            assert_eq!(table.get(index), Some(Line::new(name, value)));
         }
         assert_eq!(table.get(model.len()), None);
         assert!(

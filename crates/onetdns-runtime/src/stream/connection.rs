@@ -15,6 +15,7 @@ use super::spare::Spares;
 use super::{Listener, Next, Session};
 use crate::{Lane, Now, Tag};
 
+mod output;
 mod queries;
 mod tcp;
 #[cfg(any(test, feature = "test-session"))]
@@ -39,6 +40,7 @@ pub(super) struct Context<'a> {
     pub spares: &'a Arc<Spares>,
     pub connections: &'a Arc<ConnectionLimiter>,
     pub out: Vec<u8>,
+    pub landed: Vec<u8>,
     pub outgoing: Outgoing,
     pub now: Now,
     pub idle: Option<Duration>,
@@ -122,14 +124,10 @@ impl Connection {
         tag: Tag,
         now: Instant,
     ) -> Self {
-        let mut connection = Self {
+        Self {
             link: Link::Tcp(Tcp::new(accepted.stream, session)),
             common: Common::new(tag, accepted.place, accepted.listener, now),
-        };
-        if connection.common.listener.is_stopped() {
-            connection.stop(now);
         }
-        connection
     }
 
     pub(super) fn over_udp(
@@ -204,18 +202,6 @@ impl Connection {
         }
     }
 
-    pub(super) fn read(
-        &mut self,
-        input: &mut [u8],
-        engine: &mut Engine<'_>,
-        cx: &mut Context<'_>,
-    ) -> bool {
-        match &mut self.link {
-            Link::Tcp(tcp) => tcp.read(&mut self.common, input, engine, cx),
-            Link::Udp(_) => true,
-        }
-    }
-
     pub(super) fn take(&mut self, datagram: &mut [u8], engine: &mut Engine<'_>, cx: &Context<'_>) {
         if let Link::Udp(udp) = &mut self.link {
             udp.take(&mut self.common, datagram, engine, cx);
@@ -249,19 +235,19 @@ impl Connection {
         }
     }
 
-    pub(super) fn answer(&mut self, stream: u32, wire: &[u8], then: Then, now: Instant) {
+    pub(super) fn answer(&mut self, stream: u32, wire: &[u8], then: Then, cx: &mut Context<'_>) {
         let common = &mut self.common;
-        common.used = Use::at(now);
+        common.used = Use::at(cx.now.instant);
         match &mut self.link {
-            Link::Tcp(tcp) => tcp.answer(common, stream, wire, then, now),
+            Link::Tcp(tcp) => tcp.answer(common, stream, wire, then, cx),
             Link::Udp(udp) => udp.answer(common, stream, wire, then),
         }
     }
 
-    pub(super) fn stop(&mut self, now: Instant) {
+    pub(super) fn stop(&mut self, cx: &mut Context<'_>) {
         match &mut self.link {
-            Link::Tcp(tcp) => tcp.stop(&self.common, now),
-            Link::Udp(udp) => udp.session.stop(now),
+            Link::Tcp(tcp) => tcp.stop(&self.common, cx),
+            Link::Udp(udp) => udp.session.stop(cx.now.instant),
         }
     }
 

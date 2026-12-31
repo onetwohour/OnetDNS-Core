@@ -197,20 +197,19 @@ fn a_refusal_waiting_for_its_window_drops_the_body_still_arriving() {
 
 #[test]
 fn only_dns_queries_at_the_root_are_kept_from_the_web_server() {
-    let dns = |method: &[u8], target: &[u8], media| {
-        serves_dns(method, target, media, "/dns-query", |_| false)
-    };
-    assert!(!dns(b"GET", b"/", None), "첫 화면을 DNS로 받음");
-    assert!(dns(b"GET", b"/?dns=q80BAAABAAAAAAAA", None));
-    assert!(!dns(b"GET", b"/?dns=", None));
-    assert!(dns(b"POST", b"/", Some(Media::Dns)));
-    assert!(!dns(b"POST", b"/", Some(Media::Other)));
-    assert!(!dns(b"GET", b"/v1/status", None));
-    assert!(!dns(b"GET", b"/healthz", None));
-    assert!(dns(b"GET", b"/dns-query", None));
-    assert!(dns(b"POST", b"/dns-query/phone", Some(Media::Dns)));
-    assert!(dns(b"GET", ODOH_CONFIGS_PATH.as_bytes(), None));
-    assert!(dns(b"POST", OHTTP_GATEWAY_PATH.as_bytes(), None));
+    let dns =
+        |method, target: &[u8], media| serves_dns(method, target, media, "/dns-query", |_| false);
+    assert!(!dns(Method::Get, b"/", None), "첫 화면을 DNS로 받음");
+    assert!(dns(Method::Get, b"/?dns=q80BAAABAAAAAAAA", None));
+    assert!(!dns(Method::Get, b"/?dns=", None));
+    assert!(dns(Method::Post, b"/", Some(Media::Dns)));
+    assert!(!dns(Method::Post, b"/", Some(Media::Other)));
+    assert!(!dns(Method::Get, b"/v1/status", None));
+    assert!(!dns(Method::Get, b"/healthz", None));
+    assert!(dns(Method::Get, b"/dns-query", None));
+    assert!(dns(Method::Post, b"/dns-query/phone", Some(Media::Dns)));
+    assert!(dns(Method::Get, ODOH_CONFIGS_PATH.as_bytes(), None));
+    assert!(dns(Method::Post, OHTTP_GATEWAY_PATH.as_bytes(), None));
 }
 
 #[test]

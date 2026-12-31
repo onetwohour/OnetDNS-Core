@@ -5,9 +5,56 @@ use crate::server::testing::owned_headers;
 use crate::server::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
 
 fn judged(headers: &Fields, body_len: usize) -> Result<Option<Media>, &'static str> {
-    let (_, content) = doh_request(headers)?;
+    let lines = headers.iter().map(|(name, value)| Line::new(name, value));
+    let content = lines.collect::<RequestHead>().content()?;
     content.check(body_len, true)?;
     Ok(content.media)
+}
+
+#[test]
+fn a_head_past_a_dns_message_gives_its_room_back() {
+    for (size, kept) in [(MAX_DNS_MESSAGE, MAX_DNS_MESSAGE), (MAX_DNS_MESSAGE + 1, 0)] {
+        RequestHead::lend(|head| head.path = Vec::with_capacity(size));
+        assert_eq!(RequestHead::lend(|head| head.held()), kept);
+    }
+}
+
+#[test]
+fn a_head_has_every_line_it_needs_and_none_twice() {
+    let refusal = |lines: &[(&str, &str)]| {
+        let lines = lines.iter();
+        let lines = lines.map(|(name, value)| Line::new(name.as_bytes(), value.as_bytes()));
+        lines.collect::<RequestHead>().content().err()
+    };
+    let head = [
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/dns-query"),
+        (":authority", "dns.test"),
+        ("host", "dns.test"),
+        ("content-length", "3"),
+        ("content-type", "application/dns-message"),
+    ];
+    assert_eq!(refusal(&head), None);
+    for (at, line) in head.into_iter().enumerate() {
+        let mut twice = head.to_vec();
+        twice.insert(at, line);
+        assert_eq!(refusal(&twice), Some("400"), "두 번 온 {}", line.0);
+    }
+
+    let without_host = [&head[..4], &head[5..]].concat();
+    assert_eq!(refusal(&without_host), None);
+    for at in 0..4 {
+        let mut missing = without_host.clone();
+        let (name, _) = missing.remove(at);
+        assert_eq!(refusal(&missing), Some("400"), "오지 않은 {name}");
+    }
+    for at in 1..4 {
+        let mut empty = without_host.clone();
+        let name = empty[at].0;
+        empty[at].1 = "";
+        assert_eq!(refusal(&empty), Some("400"), "빈 {name}");
+    }
 }
 
 #[test]
@@ -137,7 +184,7 @@ fn doh_headers_reject_duplicates_bad_order_and_body_length_mismatch() {
 #[test]
 fn a_get_has_no_body_whatever_type_it_names() {
     for length in [None, Some(0)] {
-        let content = Content::of(b"GET", Some(Media::Dns), length).unwrap();
+        let content = Content::of(Method::Get, Some(Media::Dns), length).unwrap();
         assert_eq!((content.media, content.limit()), (None, 0));
     }
 }
@@ -149,7 +196,7 @@ fn a_body_may_be_as_long_as_its_type_allows() {
         (Media::Oblivious, MAX_ODOH_MESSAGE),
         (Media::OhttpRequest, Holder::DohRequests.bytes()),
     ] {
-        let refused = |length| Content::of(b"POST", Some(media), Some(length)).err();
+        let refused = |length| Content::of(Method::Post, Some(media), Some(length)).err();
         assert_eq!(refused(most), None, "{media:?}");
         assert_eq!(refused(most + 1), Some("413"), "{media:?}");
     }

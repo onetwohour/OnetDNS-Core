@@ -147,23 +147,11 @@ pub(crate) fn verify_password(_slot: &KdfSlot, pw: &str, stored: Option<&str>) -
     };
     let mut dk = [0u8; HLEN];
     pbkdf2(pw.as_bytes(), &salt, iters, &mut dk);
-    ct_eq(&dk, &expect)
+    onetdns_core::ct_eq(&dk, &expect)
 }
 
 pub(crate) fn new_session_token() -> String {
     to_hex(&onetdns_core::rng::random_array::<32>())
-}
-
-/// Constant time: an early return would reveal the right hash byte by byte.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(test)]

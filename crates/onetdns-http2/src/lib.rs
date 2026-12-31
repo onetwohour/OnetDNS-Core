@@ -4,6 +4,8 @@ pub mod fields;
 pub mod frame;
 pub mod hpack;
 pub mod huffman;
+pub mod line;
+pub mod scratch;
 pub mod server;
 pub(crate) mod table;
 pub(crate) mod wire;
@@ -16,6 +18,7 @@ pub use client::{
     After, Awaited, H2Client, H2Connection, HttpResponse, ObliviousMedia, Payload, ResponseHead,
 };
 pub use fields::Fields;
+pub use line::{Coded, Kind, Line, Method, Named};
 pub use server::{
     AppResponse, DohCacheControl, HttpReply, Need, Oblivious, Refusal, Reply, Request, Site, Web,
     H1, H2, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
@@ -23,22 +26,6 @@ pub use server::{
 };
 #[cfg(any(test, feature = "test-server"))]
 pub use server::{DohAnswer, TestServer, TestWeb};
-
-/// A CR or LF in a value could make headers or split the response.
-pub fn valid_header_field(name: &[u8], value: &[u8]) -> bool {
-    let token = name.strip_prefix(b":").unwrap_or(name);
-    if token.is_empty()
-        || !token
-            .iter()
-            .all(|&byte| !byte.is_ascii_uppercase() && token_byte(byte))
-    {
-        return false;
-    }
-    if name != token && name[1..].contains(&b':') {
-        return false;
-    }
-    valid_field_value(value)
-}
 
 pub(crate) fn token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
@@ -61,21 +48,6 @@ pub(crate) fn token_byte(byte: u8) -> bool {
         )
 }
 
-/// TE may stand in request headers, with the value trailers.
-pub fn is_connection_specific_field(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade"
-    )
-}
-
-pub fn valid_trailer_field(name: &[u8], value: &[u8]) -> bool {
-    valid_header_field(name, value)
-        && !name.starts_with(b":")
-        && !is_connection_specific_field(name)
-        && name != b"te"
-}
-
 /// Doubles as `Vec` does, but not past the most the buffer is asked to hold.
 pub(crate) fn reserve_within<T>(buf: &mut Vec<T>, len: usize, limit: usize) {
     if len > buf.capacity() {
@@ -85,13 +57,20 @@ pub(crate) fn reserve_within<T>(buf: &mut Vec<T>, len: usize, limit: usize) {
 }
 
 pub(crate) fn valid_field_value(value: &[u8]) -> bool {
-    !value.iter().any(|&byte| matches!(byte, 0 | b'\r' | b'\n'))
-        && !value
-            .first()
-            .is_some_and(|&byte| matches!(byte, b' ' | b'\t'))
-        && !value
-            .last()
-            .is_some_and(|&byte| matches!(byte, b' ' | b'\t'))
+    let breaks = |broken, &byte: &u8| broken | matches!(byte, 0 | b'\r' | b'\n');
+    let blank = |end: Option<&u8>| matches!(end, Some(b' ' | b'\t'));
+    !value.iter().fold(false, breaks) && !blank(value.first()) && !blank(value.last())
+}
+
+/// Without the sign that `parse` would take.
+pub(crate) fn decimal(digits: &[u8]) -> Option<usize> {
+    if digits.is_empty() {
+        return None;
+    }
+    digits.iter().try_fold(0usize, |number, &digit| {
+        let digit = digit.is_ascii_digit().then(|| usize::from(digit - b'0'))?;
+        number.checked_mul(10)?.checked_add(digit)
+    })
 }
 
 #[derive(Debug)]

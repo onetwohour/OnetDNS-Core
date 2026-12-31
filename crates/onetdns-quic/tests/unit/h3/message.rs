@@ -1,7 +1,7 @@
 use onetdns_core::fuzz::{havoc, Rng};
 
 use super::*;
-use crate::h3::testing::{encoded_headers, frames_in, message};
+use crate::h3::testing::{encoded_headers, fields_of, frames_in, message};
 
 const INTERIM: &[u8] = b"interim";
 const HEAD: &[u8] = b"head";
@@ -217,8 +217,7 @@ fn a_response_carries_the_fields_every_http_version_sends() {
         let frames = frames_in(&sent);
         let (kind, section) = &frames[0];
         assert_eq!(*kind, FRAME_HEADERS);
-        let mut fields = Fields::default();
-        qpack::decode(section, &mut fields, |_| true).unwrap();
+        let fields = fields_of(section);
         let content = frames.get(1).map(|(kind, content)| {
             assert_eq!(*kind, FRAME_DATA);
             content.to_vec()

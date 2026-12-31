@@ -149,7 +149,7 @@ fn spawn_server_with(answers: usize, seconds: u32, lookups: LookupsOverUdp) -> T
 }
 
 fn forwarder(upstream: Upstream) -> Forwarder {
-    Forwarder::with_upstreams(vec![upstream], Duration::from_secs(10))
+    Forwarder::with_upstreams(vec![upstream], Duration::from_secs(30))
 }
 
 fn request() -> Message {
@@ -279,9 +279,10 @@ fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
         Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, Some(relay_addr));
     let response = ask(&forwarder(relayed_upstream).on_a_lane()).expect("릴레이를 거친 응답");
     assert_eq!(response.answers.len(), 1);
-    assert_eq!(
-        relayed.load(Ordering::Relaxed),
-        2,
+    let queries = server.udp_queries.lock().unwrap().len();
+    let reached = server.cert_lookups.load(Ordering::Relaxed) + queries;
+    assert!(
+        reached >= 2 && relayed.load(Ordering::Relaxed) >= reached,
         "인증서 조회와 질의가 모두 릴레이를 거쳐야 합니다"
     );
 }

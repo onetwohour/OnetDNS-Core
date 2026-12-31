@@ -74,8 +74,6 @@ pub(super) trait Protocol: Send + Sync + 'static {
 pub(super) struct Turn<'a, 'q> {
     pub queries: &'a mut Queries<'q>,
     pub client: SocketAddr,
-    /// For DoH3, whose header compression lets a request outgrow its bytes.
-    pub ceiling: usize,
     pub largest: &'a mut Largest,
 }
 
@@ -219,9 +217,9 @@ impl<P: Protocol> DatagramService for QuicService<P> {
         _now: Instant,
     ) -> Box<dyn DatagramSession> {
         let cid = route.to_ne_bytes();
-        let ceiling = room + QuicSession::<P>::SPARE;
         let largest = Largest::default();
-        let streams = largest.streams::<P::Conn>(ceiling).max(1);
+        let room = room + QuicSession::<P>::SPARE;
+        let streams = largest.streams::<P::Conn>(room).max(1);
         let (token, original) = ticket.split_at(TOKEN_LEN);
         let transport = TransportParams {
             initial_max_streams_bidi: streams,
@@ -239,7 +237,6 @@ impl<P: Protocol> DatagramService for QuicService<P> {
             protocol: self.protocol.clone(),
             client,
             epoch: self.epoch,
-            ceiling,
             largest,
         })
     }
@@ -295,7 +292,6 @@ struct QuicSession<P: Protocol> {
     protocol: Arc<P>,
     client: SocketAddr,
     epoch: Instant,
-    ceiling: usize,
     largest: Largest,
 }
 
@@ -334,7 +330,6 @@ impl<P: Protocol> QuicSession<P> {
         let turn = Turn {
             queries,
             client: self.client,
-            ceiling: self.ceiling,
             largest: &mut self.largest,
         };
         self.protocol.ask(conn, turn)
@@ -402,12 +397,11 @@ impl<P: Protocol> DatagramSession for QuicSession<P> {
     }
 
     fn allow(&mut self, room: usize) {
-        let kept = self.kept();
-        self.ceiling = room + kept.max(Self::SPARE);
+        let room = room + Self::SPARE.saturating_sub(self.kept());
         if let State::Open(conn) = &mut self.state {
             // Nothing would tell an idle client of room that comes later, so it may ask once.
             let least = u64::from(conn.quic().is_delivered());
-            let streams = self.largest.streams::<P::Conn>(self.ceiling - kept);
+            let streams = self.largest.streams::<P::Conn>(room);
             let streams = streams.max(least);
             conn.quic_mut().allow_peer_streams(streams);
             let unfinished = conn.untaken_stream_bytes();

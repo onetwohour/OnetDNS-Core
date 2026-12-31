@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use onetdns_tls::aead::{Aead, AeadKey, TAG_LEN};
-use sha2::{Digest, Sha256};
+use onetdns_tls::kdf::{Hash, Kdf};
 
 use crate::cid::{Cid, MAX_CID_LEN};
 use crate::conn::MAX_RETRY_TOKEN;
@@ -19,8 +19,7 @@ const RETRY_INTEGRITY_NONCE: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 ];
 
-#[derive(Clone)]
-pub struct RetryKey([u8; 32]);
+pub struct RetryKey(Kdf);
 
 pub struct InitialHeader<'a> {
     pub dcid: &'a [u8],
@@ -30,9 +29,8 @@ pub struct InitialHeader<'a> {
 
 impl RetryKey {
     pub fn generate() -> Self {
-        let mut key = [0u8; 32];
-        onetdns_tls::sys::fill_random(&mut key);
-        Self(key)
+        let key = onetdns_core::rng::random_array::<{ Hash::Sha256.len() }>();
+        Self(Kdf::new(Hash::Sha256, &key))
     }
 
     pub fn write_retry(
@@ -64,8 +62,14 @@ impl RetryKey {
         out.extend_from_slice(odcid);
         out.push(retry_scid.len() as u8);
         out.extend_from_slice(retry_scid);
-        let tag = hmac_sha256(&self.0, &out[start..]);
-        out.extend_from_slice(&tag[..TOKEN_TAG_LEN]);
+        let tag = self.tag(&out[start..]);
+        out.extend_from_slice(&tag);
+    }
+
+    fn tag(&self, token: &[u8]) -> [u8; TOKEN_TAG_LEN] {
+        let mut tag = [0; TOKEN_TAG_LEN];
+        self.0.expand(&[token], &mut tag);
+        tag
     }
 
     pub fn validate(&self, token: &[u8], ip: IpAddr, dcid: &[u8], oldest: u64) -> Option<Cid> {
@@ -73,8 +77,7 @@ impl RetryKey {
             return None;
         }
         let (body, tag) = token.split_at(token.len().checked_sub(TOKEN_TAG_LEN)?);
-        let expected = hmac_sha256(&self.0, body);
-        if !ct_eq(tag, &expected[..TOKEN_TAG_LEN]) {
+        if !onetdns_core::ct_eq(tag, &self.tag(body)) {
             return None;
         }
         let mut pos = 0;
@@ -101,7 +104,7 @@ impl RetryKey {
         if pos + retry_len != body.len() {
             return None;
         }
-        ct_eq(&body[pos..], dcid).then_some(odcid)
+        onetdns_core::ct_eq(&body[pos..], dcid).then_some(odcid)
     }
 }
 
@@ -180,7 +183,7 @@ pub(crate) fn verify_integrity(odcid: &[u8], packet: &[u8]) -> bool {
     pseudo_packet.push(odcid.len() as u8);
     pseudo_packet.extend_from_slice(odcid);
     pseudo_packet.extend_from_slice(body);
-    ct_eq(tag, &integrity_tag(&pseudo_packet))
+    onetdns_core::ct_eq(tag, &integrity_tag(&pseudo_packet))
 }
 
 fn encode_ip(out: &mut Vec<u8>, ip: IpAddr) {
@@ -212,40 +215,6 @@ fn decode_ip(input: &[u8]) -> Option<(IpAddr, usize)> {
         )),
         _ => None,
     }
-}
-
-pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    if key.len() > block.len() {
-        block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_pad = [0x36u8; 64];
-    let mut outer_pad = [0x5cu8; 64];
-    for index in 0..64 {
-        inner_pad[index] ^= block[index];
-        outer_pad[index] ^= block[index];
-    }
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(data);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner);
-    outer.finalize().into()
-}
-
-/// Constant time: an early return would reveal the tag.
-fn ct_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-        == 0
 }
 
 #[cfg(test)]

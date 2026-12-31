@@ -357,7 +357,7 @@ impl Auth {
         self.setup_code
             .lock_recover()
             .as_ref()
-            .is_some_and(|code| ct_eq(&digest, &code.digest))
+            .is_some_and(|code| onetdns_core::ct_eq(&digest, &code.digest))
     }
 
     pub(super) fn setup_code_file(&self) -> Option<String> {
@@ -377,7 +377,7 @@ impl Auth {
             .admin
             .lock_recover()
             .iter()
-            .any(|value| ct_eq(&digest, value))
+            .any(|value| onetdns_core::ct_eq(&digest, value))
         {
             return Some(Role::Admin);
         }
@@ -385,7 +385,7 @@ impl Auth {
             .readonly
             .lock_recover()
             .iter()
-            .any(|value| ct_eq(&digest, value))
+            .any(|value| onetdns_core::ct_eq(&digest, value))
         {
             return Some(Role::ReadOnly);
         }
@@ -603,18 +603,6 @@ fn name_digest(name: &str) -> [u8; 32] {
 
 fn password_digest(user: &UserCred) -> [u8; 32] {
     credential_digest("password", &[user.hash.as_str()])
-}
-
-/// Constant time: an early return would let a token be guessed byte by byte.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[cfg(test)]

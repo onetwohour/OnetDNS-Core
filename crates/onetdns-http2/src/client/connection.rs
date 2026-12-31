@@ -2,16 +2,14 @@ use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Buffer, Holder, Share};
 
+use super::requests::Requests;
 use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, FrameHeader, DEFAULT_MAX_FRAME,
     FRAME_HEADER_LEN, PREFACE,
 };
-use crate::hpack::{encode_field, Decoder};
-use crate::server::StackStr;
+use crate::hpack::Decoder;
 use crate::wire::{payload_len, strip_headers, strip_padding};
-use crate::{
-    valid_trailer_field, After, Awaited, Fields, H2Error, HttpResponse, Payload, ResponseHead,
-};
+use crate::{scratch, After, Awaited, H2Error, HttpResponse, Line, Payload, ResponseHead};
 
 /// Never raised, so the server can have no more than this outstanding.
 const INITIAL_WINDOW: u32 = 65_535;
@@ -38,7 +36,7 @@ pub struct H2Connection {
     out: Vec<u8>,
     unsent_from: u32,
     dec: Decoder,
-    fields: Fields,
+    requests: Requests,
     next_id: u32,
     peer_settings_seen: bool,
     going_away: bool,
@@ -61,16 +59,15 @@ impl Default for H2Connection {
 
 impl H2Connection {
     pub fn new() -> Self {
-        let mut settings_payload = [0u8; 12];
+        let mut settings_payload = [0u8; 6];
         settings_payload[..2].copy_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
-        settings_payload[6..8].copy_from_slice(&settings::HEADER_TABLE_SIZE.to_be_bytes());
         let mut out = PREFACE.to_vec();
         write_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload);
         H2Connection {
             out,
             unsent_from: 0,
-            dec: Decoder::new(0),
-            fields: Fields::default(),
+            dec: Decoder::new(4096),
+            requests: Requests::default(),
             next_id: 1,
             peer_settings_seen: false,
             going_away: false,
@@ -96,7 +93,6 @@ impl H2Connection {
 
     pub fn rest(&mut self) {
         self.out.shrink_to_fit();
-        self.fields = Fields::default();
     }
 
     pub fn is_going_away(&self) -> bool {
@@ -118,18 +114,16 @@ impl H2Connection {
         self.return_window();
         let block_at = self.out.len() + FRAME_HEADER_LEN;
         self.out.resize(block_at, 0);
-        let length = body.map(|_| StackStr::<20>::new(len));
-        let length = length.as_ref().map(StackStr::as_str);
-        for (name, value) in payload.request_fields(authority, path, length) {
-            encode_field(&mut self.out, name, value);
-        }
-        let block = self.out.len() - block_at;
-        // Past one frame the block would need CONTINUATION, which this side does not send.
-        if block > DEFAULT_MAX_FRAME {
+        let out = &mut self.out;
+        let written = self
+            .requests
+            .encode(out, payload, authority, path, body.map(<[u8]>::len));
+        if !written {
             self.out.truncate(start);
             self.owed = owed;
             return Err(H2Error::Protocol);
         }
+        let block = self.out.len() - block_at;
         let end = if body.is_some() { 0 } else { flags::END_STREAM };
         let head = FrameHeader::new(
             frame_type::HEADERS,
@@ -288,6 +282,7 @@ impl H2Connection {
             let id = u16::from_be_bytes([setting[0], setting[1]]);
             let value = u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]]);
             match id {
+                settings::HEADER_TABLE_SIZE => self.requests.limit(value),
                 settings::ENABLE_PUSH if value != 0 => return Err(H2Error::Protocol),
                 settings::INITIAL_WINDOW_SIZE if i64::from(value) > MAX_WINDOW => {
                     return Err(H2Error::Protocol)
@@ -394,18 +389,15 @@ impl H2Connection {
         let block = strip_headers(payload, header.flags)?;
         let id = header.stream_id;
         let Some(at) = self.find(id)? else {
-            let decoded = self.dec.decode_each(block, &mut self.fields, |_, _| true);
-            return decoded.map(drop).ok_or(H2Error::Protocol);
+            return decode(&mut self.dec, block, |_| true).map(drop);
         };
         let end_stream = header.has_flag(flags::END_STREAM);
         let open = &mut self.open[at];
         let response = match &mut open.phase {
             // HEADERS after the final response are trailers, and trailers end the stream.
             Phase::Body(awaited, held) => {
-                let valid = self
-                    .dec
-                    .decode_each(block, &mut self.fields, valid_trailer_field);
-                if !end_stream || valid != Some(true) {
+                let valid = decode(&mut self.dec, block, |line| line.kind.may_trail())?;
+                if !end_stream || !valid {
                     return Err(H2Error::Protocol);
                 }
                 let body = held
@@ -415,12 +407,8 @@ impl H2Connection {
             }
             Phase::Head => {
                 let mut head = ResponseHead::new(open.payload);
-                let valid = self
-                    .dec
-                    .decode_each(block, &mut self.fields, |name, value| {
-                        head.field(name, value)
-                    });
-                let after = head.after().filter(|_| valid == Some(true));
+                let valid = decode(&mut self.dec, block, |line| head.field(line))?;
+                let after = head.after().filter(|_| valid);
                 match after.ok_or(H2Error::Protocol)? {
                     After::Head if end_stream => return Err(H2Error::Protocol),
                     After::Head => return Ok(()),
@@ -523,6 +511,17 @@ impl H2Connection {
             self.owed = 0;
         }
     }
+}
+
+fn decode(
+    dec: &mut Decoder,
+    block: &[u8],
+    mut takes: impl FnMut(Line<'_>) -> bool,
+) -> Result<bool, H2Error> {
+    let mut valid = true;
+    scratch::lend(|scratch| dec.decode(block, scratch, |line| valid &= takes(line)))
+        .ok_or(H2Error::Protocol)?;
+    Ok(valid)
 }
 
 #[cfg(test)]

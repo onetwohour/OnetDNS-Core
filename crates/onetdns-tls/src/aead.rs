@@ -18,6 +18,8 @@ pub enum Aead {
     ChaCha20Poly1305,
 }
 
+pub const MAX_KEY_LEN: usize = 32;
+
 /// Below RFC 9846's limit.
 const AES_GCM_MAX_ENCRYPTED_RECORDS: u64 = 1 << 24;
 

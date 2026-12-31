@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_tls::engine::Secret;
+use onetdns_tls::kdf::HashValue;
 use onetdns_tls::msg::consts::{TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256};
 
 use crate::conn::limits::PN_LEN;
@@ -10,7 +11,22 @@ use crate::conn::testing::{
 use crate::frame::{ftype, Frame};
 use crate::packet::ptype;
 use crate::params::TransportParams;
-use crate::testing::{protect_long, protect_short};
+use crate::testing::{next_key, packet_keys, protect_long, protect_short};
+
+#[test]
+fn a_client_seals_its_first_packet_under_the_client_secret() {
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let mut sent = client.take_datagram().unwrap();
+    let [of_client, _] = initial_secrets(b"INITDCID");
+    let keys = Suite::INITIAL.keys(&Suite::INITIAL.kdf(&of_client));
+    assert!(packet::unprotect_long(&keys, &mut sent, 0).is_ok());
+}
 
 #[test]
 fn keys_follow_the_negotiated_suite() {
@@ -19,22 +35,22 @@ fn keys_follow_the_negotiated_suite() {
         b"SERVERID",
         TransportParams::server_defaults(),
     );
-    let secret: Vec<u8> = (0..48).collect();
+    let [of_client, of_server]: [Vec<u8>; 2] = [0..48, 48..96].map(Vec::from_iter);
     let pair = |level| SecretPair {
         level,
         client: Secret {
             suite: TLS_AES_256_GCM_SHA384,
-            secret: secret.clone(),
+            secret: Derived::new(HashValue::new(&of_client)),
         },
         server: Secret {
             suite: TLS_AES_256_GCM_SHA384,
-            secret: secret.clone(),
+            secret: Derived::new(HashValue::new(&of_server)),
         },
     };
     let suite = Suite::from_tls(TLS_AES_256_GCM_SHA384).unwrap();
     server.install_secrets(pair(Level::Handshake));
     let mut sealed = protect_long(
-        &suite.keys(&secret),
+        &packet_keys(suite, &of_client),
         ptype::HANDSHAKE,
         b"SERVERID",
         b"CLIENTID",
@@ -52,8 +68,8 @@ fn keys_follow_the_negotiated_suite() {
     server.update_send_key();
     let send = server.spaces.app.send_keys.as_ref().unwrap();
     let mut sealed = protect_short(send, b"CLIENTID", 0, 4, b"updated", true);
-    let mut expected = suite.keys(&secret);
-    expected.packet = suite.packet_key(&suite.next_secret(&secret));
+    let mut expected = packet_keys(suite, &of_server);
+    expected.packet = next_key(suite, &of_server);
     let (opened, _) = packet::unprotect_short(&expected, &expected.packet, true, &mut sealed, 8, 0)
         .expect("키 업데이트는 다음 비밀값의 키로 바꾸고 헤더 보호 키는 그대로 둬야 합니다");
     assert_eq!(opened.payload, b"updated");
@@ -193,7 +209,7 @@ fn integrity_limit_follows_the_negotiated_aead() {
     );
     let secret = Secret {
         suite: TLS_CHACHA20_POLY1305_SHA256,
-        secret: vec![7; 32],
+        secret: Derived::new(HashValue::new(&[7; 32])),
     };
     server.install_secrets(SecretPair {
         level: Level::Handshake,
@@ -202,7 +218,7 @@ fn integrity_limit_follows_the_negotiated_aead() {
     });
     let chacha = Suite::from_tls(TLS_CHACHA20_POLY1305_SHA256).unwrap();
     let forged = protect_long(
-        &chacha.keys(&[8; 32]),
+        &packet_keys(chacha, &[8; 32]),
         ptype::HANDSHAKE,
         b"SERVERID",
         b"CLIENTID",

@@ -136,7 +136,7 @@ impl Connection {
         if let Some(early) = tls.take_early_secret() {
             if let Some(opening) = &mut self.opening {
                 let suite = Suite::from_tls(early.suite);
-                opening.early_keys = suite.map(|suite| suite.keys(&early.secret));
+                opening.early_keys = suite.map(|suite| suite.keys(&suite.kdf(&early.secret)));
             }
         }
         let opening = self.opening.as_ref();

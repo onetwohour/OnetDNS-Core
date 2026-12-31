@@ -79,13 +79,12 @@ impl Protocol for Doh3 {
         let Turn {
             queries,
             client: peer,
-            ceiling,
             largest,
         } = turn;
         loop {
             let request = match conn.waiting.take() {
                 Some(request) => Ok(Some(request)),
-                None => conn.h3.next_request(&self.0.path, ceiling),
+                None => conn.h3.next_request(&self.0.path),
             };
             let request = match request {
                 Ok(Some(request)) => request,

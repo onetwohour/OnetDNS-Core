@@ -8,6 +8,7 @@ use crate::conn::tls12::Tls12;
 use crate::conn::{Tls13Traffic, TlsConnection, TlsHandshake};
 use crate::engine::{Outcome, Secret};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
+use crate::kdf::{Derived, HashValue};
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::record::{ContentType, RecordReader, TlsRecord, HEADER_LEN};
@@ -19,7 +20,7 @@ use crate::TlsError;
 fn test_secret() -> Secret {
     Secret {
         suite: TLS_AES_128_GCM_SHA256,
-        secret: vec![0x42; 32],
+        secret: Derived::new(HashValue::new(&[0x42; 32])),
     }
 }
 

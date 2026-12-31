@@ -1,4 +1,5 @@
 mod connection;
+mod requests;
 mod response;
 
 use std::io::{Read, Write};

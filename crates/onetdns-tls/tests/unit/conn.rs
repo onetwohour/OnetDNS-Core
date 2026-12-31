@@ -12,7 +12,7 @@ use crate::conn::testing::{
     OwnedRecord, Party,
 };
 use crate::handshake::HandshakeMsg;
-use crate::keyschedule::Hash;
+use crate::kdf::{Derived, Hash, HashValue};
 use crate::session::ClientResumption;
 use crate::testing::{identity, insecure_test_client, ml_dsa_cert, self_signed_server};
 use crate::trust::TrustStore;
@@ -93,7 +93,7 @@ fn a_newer_ticket_replaces_the_one_before() {
         "example.test".to_string(),
         Hash::Sha256,
         TLS_AES_128_GCM_SHA256,
-        vec![7; 32],
+        Derived::new(HashValue::new(&[7; 32])),
     ));
     let ticket = |id: u8| {
         let body = crate::msg::NewSessionTicket {
@@ -123,7 +123,7 @@ fn a_newer_ticket_replaces_the_one_before() {
     );
     assert_eq!(
         session.psk,
-        crate::keyschedule::resumption_psk(Hash::Sha256, &[7; 32], &[2])
+        crate::keyschedule::resumption_psk(Hash::Sha256, &[7; 32], &[2])[..]
     );
     assert!(conn.take_session().is_none(), "꺼낸 세션이 남아 있습니다");
 }

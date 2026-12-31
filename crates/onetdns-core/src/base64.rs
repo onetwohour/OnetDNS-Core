@@ -79,12 +79,25 @@ pub fn read_base64(parts: &[impl AsRef<[u8]>], out: &mut Vec<u8>) -> Option<()> 
     text.all(|byte| byte == b'=').then_some(())
 }
 
-/// RFC 8484 allows neither padding nor whitespace.
 pub fn from_base64url(text: impl AsRef<[u8]>) -> Option<Vec<u8>> {
-    let text = text.as_ref();
-    let mut out = Vec::with_capacity(text.len() / 4 * 3 + text.len() % 4);
-    decode(text.iter().copied(), &URL_VALUES, &mut out)?;
+    let mut out = Vec::new();
+    read_base64url(text.as_ref(), &mut out)?;
     Some(out)
+}
+
+/// RFC 8484 allows neither padding nor whitespace.
+pub fn read_base64url(text: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    out.reserve(text.len() / 4 * 3 + text.len() % 4);
+    let (groups, rest) = text.as_chunks::<4>();
+    for group in groups {
+        let [a, b, c, d] = group.map(|digit| u32::from(URL_VALUES[usize::from(digit)]));
+        if a | b | c | d > 63 {
+            return None;
+        }
+        let bytes = (a << 18 | b << 12 | c << 6 | d).to_be_bytes();
+        out.extend_from_slice(&bytes[1..]);
+    }
+    decode(rest.iter().copied(), &URL_VALUES, out)
 }
 
 /// Every byte string has one spelling, or two texts could name the same key.

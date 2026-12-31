@@ -59,7 +59,7 @@ impl TrustStore {
         key_material[32] = u8::from(certificate.is_ca);
         key_material[33..].copy_from_slice(&certificate.cert_sha256);
         self.cache_key
-            .copy_from_slice(&crate::keyschedule::Hash::Sha256.digest(&key_material));
+            .copy_from_slice(&crate::kdf::Hash::Sha256.digest(&key_material));
         if certificate.is_ca {
             self.roots.push(certificate);
         } else {
@@ -119,7 +119,7 @@ fn load_system_store(ssl_cert_file: Option<OsString>) -> TrustStore {
         Ok(certificate) => Some(certificate),
         Err(error) => {
             skipped += 1;
-            let sha256 = onetdns_core::to_hex(&crate::keyschedule::Hash::Sha256.digest(der));
+            let sha256 = onetdns_core::to_hex(&crate::kdf::Hash::Sha256.digest(der));
             onetdns_core::debug!(event = "tls.system_root_skipped", sha256 = %sha256, error = %error, "Skipped a system root certificate that could not be parsed; servers that chain only to it fail verification");
             None
         }

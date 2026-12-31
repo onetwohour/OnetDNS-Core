@@ -19,6 +19,17 @@ fn read_record_separates_boundary_eof_from_truncation() {
     assert_eq!(record.fragment, [7, 8]);
 }
 
+/// The record comes from Node's crypto.
+#[test]
+fn a_record_is_sealed_as_another_implementation_would() {
+    let mut layer = RecordLayer::Tls13(test_peer_crypto());
+    let mut out = Vec::new();
+    let sealed = layer.seal_into(ContentType::ApplicationData, b"record", &mut out);
+    sealed.unwrap();
+    let expected = "1703030017f427b1209ad116020099c983dd591b4250c8a720d07ac0";
+    assert_eq!(out, onetdns_core::from_hex(expected).unwrap());
+}
+
 #[test]
 fn close_notify_is_distinct_from_fatal_alerts() {
     let handshake_failure = TlsError::PeerAlert {

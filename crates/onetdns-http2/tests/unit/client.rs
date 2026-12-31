@@ -618,23 +618,7 @@ fn client_preface_disables_unsupported_server_push() {
     let (header, payload) = read_frame(&mut frame).unwrap();
     assert_eq!(header.frame_type, frame_type::SETTINGS);
     assert_eq!(header.stream_id, 0);
-    assert_eq!(
-        payload,
-        [
-            0,
-            settings::ENABLE_PUSH as u8,
-            0,
-            0,
-            0,
-            0,
-            0,
-            settings::HEADER_TABLE_SIZE as u8,
-            0,
-            0,
-            0,
-            0,
-        ]
-    );
+    assert_eq!(payload, [0, settings::ENABLE_PUSH as u8, 0, 0, 0, 0]);
 }
 
 fn answer(body: Vec<u8>) -> Result<Option<crate::server::DohAnswer>, &'static str> {

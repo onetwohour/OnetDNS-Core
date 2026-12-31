@@ -50,7 +50,7 @@ impl Server for H3Connection {
     }
 
     fn query(&mut self) -> Option<(u64, Vec<u8>)> {
-        let request = self.next_request(PATH, usize::MAX).unwrap()?;
+        let request = self.next_request(PATH).unwrap()?;
         assert_eq!(*request.target, []);
         Some((request.stream, request.body))
     }

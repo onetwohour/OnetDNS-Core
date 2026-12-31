@@ -1,3 +1,4 @@
+mod answers;
 mod requests;
 mod streams;
 
@@ -8,21 +9,20 @@ use std::time::Instant;
 use onetdns_core::memory::{Holder, Share};
 use onetdns_core::pace::Pace;
 
+use self::answers::Answers;
 use self::requests::Arriving;
 use self::streams::{
     Outgoing, ResetStreams, Stage, Stream, Streams, INITIAL_WINDOW, MAX_H2_STREAMS,
 };
-use super::headers::request_head;
 use super::site::{ask, ask_web, is_for_web, target_to_keep, Need, Reply, Site};
-use super::{AppResponse, Content, Framing, StackStr, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST};
-use crate::fields::Fields;
+use super::{AppResponse, Framing, RequestHead, StackStr, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST};
 use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, write_frame_with, FrameHeader,
     DEFAULT_MAX_FRAME, FRAME_HEADER_LEN, PREFACE,
 };
-use crate::hpack::{self, Decoder};
+use crate::hpack::{encode_field, Decoder};
 use crate::wire::{payload_len, strip_headers, strip_padding};
-use crate::{valid_trailer_field, H2Error};
+use crate::{scratch, H2Error, Line};
 
 /// Named by the GOAWAY sent before the last stream is known.
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
@@ -42,6 +42,7 @@ pub struct H2<E> {
     stopping: bool,
     parted: bool,
     dec: Decoder,
+    answers: Answers,
     paid: Share,
     streams: Streams<E>,
     stalled: Option<u32>,
@@ -77,6 +78,7 @@ impl<E> H2<E> {
             stopping: false,
             parted: false,
             dec: Decoder::new(4096),
+            answers: Answers::default(),
             paid,
             streams: Streams::default(),
             stalled: None,
@@ -194,6 +196,7 @@ impl<E> H2<E> {
                 return Ok(need);
             }
         }
+        let mut arrived = Arrived { input, used };
         loop {
             if self.is_over() {
                 return Ok(Need::End);
@@ -201,15 +204,9 @@ impl<E> H2<E> {
             if out.len() >= MAX_DNS_MESSAGE {
                 return Ok(Need::Output);
             }
-            let rest = &input[*used..];
-            let Some(h) = FrameHeader::parse(rest) else {
+            let Some((h, payload)) = arrived.take()? else {
                 return Ok(Need::Input);
             };
-            let whole = FRAME_HEADER_LEN + payload_len(&h)?;
-            let Some(payload) = rest.get(FRAME_HEADER_LEN..whole) else {
-                return Ok(Need::Input);
-            };
-            *used += whole;
             if !self.settings_seen {
                 if h.frame_type != frame_type::SETTINGS || h.has_flag(flags::ACK) {
                     return Err(H2Error::Protocol);
@@ -221,7 +218,7 @@ impl<E> H2<E> {
             if self.continued.as_ref().map(|begun| begun.stream) != continues {
                 return Err(H2Error::Protocol);
             }
-            if let ControlFlow::Break(need) = self.frame(site, out, h, payload)? {
+            if let ControlFlow::Break(need) = self.frame(site, out, h, payload, &mut arrived)? {
                 return Ok(need);
             }
         }
@@ -233,6 +230,7 @@ impl<E> H2<E> {
         out: &mut Vec<u8>,
         h: FrameHeader,
         payload: &[u8],
+        behind: &mut Arrived<'_, '_>,
     ) -> Flow {
         match h.frame_type {
             frame_type::SETTINGS if !h.has_flag(flags::ACK) => {
@@ -276,11 +274,11 @@ impl<E> H2<E> {
                 return Err(H2Error::Protocol);
             }
             frame_type::PUSH_PROMISE => return Err(H2Error::Protocol),
-            frame_type::HEADERS => return self.headers(site, out, h, payload),
+            frame_type::HEADERS => return self.headers(site, out, h, payload, behind),
             frame_type::CONTINUATION => {
                 let begun = self.continued.take().ok_or(H2Error::Protocol)?;
                 let whole = h.has_flag(flags::END_HEADERS);
-                return self.continue_block(site, out, begun, payload, whole);
+                return self.continue_block(site, out, begun, payload, whole, behind);
             }
             frame_type::DATA => return self.data(site, out, h, payload),
             _ => {}
@@ -294,6 +292,7 @@ impl<E> H2<E> {
             let id = u16::from_be_bytes([setting[0], setting[1]]);
             let value = u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]]);
             match id {
+                settings::HEADER_TABLE_SIZE => self.answers.limit(value),
                 settings::ENABLE_PUSH if value > 1 => return Err(H2Error::Protocol),
                 settings::INITIAL_WINDOW_SIZE => {
                     let initial = i32::try_from(value).map_err(|_| H2Error::Protocol)?;
@@ -355,6 +354,7 @@ impl<E> H2<E> {
         out: &mut Vec<u8>,
         h: FrameHeader,
         payload: &[u8],
+        behind: &mut Arrived<'_, '_>,
     ) -> Flow {
         let ended = h.has_flag(flags::END_STREAM);
         let opens = h.stream_id > self.last_client_stream;
@@ -363,14 +363,14 @@ impl<E> H2<E> {
         }
         let block = strip_headers(payload, h.flags)?;
         if h.has_flag(flags::END_HEADERS) {
-            return self.header_block(site, out, h.stream_id, ended, block);
+            return self.header_block(site, out, h.stream_id, ended, block, behind);
         }
         let begun = Continued {
             stream: h.stream_id,
             ended,
             block: Vec::new(),
         };
-        self.continue_block(site, out, begun, block, false)
+        self.continue_block(site, out, begun, block, false, behind)
     }
 
     fn continue_block(
@@ -380,6 +380,7 @@ impl<E> H2<E> {
         mut begun: Continued,
         more: &[u8],
         whole: bool,
+        behind: &mut Arrived<'_, '_>,
     ) -> Flow {
         if !self.paid.reserve(&mut begun.block, more.len(), usize::MAX) {
             self.paid.resize(begun.block.capacity(), 0);
@@ -391,7 +392,7 @@ impl<E> H2<E> {
             self.continued = Some(begun);
             return GO_ON;
         }
-        let flow = self.header_block(site, out, begun.stream, begun.ended, &begun.block);
+        let flow = self.header_block(site, out, begun.stream, begun.ended, &begun.block, behind);
         self.paid.resize(begun.block.capacity(), 0);
         flow
     }
@@ -404,35 +405,43 @@ impl<E> H2<E> {
         id: u32,
         ended: bool,
         block: &[u8],
+        behind: &mut Arrived<'_, '_>,
     ) -> Flow {
-        Fields::lend(|list| {
-            if id <= self.last_client_stream {
-                let valid = self.dec.decode_each(block, list, valid_trailer_field);
-                let last = valid.ok_or(H2Error::Protocol)?.then_some(&[][..]);
-                return self.finish(site, out, id, last.ok_or(STATUS_BAD_REQUEST));
+        if id <= self.last_client_stream {
+            let mut valid = true;
+            decode(&mut self.dec, block, |line| valid &= line.kind.may_trail())?;
+            let last = valid.then_some(&[][..]);
+            return self.finish(site, out, id, last.ok_or(STATUS_BAD_REQUEST));
+        }
+        self.last_client_stream = id;
+        if self.parted || self.streams.concurrent() >= MAX_H2_STREAMS {
+            decode(&mut self.dec, block, |_| {})?;
+            return self.turn_away(out, id);
+        }
+        RequestHead::lend(|head| {
+            if site.web().is_some() {
+                head.keep_lines();
             }
-            self.last_client_stream = id;
-            if self.parted || self.streams.concurrent() >= MAX_H2_STREAMS {
-                let decoded = self.dec.decode_each(block, list, |_, _| true);
-                decoded.ok_or(H2Error::Protocol)?;
-                return self.turn_away(out, id);
-            }
-            let mut paid = 0;
-            let kept = self.dec.decode(block, list, |list| {
-                let excess = list.retained_bytes().saturating_sub(MAX_DNS_MESSAGE);
-                let fits = self.paid.resize(paid, excess);
+            let (mut paid, mut fits) = (0, true);
+            let share = &mut self.paid;
+            decode(&mut self.dec, block, |line| {
+                if !fits {
+                    return;
+                }
+                head.read(line);
+                let excess = head.held().saturating_sub(MAX_DNS_MESSAGE);
+                fits = share.resize(paid, excess);
                 if fits {
                     paid = excess;
                 }
-                fits
-            });
-            let flow = if kept.ok_or(H2Error::Protocol)? {
+            })?;
+            let flow = if fits {
                 let stream = Stream {
                     id,
                     send_window: self.peer_initial_window,
                     received: 0,
                 };
-                self.request(site, out, stream, ended, list)
+                self.request(site, out, stream, ended, head, behind)
             } else {
                 self.turn_away(out, id)
             };
@@ -447,33 +456,46 @@ impl<E> H2<E> {
         out: &mut Vec<u8>,
         stream: Stream,
         ended: bool,
-        headers: &Fields,
+        head: &RequestHead,
+        behind: &mut Arrived<'_, '_>,
     ) -> Flow {
-        let head = match request_head(headers) {
-            Ok(head) => head,
+        let body = if ended {
+            Some(&[][..])
+        } else if let Some((body, length)) = behind.take_body(stream.id) {
+            return_credit(out, 0, &mut self.received, length);
+            Some(body)
+        } else {
+            None
+        };
+        let ended = body.is_some();
+        let come = body.unwrap_or_default();
+        let method = match head.method() {
+            Ok(method) => method,
             Err(status) => return self.refuse(out, stream, AppResponse::Status(status), ended),
         };
-        let request = if is_for_web(site, head.method, head.path, head.media) {
+        let web = is_for_web(site, method, head.target(), head.media());
+        let request = if let Some(lines) = head.lines().filter(|_| web) {
             if ended {
-                let reply = ask_web(site, stream.id, headers, None, &[]);
+                let reply = ask_web(site, stream.id, lines, None, come);
                 return self.settle(out, stream, reply);
             }
-            Arriving::web(headers, &self.paid)
+            Arriving::web(lines, &self.paid)
         } else {
-            let content = Content::of(head.method, head.media, head.content_length)
-                .and_then(|content| content.check(0, ended).map(|()| content));
+            let content = head
+                .content()
+                .and_then(|content| content.check(come.len(), ended).map(|()| content));
             let content = match content {
                 Ok(content) => content,
                 Err(status) => return self.refuse(out, stream, AppResponse::Status(status), ended),
             };
-            let target = target_to_keep(site.doh_path(), head.path, content.media);
+            let target = target_to_keep(site.doh_path(), head.target(), content.media);
             if ended {
-                let reply = ask(site, stream.id, target, content.media, &[]);
+                let reply = ask(site, stream.id, target, content.media, come);
                 if !matches!(reply, Reply::Full) {
                     return self.settle(out, stream, reply);
                 }
             }
-            Arriving::doh(content, target, &self.paid)
+            Arriving::doh(content, target, come, &self.paid)
         };
         let Some(request) = request else {
             return self.turn_away(out, stream.id);
@@ -593,11 +615,39 @@ impl<E> H2<E> {
     fn reply<'f>(
         &mut self,
         out: &mut Vec<u8>,
-        mut stream: Stream,
+        stream: Stream,
         status: &str,
         fields: impl Iterator<Item = (&'f str, &'f str)> + Clone,
         body: Cow<'_, [u8]>,
         request_open: bool,
+    ) {
+        // A usize has at most 20 digits.
+        let length = StackStr::<20>::new(body.len());
+        let length = ("content-length", length.as_str());
+        let (status, has_body) = ((":status", status), !body.is_empty());
+        // A literal field of short strings, and the first byte of its own and of each string.
+        let line = |(name, value): (&str, &str)| 3 + name.len() + value.len();
+        let room = line(status) + fields.clone().map(line).sum::<usize>() + line(length);
+        self.send(out, stream, room, body, request_open, |answers, out| {
+            answers.begin(out);
+            encode_field(out, status.0, status.1);
+            for (name, value) in fields {
+                encode_field(out, name, value);
+            }
+            if has_body {
+                encode_field(out, length.0, length.1);
+            }
+        });
+    }
+
+    fn send(
+        &mut self,
+        out: &mut Vec<u8>,
+        mut stream: Stream,
+        room: usize,
+        body: Cow<'_, [u8]>,
+        request_open: bool,
+        head: impl FnOnce(&mut Answers, &mut Vec<u8>),
     ) {
         let sendable = stream.sendable(self.send_window).min(body.len());
         let waits = body.len() - sendable;
@@ -610,27 +660,14 @@ impl<E> H2<E> {
             self.resets.send(out, stream.id, error_code::CANCEL);
             return;
         }
-        // A usize has at most 20 digits.
-        let length = StackStr::<20>::new(body.len());
-        let status = (":status", status);
-        let length = ("content-length", length.as_str());
-        // A literal field of short strings, and the first byte of its own and of each string.
-        let line = |(name, value): (&str, &str)| 3 + name.len() + value.len();
-        let head = line(status) + fields.clone().map(line).sum::<usize>() + line(length);
         let frames = 1 + sendable.div_ceil(self.peer_max_frame);
-        out.reserve(frames * FRAME_HEADER_LEN + head + sendable);
+        out.reserve(frames * FRAME_HEADER_LEN + room + sendable);
         let mut flags = flags::END_HEADERS;
         if body.is_empty() {
             flags |= flags::END_STREAM;
         }
         write_frame_with(out, frame_type::HEADERS, flags, stream.id, |out| {
-            hpack::encode_field(out, status.0, status.1);
-            for (name, value) in fields {
-                hpack::encode_field(out, name, value);
-            }
-            if !body.is_empty() {
-                hpack::encode_field(out, length.0, length.1);
-            }
+            head(&mut self.answers, out);
         });
         let window = &mut self.send_window;
         let sent = send_data(out, &mut stream, &body, window, self.peer_max_frame);
@@ -698,6 +735,13 @@ struct Answering<'a, E> {
 impl<E> Framing for Answering<'_, E> {
     type Sent = ();
 
+    fn answer(self, wire: &[u8], max_age: u32) {
+        let (out, body, open) = (self.out, Cow::Borrowed(wire), self.request_open);
+        let head = |answers: &mut Answers, out: &mut Vec<u8>| answers.dns(out, wire.len(), max_age);
+        self.conn
+            .send(out, self.stream, Answers::MAX_DNS, body, open, head);
+    }
+
     fn reply<'f>(
         self,
         status: &'f str,
@@ -712,6 +756,46 @@ impl<E> Framing for Answering<'_, E> {
     fn reset(self) {
         let resets = &mut self.conn.resets;
         resets.send(self.out, self.stream.id, error_code::CANCEL);
+    }
+}
+
+fn decode(dec: &mut Decoder, block: &[u8], each: impl FnMut(Line<'_>)) -> Result<(), H2Error> {
+    scratch::lend(|scratch| dec.decode(block, scratch, each)).ok_or(H2Error::Protocol)
+}
+
+struct Arrived<'a, 'u> {
+    input: &'a [u8],
+    used: &'u mut usize,
+}
+
+impl<'a> Arrived<'a, '_> {
+    fn peek(&self) -> Result<Option<(FrameHeader, &'a [u8])>, H2Error> {
+        let rest = &self.input[*self.used..];
+        let Some(h) = FrameHeader::parse(rest) else {
+            return Ok(None);
+        };
+        let end = FRAME_HEADER_LEN + payload_len(&h)?;
+        let payload = rest.get(FRAME_HEADER_LEN..end);
+        Ok(payload.map(|payload| (h, payload)))
+    }
+
+    fn take(&mut self) -> Result<Option<(FrameHeader, &'a [u8])>, H2Error> {
+        let frame = self.peek()?;
+        if let Some((_, payload)) = &frame {
+            *self.used += FRAME_HEADER_LEN + payload.len();
+        }
+        Ok(frame)
+    }
+
+    fn take_body(&mut self, stream: u32) -> Option<(&'a [u8], u32)> {
+        let (h, payload) = self.peek().ok()??;
+        let whole = h.frame_type == frame_type::DATA && h.has_flag(flags::END_STREAM);
+        if !whole || h.stream_id != stream {
+            return None;
+        }
+        let body = strip_padding(payload, h.flags).ok()?;
+        *self.used += FRAME_HEADER_LEN + payload.len();
+        Some((body, h.length))
     }
 }
 

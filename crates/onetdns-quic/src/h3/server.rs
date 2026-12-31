@@ -1,17 +1,15 @@
 use onetdns_core::memory::CountedMap;
-use onetdns_http2::server::{
-    doh_request, target_to_keep, Content, Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST,
-};
-use onetdns_http2::{AppResponse, Fields};
+use onetdns_http2::server::{target_to_keep, Content, Media, RequestHead, STATUS_BAD_REQUEST};
+use onetdns_http2::AppResponse;
 
 use super::control::{send_critical, Control};
 use super::frames::{encode_frame, FRAME_GOAWAY};
-use super::message::{decoded, encode_response, Broken, Message, Read};
+use super::message::{decode, encode_response, Broken, Message, Read};
 use super::{
     close_on_stream_error, H3Error, H3_NO_ERROR, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED,
 };
 use crate::conn::{Connection, QuicError, Role};
-use crate::{qpack, varint};
+use crate::varint;
 
 pub struct H3Request {
     pub stream: u64,
@@ -36,7 +34,6 @@ struct Unfinished {
 enum Refused {
     Connection(H3Error),
     Status(&'static str),
-    Unpaid,
 }
 
 impl From<Broken> for Refused {
@@ -59,20 +56,13 @@ impl Unfinished {
         self.head.as_ref().map_or(0, |(target, _)| target.len()) + self.buf.capacity()
     }
 
-    /// A few bytes of a field section can stand for long fields, which `limit` is for.
-    fn read(&mut self, doh_path: &str, limit: usize) -> Result<(), Refused> {
+    fn read(&mut self, doh_path: &str) -> Result<(), Refused> {
         let Self { message, head, buf } = self;
-        let len = message.read(buf, Role::Server, |part| match part {
-            Read::Head(section) => Fields::lend(|fields| {
-                let paid = |fields: &Fields| fields.retained_bytes() <= limit;
-                if !decoded(qpack::decode(section, fields, paid))? {
-                    return Err(Refused::Unpaid);
-                }
-                let (target, content) = doh_request(fields)?;
-                let target = target_to_keep(doh_path, target, content.media);
-                *head = Some((target.into(), content));
+        let len = message.read::<Refused>(buf, Role::Server, |part| match part {
+            Read::Head(section) => {
+                *head = Some(read_head(section, doh_path)?);
                 Ok(true)
-            }),
+            }
             Read::Content(len) => {
                 if let Some((_, content)) = head {
                     content.check(len, false)?;
@@ -96,6 +86,15 @@ impl Unfinished {
             body,
         })
     }
+}
+
+fn read_head(section: &[u8], doh_path: &str) -> Result<(Box<[u8]>, Content), Refused> {
+    RequestHead::lend(|head| {
+        decode(section, |line| head.read(line))?;
+        let content = head.content()?;
+        let target = target_to_keep(doh_path, head.target(), content.media);
+        Ok((target.into(), content))
+    })
 }
 
 pub struct H3Connection {
@@ -158,23 +157,15 @@ impl H3Connection {
             .saturating_add(self.control.retained_payload_bytes())
     }
 
-    pub fn next_request(
-        &mut self,
-        doh_path: &str,
-        ceiling: usize,
-    ) -> Result<Option<H3Request>, QuicError> {
+    pub fn next_request(&mut self, doh_path: &str) -> Result<Option<H3Request>, QuicError> {
         if self.conn.is_closed() {
             return Ok(None);
         }
-        self.read_streams(doh_path, ceiling)
+        self.read_streams(doh_path)
             .map_err(|error| close_on_stream_error(&mut self.conn, error))
     }
 
-    fn read_streams(
-        &mut self,
-        doh_path: &str,
-        ceiling: usize,
-    ) -> Result<Option<H3Request>, QuicError> {
+    fn read_streams(&mut self, doh_path: &str) -> Result<Option<H3Request>, QuicError> {
         self.maybe_send_control()?;
         while let Some((id, _)) = self.conn.next_reset() {
             if id & 0x03 == 0x02 {
@@ -186,7 +177,7 @@ impl H3Connection {
         while let Some((id, data, fin)) = self.conn.next_readable() {
             match id & 0x03 {
                 0x00 => {
-                    let request = self.on_request((id, data, fin), doh_path, ceiling)?;
+                    let request = self.on_request((id, data, fin), doh_path)?;
                     if request.is_some() {
                         return Ok(request);
                     }
@@ -202,7 +193,6 @@ impl H3Connection {
         &mut self,
         (id, data, fin): (u64, Vec<u8>, bool),
         doh_path: &str,
-        ceiling: usize,
     ) -> Result<Option<H3Request>, QuicError> {
         if self.goaway.is_some_and(|refused| id >= refused) {
             // RFC 9114: the server cancels what its GOAWAY refused.
@@ -219,9 +209,7 @@ impl H3Connection {
                 ..Unfinished::default()
             },
         };
-        let room = ceiling.saturating_sub(request.held() + self.retained_payload_bytes());
-        let read = request.read(doh_path, MAX_DNS_MESSAGE.saturating_add(room));
-        let refused = match read {
+        let refused = match request.read(doh_path) {
             Ok(()) if !fin => {
                 self.buffered += request.buf.len();
                 self.held += request.held();
@@ -236,7 +224,6 @@ impl H3Connection {
         };
         match refused {
             Refused::Connection(error) => return Err(error.into()),
-            Refused::Unpaid => self.reject(id),
             Refused::Status(status) => {
                 self.respond(id, encode_response(AppResponse::Status(status)));
                 self.conn.stop_sending(id, H3_NO_ERROR);

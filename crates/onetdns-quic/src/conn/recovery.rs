@@ -282,7 +282,8 @@ impl Connection {
             .iter()
             .filter_map(|state| state.loss_time_ms)
             .min();
-        [self.idle_deadline_ms(), loss, self.pto_deadline()]
+        let ack = self.spaces.app.ack_by_ms();
+        [self.idle_deadline_ms(), loss, self.pto_deadline(), ack]
             .into_iter()
             .flatten()
             .min()
@@ -343,14 +344,14 @@ impl Connection {
     }
 
     fn update_rtt(&mut self, sample_ms: u64, ack_delay_ms: u64) {
-        let sample = sample_ms.max(1);
-        self.latest_rtt_ms = sample;
-        self.min_rtt_ms = self.min_rtt_ms.min(sample);
-        let adjusted = if sample > self.min_rtt_ms.saturating_add(ack_delay_ms) {
-            sample - ack_delay_ms
+        self.latest_rtt_ms = sample_ms;
+        self.min_rtt_ms = self.min_rtt_ms.min(sample_ms);
+        let undelayed = if sample_ms >= self.min_rtt_ms.saturating_add(ack_delay_ms) {
+            sample_ms - ack_delay_ms
         } else {
-            sample
+            sample_ms
         };
+        let adjusted = undelayed.max(1);
         if self.first_rtt_sample_ms.is_none() {
             self.srtt_ms = adjusted;
             self.rttvar_ms = adjusted / 2;

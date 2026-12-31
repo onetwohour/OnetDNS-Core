@@ -15,7 +15,7 @@ use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::negotiate::{new_key_exchange, respond, CLIENT_SIGNATURE_SCHEMES};
 use crate::record::{ContentType, TlsRecord, LEGACY_VERSION};
 use crate::sys::random_32;
-use crate::tls12::{self, CertificateRequest12, KeyType, Suite12, Tls12RecordCrypto};
+use crate::tls12::{self, CertificateRequest12, KeyType, Prf, Suite12, Tls12RecordCrypto};
 use crate::wire::Reader;
 use crate::x509::X509;
 use crate::TlsError;
@@ -59,7 +59,7 @@ struct Agreed {
 }
 
 struct Keys {
-    master: Zeroizing<Vec<u8>>,
+    master: Prf,
     read: Tls12RecordCrypto,
     write: Option<Tls12RecordCrypto>,
 }
@@ -231,7 +231,7 @@ impl Tls12 {
                         .shared_secret(&public)
                         .ok_or(TlsError::IllegalParameter)?;
                     let master = self.master_secret(&secret);
-                    let (read, write) = self.record_keys(&master)?;
+                    let [read, write] = self.record_keys(&master)?;
                     State::ChangeCipherSpec(Keys {
                         master,
                         read,
@@ -305,7 +305,7 @@ impl Tls12 {
             );
         }
         seal(&mut None, ContentType::Handshake, &flight, out)?;
-        let (write_key, read) = self.record_keys(&master)?;
+        let [write_key, read] = self.record_keys(&master)?;
         self.send_finished(&master, write_key, write, out)?;
         Ok(State::ChangeCipherSpec(Keys {
             master,
@@ -348,7 +348,7 @@ impl Tls12 {
 
     fn send_finished(
         &mut self,
-        master: &[u8],
+        master: &Prf,
         write_key: Tls12RecordCrypto,
         write: &mut Option<RecordLayer>,
         out: &mut Vec<u8>,
@@ -357,7 +357,7 @@ impl Tls12 {
         *write = Some(RecordLayer::Tls12(write_key));
         let verify_data = self.verify_data(master, self.is_client);
         let mut finished = Vec::new();
-        self.send(HandshakeType::Finished, verify_data, &mut finished);
+        self.send(HandshakeType::Finished, verify_data.to_vec(), &mut finished);
         seal(write, ContentType::Handshake, &finished, out)
     }
 
@@ -374,31 +374,22 @@ impl Tls12 {
         }
     }
 
-    fn verify_data(&self, master: &[u8], of_client: bool) -> Vec<u8> {
-        let label = if of_client {
-            "client finished"
-        } else {
-            "server finished"
-        };
-        tls12::finished_verify_data(self.suite.hash, master, label, &self.transcript.hash())
+    fn verify_data(&self, master: &Prf, of_client: bool) -> [u8; tls12::VERIFY_DATA_LEN] {
+        tls12::verify_data(master, of_client, &self.transcript.hash())
     }
 
     /// RFC 7627: the transcript ends at ClientKeyExchange.
-    fn master_secret(&self, agreed: &[u8]) -> Zeroizing<Vec<u8>> {
-        let (hash, session_hash) = (self.suite.hash, self.transcript.hash());
-        Zeroizing::new(tls12::extended_master_secret(hash, agreed, &session_hash))
+    fn master_secret(&self, agreed: &[u8]) -> Prf {
+        tls12::extended_master_secret(self.suite.hash, agreed, &self.transcript.hash())
     }
 
-    fn record_keys(
-        &self,
-        master: &[u8],
-    ) -> Result<(Tls12RecordCrypto, Tls12RecordCrypto), TlsError> {
-        let suite = &self.suite;
-        let keys = tls12::key_material(suite, master, &self.client_random, &self.server_random);
-        Ok((
-            Tls12RecordCrypto::new(suite.aead, &keys.client_key, &keys.client_iv)?,
-            Tls12RecordCrypto::new(suite.aead, &keys.server_key, &keys.server_iv)?,
-        ))
+    fn record_keys(&self, master: &Prf) -> Result<[Tls12RecordCrypto; 2], TlsError> {
+        tls12::record_keys(
+            &self.suite,
+            master,
+            &self.client_random,
+            &self.server_random,
+        )
     }
 
     pub(super) fn into_connection(self, write: RecordLayer) -> Result<TlsConnection, TlsError> {

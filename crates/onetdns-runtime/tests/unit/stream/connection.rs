@@ -10,6 +10,7 @@ use onetdns_core::workers::Pool;
 use onetdns_core::IpNet;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
+use super::output::Output;
 use super::*;
 use crate::stream::inbox::{Event, Inbox};
 use crate::stream::spare::Spare;
@@ -50,12 +51,34 @@ impl Driven<'_, '_> {
         self.start + Duration::from_secs(seconds)
     }
 
+    fn answer(&mut self, stream: u32, wire: &[u8], then: Then, at: Instant) {
+        self.cx.now.instant = at;
+        self.connection.answer(stream, wire, then, self.cx);
+    }
+
+    fn stop(&mut self, at: Instant) {
+        self.cx.now.instant = at;
+        self.connection.stop(self.cx);
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        let mut taken = Vec::new();
+        let mut out = std::mem::take(&mut self.tcp().out);
+        let take = |bytes: &[u8]| {
+            taken.extend_from_slice(bytes);
+            Ok(bytes.len())
+        };
+        out.send(&self.cx.landed, take).unwrap();
+        taken
+    }
+
     fn read(&mut self, bytes: &[u8], seconds: u64) -> bool {
         self.client.write_all(bytes).unwrap();
         let mut input = vec![0; bytes.len()];
         while self.tcp().stream.peek(&mut input).unwrap() < bytes.len() {}
         self.cx.now.instant = self.at(seconds);
-        self.connection.read(&mut input, self.engine, self.cx) && self.connection.settle(self.cx)
+        self.connection.on_ready(&mut input, self.engine, self.cx)
+            && self.connection.settle(self.cx)
     }
 
     fn send(&mut self, seconds: u64) -> bool {
@@ -108,6 +131,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
         spares: &spares,
         connections: &connections,
         out: Vec::new(),
+        landed: Vec::new(),
         outgoing: Outgoing::default(),
         now,
         idle: Some(IDLE),
@@ -192,8 +216,8 @@ fn what_asks_nothing_does_not_keep_a_connection_open() {
             paid: 0,
             close: false,
         };
-        driven.connection.answer(5, b"", answered, driven.at(7));
-        driven.tcp().out.clear();
+        driven.answer(5, b"", answered, driven.at(7));
+        driven.take_output();
         assert_eq!(driven.due(), Some(driven.at(7) + IDLE));
     });
 }
@@ -270,8 +294,8 @@ fn a_client_that_takes_no_more_of_an_answer_gets_a_deadline() {
             paid: 1_000,
             close: false,
         };
-        driven.connection.answer(5, b"parts", then, driven.at(2));
-        driven.tcp().out.clear();
+        driven.answer(5, b"parts", then, driven.at(2));
+        driven.take_output();
         assert_eq!(driven.due(), Some(driven.at(2) + MESSAGE_DEADLINE));
         assert!(driven.send(3));
         assert!(driven.tcp().out.is_empty());
@@ -297,7 +321,7 @@ fn a_stopped_connection_takes_no_more_input_but_sends_its_answers() {
             paid: 1_000,
             close: false,
         };
-        driven.connection.answer(5, b"parts", then, last);
+        driven.answer(5, b"parts", then, last);
         assert_eq!(driven.connection.common.next, Next::Output);
         assert_eq!(driven.due(), Some(last + MESSAGE_DEADLINE));
         assert!(!driven.on_due(), "받아 가지 않는 클라이언트를 기다립니다");
@@ -311,7 +335,7 @@ fn a_client_earns_time_with_the_answers_it_takes() {
         let mut waiting = 0;
         while waiting < 10 {
             let (then, now) = (Then::More(Box::new(|| {})), driven.at(0));
-            driven.connection.answer(0, &[0; 60_000], then, now);
+            driven.answer(0, &[0; 60_000], then, now);
             assert!(driven.send(0));
             waiting += usize::from(!driven.tcp().out.is_empty());
         }
@@ -320,8 +344,12 @@ fn a_client_earns_time_with_the_answers_it_takes() {
         assert_eq!(driven.due(), Some(from_start));
 
         let take_some = |driven: &mut Driven<'_, '_>, second| {
-            let sent = driven.tcp().sent;
-            while driven.tcp().sent == sent && !driven.tcp().out.is_empty() {
+            let sent = |driven: &mut Driven<'_, '_>| match driven.tcp().out {
+                Output::Waiting { sent, .. } => Some(sent),
+                Output::Landed(_) => None,
+            };
+            let before = sent(driven);
+            while before.is_some() && sent(driven) == before {
                 driven.client.read_exact(&mut [0; 10_000]).unwrap();
                 assert!(driven.send(second));
             }
@@ -356,8 +384,7 @@ fn a_connection_closes_when_there_is_no_memory_for_what_it_holds() {
             assert!(shares[1].resize(0, 1));
             assert_eq!(driven.read(input, 1), stays, "{held}");
 
-            let then = Then::More(Box::new(|| {}));
-            driven.connection.answer(0, &[0; 100], then, driven.at(1));
+            driven.tcp().out = Output::waiting(&[0; 100]);
             assert!(!driven.connection.settle(driven.cx), "보내지 못한 답");
         });
     }
@@ -377,7 +404,7 @@ fn what_a_session_holds_takes_memory() {
             paid: 1_000,
             close: false,
         };
-        driven.connection.answer(5, b"", then, driven.at(1));
+        driven.answer(5, b"", then, driven.at(1));
         assert_eq!(other.room(), room);
     });
 }
@@ -408,7 +435,7 @@ fn a_connection_goes_on_only_once_its_output_has_left() {
         for next in all {
             driven.connection.common.next = next;
             for (out, goes_on) in [(&b"rest"[..], false), (b"", true)] {
-                driven.tcp().out = out.to_vec();
+                driven.tcp().out = Output::waiting(out);
                 let wants = all.map(|other| goes_on && other == next);
                 let found = all.map(|other| driven.connection.waits_for(other));
                 assert_eq!(found, wants, "{next:?}");
@@ -431,14 +458,13 @@ fn a_client_that_waits_for_its_handshake_keeps_its_deadline() {
 fn a_connection_that_has_ended_keeps_no_input_and_hears_of_no_stop() {
     driven_by(Commands::default(), |mut driven| {
         let at = driven.at(9);
-        driven.connection.stop(at);
-        assert_eq!(driven.tcp().out, b"stop");
+        driven.stop(at);
         assert_eq!(driven.due(), Some(at + MESSAGE_DEADLINE));
-        driven.tcp().out.clear();
+        assert_eq!(driven.take_output(), b"stop");
         assert!(driven.read(b"pxrest", 1));
         assert!(driven.tcp().unread.is_empty());
-        driven.connection.stop(at);
-        assert!(driven.tcp().out.is_empty());
+        driven.stop(at);
+        assert_eq!(driven.take_output(), b"");
     });
 }
 
@@ -449,24 +475,68 @@ fn a_session_that_goes_on_hears_of_the_stop_it_missed() {
             assert!(driven.read(b"px", 1));
             let at = driven.at(2);
             if stopped {
-                driven.connection.stop(at);
+                driven.stop(at);
             }
             assert!(driven.tcp().out.is_empty());
-            let then = Then::More(Box::new(|| {}));
-            driven.connection.answer(5, b"parts", then, at);
-            assert_eq!(driven.tcp().out, out);
-            let then = Then::More(Box::new(|| {}));
-            driven.connection.answer(5, b"parts", then, at);
-            assert_eq!(driven.tcp().out, [out, b"part"].concat());
+            for out in [out, b"part"] {
+                let then = Then::More(Box::new(|| {}));
+                driven.answer(5, b"parts", then, at);
+                assert_eq!(driven.take_output(), out);
+            }
         });
     }
 }
 
 #[test]
+fn answers_of_one_round_leave_in_order_whoever_they_are_mixed_with() {
+    for between in [&b""[..], b"of another"] {
+        driven(None, |mut driven| {
+            let mut expected = Vec::new();
+            for wire in [&b"first"[..], b"second", b"third"] {
+                driven.cx.landed.extend_from_slice(between);
+                let then = Then::More(Box::new(|| {}));
+                driven.answer(0, wire, then, driven.at(1));
+                expected.extend_from_slice(&framed(wire));
+            }
+            assert_eq!(driven.tcp().out.held() == 0, between.is_empty());
+            assert!(driven.send(1));
+            assert!(driven.tcp().out.is_empty());
+            let mut received = vec![0; expected.len()];
+            driven.client.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected);
+        });
+    }
+}
+
+#[test]
+fn an_answer_that_lands_later_allocates_nothing() {
+    assert_eq!(size_of::<Output>(), size_of::<(Vec<u8>, usize)>());
+    driven(None, |mut driven| {
+        driven.cx.landed.reserve_exact(400);
+        for _ in 0..3 {
+            let then = Then::More(Box::new(|| {}));
+            driven.answer(0, &[7; 300], then, driven.at(1));
+            assert!(driven.send(1));
+            driven.cx.landed.clear();
+            assert_eq!(driven.tcp().out.held(), 0);
+            assert_eq!(driven.cx.landed.capacity(), 400);
+        }
+    });
+}
+
+#[test]
 fn the_last_word_does_not_go_into_an_unfinished_answer() {
-    for (left, word) in [(&b""[..], &b"bye"[..]), (b"rest", b"")] {
+    for (landed, left, word) in [
+        (&b""[..], &b""[..], &b"bye"[..]),
+        (b"", b"rest", b""),
+        (b"answer", b"", b""),
+    ] {
         driven_by(Commands::default(), |mut driven| {
-            driven.tcp().out.extend_from_slice(left);
+            driven.cx.landed.extend_from_slice(landed);
+            driven.tcp().out = match left {
+                [] => Output::Landed(0..landed.len()),
+                left => Output::waiting(left),
+            };
             drop(driven.connection.close(driven.cx));
             let mut received = Vec::new();
             driven.client.read_to_end(&mut received).unwrap();
@@ -495,7 +565,7 @@ fn a_query_in_the_pool_takes_memory_until_it_is_answered() {
                 panic!("답이 아닌 사건을 받았습니다");
             };
             let now = driven.at(1);
-            driven.connection.answer(tag.stream, &wire, then, now);
+            driven.answer(tag.stream, &wire, then, now);
         }
         assert!(driven.send(2));
         assert_eq!(other.room(), room);

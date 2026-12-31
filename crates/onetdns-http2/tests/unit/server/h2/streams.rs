@@ -4,6 +4,7 @@ use std::sync::Arc;
 use onetdns_core::memory::{Budget, Share};
 
 use super::*;
+use crate::line::Method;
 use crate::server::Content;
 
 impl<E> Streams<E> {
@@ -33,9 +34,9 @@ impl Kind {
     fn stage(self) -> Stage<()> {
         match self {
             Kind::Receiving => {
-                let content = Content::of(b"GET", None, None).unwrap();
+                let content = Content::of(Method::Get, None, None).unwrap();
                 let paid = Share::new(Arc::new(Budget::new(0)));
-                Stage::Receiving(Arriving::doh(content, &[], &paid).unwrap())
+                Stage::Receiving(Arriving::doh(content, &[], &[], &paid).unwrap())
             }
             Kind::Asked => Stage::Asked(()),
             Kind::Sending => Stage::Sending(Outgoing {

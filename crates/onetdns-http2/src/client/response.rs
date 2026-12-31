@@ -1,10 +1,9 @@
+use crate::decimal;
+use crate::line::{Kind, Line};
 use crate::server::{
-    MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE, ODOH_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE,
-    OHTTP_RESPONSE_MEDIA_TYPE,
+    Media, DNS_MEDIA_TYPE, MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE, ODOH_MEDIA_TYPE,
+    OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
-use crate::{is_connection_specific_field, valid_header_field};
-
-const DNS_MEDIA_TYPE: &str = "application/dns-message";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObliviousMedia {
@@ -31,7 +30,7 @@ impl From<Option<ObliviousMedia>> for Payload {
 }
 
 impl Payload {
-    fn request_type(self) -> Option<&'static str> {
+    pub(super) fn request_type(self) -> Option<&'static str> {
         match self {
             Payload::Dns => Some(DNS_MEDIA_TYPE),
             Payload::Odoh => Some(ODOH_MEDIA_TYPE),
@@ -40,12 +39,23 @@ impl Payload {
         }
     }
 
-    fn response_type(self) -> Option<&'static str> {
+    pub(super) fn response_type(self) -> Option<&'static str> {
         match self {
             Payload::Dns => Some(DNS_MEDIA_TYPE),
             Payload::Odoh => Some(ODOH_MEDIA_TYPE),
             Payload::Ohttp => Some(OHTTP_RESPONSE_MEDIA_TYPE),
             Payload::KeyConfigs => None,
+        }
+    }
+
+    fn is_answered_by(self, media: Media, content_type: &[u8]) -> bool {
+        match self {
+            Payload::Dns => media == Media::Dns,
+            Payload::Odoh => media == Media::Oblivious,
+            Payload::Ohttp => {
+                content_type.eq_ignore_ascii_case(OHTTP_RESPONSE_MEDIA_TYPE.as_bytes())
+            }
+            Payload::KeyConfigs => true,
         }
     }
 
@@ -136,52 +146,29 @@ impl ResponseHead {
         }
     }
 
-    pub fn field(&mut self, name: &[u8], value: &[u8]) -> bool {
-        if !valid_header_field(name, value) {
-            return false;
+    pub fn field(&mut self, Line { kind, value, .. }: Line<'_>) -> bool {
+        if kind == Kind::Status {
+            let first = !self.regular_seen && self.status.is_none();
+            self.status = status_code(value).filter(|_| first);
+            return self.status.is_some();
         }
-        if name.starts_with(b":") {
-            if self.regular_seen || name != b":status" || self.status.is_some() {
-                return false;
-            }
-            if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
-                return false;
-            }
-            let parsed = ((value[0] - b'0') as u16) * 100
-                + ((value[1] - b'0') as u16) * 10
-                + (value[2] - b'0') as u16;
-            if !(100..=599).contains(&parsed) || parsed == 101 {
-                return false;
-            }
-            self.status = Some(parsed);
-            return true;
-        }
-
         self.regular_seen = true;
-        if is_connection_specific_field(name) || name == b"te" {
-            return false;
-        }
-        if name == b"content-length" {
-            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return false;
+        match kind {
+            Kind::ContentLength => {
+                decimal(value).is_some_and(|length| self.length.replace(length).is_none())
             }
-            let parsed = std::str::from_utf8(value)
-                .ok()
-                .and_then(|text| text.parse().ok());
-            let Some(length) = parsed else {
-                return false;
-            };
-            return self.length.replace(length).is_none();
+            Kind::ContentType(media) => {
+                self.content_types += 1;
+                self.expected_type = self.payload.is_answered_by(media, value);
+                true
+            }
+            Kind::Age => {
+                self.age = self.age.max(age_seconds(value));
+                true
+            }
+            Kind::Host | Kind::Other => true,
+            _ => false,
         }
-        if name == b"content-type" {
-            self.content_types += 1;
-            let expected = self.payload.response_type();
-            self.expected_type =
-                expected.is_none_or(|media| value.eq_ignore_ascii_case(media.as_bytes()));
-        } else if name == b"age" {
-            self.age = self.age.max(age_seconds(value));
-        }
-        true
     }
 
     pub fn after(&self) -> Option<After> {
@@ -212,6 +199,12 @@ impl Awaited {
         let whole = !self.declared || body.len() == self.length;
         whole.then_some(HttpResponse::Body { body, age })
     }
+}
+
+/// RFC 9113 has no use for 101.
+fn status_code(value: &[u8]) -> Option<u16> {
+    let code = decimal(value).filter(|_| value.len() == 3)?;
+    matches!(code, 100 | 102..=599).then_some(code as u16)
 }
 
 /// RFC 9111.

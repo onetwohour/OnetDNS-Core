@@ -31,11 +31,22 @@ fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
         spares: &spares,
         connections: &setup.connections,
         out: Vec::new(),
+        landed: Vec::new(),
         outgoing: Outgoing::default(),
         now: Now::read(),
         idle: None,
     };
     test(&mut Loop::new(&setup, context), &mut engine, &inbox);
+}
+
+#[test]
+fn answers_leave_no_more_room_behind_than_one_message_takes() {
+    by_hand(|serving, engine, _| {
+        serving.cx.landed = vec![0; 2 * MAX_DNS_WIRE_LEN];
+        serving.send_answers(engine);
+        let landed = &serving.cx.landed;
+        assert!(landed.is_empty() && landed.capacity() < 2 * MAX_DNS_WIRE_LEN);
+    });
 }
 
 #[test]

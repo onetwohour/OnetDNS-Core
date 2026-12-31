@@ -56,6 +56,12 @@ pub fn split_url_credentials(rest: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Constant time: an early return would let a secret be guessed byte by byte.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let differs = |diff, (a, b): (&u8, &u8)| diff | (a ^ b);
+    a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0, differs)) == 0
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/secret.rs"]
 mod tests;

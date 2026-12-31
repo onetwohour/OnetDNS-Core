@@ -88,6 +88,35 @@ fn decodes_as_the_code_table_does() {
 }
 
 #[test]
+fn a_number_follows_the_text_coded_before_it() {
+    const TEXT: &str = "private, max-age=";
+    let texted = Numbered::<{ whole_bytes(TEXT) }>::new(TEXT);
+    let plain = Numbered::<0>::new("");
+    let unaligned = Numbered::<{ whole_bytes("via") }>::new("via");
+    let powers = (0..10).map(|power| 10u32.pow(power));
+    let around = powers.flat_map(|power| [power - 1, power, power + 1]);
+    for number in around.chain([3_999_999_999, 4_193_999_999, u32::MAX]) {
+        for (text, out, most) in [
+            (TEXT, written(&texted, number), texted.max_len()),
+            ("", written(&plain, number), plain.max_len()),
+            ("via", written(&unaligned, number), unaligned.max_len()),
+        ] {
+            assert!(out.len() <= most, "{number}: {} > {most}", out.len());
+            assert_eq!(usize::from(out[0]), 0x80 | (out.len() - 1), "{number}");
+            let expected = format!("{text}{number}");
+            assert_eq!(decoded(&out[1..]).unwrap(), expected.as_bytes());
+            assert_eq!(out[1..], encoded(expected.as_bytes()));
+        }
+    }
+}
+
+fn written<const N: usize>(numbered: &Numbered<N>, number: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    numbered.write(&mut out, number);
+    out
+}
+
+#[test]
 fn roundtrip_all_octets_and_rejects_bad_padding() {
     let all: Vec<u8> = (0u16..=255).map(|v| v as u8).collect();
     let all_encoded = encoded(&all);

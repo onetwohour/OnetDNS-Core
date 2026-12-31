@@ -25,7 +25,7 @@ fn rfc9001_a4_retry_integrity_vector() {
 
 #[test]
 fn token_binds_ip_cid_time_and_authentication() {
-    let key = RetryKey([7; 32]);
+    let key = RetryKey::generate();
     let ip: IpAddr = "192.0.2.10".parse().unwrap();
     let token = key.issue(ip, b"original", b"retrycid", 100);
     assert_eq!(
@@ -37,6 +37,9 @@ fn token_binds_ip_cid_time_and_authentication() {
         .is_none());
     assert!(key.validate(&token, ip, b"othercid", 100).is_none());
     assert!(key.validate(&token, ip, b"retrycid", 101).is_none());
+    assert!(RetryKey::generate()
+        .validate(&token, ip, b"retrycid", 100)
+        .is_none());
     let mut forged = token;
     forged[3] ^= 1;
     assert!(key.validate(&forged, ip, b"retrycid", 100).is_none());
@@ -44,7 +47,7 @@ fn token_binds_ip_cid_time_and_authentication() {
 
 #[test]
 fn a_retry_written_in_place_carries_an_issued_token_and_allocates_nothing() {
-    let key = RetryKey([7; 32]);
+    let key = RetryKey::generate();
     let ip: IpAddr = "2001:db8::1".parse().unwrap();
     let header = InitialHeader {
         dcid: &[0xd; 20],

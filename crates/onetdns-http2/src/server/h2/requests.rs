@@ -21,15 +21,19 @@ pub(super) struct WebRequest {
 }
 
 impl Arriving {
-    pub(super) fn doh(content: Content, target: &[u8], paid: &Share) -> Option<Self> {
-        let mut request = DohRequest {
+    pub(super) fn doh(content: Content, target: &[u8], body: &[u8], paid: &Share) -> Option<Self> {
+        let mut bytes = Vec::new();
+        let body_at = target.len();
+        if !paid.reserve(&mut bytes, body_at + body.len(), body_at + content.limit()) {
+            return None;
+        }
+        bytes.extend_from_slice(target);
+        bytes.extend_from_slice(body);
+        Some(Arriving::Doh(DohRequest {
             content,
-            bytes: Vec::new(),
-            body_at: 0,
-        };
-        let kept = request.extend(target, paid);
-        request.body_at = target.len();
-        kept.then_some(Arriving::Doh(request))
+            bytes,
+            body_at,
+        }))
     }
 
     pub(super) fn web(headers: &Fields, paid: &Share) -> Option<Self> {

@@ -8,8 +8,11 @@ use super::site::{ask, is_for_web, Need, Reply, Site};
 use super::target::{match_doh_path, path_of};
 use super::{
     field_pairs, find_sub, AppResponse, DohCacheControl, Media, StackStr, ALLOWED_METHODS,
-    ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
+    DNS_MEDIA_TYPE, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST,
+    STATUS_METHOD_NOT_ALLOWED,
 };
+use crate::decimal;
+use crate::line::Method;
 
 pub struct H1<E> {
     pace: Pace,
@@ -100,7 +103,7 @@ impl<E> H1<E> {
         }
         let path = path_of(target);
         if match_doh_path(target, site.doh_path()).is_none()
-            && !(method == b"GET" && path == ODOH_CONFIGS_PATH.as_bytes())
+            && !(method == Method::Get && path == ODOH_CONFIGS_PATH.as_bytes())
             && path != OHTTP_GATEWAY_PATH.as_bytes()
             && !site.relays(path)
         {
@@ -124,7 +127,7 @@ impl<E> H1<E> {
 }
 
 struct H1Head<'a> {
-    method: &'a [u8],
+    method: Method,
     target: &'a [u8],
     content_length: Option<usize>,
     content_type: Option<Media>,
@@ -156,7 +159,7 @@ impl<'a> H1Head<'a> {
         }
 
         let mut parsed = Self {
-            method,
+            method: Method::of(method),
             target,
             content_length: None,
             content_type: None,
@@ -179,11 +182,7 @@ impl<'a> H1Head<'a> {
                 }
                 host_seen = true;
             } else if name.eq_ignore_ascii_case(b"content-length") {
-                if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                let length = std::str::from_utf8(value).ok()?.parse().ok()?;
-                if parsed.content_length.replace(length).is_some() {
+                if parsed.content_length.replace(decimal(value)?).is_some() {
                     return None;
                 }
             } else if name.eq_ignore_ascii_case(b"content-type") {
@@ -201,7 +200,7 @@ impl<'a> H1Head<'a> {
 fn write_dns(out: &mut Vec<u8>, wire: &[u8], max_age: u32) {
     let cache_control = DohCacheControl(max_age).value();
     let fields = [
-        ("Content-Type", "application/dns-message"),
+        ("Content-Type", DNS_MEDIA_TYPE),
         ("Cache-Control", cache_control.as_str()),
     ];
     write_response(out, "200", fields.into_iter(), wire);

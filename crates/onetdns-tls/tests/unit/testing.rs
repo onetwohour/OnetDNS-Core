@@ -1,7 +1,9 @@
+use std::alloc::System;
 use std::sync::Arc;
 
 use onetdns_core::ml_dsa::ParameterSet;
 use onetdns_core::rsa::RsaHash;
+use onetdns_core::test_alloc::Counting;
 
 use crate::aead::Aead;
 use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
@@ -11,6 +13,9 @@ use crate::identity::{Identity, Key};
 use crate::msg::{consts, Extension};
 use crate::record::{header, ContentType};
 use crate::TlsError;
+
+#[global_allocator]
+static ALLOCATOR: Counting<System> = Counting(System);
 
 thread_local! {
     pub(crate) static SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

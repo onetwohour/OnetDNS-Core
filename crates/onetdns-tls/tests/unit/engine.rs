@@ -22,7 +22,7 @@ fn message_types(flight: &[u8]) -> Vec<HandshakeType> {
 fn debug_output_leaves_out_the_secret() {
     let secret = |byte| Secret {
         suite: TLS_AES_128_GCM_SHA256,
-        secret: vec![byte; 32],
+        secret: Derived::new(HashValue::new(&[byte; 32])),
     };
     let pair = SecretPair {
         level: Level::Application,

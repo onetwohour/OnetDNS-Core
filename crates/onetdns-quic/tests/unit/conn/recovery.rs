@@ -236,17 +236,22 @@ fn ack_processing_updates_rtt_and_clears_inflight() {
 
 #[test]
 fn ack_delay_is_removed_without_going_below_minimum_rtt() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID",
-        TransportParams::server_defaults(),
-    );
-
-    conn.update_rtt(50, 0);
-    conn.update_rtt(100, 20);
-
-    assert_eq!(conn.min_rtt_ms, 50);
-    assert_eq!(conn.srtt_ms, 53);
+    for (first, sample, delay, smoothed) in [
+        (50, 100, 20, 53),
+        (50, 70, 20, 50),
+        (50, 69, 20, 52),
+        (0, 24, 24, 1),
+        (0, 23, 24, 3),
+    ] {
+        let mut conn = keyed_server();
+        conn.update_rtt(first, 0);
+        conn.update_rtt(sample, delay);
+        assert_eq!(conn.min_rtt_ms, first);
+        assert_eq!(
+            conn.srtt_ms, smoothed,
+            "{first} ms 뒤에 {sample} ms, 그중 {delay} ms 는 미룬 시간"
+        );
+    }
 }
 
 #[test]

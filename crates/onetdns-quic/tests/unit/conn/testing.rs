@@ -2,6 +2,7 @@ use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 
 use onetdns_tls::engine::{Level, Secret, SecretPair};
+use onetdns_tls::kdf::{Derived, HashValue};
 use onetdns_tls::msg::consts::TLS_AES_128_GCM_SHA256;
 use onetdns_tls::{ClientConfig, Identity, ServerConfig};
 
@@ -55,6 +56,11 @@ impl Connection {
     }
 
     pub(crate) fn take_datagram(&mut self) -> Option<Vec<u8>> {
+        self.hurry_ack();
+        self.due_datagram()
+    }
+
+    pub(super) fn due_datagram(&mut self) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         self.next_datagram(&mut out).then_some(out)
     }
@@ -64,8 +70,7 @@ impl Connection {
     }
 
     pub(crate) fn flush(&mut self) {
-        let mut out = Vec::new();
-        while self.next_datagram(&mut out) {}
+        while self.take_datagram().is_some() {}
     }
 }
 
@@ -230,7 +235,7 @@ pub(super) fn client_after_longest_retry() -> (Connection, Vec<u8>) {
 pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
     let secret = || Secret {
         suite: TLS_AES_128_GCM_SHA256,
-        secret: secret.to_vec(),
+        secret: Derived::new(HashValue::new(secret)),
     };
     conn.install_secrets(SecretPair {
         level: Level::Application,

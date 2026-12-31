@@ -16,14 +16,14 @@ pub fn match_doh_path<'t>(target: &'t [u8], expected: &str) -> Option<Option<&'t
     Some(Some(std::str::from_utf8(segment).ok()?))
 }
 
-pub fn get_dns_param(path: &[u8]) -> Option<Vec<u8>> {
+pub fn get_dns_param<'q>(path: &[u8], into: &'q mut Vec<u8>) -> Option<&'q [u8]> {
     let q = path.split(|&b| b == b'?').nth(1)?;
-    for kv in q.split(|&b| b == b'&') {
-        if let Some(v) = kv.strip_prefix(b"dns=") {
-            return onetdns_core::from_base64url(v).filter(|query| !query.is_empty());
-        }
-    }
-    None
+    let value = q
+        .split(|&b| b == b'&')
+        .find_map(|kv| kv.strip_prefix(b"dns="))?;
+    into.clear();
+    onetdns_core::read_base64url(value, into)?;
+    Some(into.as_slice()).filter(|query| !query.is_empty())
 }
 
 #[cfg(test)]

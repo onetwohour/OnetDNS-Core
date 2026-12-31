@@ -2,11 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use onetdns_core::memory::{queue_room, Budget, Buffer, Holder, Share};
-use onetdns_http2::server::{StackStr, MAX_DNS_MESSAGE};
-use onetdns_http2::{After, Awaited, Fields, HttpResponse, Payload, ResponseHead};
+use onetdns_http2::server::{LENGTH_VALUE, MAX_DNS_MESSAGE};
+use onetdns_http2::{After, Awaited, HttpResponse, Payload, ResponseHead};
 
 use super::control::Control;
-use super::message::{decoded, encode_message, Broken, Message, Read};
+use super::message::{decode, encode_message, Broken, Message, Read};
 use super::{close_on_stream_error, H3Error, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED};
 use crate::conn::{Connection, QuicError, Role};
 use crate::qpack;
@@ -44,10 +44,9 @@ impl Asked {
         let len = message.read(buf, Role::Client, |part| match part {
             Read::Head(section) => {
                 let mut head = ResponseHead::new(*payload);
-                let valid = Fields::lend(|list| {
-                    qpack::decode_each(section, list, |name, value| head.field(name, value))
-                });
-                let after = decoded(valid)?.then(|| head.after()).flatten();
+                let mut valid = true;
+                decode(section, |line| valid &= head.field(line))?;
+                let after = head.after().filter(|_| valid);
                 match after.ok_or(Broken::Message)? {
                     After::Head => Ok(false),
                     After::Nothing(status) => Err(Ends::Status(status)),
@@ -73,8 +72,35 @@ impl Asked {
     }
 }
 
+struct Head {
+    payload: Payload,
+    authority: Box<str>,
+    path: Box<str>,
+    section: Box<[u8]>,
+}
+
+impl Head {
+    fn new(payload: Payload, authority: &str, path: &str) -> Self {
+        let mut section = Vec::new();
+        let fields = payload.request_fields(authority, path, Some(""));
+        qpack::encode_field_section(&mut section, fields);
+        section.pop();
+        Self {
+            payload,
+            authority: authority.into(),
+            path: path.into(),
+            section: section.into(),
+        }
+    }
+
+    fn is_for(&self, payload: Payload, authority: &str, path: &str) -> bool {
+        self.payload == payload && *self.authority == *authority && *self.path == *path
+    }
+}
+
 pub struct H3Client {
     conn: Connection,
+    head: Option<Head>,
 
     next_bidi: u64,
 
@@ -91,6 +117,7 @@ impl H3Client {
         conn.read_streams_as_they_arrive();
         H3Client {
             conn,
+            head: None,
             next_bidi: 0,
             ready: VecDeque::new(),
             control: Control::new(Role::Client),
@@ -125,9 +152,15 @@ impl H3Client {
         }
         self.maybe_send_setup()?;
         let id = self.next_bidi << 2;
-        let length = StackStr::<20>::new(body.len());
-        let fields = payload.request_fields(authority, path, Some(length.as_str()));
-        let mut request = encode_message(fields, body);
+        let last = self.head.take();
+        let last = last.filter(|head| head.is_for(payload, authority, path));
+        let head = last.unwrap_or_else(|| Head::new(payload, authority, path));
+        let section = &self.head.insert(head).section;
+        let write = |out: &mut Vec<u8>| {
+            out.extend_from_slice(section);
+            LENGTH_VALUE.write(out, body.len() as u32);
+        };
+        let mut request = encode_message(section.len() + LENGTH_VALUE.max_len(), write, body);
         let body_at = request.len() - body.len();
         payload.clear_id(&mut request[body_at..]);
         self.conn.send_stream_owned(id, request, true)?;

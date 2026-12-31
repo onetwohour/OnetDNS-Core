@@ -1,9 +1,12 @@
 use super::*;
+use crate::Fields;
 
 impl Decoder {
     pub(crate) fn decoded(&mut self, block: &[u8]) -> Option<Fields> {
         let mut fields = Fields::default();
-        self.decode(block, &mut fields, |_| true)?;
+        self.decode(block, &mut Vec::new(), |line| {
+            fields.push(line.name, line.value)
+        })?;
         Some(fields)
     }
 }
@@ -49,9 +52,10 @@ fn decode_indexed_static() {
 #[test]
 fn every_field_of_the_static_table_survives_encoding() {
     let mut d = Decoder::new(4096);
-    for (name, _) in STATIC {
-        for (_, value) in STATIC {
-            let field = [(name, value)];
+    let text = |bytes| std::str::from_utf8(bytes).unwrap();
+    for Line { name, .. } in STATIC {
+        for Line { value, .. } in STATIC {
+            let field = [(text(name), text(value))];
             let block = encode_response(&field);
             assert_eq!(decoded(&mut d, &block).unwrap(), lines(&field));
         }
@@ -67,18 +71,6 @@ fn a_table_grows_no_larger_than_was_allowed() {
         let mut d = Decoder::new(4096);
         assert_eq!(decoded(&mut d, &block).is_some(), allowed, "{size}바이트");
     }
-}
-
-#[test]
-fn decoding_replaces_the_list_it_is_given() {
-    let mut fields: Fields = [(b"stale".as_slice(), b"line".as_slice())]
-        .into_iter()
-        .collect();
-    Decoder::new(4096)
-        .decode(&[0x82], &mut fields, |_| true)
-        .unwrap();
-    let expected: [(&[u8], &[u8]); 1] = [(b":method", b"GET")];
-    assert_eq!(fields.iter().collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -207,7 +199,7 @@ fn the_table_matches_a_list_of_separate_entries() {
         }
         let name = vec![b'n' + (step % 7) as u8; (seed >> 8) as usize % 40];
         let value = vec![step as u8; (seed >> 16) as usize % 260];
-        d.insert(&name, &value);
+        d.insert(Line::new(&name, &value));
         let size = entry_size(name.len() + value.len());
         while !model.is_empty() && model_size(&model) + size > max {
             model.pop_back();
@@ -220,7 +212,7 @@ fn the_table_matches_a_list_of_separate_entries() {
         assert_eq!(d.table.len(), model.len());
         for (newer, (name, value)) in model.iter().enumerate() {
             let index = (STATIC.len() + 1 + newer) as u64;
-            assert_eq!(d.lookup(index), Some((name.as_slice(), value.as_slice())));
+            assert_eq!(d.lookup(index), Some(Line::new(name, value)));
         }
         assert_eq!(d.lookup((STATIC.len() + 1 + model.len()) as u64), None);
     }
@@ -261,31 +253,48 @@ fn table_size_updates_are_limited_to_the_start_of_a_header_block() {
 }
 
 #[test]
-fn a_list_let_go_still_updates_the_table() {
-    let mut block = vec![0x82, 0x82, 0x40];
-    encode_string(&mut block, b"x-custom", false);
-    encode_string(&mut block, b"hello", false);
-    let custom = lines(&[("x-custom", "hello")]);
-    let mut fields = Fields::default();
+fn an_entry_may_take_the_name_of_the_one_it_pushes_out() {
+    let mut d = Decoder::new(64);
+    let mut block = vec![0x40];
+    encode_string(&mut block, b"x-custom", true);
+    encode_string(&mut block, b"first", true);
+    for value in [b"second", b"third!"] {
+        block.push(0x40 | 62);
+        encode_string(&mut block, value, true);
+    }
+    assert_eq!(
+        decoded(&mut d, &block).unwrap(),
+        lines(&[
+            ("x-custom", "first"),
+            ("x-custom", "second"),
+            ("x-custom", "third!")
+        ])
+    );
+    assert_eq!(
+        decoded(&mut d, &[0xbe]).unwrap(),
+        lines(&[("x-custom", "third!")])
+    );
+}
 
-    let mut d = Decoder::new(4096);
-    let mut asked = 0;
-    let kept = d.decode(&block, &mut fields, |fields| {
-        asked += 1;
-        fields.iter().count() < 2
-    });
-    assert_eq!((kept, asked), (Some(false), 2), "놓은 뒤에도 물었습니다");
-    assert!(fields.is_empty(), "놓은 목록을 남겼습니다");
-    assert_eq!(decoded(&mut d, &[0xbe]).unwrap(), custom);
-
-    let mut d = Decoder::new(4096);
-    let mut seen = 0;
-    let took = d.decode_each(&block, &mut fields, |name, _| {
-        seen += 1;
-        name != b":method"
-    });
-    assert_eq!((took, seen), (Some(false), 3), "거절한 줄에서 멈췄습니다");
-    assert_eq!(decoded(&mut d, &[0xbe]).unwrap(), custom);
+#[test]
+fn a_smaller_table_is_announced_once_before_the_next_field() {
+    let mut allowance = Allowance::default();
+    let announced = |allowance: &mut Allowance| {
+        let mut out = Vec::new();
+        allowance.announce(&mut out);
+        out
+    };
+    allowance.limit(4096);
+    allowance.limit(u32::MAX);
+    assert_eq!(announced(&mut allowance), []);
+    allowance.limit(100);
+    allowance.limit(4096);
+    let mut smallest = Vec::new();
+    encode_int(&mut smallest, 100, 5, 0x20);
+    assert!(smallest.len() <= Allowance::MAX_UPDATE);
+    assert_eq!(announced(&mut allowance), smallest);
+    assert_eq!(announced(&mut allowance), []);
+    assert_eq!([100, 101].map(|size| allowance.fits(size)), [true, false]);
 }
 
 #[cfg(target_pointer_width = "32")]

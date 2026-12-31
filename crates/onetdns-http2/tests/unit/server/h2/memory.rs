@@ -32,7 +32,7 @@ fn drive_beside(
     let echo = |query: &[u8], _: Option<&str>| answer(query.to_vec());
     let mut site = TestServer::new("/dns-query", echo).web_by(web);
     let mut out = Vec::new();
-    let flow = conn.frame(&mut site, &mut out, h, payload);
+    let flow = conn.frame_alone(&mut site, &mut out, h, payload);
     assert!(flow.unwrap().is_continue());
     frames_in(&out)
 }
@@ -57,7 +57,7 @@ fn a_header_block_the_share_cannot_pay_for_ends_the_connection() {
     };
     let mut out = Vec::new();
     let mut taken = 0;
-    while conn.frame(&mut echo(), &mut out, h, &chunk).is_ok() {
+    while conn.frame_alone(&mut echo(), &mut out, h, &chunk).is_ok() {
         taken += chunk.len();
         assert!(taken <= limit, "몫을 넘겨 {taken}바이트를 모았습니다");
     }
@@ -240,10 +240,11 @@ const BULKY_FIELD: usize = 4000;
 fn a_large_header_list_is_paid_for_while_it_is_used() {
     let copies = 2 * MAX_DNS_MESSAGE / BULKY_FIELD;
     let block = bulky_header_block(copies);
+    let web = fixed_web(Vec::new());
     let mut conn = driven();
     let end = flags::END_HEADERS;
     let kept = test_alloc::kept(|| {
-        drive(&mut conn, frame_type::HEADERS, end, 1, &block);
+        drive_beside(&web, &mut conn, frame_type::HEADERS, end, 1, &block);
     });
     assert_eq!(conn.paid.held(), 0);
     assert!(kept < MAX_DNS_MESSAGE, "목록 {kept}바이트가 남았습니다");
@@ -256,14 +257,14 @@ fn a_large_header_list_is_paid_for_while_it_is_used() {
 
 #[test]
 fn header_lists_the_share_cannot_pay_for_are_refused() {
+    let web = fixed_web(Vec::new());
+    let bulky = bulky_header_block(2 * MAX_DNS_MESSAGE / BULKY_FIELD);
+    let end = flags::END_HEADERS;
     let mut conn = driven_within(16 * 1024);
-    let refused = drive(
-        &mut conn,
-        frame_type::HEADERS,
-        flags::END_HEADERS,
-        1,
-        &bulky_header_block(2 * MAX_DNS_MESSAGE / BULKY_FIELD),
-    );
+    assert_eq!(drive(&mut conn, frame_type::HEADERS, end, 1, &bulky), []);
+    assert_paid(&conn);
+    let mut conn = driven_within(16 * 1024);
+    let refused = drive_beside(&web, &mut conn, frame_type::HEADERS, end, 1, &bulky);
     assert_eq!(resets_in(&refused), [(1, error_code::REFUSED_STREAM)]);
     assert_paid(&conn);
     let mut block = doh_post_header_block();
@@ -334,15 +335,18 @@ fn a_query_sent_in_two_frames_allocates_nothing() {
     write_frame(&mut input, frame_type::SETTINGS, 0, 0, &[]);
     let (now, mut out) = (Instant::now(), Vec::with_capacity(1024));
     conn.receive(&input, &mut Canned, now, &mut out).unwrap();
-    let block = doh_post_header_block();
-    for (sid, made) in [(1, None), (3, Some(0)), (5, Some(0))] {
+    let dns = [("content-type", "application/dns-message")];
+    let for_a_token = request_block("POST", "/dns-query/token", &dns);
+    let blocks = [doh_post_header_block(), for_a_token];
+    for (sid, made) in [(1, None), (3, None), (5, Some(0)), (7, Some(0))] {
+        let block = &blocks[sid as usize / 2 % 2];
         input.clear();
         write_frame(
             &mut input,
             frame_type::HEADERS,
             flags::END_HEADERS,
             sid,
-            &block,
+            block,
         );
         write_frame(&mut input, frame_type::DATA, flags::END_STREAM, sid, QUERY);
         out.clear();

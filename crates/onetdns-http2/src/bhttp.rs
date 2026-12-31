@@ -5,7 +5,7 @@ use crate::server::{
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
     STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
-use crate::{token_byte, valid_field_value, Fields};
+use crate::{decimal, token_byte, valid_field_value, Fields, Method};
 
 /// RFC 8467. Padding the whole response hides the answer's size.
 const RESPONSE_PADDING_BLOCK: usize = 468;
@@ -169,14 +169,10 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
             if content_type.replace(Media::of(value)).is_some() {
                 refused = Some(STATUS_BAD_REQUEST);
             }
-        } else if name.eq_ignore_ascii_case(b"content-length") {
-            let length = std::str::from_utf8(value)
-                .ok()
-                .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|text| text.parse::<usize>().ok());
-            if length.is_none_or(|length| *declared.get_or_insert(length) != length) {
-                refused = Some(STATUS_BAD_REQUEST);
-            }
+        } else if name.eq_ignore_ascii_case(b"content-length")
+            && decimal(value).is_none_or(|length| *declared.get_or_insert(length) != length)
+        {
+            refused = Some(STATUS_BAD_REQUEST);
         }
     });
     let Ok(Message {
@@ -203,10 +199,14 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
     if path_only != doh_path.as_bytes() && path_only != b"/" {
         return Err("404");
     }
-    let carried = Content::of(method, content_type, declared)?;
+    let carried = Content::of(Method::of(method), content_type, declared)?;
     carried.check(content.len(), true)?;
     let query = match carried.media {
-        None => get_dns_param(path).ok_or(STATUS_BAD_REQUEST)?,
+        None => {
+            let mut query = Vec::new();
+            get_dns_param(path, &mut query).ok_or(STATUS_BAD_REQUEST)?;
+            query
+        }
         Some(Media::Dns) => content.into_owned(),
         Some(_) => return Err(STATUS_UNSUPPORTED_MEDIA_TYPE),
     };

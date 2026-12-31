@@ -407,8 +407,7 @@ fn a_ticket_goes_to_a_client_that_can_resume_with_it() {
         let State::Finished(Answered { keys, .. }, _) = &side.state else {
             panic!("클라이언트의 Finished 를 기다려야 한다")
         };
-        let finished = keys.verify_data(&keys.handshake.client);
-        let finished = HandshakeMsg::new(HandshakeType::Finished, finished);
+        let finished = keys.finished(&keys.handshake.client);
         server
             .provide(Level::Handshake, &finished.encode())
             .unwrap();

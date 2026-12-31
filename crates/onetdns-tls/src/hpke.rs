@@ -1,10 +1,9 @@
 //! RFC 9180 base mode, with the one suite Oblivious DoH requires.
 
-use hkdf::Hkdf;
-use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::aead::{aead_open, Aead, AeadKey};
+use crate::kdf::{Hash, Kdf};
 
 pub const KEM_ID: u16 = 0x0020;
 pub const KDF_ID: u16 = 0x0001;
@@ -14,19 +13,39 @@ pub const N_ENC: usize = 32;
 pub const N_PK: usize = 32;
 pub const N_SK: usize = 32;
 pub const N_K: usize = 16;
-pub const N_N: usize = 12;
-pub const N_H: usize = 32;
+const N_N: usize = 12;
+pub const N_H: usize = Hash::Sha256.len();
 pub const N_T: usize = 16;
 
 const MODE_BASE: u8 = 0x00;
+
+const KEM_SUITE: [u8; 5] = {
+    let kem = KEM_ID.to_be_bytes();
+    [b'K', b'E', b'M', kem[0], kem[1]]
+};
+
+const HPKE_SUITE: [u8; 10] = {
+    let (kem, kdf, aead) = (
+        KEM_ID.to_be_bytes(),
+        KDF_ID.to_be_bytes(),
+        AEAD_ID.to_be_bytes(),
+    );
+    [
+        b'H', b'P', b'K', b'E', kem[0], kem[1], kdf[0], kdf[1], aead[0], aead[1],
+    ]
+};
+
+/// LabeledExtract("", "psk_id_hash", "") under `HPKE_SUITE`.
+const PSK_ID_HASH: [u8; N_H] = [
+    0x72, 0x56, 0x11, 0xc9, 0xd9, 0x8c, 0x07, 0xc0, 0x3f, 0x60, 0x09, 0x5c, 0xd3, 0x2d, 0x40, 0x0d,
+    0x83, 0x47, 0xd4, 0x5e, 0xd6, 0x70, 0x97, 0xbb, 0xad, 0x50, 0xfc, 0x56, 0xda, 0x74, 0x2d, 0x07,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HpkeError {
     InvalidKey,
     Open,
     MessageLimit,
-    /// 255 * N_H bytes, or 65535 with a label.
-    TooLong,
 }
 
 impl std::fmt::Display for HpkeError {
@@ -35,7 +54,6 @@ impl std::fmt::Display for HpkeError {
             HpkeError::InvalidKey => "invalid HPKE public key",
             HpkeError::Open => "HPKE message authentication failed",
             HpkeError::MessageLimit => "HPKE context sequence number exhausted",
-            HpkeError::TooLong => "requested HPKE key material is too long",
         })
     }
 }
@@ -54,11 +72,8 @@ impl PrivateKey {
     }
 
     pub fn derive(ikm: &[u8]) -> Self {
-        let prk = labeled_extract(&kem_suite_id(), b"", b"dkp_prk", ikm);
-        let mut sk = Zeroizing::new([0u8; N_SK]);
-        labeled_expand(&kem_suite_id(), &prk, b"sk", b"", &mut *sk)
-            .expect("N_SK is within the HKDF limit");
-        Self::from_bytes(&sk)
+        let kdf = labeled_extract(&KEM_SUITE, b"", b"dkp_prk", ikm);
+        Self::from_bytes(&labeled_expand(&KEM_SUITE, &kdf, b"sk", b""))
     }
 
     pub fn from_bytes(bytes: &[u8; N_SK]) -> Self {
@@ -76,11 +91,9 @@ impl PrivateKey {
     }
 
     /// A low-order point would fix the shared secret.
-    fn dh(&self, peer: &[u8]) -> Result<Zeroizing<[u8; 32]>, HpkeError> {
-        let peer: [u8; N_PK] = peer.try_into().map_err(|_| HpkeError::InvalidKey)?;
-        let shared = self
-            .secret
-            .diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+    fn dh(&self, peer: &[u8; N_PK]) -> Result<Zeroizing<[u8; 32]>, HpkeError> {
+        let peer = x25519_dalek::PublicKey::from(*peer);
+        let shared = self.secret.diffie_hellman(&peer);
         if !shared.was_contributory() {
             return Err(HpkeError::InvalidKey);
         }
@@ -88,12 +101,15 @@ impl PrivateKey {
     }
 }
 
-pub fn setup_sender(pk_r: &[u8], info: &[u8]) -> Result<([u8; N_ENC], SenderContext), HpkeError> {
+pub fn setup_sender(
+    pk_r: &[u8; N_PK],
+    info: &[u8],
+) -> Result<([u8; N_ENC], SenderContext), HpkeError> {
     setup_sender_with(pk_r, info, &PrivateKey::generate())
 }
 
 fn setup_sender_with(
-    pk_r: &[u8],
+    pk_r: &[u8; N_PK],
     info: &[u8],
     sk_e: &PrivateKey,
 ) -> Result<([u8; N_ENC], SenderContext), HpkeError> {
@@ -104,7 +120,7 @@ fn setup_sender_with(
 }
 
 pub fn setup_receiver(
-    enc: &[u8],
+    enc: &[u8; N_ENC],
     sk_r: &PrivateKey,
     info: &[u8],
 ) -> Result<ReceiverContext, HpkeError> {
@@ -125,8 +141,8 @@ impl SenderContext {
         Ok(tag)
     }
 
-    pub fn export(&self, context: &[u8], out: &mut [u8]) -> Result<(), HpkeError> {
-        self.0.export(context, out)
+    pub fn export<const N: usize>(&self, context: &[u8]) -> Zeroizing<[u8; N]> {
+        self.0.export(context)
     }
 }
 
@@ -137,14 +153,13 @@ impl ReceiverContext {
     pub fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, HpkeError> {
         let nonce = self.0.nonce();
         let next = self.0.seq.checked_add(1).ok_or(HpkeError::MessageLimit)?;
-        let plaintext = aead_open(Aead::Aes128Gcm, &*self.0.key, &nonce, aad, ciphertext)
-            .map_err(|_| HpkeError::Open)?;
+        let plaintext = open(&self.0.key, &nonce, aad, ciphertext)?;
         self.0.seq = next;
         Ok(plaintext)
     }
 
-    pub fn export(&self, context: &[u8], out: &mut [u8]) -> Result<(), HpkeError> {
-        self.0.export(context, out)
+    pub fn export<const N: usize>(&self, context: &[u8]) -> Zeroizing<[u8; N]> {
+        self.0.export(context)
     }
 }
 
@@ -157,30 +172,19 @@ struct KeySchedule {
 
 impl KeySchedule {
     fn new(shared_secret: &[u8; 32], info: &[u8]) -> Self {
-        let suite = hpke_suite_id();
-        let psk_id_hash = labeled_extract(&suite, b"", b"psk_id_hash", b"");
-        let info_hash = labeled_extract(&suite, b"", b"info_hash", info);
-        let mut context = Vec::with_capacity(1 + 2 * N_H);
-        context.push(MODE_BASE);
-        context.extend_from_slice(&*psk_id_hash);
-        context.extend_from_slice(&*info_hash);
+        let mut context = [MODE_BASE; 1 + 2 * N_H];
+        let (psk_id_hash, info_hash) = context[1..].split_at_mut(N_H);
+        psk_id_hash.copy_from_slice(&PSK_ID_HASH);
+        let info = [LABEL_PREFIX, &HPKE_SUITE, b"info_hash", info];
+        info_hash.copy_from_slice(&Kdf::extract(Hash::Sha256, b"", &info).0);
 
-        let secret = labeled_extract(&suite, shared_secret, b"secret", b"");
-        let mut schedule = KeySchedule {
-            key: Zeroizing::new([0; N_K]),
-            base_nonce: Zeroizing::new([0; N_N]),
-            exporter_secret: Zeroizing::new([0; N_H]),
+        let kdf = labeled_extract(&HPKE_SUITE, shared_secret, b"secret", b"");
+        KeySchedule {
+            key: labeled_expand(&HPKE_SUITE, &kdf, b"key", &context),
+            base_nonce: labeled_expand(&HPKE_SUITE, &kdf, b"base_nonce", &context),
+            exporter_secret: labeled_expand(&HPKE_SUITE, &kdf, b"exp", &context),
             seq: 0,
-        };
-        for (label, out) in [
-            (&b"key"[..], &mut schedule.key[..]),
-            (b"base_nonce", &mut schedule.base_nonce[..]),
-            (b"exp", &mut schedule.exporter_secret[..]),
-        ] {
-            labeled_expand(&suite, &secret, label, &context, out)
-                .expect("Key schedule outputs are within the HKDF limit");
         }
-        schedule
     }
 
     fn nonce(&self) -> [u8; N_N] {
@@ -191,39 +195,46 @@ impl KeySchedule {
         nonce
     }
 
-    fn export(&self, context: &[u8], out: &mut [u8]) -> Result<(), HpkeError> {
-        labeled_expand(
-            &hpke_suite_id(),
-            &self.exporter_secret,
-            b"sec",
-            context,
-            out,
-        )
+    fn export<const N: usize>(&self, context: &[u8]) -> Zeroizing<[u8; N]> {
+        let kdf = Kdf::new(Hash::Sha256, &*self.exporter_secret);
+        labeled_expand(&HPKE_SUITE, &kdf, b"sec", context)
     }
 }
 
-pub fn extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; N_H]> {
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
-    let mut out = Zeroizing::new([0u8; N_H]);
-    out.copy_from_slice(&prk);
-    out
+pub struct MessageKey {
+    key: Zeroizing<[u8; N_K]>,
+    nonce: [u8; N_N],
 }
 
-pub fn expand(prk: &[u8; N_H], info: &[u8], out: &mut [u8]) -> Result<(), HpkeError> {
-    Hkdf::<Sha256>::from_prk(prk)
-        .expect("N_H is the SHA-256 PRK length")
-        .expand(info, out)
-        .map_err(|_| HpkeError::TooLong)
+impl MessageKey {
+    pub fn derive(salt: &[u8], secret: &[u8], key_label: &[u8], nonce_label: &[u8]) -> Self {
+        let (_, kdf) = Kdf::extract(Hash::Sha256, salt, &[secret]);
+        let mut derived = Self {
+            key: Zeroizing::new([0; N_K]),
+            nonce: [0; N_N],
+        };
+        kdf.expand(&[key_label], &mut *derived.key);
+        kdf.expand(&[nonce_label], &mut derived.nonce);
+        derived
+    }
+
+    pub fn seal(self, aad: &[u8], message: &mut [u8]) -> [u8; N_T] {
+        seal(&self.key, &self.nonce, aad, message)
+    }
+
+    pub fn open(self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, HpkeError> {
+        open(&self.key, &self.nonce, aad, ciphertext)
+    }
 }
 
 /// `nonce` must never repeat under one key.
-pub fn seal(key: &[u8; N_K], nonce: &[u8; N_N], aad: &[u8], message: &mut [u8]) -> [u8; N_T] {
+fn seal(key: &[u8; N_K], nonce: &[u8; N_N], aad: &[u8], message: &mut [u8]) -> [u8; N_T] {
     AeadKey::new(Aead::Aes128Gcm, key)
         .and_then(|key| key.seal_detached(nonce, aad, message))
         .expect("Cipher key length must match the algorithm")
 }
 
-pub fn open(
+fn open(
     key: &[u8; N_K],
     nonce: &[u8; N_N],
     aad: &[u8],
@@ -232,60 +243,34 @@ pub fn open(
     aead_open(Aead::Aes128Gcm, key, nonce, aad, ciphertext).map_err(|_| HpkeError::Open)
 }
 
-fn extract_and_expand(dh: &[u8; 32], enc: &[u8], pk_r: &[u8]) -> Zeroizing<[u8; 32]> {
-    let suite = kem_suite_id();
-    let prk = labeled_extract(&suite, b"", b"eae_prk", dh);
-    let mut kem_context = Vec::with_capacity(N_ENC + N_PK);
-    kem_context.extend_from_slice(enc);
-    kem_context.extend_from_slice(pk_r);
-    let mut shared = Zeroizing::new([0u8; 32]);
-    labeled_expand(&suite, &prk, b"shared_secret", &kem_context, &mut *shared)
-        .expect("The shared secret is within the HKDF limit");
-    shared
+fn extract_and_expand(dh: &[u8; 32], enc: &[u8; N_ENC], pk_r: &[u8; N_PK]) -> Zeroizing<[u8; 32]> {
+    let kdf = labeled_extract(&KEM_SUITE, b"", b"eae_prk", dh);
+    let kem_context = [*enc, *pk_r];
+    labeled_expand(
+        &KEM_SUITE,
+        &kdf,
+        b"shared_secret",
+        kem_context.as_flattened(),
+    )
 }
 
-fn kem_suite_id() -> [u8; 5] {
-    let [high, low] = KEM_ID.to_be_bytes();
-    [b'K', b'E', b'M', high, low]
+const LABEL_PREFIX: &[u8] = b"HPKE-v1";
+
+fn labeled_extract(suite: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> Kdf {
+    Kdf::extract(Hash::Sha256, salt, &[LABEL_PREFIX, suite, label, ikm]).1
 }
 
-fn hpke_suite_id() -> [u8; 10] {
-    let mut id = [0u8; 10];
-    id[..4].copy_from_slice(b"HPKE");
-    id[4..6].copy_from_slice(&KEM_ID.to_be_bytes());
-    id[6..8].copy_from_slice(&KDF_ID.to_be_bytes());
-    id[8..].copy_from_slice(&AEAD_ID.to_be_bytes());
-    id
-}
-
-fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> Zeroizing<[u8; N_H]> {
-    let mut labeled = Zeroizing::new(Vec::with_capacity(
-        7 + suite_id.len() + label.len() + ikm.len(),
-    ));
-    labeled.extend_from_slice(b"HPKE-v1");
-    labeled.extend_from_slice(suite_id);
-    labeled.extend_from_slice(label);
-    labeled.extend_from_slice(ikm);
-    extract(salt, &labeled)
-}
-
-fn labeled_expand(
-    suite_id: &[u8],
-    prk: &[u8; N_H],
+fn labeled_expand<const N: usize>(
+    suite: &[u8],
+    kdf: &Kdf,
     label: &[u8],
     info: &[u8],
-    out: &mut [u8],
-) -> Result<(), HpkeError> {
-    let length = u16::try_from(out.len()).map_err(|_| HpkeError::TooLong)?;
-    let mut labeled = Vec::with_capacity(2 + 7 + suite_id.len() + label.len() + info.len());
-    labeled.extend_from_slice(&length.to_be_bytes());
-    labeled.extend_from_slice(b"HPKE-v1");
-    labeled.extend_from_slice(suite_id);
-    labeled.extend_from_slice(label);
-    labeled.extend_from_slice(info);
-    let result = expand(prk, &labeled, out);
-    labeled.zeroize();
-    result
+) -> Zeroizing<[u8; N]> {
+    const { assert!(N <= 255 * N_H) };
+    let length = (N as u16).to_be_bytes();
+    let mut out = Zeroizing::new([0; N]);
+    kdf.expand(&[&length, LABEL_PREFIX, suite, label, info], &mut *out);
+    out
 }
 
 #[cfg(test)]

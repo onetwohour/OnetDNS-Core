@@ -1,6 +1,7 @@
 use super::cid::PeerCid;
 use super::close::{Cause, PeerClose};
 use super::error::{QuicDiagnostic, QuicError};
+use super::limits::ACK_DELAY_MS;
 use super::spaces::{APP, HANDSHAKE, INITIAL};
 use super::{Connection, Role};
 use crate::cid::Cid;
@@ -54,7 +55,7 @@ impl Connection {
     fn recv_packets(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
         let len = dg.len();
         if let Some(token) = &self.peer_cids.in_use.reset_token {
-            if len >= 16 && ct_eq(&dg[len - 16..], token) {
+            if len >= 16 && onetdns_core::ct_eq(&dg[len - 16..], token) {
                 self.enter_draining(Cause::Reset);
                 return Ok(());
             }
@@ -180,8 +181,9 @@ impl Connection {
         payload: &[u8],
         kind: PacketKind,
     ) -> Result<(), QuicError> {
+        let now = self.now_ms;
         let state = self.spaces.get_mut(space);
-        if !state.is_some_and(|state| state.accept_packet_number(pn)) {
+        if !state.is_some_and(|state| state.accept_packet_number(pn, now)) {
             return Ok(());
         }
         // RFC 9000 makes a packet without frames a protocol violation.
@@ -262,25 +264,14 @@ impl Connection {
                 Frame::Other(_) => {}
             }
         }
-        if let Some(state) = self.spaces.get_mut(space) {
-            state.ack_pending |= ack_eliciting;
+        let state = self.spaces.get_mut(space).filter(|_| ack_eliciting);
+        if let Some(state) = state {
+            state.owe_ack(pn, now, if space == APP { ACK_DELAY_MS } else { 0 });
         }
         self.last_activity_ms = self.now_ms;
         self.sent_since_receive = false;
         Ok(())
     }
-}
-
-/// A timing leak would give a reset token away byte by byte.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut d = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        d |= x ^ y;
-    }
-    d == 0
 }
 
 #[cfg(test)]

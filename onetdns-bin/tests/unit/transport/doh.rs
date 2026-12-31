@@ -117,7 +117,10 @@ fn doh_post(
     while let Some((h, payload)) = read_frame(&mut s) {
         match h.frame_type {
             frame_type::HEADERS => {
-                dec.decode(&payload, &mut hs, |_| true).unwrap();
+                dec.decode(&payload, &mut Vec::new(), |line| {
+                    hs.push(line.name, line.value)
+                })
+                .unwrap();
                 if let Some(value) = hs.get(b":status") {
                     status = String::from_utf8_lossy(value).into_owned();
                 }
@@ -1039,7 +1042,11 @@ fn a_sealed_message_that_is_no_query_is_a_bad_request() {
             .unwrap();
         let mut fields = onetdns_http2::Fields::default();
         let mut decoder = hpack::Decoder::new(4096);
-        decoder.decode(&head, &mut fields, |_| true).unwrap();
+        decoder
+            .decode(&head, &mut Vec::new(), |line| {
+                fields.push(line.name, line.value)
+            })
+            .unwrap();
         assert_eq!(fields.get(b":status"), Some(&b"400"[..]), "{sealed:?}");
     }
 }

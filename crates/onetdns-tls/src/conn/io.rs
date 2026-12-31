@@ -1,9 +1,12 @@
 use std::io::Read;
 
-use crate::aead::{aead_for_suite, RecordCrypto, TAG_LEN};
+use zeroize::Zeroizing;
+
+use crate::aead::{aead_for_suite, RecordCrypto, MAX_KEY_LEN, TAG_LEN};
 use crate::engine::Secret;
 use crate::handshake::HandshakeMsg;
-use crate::keyschedule::{suite_params, traffic_keys};
+use crate::kdf::Kdf;
+use crate::keyschedule::suite_params;
 use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::tls12::Tls12RecordCrypto;
 use crate::TlsError;
@@ -136,8 +139,13 @@ pub(super) fn fatal_alert(error: &TlsError) -> Option<[u8; 2]> {
 pub(super) fn record_crypto(secret: &Secret) -> Result<RecordCrypto, TlsError> {
     let (hash, key_len) = suite_params(secret.suite).ok_or(TlsError::Internal)?;
     let aead = aead_for_suite(secret.suite).ok_or(TlsError::Internal)?;
-    let (key, iv) = traffic_keys(hash, &secret.secret, key_len);
-    Ok(RecordCrypto::new(aead, &key, iv))
+    let kdf = Kdf::new(hash, &secret.secret);
+    let mut key = Zeroizing::new([0; MAX_KEY_LEN]);
+    let key = &mut key[..key_len];
+    let mut iv = [0; 12];
+    kdf.expand_label("key", &[], key);
+    kdf.expand_label("iv", &[], &mut iv);
+    Ok(RecordCrypto::new(aead, key, iv))
 }
 
 pub(super) fn read_record<'a, S: Read + ?Sized>(

@@ -1,31 +1,8 @@
-use hmac::Mac;
-use zeroize::Zeroizing;
+use std::sync::LazyLock;
 
 use crate::handshake::HandshakeMsg;
+use crate::kdf::{Derived, Hash, HashValue, Kdf, Mac};
 use crate::msg::consts;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hash {
-    Sha256,
-    Sha384,
-}
-
-impl Hash {
-    pub const fn len(&self) -> usize {
-        match self {
-            Hash::Sha256 => 32,
-            Hash::Sha384 => 48,
-        }
-    }
-
-    pub fn digest(&self, data: &[u8]) -> Vec<u8> {
-        use sha2::Digest as _;
-        match self {
-            Hash::Sha256 => sha2::Sha256::digest(data).to_vec(),
-            Hash::Sha384 => sha2::Sha384::digest(data).to_vec(),
-        }
-    }
-}
 
 pub fn suite_params(suite: u16) -> Option<(Hash, usize)> {
     match suite {
@@ -36,118 +13,17 @@ pub fn suite_params(suite: u16) -> Option<(Hash, usize)> {
     }
 }
 
-pub fn hkdf_extract(hash: Hash, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
-    match hash {
-        Hash::Sha256 => hkdf::Hkdf::<sha2::Sha256>::extract(Some(salt), ikm)
-            .0
-            .to_vec(),
-        Hash::Sha384 => hkdf::Hkdf::<sha2::Sha384>::extract(Some(salt), ikm)
-            .0
-            .to_vec(),
-    }
+pub fn traffic_update(hash: Hash, secret: &[u8]) -> Derived {
+    Kdf::new(hash, secret).derive("traffic upd", &[])
 }
 
-pub fn hkdf_expand(hash: Hash, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
-    let mut okm = vec![0u8; len];
-    expand_into(hash, prk, &[info], &mut okm);
-    okm
+pub fn resumption_psk(hash: Hash, res_master: &[u8], nonce: &[u8]) -> Derived {
+    Kdf::new(hash, res_master).derive("resumption", nonce)
 }
 
-fn expand_into(hash: Hash, prk: &[u8], info: &[&[u8]], out: &mut [u8]) {
-    match hash {
-        Hash::Sha256 => hkdf::Hkdf::<sha2::Sha256>::from_prk(prk)
-            .expect("PRK length")
-            .expand_multi_info(info, out)
-            .expect("OKM length"),
-        Hash::Sha384 => hkdf::Hkdf::<sha2::Sha384>::from_prk(prk)
-            .expect("PRK length")
-            .expand_multi_info(info, out)
-            .expect("OKM length"),
-    }
-}
-
-pub fn hkdf_expand_label(
-    hash: Hash,
-    secret: &[u8],
-    label: &str,
-    context: &[u8],
-    len: usize,
-) -> Vec<u8> {
-    let mut okm = vec![0u8; len];
-    hkdf_expand_label_into(hash, secret, label, context, &mut okm);
-    okm
-}
-
-pub fn hkdf_expand_label_into(
-    hash: Hash,
-    secret: &[u8],
-    label: &str,
-    context: &[u8],
-    out: &mut [u8],
-) {
-    const PREFIX: &[u8] = b"tls13 ";
-    let length = (out.len() as u16).to_be_bytes();
-    let label_length = [(PREFIX.len() + label.len()) as u8];
-    let context_length = [context.len() as u8];
-    let info = [
-        &length[..],
-        &label_length,
-        PREFIX,
-        label.as_bytes(),
-        &context_length,
-        context,
-    ];
-    expand_into(hash, secret, &info, out);
-}
-
-pub fn derive_secret(hash: Hash, secret: &[u8], label: &str, transcript_hash: &[u8]) -> Vec<u8> {
-    hkdf_expand_label(hash, secret, label, transcript_hash, hash.len())
-}
-
-pub fn traffic_keys(hash: Hash, secret: &[u8], key_len: usize) -> (Zeroizing<Vec<u8>>, [u8; 12]) {
-    let key = hkdf_expand_label(hash, secret, "key", &[], key_len);
-    let mut iv = [0; 12];
-    hkdf_expand_label_into(hash, secret, "iv", &[], &mut iv);
-    (Zeroizing::new(key), iv)
-}
-
-pub fn traffic_update(hash: Hash, secret: &[u8]) -> Vec<u8> {
-    hkdf_expand_label(hash, secret, "traffic upd", &[], hash.len())
-}
-
-pub fn finished_key(hash: Hash, base_key: &[u8]) -> Vec<u8> {
-    hkdf_expand_label(hash, base_key, "finished", &[], hash.len())
-}
-
-pub fn resumption_psk(hash: Hash, res_master: &[u8], nonce: &[u8]) -> Vec<u8> {
-    hkdf_expand_label(hash, res_master, "resumption", nonce, hash.len())
-}
-
-/// Constant time: a leak would let the value be guessed byte by byte.
-pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut d = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        d |= x ^ y;
-    }
-    d == 0
-}
-
-pub fn finished_verify_data(hash: Hash, finished_key: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
-    match hash {
-        Hash::Sha256 => {
-            let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(finished_key).expect("key");
-            m.update(transcript_hash);
-            m.finalize().into_bytes().to_vec()
-        }
-        Hash::Sha384 => {
-            let mut m = hmac::Hmac::<sha2::Sha384>::new_from_slice(finished_key).expect("key");
-            m.update(transcript_hash);
-            m.finalize().into_bytes().to_vec()
-        }
-    }
+pub fn finished_verify_data(hash: Hash, base_key: &[u8], transcript_hash: &[u8]) -> HashValue {
+    let key = Kdf::new(hash, base_key).derive("finished", &[]);
+    Mac::new(hash, &key).sign([transcript_hash])
 }
 
 #[derive(Clone)]
@@ -188,11 +64,11 @@ impl Transcript {
         self.update(&message.body);
     }
 
-    pub fn hash(&self) -> Vec<u8> {
+    pub fn hash(&self) -> HashValue {
         use sha2::Digest as _;
         match &self.0 {
-            Running::Sha256(running) => running.clone().finalize().to_vec(),
-            Running::Sha384(running) => running.clone().finalize().to_vec(),
+            Running::Sha256(running) => HashValue::new(&running.clone().finalize()),
+            Running::Sha384(running) => HashValue::new(&running.clone().finalize()),
         }
     }
 
@@ -205,102 +81,103 @@ impl Transcript {
     }
 }
 
-pub struct KeySchedule {
+struct Fixed {
+    empty_hash: HashValue,
+    salt_without_psk: HashValue,
+}
+
+impl Fixed {
+    fn of(hash: Hash) -> &'static Self {
+        static SHA256: LazyLock<Fixed> = LazyLock::new(|| Fixed::new(Hash::Sha256));
+        static SHA384: LazyLock<Fixed> = LazyLock::new(|| Fixed::new(Hash::Sha384));
+        match hash {
+            Hash::Sha256 => &SHA256,
+            Hash::Sha384 => &SHA384,
+        }
+    }
+
+    fn new(hash: Hash) -> Self {
+        let empty_hash = hash.digest(&[]);
+        let (_, early) = Kdf::extract(hash, &[], &[zeros(hash)]);
+        Self {
+            salt_without_psk: *early.derive("derived", &empty_hash),
+            empty_hash,
+        }
+    }
+}
+
+fn zeros(hash: Hash) -> &'static [u8] {
+    &[0; Hash::MAX_LEN][..hash.len()]
+}
+
+pub struct EarlySecrets {
     hash: Hash,
-    secret: Vec<u8>,
+    secret: Derived,
+    binder_key: Derived,
+    salt: Derived,
 }
 
-impl Drop for KeySchedule {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.secret.zeroize();
-    }
-}
-
-impl KeySchedule {
-    pub fn new(hash: Hash) -> Self {
-        let zeros = vec![0u8; hash.len()];
-        let early = hkdf_extract(hash, &zeros, &zeros);
+impl EarlySecrets {
+    pub fn new(hash: Hash, psk: &[u8]) -> Self {
+        let empty_hash = &Fixed::of(hash).empty_hash;
+        let (secret, early) = Kdf::extract(hash, &[], &[psk]);
         Self {
             hash,
-            secret: early,
+            secret,
+            binder_key: early.derive("res binder", empty_hash),
+            salt: early.derive("derived", empty_hash),
         }
-    }
-
-    pub(crate) fn retained_payload_bytes(&self) -> usize {
-        self.secret.capacity()
-    }
-
-    pub fn new_with_psk(hash: Hash, psk: &[u8]) -> Self {
-        let zeros = vec![0u8; hash.len()];
-        let early = hkdf_extract(hash, &zeros, psk);
-        Self {
-            hash,
-            secret: early,
-        }
-    }
-
-    pub fn psk_binder(&self, truncated_ch_hash: &[u8]) -> Vec<u8> {
-        let binder_key = Zeroizing::new(derive_secret(
-            self.hash,
-            &self.secret,
-            "res binder",
-            &self.empty_hash(),
-        ));
-        let finished = Zeroizing::new(finished_key(self.hash, &binder_key));
-        finished_verify_data(self.hash, &finished, truncated_ch_hash)
-    }
-
-    pub fn client_early_traffic_secret(&self, ch_transcript_hash: &[u8]) -> Vec<u8> {
-        derive_secret(self.hash, &self.secret, "c e traffic", ch_transcript_hash)
-    }
-
-    pub fn resumption_master_secret(&self, transcript_hash: &[u8]) -> Vec<u8> {
-        derive_secret(self.hash, &self.secret, "res master", transcript_hash)
     }
 
     pub fn hash(&self) -> Hash {
         self.hash
     }
 
-    pub fn current_secret(&self) -> &[u8] {
-        &self.secret
+    pub fn binder(&self, truncated_hello_hash: &[u8]) -> HashValue {
+        finished_verify_data(self.hash, &self.binder_key, truncated_hello_hash)
     }
 
-    pub fn enter_handshake(&mut self, ecdhe: &[u8]) {
-        use zeroize::Zeroize;
-        let mut derived = derive_secret(self.hash, &self.secret, "derived", &self.empty_hash());
-        let next = hkdf_extract(self.hash, &derived, ecdhe);
-        derived.zeroize();
-        self.secret.zeroize();
-        self.secret = next;
+    pub fn client_traffic_secret(&self, hello_hash: &[u8]) -> Derived {
+        Kdf::new(self.hash, &self.secret).derive("c e traffic", hello_hash)
+    }
+}
+
+pub struct KeySchedule {
+    hash: Hash,
+    /// The salt of the master secret, then the master secret.
+    secret: Derived,
+}
+
+impl KeySchedule {
+    pub fn new(
+        hash: Hash,
+        early: Option<&EarlySecrets>,
+        exchanged: &[u8],
+        transcript_hash: &[u8],
+    ) -> (Self, [Derived; 2]) {
+        let fixed = Fixed::of(hash);
+        let salt: &[u8] = early.map_or(&fixed.salt_without_psk, |early| &early.salt);
+        let (_, handshake) = Kdf::extract(hash, salt, &[exchanged]);
+        let schedule = Self {
+            hash,
+            secret: handshake.derive("derived", &fixed.empty_hash),
+        };
+        let traffic = |label| handshake.derive(label, transcript_hash);
+        (schedule, ["c hs traffic", "s hs traffic"].map(traffic))
     }
 
-    pub fn enter_master(&mut self) {
-        use zeroize::Zeroize;
-        let mut derived = derive_secret(self.hash, &self.secret, "derived", &self.empty_hash());
-        let zeros = vec![0u8; self.hash.len()];
-        let next = hkdf_extract(self.hash, &derived, &zeros);
-        derived.zeroize();
-        self.secret.zeroize();
-        self.secret = next;
+    pub fn hash(&self) -> Hash {
+        self.hash
     }
 
-    pub fn client_handshake_traffic_secret(&self, transcript_hash: &[u8]) -> Vec<u8> {
-        derive_secret(self.hash, &self.secret, "c hs traffic", transcript_hash)
-    }
-    pub fn server_handshake_traffic_secret(&self, transcript_hash: &[u8]) -> Vec<u8> {
-        derive_secret(self.hash, &self.secret, "s hs traffic", transcript_hash)
-    }
-    pub fn client_application_traffic_secret(&self, transcript_hash: &[u8]) -> Vec<u8> {
-        derive_secret(self.hash, &self.secret, "c ap traffic", transcript_hash)
-    }
-    pub fn server_application_traffic_secret(&self, transcript_hash: &[u8]) -> Vec<u8> {
-        derive_secret(self.hash, &self.secret, "s ap traffic", transcript_hash)
+    pub fn enter_master(&mut self, transcript_hash: &[u8]) -> [Derived; 2] {
+        let (secret, master) = Kdf::extract(self.hash, &self.secret, &[zeros(self.hash)]);
+        self.secret = secret;
+        ["c ap traffic", "s ap traffic"].map(|label| master.derive(label, transcript_hash))
     }
 
-    fn empty_hash(&self) -> Vec<u8> {
-        self.hash.digest(&[])
+    pub fn resumption_master_secret(&self, transcript_hash: &[u8]) -> Derived {
+        Kdf::new(self.hash, &self.secret).derive("res master", transcript_hash)
     }
 }
 

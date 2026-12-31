@@ -332,23 +332,11 @@ fn secretbox_open<'a>(
     }
     let (tag, body) = boxed.split_at_mut(16);
     let (mac, stream) = secretbox_parts(key, nonce);
-    if !ct_eq(&mac.compute_unpadded(body), tag) {
+    if !onetdns_core::ct_eq(&mac.compute_unpadded(body), tag) {
         return None;
     }
     stream.apply(body);
     Some(body)
-}
-
-/// Constant time: an early exit would give the MAC away byte by byte.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 pub fn encrypt_response(

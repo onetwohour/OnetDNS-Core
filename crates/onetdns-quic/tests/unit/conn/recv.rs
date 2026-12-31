@@ -7,7 +7,7 @@ use crate::conn::testing::{
 use crate::frame;
 use crate::params::TransportParams;
 use crate::protect::Suite;
-use crate::testing::{build_retry, protect_long};
+use crate::testing::{build_retry, packet_keys, protect_long};
 
 impl Connection {
     pub(crate) fn process_packet(
@@ -440,7 +440,7 @@ fn packet_after_undecryptable_long_packet_is_processed() {
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
     let response = server.take_datagram().expect("응답 데이터그램");
 
-    let stale_keys = Suite::INITIAL.keys(&[9; 32]);
+    let stale_keys = packet_keys(Suite::INITIAL, &[9; 32]);
     let mut datagram = protect_long(
         &stale_keys,
         ptype::INITIAL,

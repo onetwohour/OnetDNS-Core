@@ -1,18 +1,18 @@
 use super::*;
 use crate::h3::frames::{FRAME_DATA, FRAME_HEADERS};
 use crate::h3::testing::{
-    encoded_headers, frames_in, fresh, h3_pair, h3_pair_with_server_tp, h3_params, message,
-    pump_h3, request_without_path, send_second_control_stream,
+    encoded_headers, fields_of, frames_in, fresh, h3_pair, h3_pair_with_server_tp, h3_params,
+    message, pump_h3, request_without_path, send_second_control_stream,
 };
 use crate::h3::{H3_NO_ERROR, H3_REQUEST_CANCELLED};
 use crate::params::TransportParams;
 use crate::testing::unfinished_head;
-use onetdns_http2::server::MAX_ODOH_MESSAGE;
+use onetdns_http2::server::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
 use onetdns_http2::HttpResponse;
 
 impl H3Connection {
     pub(crate) fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {
-        std::iter::from_fn(|| self.next_request("/dns-query", usize::MAX).unwrap())
+        std::iter::from_fn(|| self.next_request("/dns-query").unwrap())
             .map(|request| (request.stream, request.body))
             .collect()
     }
@@ -62,7 +62,7 @@ fn a_request_that_refers_to_the_table_closes_the_connection() {
         server.recv_copy(&dg).unwrap();
     }
     assert_eq!(
-        server.next_request("/dns-query", usize::MAX).err(),
+        server.next_request("/dns-query").err(),
         Some(H3Error::DecompressionFailed.into())
     );
 }
@@ -94,49 +94,6 @@ fn unfinished_requests_count_against_the_window() {
         untaken <= window,
         "끝나지 않은 요청이 창 {window}바이트를 넘어 {untaken}바이트 들어왔습니다"
     );
-}
-
-#[test]
-fn a_request_whose_header_list_outgrows_the_room_is_rejected_unprocessed() {
-    let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    let mut section = Vec::new();
-    let head: [(&[u8], &[u8]); 5] = [
-        (b":method", b"POST"),
-        (b":scheme", b"https"),
-        (b":authority", b"dns.example"),
-        (b":path", b"/dns-query"),
-        (b"content-type", b"application/dns-message"),
-    ];
-    qpack::encode_field_section(&mut section, head);
-    // Each byte names a line of the static table 69 bytes long.
-    section.extend([0xc0 | 58; 1000]);
-    let mut list = Fields::default();
-    qpack::decode(&section, &mut list, |_| true).unwrap();
-    let excess = list.retained_bytes() - MAX_DNS_MESSAGE;
-    let mut request = Vec::new();
-    encode_frame(&mut request, FRAME_HEADERS, &section);
-    encode_frame(&mut request, FRAME_DATA, b"\x00\x00 query");
-
-    for (sent, short, taken) in [(0, 1, false), (4, 0, true)] {
-        client.conn_mut().send_stream(sent, &request, true).unwrap();
-        while let Some(dg) = client.take_datagram() {
-            server.conn.recv_copy(&dg).unwrap();
-        }
-        let (id, data, fin) = server.conn.next_readable().unwrap();
-        assert_eq!((id, data.len(), fin), (sent, request.len(), true));
-        let ceiling = server.retained_payload_bytes() + data.capacity() + excess - short;
-        let request = server.on_request((id, data, fin), "/dns-query", ceiling);
-        assert_eq!(request.unwrap().is_some(), taken);
-    }
-    while let Some(dg) = server.take_datagram() {
-        client.conn_mut().recv_copy(&dg).unwrap();
-    }
-    assert_eq!(
-        client.conn_mut().take_resets(),
-        vec![(0, H3_REQUEST_REJECTED)]
-    );
-    assert!(!server.conn().is_closed());
 }
 
 #[test]
@@ -238,7 +195,7 @@ fn request_frame_order_violation_closes_the_connection() {
         server.recv_copy(&dg).unwrap();
     }
     assert_eq!(
-        server.next_request("/dns-query", usize::MAX).err(),
+        server.next_request("/dns-query").err(),
         Some(H3Error::FrameUnexpected.into())
     );
     while let Some(dg) = server.take_datagram() {
@@ -421,8 +378,7 @@ fn doh3_answers_keep_out_of_shared_caches() {
         .into_iter()
         .find(|(frame_type, _)| *frame_type == FRAME_HEADERS)
         .expect("응답에 HEADERS 프레임이 있어야 합니다");
-    let mut fields = onetdns_http2::Fields::default();
-    crate::qpack::decode(section, &mut fields, |_| true).expect("응답 헤더를 읽어야 합니다");
+    let fields = fields_of(section);
     assert_eq!(
         fields.get(b"cache-control"),
         Some(b"private, max-age=137".as_slice()),
@@ -440,7 +396,7 @@ fn http3_connection_error_reaches_the_peer() {
         server.recv_copy(&dg).unwrap();
     }
     assert_eq!(
-        server.next_request("/dns-query", usize::MAX).err(),
+        server.next_request("/dns-query").err(),
         Some(H3Error::StreamCreation.into()),
         "두 번째 제어 스트림을 받아들였습니다"
     );
@@ -488,17 +444,16 @@ const POST: [(&[u8], &[u8]); 5] = [
     (b"content-type", b"application/dns-message"),
 ];
 
-fn outcome(stream: &[u8], limit: usize) -> Result<H3Request, String> {
+fn outcome(stream: &[u8]) -> Result<H3Request, String> {
     let mut request = Unfinished {
         buf: stream.to_vec(),
         ..Unfinished::default()
     };
-    let read = request.read("/dns-query", limit);
+    let read = request.read("/dns-query");
     read.and_then(|()| request.end(0))
         .map_err(|refused| match refused {
             Refused::Connection(error) => format!("{error:?}"),
             Refused::Status(status) => status.into(),
-            Refused::Unpaid => "unpaid".into(),
         })
 }
 
@@ -508,7 +463,7 @@ fn judged(headers: &[(&[u8], &[u8])], content: &[u8]) -> Result<H3Request, Strin
     if !content.is_empty() {
         frames.push((FRAME_DATA, content));
     }
-    outcome(&message(&frames), usize::MAX)
+    outcome(&message(&frames))
 }
 
 fn refusal(headers: &[(&[u8], &[u8])], content: &[u8]) -> Option<String> {
@@ -527,7 +482,7 @@ fn a_request_is_handed_on_in_the_buffer_it_came_in() {
         buf: stream,
         ..Unfinished::default()
     };
-    assert!(request.read("/dns-query", usize::MAX).is_ok());
+    assert!(request.read("/dns-query").is_ok());
     let Ok(request) = request.end(4) else {
         panic!("온전한 요청을 받지 않았습니다");
     };
@@ -601,23 +556,18 @@ fn a_request_that_breaks_a_rule_is_refused() {
 
     let head = encoded_headers(&POST);
     let twice = message(&[(FRAME_HEADERS, &head), (FRAME_HEADERS, &head)]);
-    assert_eq!(outcome(&twice, usize::MAX).err().as_deref(), Some("400"));
-    assert_eq!(outcome(&[], usize::MAX).err().as_deref(), Some("400"));
+    assert_eq!(outcome(&twice).err().as_deref(), Some("400"));
+    assert_eq!(outcome(&[]).err().as_deref(), Some("400"));
 }
 
 #[test]
-fn a_header_list_past_the_limit_is_unpaid() {
-    let head = encoded_headers(&POST);
+fn lines_no_one_asks_for_leave_nothing_behind() {
+    let mut head = encoded_headers(&POST);
+    // Each byte names a line of the static table 69 bytes long.
+    head.extend([0xc0 | 58; 1000]);
     let stream = message(&[(FRAME_HEADERS, &head), (FRAME_DATA, b"query")]);
-    let mut list = Fields::default();
-    qpack::decode(&head, &mut list, |_| true).unwrap();
-    // The list keeps the room of a longer one, so the limit is met only from nothing.
-    Fields::lend(|lent| *lent = Fields::default());
-    let needed = list.retained_bytes();
-    assert!(outcome(&stream, needed).is_ok());
-    Fields::lend(|lent| *lent = Fields::default());
-    let refused = outcome(&stream, needed - 1).err();
-    assert_eq!(refused.as_deref(), Some("unpaid"));
+    let request = outcome(&stream).ok().unwrap();
+    assert_eq!(request.held(), stream.len());
 }
 
 #[test]

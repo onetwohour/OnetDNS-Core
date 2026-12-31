@@ -138,7 +138,7 @@ impl Conn {
         }
     }
 
-    fn rest(&mut self, server: SocketAddr) -> bool {
+    fn rest(&mut self, server: SocketAddr, now: Instant) -> bool {
         match self {
             Conn::Stream(stream) => {
                 // DoT does not resume, and the server picks how big a ticket is.
@@ -150,8 +150,7 @@ impl Conn {
                     tickets::keep(server, ticket, *resumable);
                     *resumable = true;
                 }
-                conn.rest();
-                true
+                conn.rest(now)
             }
         }
     }
@@ -159,11 +158,12 @@ impl Conn {
 
 impl Idle<Path> for Conn {
     fn still_open(&mut self, path: &Path) -> bool {
+        let now = Instant::now();
         let open = match self {
             Conn::Stream(stream) => stream.still_open(),
-            Conn::Doq { conn, .. } => conn.still_open(Instant::now()),
+            Conn::Doq { conn, .. } => conn.still_open(now),
         };
-        open && self.rest(path.server)
+        open && self.rest(path.server, now)
     }
 }
 
@@ -357,7 +357,7 @@ impl ConnectionExchange {
         let Some((answer, open)) = heard else {
             return Ok(None);
         };
-        self.reusable = open && self.came.is_empty() && self.conn.rest(self.path.server);
+        self.reusable = open && self.came.is_empty() && self.conn.rest(self.path.server, now);
         Ok(Some(answer))
     }
 

@@ -6,6 +6,7 @@ use onetdns_core::pace::Pace;
 use onetdns_core::poll::{Interest, Watch, WAITER};
 use onetdns_core::tcp::DRAIN_IDLE;
 
+use super::output::Output;
 use super::queries::{Turn, Use};
 use super::{Common, Context, Engine};
 use crate::stream::inbox::{Left, Then};
@@ -16,8 +17,7 @@ pub(super) struct Tcp {
     pub(super) stream: TcpStream,
     pub(super) session: Box<dyn Session>,
     pub(super) unread: Vec<u8>,
-    pub(super) out: Vec<u8>,
-    pub(super) sent: usize,
+    pub(super) out: Output,
     taking: Pace,
     left: Vec<Left>,
     cut: Option<ErrorKind>,
@@ -31,8 +31,7 @@ impl Tcp {
             stream,
             session,
             unread: Vec::new(),
-            out: Vec::new(),
-            sent: 0,
+            out: Output::default(),
             taking: Pace::default(),
             left: Vec::new(),
             cut: None,
@@ -54,7 +53,7 @@ impl Tcp {
         }
     }
 
-    pub(super) fn read(
+    fn read(
         &mut self,
         common: &mut Common,
         input: &mut [u8],
@@ -124,7 +123,7 @@ impl Tcp {
         self.taking.begin(cx.now.instant);
         if !cx.out.is_empty() {
             let sent = write_some(&self.stream, &cx.out).ok()?;
-            self.out.extend_from_slice(&cx.out[sent..]);
+            self.out = Output::waiting(&cx.out[sent..]);
         }
         Some(if next == Next::End { input.len() } else { used })
     }
@@ -137,16 +136,14 @@ impl Tcp {
     ) -> bool {
         let now = cx.now.instant;
         if !self.out.is_empty() {
-            let Ok(count) = write_some(&self.stream, &self.out[self.sent..]) else {
+            let write = |bytes: &[u8]| write_some(&self.stream, bytes);
+            let Ok(count) = self.out.send(&cx.landed, write) else {
                 return false;
             };
-            self.sent += count;
-            if self.sent < self.out.len() {
+            if !self.out.is_empty() {
                 self.taking.moved(count, now);
                 return true;
             }
-            self.out = Vec::new();
-            self.sent = 0;
             for left in std::mem::take(&mut self.left) {
                 left();
             }
@@ -157,22 +154,31 @@ impl Tcp {
         common.next != Next::Output || self.resume(common, Turn::ORDINARY, engine, cx)
     }
 
+    fn write<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        with: impl FnOnce(&mut dyn Session, &mut Vec<u8>) -> T,
+    ) -> T {
+        if self.out.is_empty() {
+            self.taking.begin(cx.now.instant);
+        }
+        let session = &mut *self.session;
+        self.out.extend(&mut cx.landed, |out| with(session, out))
+    }
+
     pub(super) fn answer(
         &mut self,
         common: &mut Common,
         stream: u32,
         wire: &[u8],
         then: Then,
-        now: Instant,
+        cx: &mut Context<'_>,
     ) {
-        if self.out.is_empty() {
-            self.taking.begin(now);
-        }
         let gone = wire.is_empty() && !matches!(then, Then::Done { close: false, .. });
         let next = if gone {
             None
         } else {
-            self.session.answer(stream, wire, &mut self.out)
+            self.write(cx, |session, out| session.answer(stream, wire, out))
         };
         match next {
             None => {}
@@ -180,7 +186,7 @@ impl Tcp {
             Some(next) => {
                 common.next = next;
                 if std::mem::take(&mut self.missed_stop) {
-                    self.session.stop(&mut self.out);
+                    self.stop(common, cx);
                 }
             }
         }
@@ -195,15 +201,12 @@ impl Tcp {
         }
     }
 
-    pub(super) fn stop(&mut self, common: &Common, now: Instant) {
-        if self.out.is_empty() {
-            self.taking.begin(now);
-        }
+    pub(super) fn stop(&mut self, common: &Common, cx: &mut Context<'_>) {
         if common.next == Next::End {
             self.missed_stop = true;
-        } else {
-            self.session.stop(&mut self.out);
+            return;
         }
+        self.write(cx, |session, out| session.stop(out));
     }
 
     fn end(&mut self, common: &mut Common) {
@@ -238,7 +241,7 @@ impl Tcp {
             Next::End if common.in_flight.count == 0 => return false,
             Next::Room | Next::Handshake | Next::End => None,
         };
-        let held = self.unread.capacity() + self.out.capacity() + self.session.held();
+        let held = self.unread.capacity() + self.out.held() + self.session.held();
         if !common.pay(held, cx) {
             return false;
         }

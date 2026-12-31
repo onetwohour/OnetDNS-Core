@@ -2,6 +2,7 @@ use super::queue::{FrameQueue, SentPackets};
 use super::reassembly::CryptoIn;
 use crate::frame::{self, Frame};
 use crate::packet::{self, Unsealed};
+use crate::params::DEFAULT_ACK_DELAY_EXPONENT;
 use crate::protect::PacketKeys;
 
 pub(super) const INITIAL: usize = 0;
@@ -14,9 +15,11 @@ pub(super) struct SpaceState {
     pub(super) recv_keys: Option<PacketKeys>,
     pub(super) next_pn: u64,
     pub(super) largest_recv: Option<u64>,
+    largest_recv_ms: u64,
     /// Bit i is set once packet `largest_recv - i` is received.
     recv_mask: u128,
-    pub(super) ack_pending: bool,
+    ack_pending: bool,
+    ack_by_ms: u64,
     pub(super) send_crypto_offset: u64,
     pub(super) out_crypto: Vec<u8>,
     pub(super) crypto_in: CryptoIn,
@@ -33,9 +36,10 @@ pub(super) struct SpaceState {
 
 impl SpaceState {
     /// Numbers older than the bitmap are rejected, or they could be replayed.
-    pub(super) fn accept_packet_number(&mut self, pn: u64) -> bool {
+    pub(super) fn accept_packet_number(&mut self, pn: u64, now_ms: u64) -> bool {
         let Some(largest) = self.largest_recv else {
             self.largest_recv = Some(pn);
+            self.largest_recv_ms = now_ms;
             self.recv_mask = 1;
             return true;
         };
@@ -47,6 +51,7 @@ impl SpaceState {
                 (self.recv_mask << shift) | 1
             };
             self.largest_recv = Some(pn);
+            self.largest_recv_ms = now_ms;
             return true;
         }
 
@@ -62,8 +67,34 @@ impl SpaceState {
         true
     }
 
+    /// RFC 9000: at once for a second packet, and for one out of order, which shows a loss.
+    pub(super) fn owe_ack(&mut self, pn: u64, now_ms: u64, delay_ms: u64) {
+        let follows = pn == 0 || self.recv_mask & 0b10 != 0;
+        let waits = self.largest_recv == Some(pn) && follows && !self.ack_pending;
+        self.ack_by_ms = now_ms + if waits { delay_ms } else { 0 };
+        self.ack_pending = true;
+    }
+
+    pub(super) fn ack_by_ms(&self) -> Option<u64> {
+        self.ack_pending.then_some(self.ack_by_ms)
+    }
+
+    pub(super) fn owes_ack(&self, now_ms: u64) -> bool {
+        self.ack_pending && self.ack_by_ms <= now_ms
+    }
+
+    pub(super) fn hurry_ack(&mut self) {
+        self.ack_by_ms = 0;
+    }
+
+    /// Never more than it was, or the peer would take its round trip for shorter than it is.
+    pub(super) fn ack_delay(&self, now_ms: u64) -> u64 {
+        let waited = now_ms.saturating_sub(self.largest_recv_ms + 1);
+        waited * (1000 >> DEFAULT_ACK_DELAY_EXPONENT)
+    }
+
     /// Every packet in the window, so a lost ACK does not make packets look lost.
-    pub(super) fn ack(&self) -> Option<Frame> {
+    pub(super) fn ack(&self, delay: u64) -> Option<Frame> {
         let largest = self.largest_recv?;
         let mut mask = self.recv_mask;
         let mut run = mask.trailing_ones();
@@ -81,17 +112,17 @@ impl SpaceState {
         }
         Some(Frame::Ack {
             largest,
-            delay: 0,
+            delay,
             first_range,
             ranges,
         })
     }
 
-    pub(super) fn append_ack(&mut self, buf: &mut Vec<u8>, limit: usize) {
+    pub(super) fn append_ack(&mut self, buf: &mut Vec<u8>, delay: u64, limit: usize) {
         if !self.ack_pending {
             return;
         }
-        if let Some(ack) = self.ack() {
+        if let Some(ack) = self.ack(delay) {
             if buf.len() + frame::encoded_len(&ack) > limit {
                 return;
             }

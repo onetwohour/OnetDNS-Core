@@ -1,11 +1,12 @@
 use onetdns_tls::engine::{Level, SecretPair};
+use onetdns_tls::kdf::{Derived, Kdf};
 
 use super::error::QuicError;
 use super::spaces::{APP, HANDSHAKE, INITIAL};
 use super::{Connection, Role};
 use crate::initial_secrets;
 use crate::packet::{self, OpenError, Unsealed};
-use crate::protect::{PacketKey, Suite, TrafficSecret};
+use crate::protect::{PacketKey, Suite};
 
 pub(super) fn level_space(level: Level) -> usize {
     match level {
@@ -17,50 +18,58 @@ pub(super) fn level_space(level: Level) -> usize {
 
 /// The next receive key is made ahead, or timing would tell if the Key Phase bit flipped.
 pub(super) struct KeyUpdate {
-    send_secret: TrafficSecret,
+    send_secret: Derived,
     /// RFC 9001: the key may change once the peer acknowledges a packet at or past it.
     send_start: u64,
     sealed: u64,
-    next_recv_secret: TrafficSecret,
+    next_recv_secret: Derived,
     next_recv: PacketKey,
 }
 
 impl KeyUpdate {
-    fn new(suite: Suite, send_secret: &[u8], recv_secret: &[u8], next_pn: u64) -> Self {
-        let next_recv_secret = suite.next_secret(recv_secret);
+    fn new(suite: Suite, send_secret: Derived, recv: &Kdf, next_pn: u64) -> Self {
+        let (next_recv_secret, next_recv) = updated(suite, recv);
         Self {
-            send_secret: TrafficSecret::new(send_secret),
+            send_secret,
             send_start: next_pn,
             sealed: 0,
-            next_recv: suite.packet_key(&next_recv_secret),
             next_recv_secret,
+            next_recv,
         }
     }
 
     fn next_send(&mut self, suite: Suite, next_pn: u64) -> PacketKey {
-        self.send_secret = suite.next_secret(&self.send_secret);
+        let (secret, key) = updated(suite, &suite.kdf(&self.send_secret));
+        self.send_secret = secret;
         self.send_start = next_pn;
         self.sealed = 0;
-        suite.packet_key(&self.send_secret)
+        key
     }
 
     fn take_next_recv(&mut self, suite: Suite) -> PacketKey {
-        self.next_recv_secret = suite.next_secret(&self.next_recv_secret);
-        let after = suite.packet_key(&self.next_recv_secret);
+        let (secret, after) = updated(suite, &suite.kdf(&self.next_recv_secret));
+        self.next_recv_secret = secret;
         std::mem::replace(&mut self.next_recv, after)
     }
 }
 
+fn updated(suite: Suite, secret: &Kdf) -> (Derived, PacketKey) {
+    let next = secret.derive("quic ku", b"");
+    let key = suite.packet_key(&suite.kdf(&next));
+    (next, key)
+}
+
 impl Connection {
     pub(super) fn install_initial_keys(&mut self, dcid: &[u8]) {
-        let (client_secret, server_secret) = initial_secrets(dcid);
+        let [client, server] =
+            initial_secrets(dcid).map(|secret| Suite::INITIAL.keys(&Suite::INITIAL.kdf(&secret)));
         let (send, recv) = match self.role {
-            Role::Server => (server_secret, client_secret),
-            Role::Client => (client_secret, server_secret),
+            Role::Server => (server, client),
+            Role::Client => (client, server),
         };
         if let Some(initial) = self.spaces.get_mut(INITIAL) {
-            initial.send_keys = Some(Suite::INITIAL.keys(&send));
-            initial.recv_keys = Some(Suite::INITIAL.keys(&recv));
+            initial.send_keys = Some(send);
+            initial.recv_keys = Some(recv);
         }
     }
 
@@ -74,13 +83,14 @@ impl Connection {
         };
         self.suite = suite;
         let (send, recv) = match self.role {
-            Role::Server => (&sp.server.secret, &sp.client.secret),
-            Role::Client => (&sp.client.secret, &sp.server.secret),
+            Role::Server => (sp.server.secret, sp.client.secret),
+            Role::Client => (sp.client.secret, sp.server.secret),
         };
-        state.send_keys = Some(suite.keys(send));
-        state.recv_keys = Some(suite.keys(recv));
+        let recv = suite.kdf(&recv);
+        state.send_keys = Some(suite.keys(&suite.kdf(&send)));
+        state.recv_keys = Some(suite.keys(&recv));
         if space == APP {
-            self.key_update = Some(KeyUpdate::new(suite, send, recv, state.next_pn));
+            self.key_update = Some(KeyUpdate::new(suite, send, &recv, state.next_pn));
         }
     }
 

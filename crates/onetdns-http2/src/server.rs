@@ -13,7 +13,7 @@ mod web;
 
 pub use h1::H1;
 pub use h2::H2;
-pub use headers::{doh_request, Content};
+pub use headers::{Content, RequestHead};
 pub use oblivious::{
     Oblivious, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
     OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
@@ -28,6 +28,8 @@ use std::borrow::Cow;
 
 use onetdns_core::memory::Holder;
 
+use crate::huffman::{whole_bytes, Numbered};
+use crate::line::same_text;
 use crate::ObliviousMedia;
 
 pub enum AppResponse<'a> {
@@ -44,6 +46,8 @@ pub enum AppResponse<'a> {
 
 pub trait Framing {
     type Sent;
+
+    fn answer(self, wire: &[u8], max_age: u32) -> Self::Sent;
 
     fn reply<'f>(
         self,
@@ -68,14 +72,7 @@ impl AppResponse<'_> {
                     (status == STATUS_METHOD_NOT_ALLOWED).then_some(("allow", ALLOWED_METHODS));
                 framing.reply(status, allow.into_iter(), Cow::Borrowed(&[]))
             }
-            AppResponse::Dns { wire, max_age } => {
-                let cache_control = DohCacheControl(max_age).value();
-                let fields = [
-                    ("content-type", "application/dns-message"),
-                    ("cache-control", cache_control.as_str()),
-                ];
-                framing.reply("200", fields.into_iter(), Cow::Borrowed(wire))
-            }
+            AppResponse::Dns { wire, max_age } => framing.answer(wire, max_age),
             AppResponse::Http(http) => {
                 let fields = field_pairs(&http.fields);
                 framing.reply(&http.status, fields, Cow::Owned(http.body))
@@ -191,12 +188,12 @@ pub enum Media {
 }
 
 impl Media {
-    pub(crate) fn of(content_type: &[u8]) -> Self {
-        if content_type.eq_ignore_ascii_case(b"application/dns-message") {
+    pub(crate) const fn of(content_type: &[u8]) -> Self {
+        if same_text(content_type, DNS_MEDIA_TYPE.as_bytes()) {
             Media::Dns
-        } else if content_type.eq_ignore_ascii_case(ODOH_MEDIA_TYPE.as_bytes()) {
+        } else if same_text(content_type, ODOH_MEDIA_TYPE.as_bytes()) {
             Media::Oblivious
-        } else if content_type.eq_ignore_ascii_case(OHTTP_REQUEST_MEDIA_TYPE.as_bytes()) {
+        } else if same_text(content_type, OHTTP_REQUEST_MEDIA_TYPE.as_bytes()) {
             Media::OhttpRequest
         } else {
             Media::Other
@@ -213,10 +210,15 @@ impl Media {
 }
 
 /// Private, because the answer depends on who asks.
+const MAX_AGE: &str = "private, max-age=";
+
+pub const MAX_AGE_VALUE: Numbered<{ whole_bytes(MAX_AGE) }> = Numbered::new(MAX_AGE);
+pub const LENGTH_VALUE: Numbered<0> = Numbered::new("");
+
 pub struct DohCacheControl(pub u32);
 
 impl DohCacheControl {
-    const MAX_LEN: usize = "private, max-age=".len() + 10;
+    const MAX_LEN: usize = MAX_AGE.len() + 10;
 
     pub fn value(self) -> StackStr<{ Self::MAX_LEN }> {
         StackStr::new(self)
@@ -225,7 +227,7 @@ impl DohCacheControl {
 
 impl std::fmt::Display for DohCacheControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "private, max-age={}", self.0)
+        write!(f, "{MAX_AGE}{}", self.0)
     }
 }
 
@@ -260,6 +262,7 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
     }
 }
 
+pub const DNS_MEDIA_TYPE: &str = "application/dns-message";
 pub const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 pub const STATUS_BAD_REQUEST: &str = "400";

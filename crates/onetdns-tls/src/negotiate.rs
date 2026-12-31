@@ -2,7 +2,7 @@ use zeroize::Zeroizing;
 
 use crate::aead;
 use crate::handshake::HandshakeMsg;
-use crate::keyschedule::Hash;
+use crate::kdf::Hash;
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};

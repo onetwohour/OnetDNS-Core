@@ -13,6 +13,7 @@ use onetdns_core::memory::queue_room;
 use onetdns_core::poll::{Interest, Poller, Ready, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::workers::Pool;
+use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::Writer;
 
 use super::batch::{Incoming, Outgoing};
@@ -88,6 +89,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
             spares: &spares,
             connections: &setup.connections,
             out: Vec::new(),
+            landed: Vec::new(),
             outgoing: Outgoing::default(),
             now: Now::read(),
             idle: None,
@@ -307,7 +309,7 @@ impl<'a> Loop<'a> {
             let stopped = connection.filter(|connection| connection.is_from(listener));
             if let Some(tag) = stopped.map(|connection| connection.tag()) {
                 self.touch(tag, |connection, cx| {
-                    connection.stop(cx.now.instant);
+                    connection.stop(cx);
                     true
                 });
             }
@@ -578,10 +580,17 @@ impl<'a> Loop<'a> {
         let Ok(Some(session)) = catch_request(|| service.open(peer)) else {
             return;
         };
+        let stopped = accepted.listener.is_stopped();
         let tag = self.fill(peer.ip(), Socket::Own, |tag| {
             Connection::over_tcp(accepted, session, tag, now)
         });
-        self.serve(tag.slot, engine, Connection::read);
+        if stopped {
+            self.touch(tag, |connection, cx| {
+                connection.stop(cx);
+                true
+            });
+        }
+        self.serve(tag.slot, engine, Connection::on_ready);
     }
 
     fn fill(
@@ -646,7 +655,7 @@ impl<'a> Loop<'a> {
         place.connection = Some(connection);
     }
 
-    fn touch(&mut self, tag: Tag, act: impl FnOnce(&mut Connection, &Context<'a>) -> bool) {
+    fn touch(&mut self, tag: Tag, act: impl FnOnce(&mut Connection, &mut Context<'a>) -> bool) {
         let place = &mut self.slots[tag.slot as usize];
         let connection = place.connection.as_mut();
         let Some(connection) = connection.filter(|connection| connection.asked(tag)) else {
@@ -674,7 +683,7 @@ impl<'a> Loop<'a> {
             return;
         }
         self.touch(tag, |connection, cx| {
-            connection.answer(tag.stream, wire, then, cx.now.instant);
+            connection.answer(tag.stream, wire, then, cx);
             true
         });
     }
@@ -686,6 +695,8 @@ impl<'a> Loop<'a> {
             self.serve(slot, engine, Connection::send);
         }
         self.answered = answered;
+        self.cx.landed.clear();
+        self.cx.landed.shrink_to(MAX_DNS_WIRE_LEN);
     }
 
     fn let_in(&mut self, engine: &mut Engine<'a>) {

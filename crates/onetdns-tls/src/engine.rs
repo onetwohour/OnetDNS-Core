@@ -7,13 +7,12 @@ mod testing;
 use std::fmt;
 use std::sync::Arc;
 
-use zeroize::Zeroizing;
-
 use crate::config::{
     client_config_wire_is_valid, server_config_wire_is_valid, ClientConfig, ServerConfig,
 };
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
-use crate::keyschedule::{finished_key, finished_verify_data, KeySchedule, Transcript};
+use crate::kdf::{Derived, HashValue};
+use crate::keyschedule::{finished_verify_data, EarlySecrets, KeySchedule, Transcript};
 use crate::msg::{ClientHello, ServerHello};
 use crate::session::{ClientResumption, TlsSession};
 use crate::x509::X509;
@@ -34,7 +33,7 @@ pub enum Level {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret {
     pub suite: u16,
-    pub secret: Vec<u8>,
+    pub secret: Derived,
 }
 
 /// Leaves the secret out, so no log line or panic message carries it.
@@ -46,13 +45,6 @@ impl fmt::Debug for Secret {
     }
 }
 
-impl Drop for Secret {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.secret.zeroize();
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretPair {
     pub level: Level,
@@ -61,12 +53,12 @@ pub struct SecretPair {
 }
 
 impl SecretPair {
-    fn new(level: Level, suite: u16, client: Vec<u8>, server: Vec<u8>) -> Self {
-        let secret = |secret| Secret { suite, secret };
+    fn new(level: Level, suite: u16, secrets: [Derived; 2]) -> Self {
+        let [client, server] = secrets.map(|secret| Secret { suite, secret });
         Self {
             level,
-            client: secret(client),
-            server: secret(server),
+            client,
+            server,
         }
     }
 }
@@ -123,14 +115,10 @@ impl Common {
     fn retained_payload_bytes(&self) -> usize {
         let output = self.output.iter().map(|output| match output {
             Output::Send(_, data) => data.capacity(),
-            Output::Secrets(pair) => pair.client.secret.capacity() + pair.server.secret.capacity(),
+            Output::Secrets(_) => 0,
         });
         self.output.capacity() * size_of::<Output>()
             + output.sum::<usize>()
-            + self
-                .early_secret
-                .as_ref()
-                .map_or(0, |early| early.secret.capacity())
             + self.alpn.as_ref().map_or(0, Vec::capacity)
             + self.peer_transport_params.as_ref().map_or(0, Vec::capacity)
     }
@@ -146,19 +134,14 @@ struct Keys {
 impl Keys {
     fn new(
         suite: u16,
-        mut schedule: KeySchedule,
+        early: Option<&EarlySecrets>,
         transcript: Transcript,
         exchanged: &[u8],
         common: &mut Common,
     ) -> Self {
-        schedule.enter_handshake(exchanged);
-        let hash = transcript.hash();
-        let handshake = SecretPair::new(
-            Level::Handshake,
-            suite,
-            schedule.client_handshake_traffic_secret(&hash),
-            schedule.server_handshake_traffic_secret(&hash),
-        );
+        let hash = transcript.algorithm();
+        let (schedule, secrets) = KeySchedule::new(hash, early, exchanged, &transcript.hash());
+        let handshake = SecretPair::new(Level::Handshake, suite, secrets);
         common.output.push(Output::Secrets(handshake.clone()));
         common.receive_level = Level::Handshake;
         Self {
@@ -174,27 +157,19 @@ impl Keys {
         self.transcript.add(message);
     }
 
-    fn verify_data(&self, secret: &Secret) -> Vec<u8> {
+    fn verify_data(&self, secret: &Secret) -> HashValue {
         let hash = self.schedule.hash();
-        let key = Zeroizing::new(finished_key(hash, &secret.secret));
-        finished_verify_data(hash, &key, &self.transcript.hash())
+        finished_verify_data(hash, &secret.secret, &self.transcript.hash())
+    }
+
+    fn finished(&self, secret: &Secret) -> HandshakeMsg {
+        let verify_data = self.verify_data(secret).to_vec();
+        HandshakeMsg::new(HandshakeType::Finished, verify_data)
     }
 
     fn application_secrets(&mut self) -> SecretPair {
-        self.schedule.enter_master();
-        let hash = self.transcript.hash();
-        SecretPair::new(
-            Level::Application,
-            self.suite,
-            self.schedule.client_application_traffic_secret(&hash),
-            self.schedule.server_application_traffic_secret(&hash),
-        )
-    }
-
-    fn retained_payload_bytes(&self) -> usize {
-        self.schedule.retained_payload_bytes()
-            + self.handshake.client.secret.capacity()
-            + self.handshake.server.secret.capacity()
+        let secrets = self.schedule.enter_master(&self.transcript.hash());
+        SecretPair::new(Level::Application, self.suite, secrets)
     }
 }
 
@@ -411,16 +386,16 @@ fn fits_an_extension(data: Option<&[u8]>) -> bool {
 
 /// Covers the hello but for its list of binders, the last `binders_len` bytes.
 fn psk_binder(
-    schedule: &KeySchedule,
+    early: &EarlySecrets,
     mut transcript: Transcript,
     hello: &HandshakeMsg,
     binders_len: usize,
-) -> Result<Vec<u8>, TlsError> {
+) -> Result<HashValue, TlsError> {
     let covered = hello.body.len().checked_sub(binders_len);
     let covered = covered.ok_or(TlsError::Internal)?;
     transcript.update(&hello.header());
     transcript.update(&hello.body[..covered]);
-    Ok(schedule.psk_binder(&transcript.hash()))
+    Ok(early.binder(&transcript.hash()))
 }
 
 #[cfg(test)]

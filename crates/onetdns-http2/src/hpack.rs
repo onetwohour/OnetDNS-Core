@@ -1,72 +1,72 @@
 //! The table is shared by the connection, so an error in it ends the connection.
 
-use crate::fields::{Coded, Fields};
 use crate::huffman;
+use crate::line::{position, Coded, Line, Named};
 use crate::table::{entry_size, Table};
 
 /// RFC 7541; indexes start at 1.
-const STATIC: [(&str, &str); 61] = [
-    (":authority", ""),
-    (":method", "GET"),
-    (":method", "POST"),
-    (":path", "/"),
-    (":path", "/index.html"),
-    (":scheme", "http"),
-    (":scheme", "https"),
-    (":status", "200"),
-    (":status", "204"),
-    (":status", "206"),
-    (":status", "304"),
-    (":status", "400"),
-    (":status", "404"),
-    (":status", "500"),
-    ("accept-charset", ""),
-    ("accept-encoding", "gzip, deflate"),
-    ("accept-language", ""),
-    ("accept-ranges", ""),
-    ("accept", ""),
-    ("access-control-allow-origin", ""),
-    ("age", ""),
-    ("allow", ""),
-    ("authorization", ""),
-    ("cache-control", ""),
-    ("content-disposition", ""),
-    ("content-encoding", ""),
-    ("content-language", ""),
-    ("content-length", ""),
-    ("content-location", ""),
-    ("content-range", ""),
-    ("content-type", ""),
-    ("cookie", ""),
-    ("date", ""),
-    ("etag", ""),
-    ("expect", ""),
-    ("expires", ""),
-    ("from", ""),
-    ("host", ""),
-    ("if-match", ""),
-    ("if-modified-since", ""),
-    ("if-none-match", ""),
-    ("if-range", ""),
-    ("if-unmodified-since", ""),
-    ("last-modified", ""),
-    ("link", ""),
-    ("location", ""),
-    ("max-forwards", ""),
-    ("proxy-authenticate", ""),
-    ("proxy-authorization", ""),
-    ("range", ""),
-    ("referer", ""),
-    ("refresh", ""),
-    ("retry-after", ""),
-    ("server", ""),
-    ("set-cookie", ""),
-    ("strict-transport-security", ""),
-    ("transfer-encoding", ""),
-    ("user-agent", ""),
-    ("vary", ""),
-    ("via", ""),
-    ("www-authenticate", ""),
+static STATIC: [Line<'static>; 61] = [
+    Line::known(":authority", ""),
+    Line::known(":method", "GET"),
+    Line::known(":method", "POST"),
+    Line::known(":path", "/"),
+    Line::known(":path", "/index.html"),
+    Line::known(":scheme", "http"),
+    Line::known(":scheme", "https"),
+    Line::known(":status", "200"),
+    Line::known(":status", "204"),
+    Line::known(":status", "206"),
+    Line::known(":status", "304"),
+    Line::known(":status", "400"),
+    Line::known(":status", "404"),
+    Line::known(":status", "500"),
+    Line::known("accept-charset", ""),
+    Line::known("accept-encoding", "gzip, deflate"),
+    Line::known("accept-language", ""),
+    Line::known("accept-ranges", ""),
+    Line::known("accept", ""),
+    Line::known("access-control-allow-origin", ""),
+    Line::known("age", ""),
+    Line::known("allow", ""),
+    Line::known("authorization", ""),
+    Line::known("cache-control", ""),
+    Line::known("content-disposition", ""),
+    Line::known("content-encoding", ""),
+    Line::known("content-language", ""),
+    Line::known("content-length", ""),
+    Line::known("content-location", ""),
+    Line::known("content-range", ""),
+    Line::known("content-type", ""),
+    Line::known("cookie", ""),
+    Line::known("date", ""),
+    Line::known("etag", ""),
+    Line::known("expect", ""),
+    Line::known("expires", ""),
+    Line::known("from", ""),
+    Line::known("host", ""),
+    Line::known("if-match", ""),
+    Line::known("if-modified-since", ""),
+    Line::known("if-none-match", ""),
+    Line::known("if-range", ""),
+    Line::known("if-unmodified-since", ""),
+    Line::known("last-modified", ""),
+    Line::known("link", ""),
+    Line::known("location", ""),
+    Line::known("max-forwards", ""),
+    Line::known("proxy-authenticate", ""),
+    Line::known("proxy-authorization", ""),
+    Line::known("range", ""),
+    Line::known("referer", ""),
+    Line::known("refresh", ""),
+    Line::known("retry-after", ""),
+    Line::known("server", ""),
+    Line::known("set-cookie", ""),
+    Line::known("strict-transport-security", ""),
+    Line::known("transfer-encoding", ""),
+    Line::known("user-agent", ""),
+    Line::known("vary", ""),
+    Line::known("via", ""),
+    Line::known("www-authenticate", ""),
 ];
 
 /// `None` on overflow: continuation bytes could otherwise go on for ever.
@@ -160,21 +160,23 @@ impl Decoder {
         self.table.retained_bytes()
     }
 
-    fn lookup(&self, index: u64) -> Option<(&[u8], &[u8])> {
+    fn lookup(&self, index: u64) -> Option<Line<'_>> {
         let i = usize::try_from(index).ok()?.checked_sub(1)?;
-        if let Some((name, value)) = STATIC.get(i) {
-            return Some((name.as_bytes(), value.as_bytes()));
+        match STATIC.get(i) {
+            Some(&line) => Some(line),
+            None => {
+                let newer = i - STATIC.len();
+                self.table.get(self.table.len().checked_sub(newer + 1)?)
+            }
         }
-        let newer = i - STATIC.len();
-        self.table.get(self.table.len().checked_sub(newer + 1)?)
     }
 
     /// RFC 7541: an entry larger than the table empties it.
-    fn insert(&mut self, name: &[u8], value: &[u8]) {
-        let size = entry_size(name.len() + value.len());
+    fn insert(&mut self, line: Line<'_>) {
+        let size = entry_size(line.name.len() + line.value.len());
         self.table.evict_to(self.max_size.saturating_sub(size));
         if size <= self.max_size {
-            self.table.push(name, value);
+            self.table.push(line);
         }
     }
 
@@ -190,113 +192,131 @@ impl Decoder {
 
     pub fn decode(
         &mut self,
-        buf: &[u8],
-        out: &mut Fields,
-        mut keep: impl FnMut(&Fields) -> bool,
-    ) -> Option<bool> {
-        out.clear();
-        let mut kept = true;
-        self.each_field(buf, out, |out| {
-            kept = kept && keep(out);
-            if !kept {
-                out.clear();
-            }
-        })?;
-        Some(kept)
-    }
-
-    pub fn decode_each(
-        &mut self,
-        buf: &[u8],
-        scratch: &mut Fields,
-        mut each: impl FnMut(&[u8], &[u8]) -> bool,
-    ) -> Option<bool> {
-        scratch.clear();
-        let mut took = true;
-        self.each_field(buf, scratch, |scratch| {
-            if let Some((name, value)) = scratch.last() {
-                took &= each(name, value);
-            }
-            scratch.clear();
-        })?;
-        Some(took)
-    }
-
-    fn each_field(
-        &mut self,
-        mut buf: &[u8],
-        out: &mut Fields,
-        mut after: impl FnMut(&mut Fields),
+        mut block: &[u8],
+        scratch: &mut Vec<u8>,
+        mut each: impl FnMut(Line<'_>),
     ) -> Option<()> {
         let mut started = false;
         let mut size_updates = 0u8;
-        let mut first_size_update = None;
-        while let Some(&first) = buf.first() {
-            let consumed = if first & 0x80 != 0 {
-                let (index, n) = decode_int(buf, 7)?;
-                let (name, value) = self.lookup(index)?;
-                out.push(name, value);
-                n
+        while let Some(&first) = block.first() {
+            let used = if first & 0x80 != 0 {
+                let (index, used) = decode_int(block, 7)?;
+                each(self.lookup(index)?);
+                used
             } else if first & 0x40 != 0 {
-                let consumed = self.read_literal(buf, 6, out)?;
-                let (name, value) = out.last()?;
-                self.insert(name, value);
-                consumed
+                let (line, used) = self.read_literal(block, 6, scratch)?;
+                each(line);
+                self.insert(line);
+                used
             } else if first & 0x20 != 0 {
-                let (new_size, n) = decode_int(buf, 5)?;
+                let (new_size, used) = decode_int(block, 5)?;
                 let new_size = usize::try_from(new_size).ok()?;
                 // Anywhere but at the start of a block, the two tables would part ways.
-                if started
-                    || size_updates >= 2
-                    || first_size_update.is_some_and(|first| new_size < first)
-                    || !self.set_max(new_size)
-                {
+                if started || size_updates >= 2 || !self.set_max(new_size) {
                     return None;
                 }
                 size_updates += 1;
-                first_size_update.get_or_insert(new_size);
-                buf = &buf[n..];
+                block = &block[used..];
                 continue;
             } else {
-                self.read_literal(buf, 4, out)?
+                let (line, used) = self.read_literal(block, 4, scratch)?;
+                each(line);
+                used
             };
             started = true;
-            after(out);
-            buf = &buf[consumed..];
+            block = &block[used..];
         }
         Some(())
     }
 
-    fn read_literal(&self, buf: &[u8], prefix_bits: u8, out: &mut Fields) -> Option<usize> {
-        let (name_index, mut pos) = decode_int(buf, prefix_bits)?;
-        let name = if name_index == 0 {
-            let (name, used) = read_string(&buf[pos..])?;
-            pos += used;
-            name
+    fn read_literal<'a>(
+        &self,
+        block: &'a [u8],
+        prefix_bits: u8,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<(Line<'a>, usize)> {
+        let (index, mut at) = decode_int(block, prefix_bits)?;
+        let named = if index == 0 {
+            let (name, used) = read_string(&block[at..])?;
+            at += used;
+            Named::coded(name, scratch)?
+        } else if index <= STATIC.len() as u64 {
+            Named::known(STATIC[index as usize - 1].name, scratch)
         } else {
-            Coded::Plain(self.lookup(name_index)?.0)
+            Named::copied(self.lookup(index)?.name, scratch)
         };
-        let (value, used) = read_string(&buf[pos..])?;
-        out.push_coded(name, value)?;
-        Some(pos + used)
+        let (value, used) = read_string(&block[at..])?;
+        Some((named.with(value)?, at + used))
     }
 }
 
-/// Without the dynamic table: DoH messages carry too few fields to gain.
+#[derive(Clone, Copy)]
+pub(crate) struct Allowance {
+    size: u16,
+    lowered: bool,
+}
+
+impl Default for Allowance {
+    fn default() -> Self {
+        Self {
+            size: 4096,
+            lowered: false,
+        }
+    }
+}
+
+impl Allowance {
+    pub(crate) const MAX_UPDATE: usize = 3;
+
+    pub(crate) fn limit(&mut self, size: u32) {
+        let size = u16::try_from(size).unwrap_or(u16::MAX);
+        if size < self.size {
+            self.size = size;
+            self.lowered = true;
+        }
+    }
+
+    pub(crate) fn fits(self, entries: usize) -> bool {
+        entries <= usize::from(self.size)
+    }
+
+    /// A peer that lowered the size may refuse a block that does not begin with this.
+    pub(crate) fn announce(&mut self, out: &mut Vec<u8>) {
+        if std::mem::take(&mut self.lowered) {
+            encode_int(out, self.size.into(), 5, 0x20);
+        }
+    }
+}
+
+pub(crate) const fn index_of(name: &str, value: &str) -> u8 {
+    position(&STATIC, name, value) as u8 + 1
+}
+
+pub(crate) const fn recent(newer: u8) -> u8 {
+    STATIC.len() as u8 + 1 + newer
+}
+
+pub(crate) fn encode_literal(out: &mut Vec<u8>, name: u8, value: &str, adds: bool) {
+    let (prefix_bits, high) = if adds { (6, 0x40) } else { (4, 0x00) };
+    encode_int(out, name.into(), prefix_bits, high);
+    encode_string(out, value.as_bytes(), true);
+}
+
 pub fn encode_field(out: &mut Vec<u8>, name: &str, value: &str) {
-    if let Some(first) = STATIC.iter().position(|&(n, _)| n == name) {
+    let (name, value) = (name.as_bytes(), value.as_bytes());
+    if let Some(first) = STATIC.iter().position(|line| line.name == name) {
         // Entries of one name are next to each other.
-        let named = STATIC[first..].iter().take_while(|&&(n, _)| n == name);
-        if let Some(at) = named.map(|&(_, v)| v).position(|v| v == value) {
+        let named = STATIC[first..].iter().take_while(|line| line.name == name);
+        if let Some(at) = named.map(|line| line.value).position(|v| v == value) {
             encode_int(out, (first + at + 1) as u64, 7, 0x80);
             return;
         }
         encode_int(out, (first + 1) as u64, 4, 0x00);
     } else {
         out.push(0x00);
-        encode_string(out, name.as_bytes(), true);
+        encode_string(out, name, true);
     }
-    encode_string(out, value.as_bytes(), true);
+    encode_string(out, value, true);
 }
 
 pub fn encode_response(headers: &[(&str, &str)]) -> Vec<u8> {

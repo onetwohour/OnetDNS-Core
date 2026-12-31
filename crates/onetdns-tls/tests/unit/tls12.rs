@@ -18,47 +18,98 @@ impl Tls12RecordCrypto {
 }
 
 #[test]
-fn prf_deterministic_and_length() {
-    let out = prf(Hash::Sha256, b"secret", "label", b"seed", 100);
-    assert_eq!(out.len(), 100);
-
-    assert_eq!(out, prf(Hash::Sha256, b"secret", "label", b"seed", 100));
-
-    assert_eq!(
-        &prf(Hash::Sha256, b"secret", "label", b"seed", 40),
-        &out[..40]
+fn prf_makes_the_known_sha256_output() {
+    let hex = |text| onetdns_core::from_hex(text).unwrap();
+    let prf = Prf::new(Hash::Sha256, &hex("9bbe436ba940f017b17652849a71db35"));
+    let want = hex(
+        "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9\
+         c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789ba\
+         a48082d122ee42c5a72e5a5110fff70187347b66",
     );
-
-    assert_ne!(
-        prf(Hash::Sha384, b"secret", "label", b"seed", 48),
-        out[..48]
-    );
+    let (first, second) = (hex("a0ba9f936cda3118"), hex("27a6f796ffd5198c"));
+    for len in [12, 32, 40, 100] {
+        let mut out = vec![0; len];
+        prf.fill("test label", &[&first, &second], &mut out);
+        assert_eq!(out, want[..len]);
+    }
 }
 
+/// From Python's hashlib.
 #[test]
-fn master_and_keyblock_symmetry() {
-    let pms = [7u8; 32];
-    let cr = [1u8; 32];
-    let sr = [2u8; 32];
-    let ms = extended_master_secret(Hash::Sha256, &pms, &[3; 32]);
-    assert_eq!(ms.len(), 48);
-    let gcm = suite_info(suites::ECDHE_ECDSA_AES128_GCM_SHA256).unwrap();
-    let km = key_material(&gcm, &ms, &cr, &sr);
-    assert_eq!(km.client_key.len(), 16);
-    assert_eq!(km.server_key.len(), 16);
-    assert_eq!(km.client_iv.len(), 4);
-    assert_ne!(km.client_key, km.server_key);
-    assert_ne!(km.client_iv, km.server_iv);
+fn record_keys_split_the_block_that_follows_the_master_secret() {
+    use suites::*;
+    for (suite, want) in [
+        (
+            ECDHE_ECDSA_AES128_GCM_SHA256,
+            [
+                ("5c73e9df7468c295f4fc6ca4f3ef9328", "ada87a7c"),
+                ("1b868d3a3be1f8383f58e6e2d945af26", "a26ab51a"),
+            ],
+        ),
+        (
+            ECDHE_ECDSA_AES256_GCM_SHA384,
+            [
+                (
+                    "dd506c2ddf900290a18c5c9efb064b2a5c97baa2fc71b26f536f4948cb2efe8a",
+                    "490640b7",
+                ),
+                (
+                    "b44c0dd550695f8c1bbcc264e30162888894f00e027cbf1fdab644d67864173b",
+                    "51c9ad3a",
+                ),
+            ],
+        ),
+        (
+            ECDHE_ECDSA_CHACHA20_SHA256,
+            [
+                (
+                    "5c73e9df7468c295f4fc6ca4f3ef93281b868d3a3be1f8383f58e6e2d945af26",
+                    "73051a647f5a9726e3c4c5e3",
+                ),
+                (
+                    "ada87a7ca26ab51aa1ae58ef4bb56429f384f1816a6f7e75e7e68b04dce47aee",
+                    "bbeb77098d53a81a5b3d87b9",
+                ),
+            ],
+        ),
+    ] {
+        let suite = suite_info(suite).unwrap();
+        let master = extended_master_secret(suite.hash, &[7; 32], &[3; 32]);
+        let mut keys = record_keys(&suite, &master, &[1; 32], &[2; 32]).unwrap();
+        for (crypto, (key, iv)) in keys.iter_mut().zip(want) {
+            let hex = |text| onetdns_core::from_hex(text).unwrap();
+            let mut same = Tls12RecordCrypto::new(suite.aead, &hex(key), &hex(iv)).unwrap();
+            assert_eq!(
+                crypto.seal(ContentType::ApplicationData, b"dns"),
+                same.seal(ContentType::ApplicationData, b"dns"),
+                "{:?}",
+                suite.aead
+            );
+        }
+    }
+}
 
-    let chacha = suite_info(suites::ECDHE_ECDSA_CHACHA20_SHA256).unwrap();
-    let km = key_material(&chacha, &ms, &cr, &sr);
-    assert_eq!(km.client_key.len(), 32);
-    assert_eq!(
-        km.client_iv.len(),
-        12,
-        "RFC 7905 는 키 블록에서 12 바이트 고정 nonce 를 가져오게 합니다"
-    );
-    assert_eq!(km.server_iv.len(), 12);
+/// From Python's hashlib.
+#[test]
+fn each_side_finishes_under_its_own_label() {
+    for (hash, client, server) in [
+        (
+            Hash::Sha256,
+            "4defc31db415603a7ee60639",
+            "6b9cd6e5e894cf6ee55a7c49",
+        ),
+        (
+            Hash::Sha384,
+            "a10a239f0e3680873a2f1ef0",
+            "f470737ca1882154b7547e9e",
+        ),
+    ] {
+        let master = extended_master_secret(hash, &[7; 32], &[3; 32]);
+        for (of_client, want) in [(true, client), (false, server)] {
+            let sent = verify_data(&master, of_client, &[4; 32]);
+            assert_eq!(onetdns_core::to_hex(&sent), want);
+        }
+    }
 }
 
 #[test]

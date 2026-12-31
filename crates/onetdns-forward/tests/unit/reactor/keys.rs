@@ -11,7 +11,7 @@ use crate::reactor::{Completion, ForwardReactor, Io, Slot, Wanted};
 use crate::sealed::{Keeper, Sealed};
 use crate::testing::reactor::{answer, run};
 use crate::testing::sealing::{landed, KeyServer, ANSWER};
-use crate::testing::{mock_udp, query};
+use crate::testing::{mock_udp, query, wait_until};
 use crate::upstream::Upstream;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -21,6 +21,17 @@ const SOON: Duration = Duration::from_millis(50);
 fn sealing(server: &Arc<KeyServer>, then: &[Upstream]) -> Forwarder {
     let upstreams = [&[Upstream::udp(server.addr)], then].concat();
     Forwarder::with_upstreams(upstreams, LIMIT).with_sealer(0, Keeper::new(server.clone()))
+}
+
+fn asking(server: &Arc<KeyServer>) -> Ask {
+    let request = query("sealed.test");
+    Ask {
+        forwarder: Arc::new(sealing(server, &[])),
+        question: request.questions[0].clone(),
+        flags: Wanted::of(&request).unwrap().flags,
+        query: UpstreamQuery::of(&request).unwrap(),
+        slot: 0,
+    }
 }
 
 fn ask(poller: &Poller, reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>) -> Completion {
@@ -183,29 +194,24 @@ fn a_key_that_was_used_is_renewed_once_without_another_query() {
 
 #[test]
 fn a_forwarder_that_is_gone_renews_no_key() {
-    let server = KeyServer::renewed_in(SOON);
+    let servers = [(); 2].map(|()| KeyServer::renewed_in(DAY));
+    let [gone, kept] = [&servers[0], &servers[1]].map(asking);
     let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    ask(&poller, &mut reactor, &Arc::new(sealing(&server, &[])));
-    let due = reactor.next_renewal().unwrap();
-    run_until(&poller, &mut reactor, |_| Instant::now() > due + SOON);
-    assert_eq!(reactor.next_renewal(), None);
-    assert_eq!(server.fetched(), 1);
+    let mut keys = Keys::new(&poller);
+    let (at, now) = (Uptime::now(), Instant::now());
+    keys.renew_at(&gone, 0, at, now);
+    keys.renew_at(&kept, 0, at, now);
+    drop(gone);
+    keys.on_tick(now);
+    assert!(keys.renewals.is_empty());
+    assert!(wait_until(LIMIT, || servers[1].fetched() == 1));
+    assert_eq!(servers[0].fetched(), 0);
 }
 
 #[test]
 fn a_renewal_takes_the_place_of_one_of_the_same_key_only() {
     let server = KeyServer::renewed_in(DAY);
-    let [one, other] = [(); 2].map(|()| {
-        let request = query("sealed.test");
-        Ask {
-            forwarder: Arc::new(sealing(&server, &[])),
-            question: request.questions[0].clone(),
-            flags: Wanted::of(&request).unwrap().flags,
-            query: UpstreamQuery::of(&request).unwrap(),
-            slot: 0,
-        }
-    });
+    let [one, other] = [&server; 2].map(asking);
     let poller = Poller::new().unwrap();
     let mut keys = Keys::new(&poller);
     let (at, now) = (Uptime::now() + LIMIT, Instant::now());

@@ -63,7 +63,9 @@ pub use ascii::{push_ascii, push_decimal};
 pub use base32hex::{
     base32hex_digits, from_base32hex, from_base32hex_array, read_base32hex, to_base32hex,
 };
-pub use base64::{from_base64, from_base64url, push_base64, read_base64, to_base64, to_base64url};
+pub use base64::{
+    from_base64, from_base64url, push_base64, read_base64, read_base64url, to_base64, to_base64url,
+};
 pub use bounded_map::{BoundedMap, Prehashed};
 pub use client::{
     canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, ClientSource, Transport,
@@ -82,7 +84,7 @@ pub use rng::{
     ephemeral_random_array, fill_ephemeral_random, fill_random, random_array, try_fill_random,
     try_random_array,
 };
-pub use secret::{split_url_credentials, SecretBytes, SecretString};
+pub use secret::{ct_eq, split_url_credentials, SecretBytes, SecretString};
 pub use sharded::{Hashed, HashedMap, Sharded};
 pub use snapshot::{slot_count, thread_slot, Snapshot, SnapshotCell};
 

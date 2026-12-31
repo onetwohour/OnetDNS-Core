@@ -7,7 +7,7 @@ use crate::cert::{
 };
 use crate::config::ClientConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
-use crate::keyschedule::{suite_params, KeySchedule, Transcript};
+use crate::keyschedule::{suite_params, EarlySecrets, Transcript};
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, NewSessionTicket, ServerHello, HRR_RANDOM};
@@ -48,7 +48,7 @@ struct Offer {
 
 struct OfferedSession {
     session: TlsSession,
-    schedule: KeySchedule,
+    early: EarlySecrets,
 }
 
 enum Sent {
@@ -71,12 +71,12 @@ impl Client {
         let message = hello_message(&mut hello, session.as_ref(), None)?;
         if let Some(offered) = &session {
             if hello.ext(EXT_EARLY_DATA).is_some() {
-                let mut transcript = Transcript::new(offered.schedule.hash());
+                let mut transcript = Transcript::new(offered.early.hash());
                 transcript.add(&message);
                 let hash = transcript.hash();
                 common.early_secret = Some(Secret {
                     suite: offered.session.suite,
-                    secret: offered.schedule.client_early_traffic_secret(&hash),
+                    secret: offered.early.client_traffic_secret(&hash),
                 });
             }
         }
@@ -246,9 +246,7 @@ impl Client {
                 None => keys.send(&certificate_message(&[]), common),
             }
         }
-        let finished = keys.verify_data(&keys.handshake.client);
-        let finished = HandshakeMsg::new(HandshakeType::Finished, finished);
-        keys.send(&finished, common);
+        keys.send(&keys.finished(&keys.handshake.client), common);
         common.output.push(Output::Secrets(application));
         common.receive_level = Level::Application;
         Ok(State::Tickets(ClientResumption::new(
@@ -316,12 +314,12 @@ impl Offer {
         let exchanged = client_shared_secret(&self.shares, hello)?;
         let session = self.session.as_ref().map(|offered| &offered.session);
         common.resumed = server_resumes(hello, session, hash)?;
-        let (schedule, session) = match self.session.filter(|_| common.resumed) {
-            Some(offered) => (offered.schedule, Some(offered.session)),
-            None => (KeySchedule::new(hash), None),
-        };
+        let offered = self.session.filter(|_| common.resumed);
+        let (session, early) = offered
+            .map(|OfferedSession { session, early }| (session, early))
+            .unzip();
         transcript.add(message);
-        let keys = Keys::new(suite, schedule, transcript, &exchanged, common);
+        let keys = Keys::new(suite, early.as_ref(), transcript, &exchanged, common);
         let offered = self.hello.extensions.iter();
         let offered = offered.map(|extension| extension.ext_type).collect();
         Ok(State::EncryptedExtensions(keys, offered, session))
@@ -348,9 +346,7 @@ impl Offer {
         if let Some(group) = group {
             self.shares = vec![new_key_exchange(group)?];
         }
-        self.session = self
-            .session
-            .filter(|offered| offered.schedule.hash() == hash);
+        self.session = self.session.filter(|offered| offered.early.hash() == hash);
         let extensions = &mut self.hello.extensions;
         extensions.retain(|e| !matches!(e.ext_type, EXT_EARLY_DATA | EXT_PRE_SHARED_KEY));
         for extension in extensions.iter_mut() {
@@ -375,8 +371,8 @@ impl Offer {
 impl OfferedSession {
     fn new(session: TlsSession) -> Result<Self, TlsError> {
         let hash = session.hash().ok_or(TlsError::Internal)?;
-        let schedule = KeySchedule::new_with_psk(hash, &session.psk);
-        Ok(Self { session, schedule })
+        let early = EarlySecrets::new(hash, &session.psk);
+        Ok(Self { session, early })
     }
 }
 
@@ -456,10 +452,10 @@ fn hello_message(
     offered: Option<&OfferedSession>,
     before: Option<&Transcript>,
 ) -> Result<HandshakeMsg, TlsError> {
-    let Some(OfferedSession { session, schedule }) = offered else {
+    let Some(OfferedSession { session, early }) = offered else {
         return Ok(hello.to_handshake());
     };
-    let hash = schedule.hash();
+    let hash = early.hash();
     let age = session.obfuscated_age(onetdns_core::unix_now_ms());
     hello.extensions.push(Extension::pre_shared_key_client(
         &session.ticket,
@@ -468,7 +464,7 @@ fn hello_message(
     ));
     let mut message = hello.to_handshake();
     let before = before.cloned().unwrap_or_else(|| Transcript::new(hash));
-    let binder = psk_binder(schedule, before, &message, 2 + 1 + hash.len())?;
+    let binder = psk_binder(early, before, &message, 2 + 1 + hash.len())?;
     let at = message.body.len() - binder.len();
     message.body[at..].copy_from_slice(&binder);
     Ok(message)

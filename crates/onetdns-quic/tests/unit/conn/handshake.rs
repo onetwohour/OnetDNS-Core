@@ -970,7 +970,7 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
             first_range,
             ranges,
             ..
-        }) = server.spaces[space].ack()
+        }) = server.spaces[space].ack(0)
         else {
             panic!("{space} 공간에서 받은 패킷이 없습니다");
         };

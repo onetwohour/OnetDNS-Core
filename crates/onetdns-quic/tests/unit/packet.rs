@@ -1,14 +1,11 @@
 use super::*;
 use crate::protect::Suite;
-use crate::testing::{hex, protect, protect_long, protect_short};
+use crate::testing::{hex, next_key, packet_keys, protect, protect_long, protect_short};
 
 fn initial_keys() -> (PacketKeys, PacketKeys) {
-    let (client, server) = crate::initial_secrets(&hex("8394c8f03e515708"));
-    (Suite::INITIAL.keys(&client), Suite::INITIAL.keys(&server))
-}
-
-fn next_key(secret: &[u8]) -> PacketKey {
-    Suite::INITIAL.packet_key(&Suite::INITIAL.next_secret(secret))
+    crate::initial_secrets(&hex("8394c8f03e515708"))
+        .map(|secret| packet_keys(Suite::INITIAL, &secret))
+        .into()
 }
 
 #[test]
@@ -40,12 +37,12 @@ fn rfc9001_a3_server_initial() {
 fn rfc9001_a5_chacha20_short_header() {
     let suite = Suite::from_tls(0x1303).unwrap();
     let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
-    let keys = suite.keys(&secret);
+    let keys = packet_keys(suite, &secret);
     let mut protected = hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb");
     let pn = 654_360_564;
     assert_eq!(protect_short(&keys, &[], pn, 3, &[0x01], false), protected);
 
-    let next = suite.packet_key(&suite.next_secret(&secret));
+    let next = next_key(suite, &secret);
     let (sp, next_phase) =
         unprotect_short(&keys, &next, false, &mut protected, 0, pn - 1).expect("해제");
     assert!(!next_phase);
@@ -76,7 +73,7 @@ fn server_keys_roundtrip_with_pn_len_1() {
 
 #[test]
 fn protect_rejects_oversized_connection_ids_and_tokens() {
-    let keys = Suite::INITIAL.keys(&[0x42; 32]);
+    let keys = packet_keys(Suite::INITIAL, &[0x42; 32]);
     let initial = |dcid: &[u8], token: &[u8]| {
         protect_long(&keys, ptype::INITIAL, dcid, b"scid", token, 1, 1, &[0; 32])
     };
@@ -101,8 +98,8 @@ fn tampered_packet_fails() {
 #[test]
 fn packet_too_short_for_the_sample_is_malformed() {
     let secret = [0x77u8; 32];
-    let keys = Suite::INITIAL.keys(&secret);
-    let next = next_key(&secret);
+    let keys = packet_keys(Suite::INITIAL, &secret);
+    let next = next_key(Suite::INITIAL, &secret);
     let mut pkt = protect_short(&keys, b"SRVCID01", 9, 4, b"", false);
     let len = pkt.len();
     assert_eq!(len, 1 + 8 + 4 + 16, "표본만 겨우 담는 패킷이어야 합니다");
@@ -128,7 +125,7 @@ fn rfc9000_a3_decode_pn() {
 
 #[test]
 fn handshake_packet_roundtrip() {
-    let keys = Suite::INITIAL.keys(&[0x5a; 32]);
+    let keys = packet_keys(Suite::INITIAL, &[0x5a; 32]);
     let payload = b"CRYPTO frame: EncryptedExtensions..Finished bytes";
     let mut pkt = protect_long(
         &keys,
@@ -170,14 +167,21 @@ fn long_headers_of_another_version_or_past_the_accepted_lengths_are_refused() {
 #[test]
 fn short_packet_roundtrip() {
     let secret = [0x77u8; 32];
-    let keys = Suite::INITIAL.keys(&secret);
+    let keys = packet_keys(Suite::INITIAL, &secret);
     let dcid = b"SRVCID01";
     let payload = b"\x00\x20 DoQ STREAM frame with DNS message would be here";
     let mut pkt = protect_short(&keys, dcid, 42, 2, payload, false);
 
     assert_eq!(pkt[0] & 0x80, 0);
-    let (sp, next_phase) =
-        unprotect_short(&keys, &next_key(&secret), false, &mut pkt, dcid.len(), 0).expect("해제");
+    let (sp, next_phase) = unprotect_short(
+        &keys,
+        &next_key(Suite::INITIAL, &secret),
+        false,
+        &mut pkt,
+        dcid.len(),
+        0,
+    )
+    .expect("해제");
     assert!(!next_phase);
     assert_eq!(sp.pn, 42);
     assert_eq!(sp.payload, payload);
@@ -186,18 +190,32 @@ fn short_packet_roundtrip() {
 #[test]
 fn flipped_key_phase_opens_with_the_next_key() {
     let secret = [0x77u8; 32];
-    let receiver = Suite::INITIAL.keys(&secret);
-    let mut sender = Suite::INITIAL.keys(&secret);
-    sender.packet = next_key(&secret);
+    let receiver = packet_keys(Suite::INITIAL, &secret);
+    let mut sender = packet_keys(Suite::INITIAL, &secret);
+    sender.packet = next_key(Suite::INITIAL, &secret);
     let mut pkt = protect_short(&sender, b"SRVCID01", 9, 2, b"next phase", true);
 
     let mut copy = pkt.clone();
-    let (sp, next_phase) =
-        unprotect_short(&receiver, &next_key(&secret), false, &mut copy, 8, 0).expect("해제");
+    let (sp, next_phase) = unprotect_short(
+        &receiver,
+        &next_key(Suite::INITIAL, &secret),
+        false,
+        &mut copy,
+        8,
+        0,
+    )
+    .expect("해제");
     assert!(next_phase);
     assert_eq!(sp.payload, b"next phase");
     assert_eq!(
-        unprotect_short(&receiver, &next_key(&secret), true, &mut pkt, 8, 0),
+        unprotect_short(
+            &receiver,
+            &next_key(Suite::INITIAL, &secret),
+            true,
+            &mut pkt,
+            8,
+            0
+        ),
         Err(OpenError::Unauthenticated),
         "Key Phase 비트가 현재 단계와 같으면 현재 키로만 열어야 합니다"
     );
@@ -222,7 +240,7 @@ fn reserved_bits_are_reported_once_the_packet_opens() {
         };
         protect(&client, &header, 2, 4, &[1; 30], bits)
     };
-    let next = next_key(&[0; 32]);
+    let next = next_key(Suite::INITIAL, &[0; 32]);
     let open_long = |pkt: &[u8]| {
         let mut pkt = pkt.to_vec();
         let packet = unprotect_long(&client, &mut pkt, 1).expect("해제");
@@ -245,22 +263,38 @@ fn reserved_bits_are_reported_once_the_packet_opens() {
 #[test]
 fn short_payload_is_padded_for_the_sample() {
     let secret = [0x5au8; 32];
-    let keys = Suite::INITIAL.keys(&secret);
+    let keys = packet_keys(Suite::INITIAL, &secret);
     let mut pkt = protect_short(&keys, &[], 3, 1, &[0x01], false);
     assert_eq!(pkt.len(), 1 + 1 + 3 + 16);
 
-    let (sp, _) = unprotect_short(&keys, &next_key(&secret), false, &mut pkt, 0, 2).expect("해제");
+    let (sp, _) = unprotect_short(
+        &keys,
+        &next_key(Suite::INITIAL, &secret),
+        false,
+        &mut pkt,
+        0,
+        2,
+    )
+    .expect("해제");
     assert_eq!(sp.payload, [0x01, 0, 0]);
 }
 
 #[test]
 fn short_packet_with_zero_length_dcid_roundtrips() {
     let secret = [0x5au8; 32];
-    let keys = Suite::INITIAL.keys(&secret);
+    let keys = packet_keys(Suite::INITIAL, &secret);
     let mut pkt = protect_short(&keys, &[], 7, 4, &[0x1e], false);
     assert!(!pkt.is_empty());
 
-    let (sp, _) = unprotect_short(&keys, &next_key(&secret), false, &mut pkt, 0, 0).expect("해제");
+    let (sp, _) = unprotect_short(
+        &keys,
+        &next_key(Suite::INITIAL, &secret),
+        false,
+        &mut pkt,
+        0,
+        0,
+    )
+    .expect("해제");
     assert_eq!(sp.pn, 7);
     assert_eq!(sp.payload[0], 0x1e);
 }
@@ -268,14 +302,14 @@ fn short_packet_with_zero_length_dcid_roundtrips() {
 #[test]
 fn short_packet_large_pn_decoded() {
     let secret = [0x11u8; 32];
-    let keys = Suite::INITIAL.keys(&secret);
+    let keys = packet_keys(Suite::INITIAL, &secret);
     let dcid = b"cid00001";
     let pn = 0x10001u64;
     let mut pkt = protect_short(&keys, dcid, pn, 2, &[0xCD; 40], false);
 
     let (sp, _) = unprotect_short(
         &keys,
-        &next_key(&secret),
+        &next_key(Suite::INITIAL, &secret),
         false,
         &mut pkt,
         dcid.len(),
@@ -287,7 +321,7 @@ fn short_packet_large_pn_decoded() {
 
 #[test]
 fn coalesced_consumed_points_to_next() {
-    let keys = Suite::INITIAL.keys(&[0x33; 32]);
+    let keys = packet_keys(Suite::INITIAL, &[0x33; 32]);
     let mut pkt = protect_long(
         &keys,
         ptype::HANDSHAKE,

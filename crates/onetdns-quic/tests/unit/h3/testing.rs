@@ -1,12 +1,14 @@
 use crate::conn::Connection;
 use crate::h3::control::UNI_CONTROL;
 use crate::h3::frames::frame_header;
+use crate::h3::message::decode;
 use crate::h3::{
     encode_frame, H3Client, H3Connection, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS,
     PEER_UNI_STREAMS,
 };
 use crate::params::TransportParams;
 use crate::{qpack, varint};
+use onetdns_http2::Fields;
 
 pub(super) fn message(frames: &[(u64, &[u8])]) -> Vec<u8> {
     let mut stream = Vec::new();
@@ -32,6 +34,12 @@ pub(super) fn fresh(body: &[u8]) -> onetdns_http2::HttpResponse {
         body: body.to_vec(),
         age: 0,
     }
+}
+
+pub(super) fn fields_of(section: &[u8]) -> Fields {
+    let mut fields = Fields::default();
+    decode(section, |line| fields.push(line.name, line.value)).unwrap();
+    fields
 }
 
 pub(super) fn encoded_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {

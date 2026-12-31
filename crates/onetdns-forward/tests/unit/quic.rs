@@ -256,6 +256,37 @@ fn a_connection_no_query_waits_on_sends_no_ping() {
 }
 
 #[test]
+fn a_connection_put_aside_owes_its_server_no_acknowledgment() {
+    for protocol in PROTOCOLS {
+        let upstream = serve(protocol, answer_all);
+        let mut conn = connect(protocol, &upstream);
+        ask(&mut conn).unwrap();
+        ask(&mut conn).unwrap();
+        let soon = Instant::now() + Duration::from_secs(1);
+        let owes = |conn: &QuicConn| conn.wake_by().is_some_and(|at| at < soon);
+        assert!(
+            owes(&conn),
+            "{}: 답의 ACK 를 미루지 않았습니다",
+            protocol.name()
+        );
+        assert!(conn.rest(Instant::now()));
+        assert!(!owes(&conn), "{}", protocol.name());
+    }
+}
+
+#[test]
+fn a_connection_that_cannot_send_is_not_put_aside() {
+    for protocol in PROTOCOLS {
+        let upstream = serve(protocol, answer_all);
+        let mut conn = connect(protocol, &upstream);
+        ask(&mut conn).unwrap();
+        conn.sock = upstream::udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        conn.client.conn_mut().ping();
+        assert!(!conn.rest(Instant::now()), "{}", protocol.name());
+    }
+}
+
+#[test]
 fn an_acknowledgment_read_late_does_not_lengthen_the_round_trip() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);

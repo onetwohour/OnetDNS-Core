@@ -39,7 +39,10 @@ pub(super) fn initial_window(value: u32) -> Vec<u8> {
 pub(super) fn h2_connect_with(addr: std::net::SocketAddr, peer_settings: &[u8]) -> TcpStream {
     let mut client = deadline_connect(addr);
     client.write_all(frame::PREFACE).unwrap();
-    send_frame(&mut client, frame_type::SETTINGS, 0, 0, peer_settings).unwrap();
+    let mut payload = settings::HEADER_TABLE_SIZE.to_be_bytes().to_vec();
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(peer_settings);
+    send_frame(&mut client, frame_type::SETTINGS, 0, 0, &payload).unwrap();
     client
 }
 

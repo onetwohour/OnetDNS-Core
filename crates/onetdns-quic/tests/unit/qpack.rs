@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_http2::Fields;
 
 fn encoded(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut section = Vec::new();
@@ -8,55 +9,19 @@ fn encoded(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
 
 fn decoded(buf: &[u8]) -> Option<Fields> {
     let mut out = Fields::default();
-    decode(buf, &mut out, |_| true).map(|_| out)
+    decode(buf, &mut Vec::new(), |line| out.push(line.name, line.value))?;
+    Some(out)
 }
 
 #[test]
-fn a_refused_list_is_dropped_and_the_rest_still_checked() {
-    let section = encoded(&[
-        (b"x-name", &[b'v'; 100]),
-        (b"x-other", b"value"),
-        (b"x-last", b"v"),
-    ]);
-    let mut out = Fields::default();
-    assert_eq!(
-        decode(&section, &mut out, |fields| fields.iter().len() < 2),
-        Some(false)
-    );
-    assert!(out.is_empty(), "거절한 목록을 남겼습니다");
-    let mut table_reference = section.clone();
-    table_reference.push(0x80);
-    assert_eq!(
-        decode(&table_reference, &mut out, |_| false),
-        None,
-        "거절한 뒤의 줄도 검사해야 합니다"
-    );
-    let mut lines = Vec::new();
-    let took = decode_each(&section, &mut out, |name, value| {
-        lines.push((name.to_vec(), value.len()));
-        true
-    });
-    assert_eq!(took, Some(true));
-    assert_eq!(
-        lines,
-        [
-            (b"x-name".to_vec(), 100),
-            (b"x-other".to_vec(), 5),
-            (b"x-last".to_vec(), 1)
-        ]
-    );
-    assert_eq!(
-        decode_each(&section, &mut out, |name, _| name != b"x-other"),
-        Some(false)
-    );
-}
-
-#[test]
-fn static_table_key_entries() {
-    assert_eq!(STATIC[20], (":method", "POST"));
-    assert_eq!(STATIC[25], (":status", "200"));
-    assert_eq!(STATIC[44], ("content-type", "application/dns-message"));
-    assert_eq!(STATIC.len(), 99);
+fn the_static_table_is_judged_as_what_a_peer_sends() {
+    for (index, line) in (0..).zip(STATIC) {
+        assert_eq!(line, Line::new(line.name, line.value));
+        assert_eq!(static_line(index), Some(line));
+    }
+    assert_eq!(static_line(99), None);
+    assert_eq!(index_of(":method", "POST"), 20);
+    assert_eq!(index_of("content-type", "application/dns-message"), 44);
 }
 
 #[test]

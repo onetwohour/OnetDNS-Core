@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use onetdns_http2::server::ODOH_CONFIGS_PATH;
 use onetdns_tls::hpke::{
-    self, HpkeError, PrivateKey, SenderContext, N_ENC, N_H, N_K, N_N, N_PK, N_T,
+    self, HpkeError, MessageKey, PrivateKey, SenderContext, N_ENC, N_H, N_K, N_PK, N_T,
 };
+use onetdns_tls::kdf::{Hash, Kdf};
 use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
 
@@ -17,6 +18,7 @@ const VERSION: u16 = 0x0001;
 const QUERY: u8 = 0x01;
 const RESPONSE: u8 = 0x02;
 const QUERY_INFO: &[u8] = b"odoh query";
+const RESPONSE_LABEL: &[u8] = b"odoh response";
 
 /// max(N_N, N_K).
 const RESPONSE_NONCE_LEN: usize = 16;
@@ -55,9 +57,7 @@ impl From<HpkeError> for OdohError {
     fn from(error: HpkeError) -> Self {
         match error {
             HpkeError::Open => OdohError::Decrypt,
-            HpkeError::InvalidKey | HpkeError::MessageLimit | HpkeError::TooLong => {
-                OdohError::Malformed
-            }
+            HpkeError::InvalidKey | HpkeError::MessageLimit => OdohError::Malformed,
         }
     }
 }
@@ -95,32 +95,23 @@ impl TargetKey {
         if key_id != self.config.key_id {
             return Err(OdohError::UnknownKey);
         }
-        if encrypted.len() < N_ENC + N_T {
-            return Err(OdohError::Malformed);
-        }
-        let (enc, ciphertext) = encrypted.split_at(N_ENC);
+        let (enc, ciphertext) = encrypted
+            .split_first_chunk::<N_ENC>()
+            .ok_or(OdohError::Malformed)?;
         let mut context = hpke::setup_receiver(enc, &self.secret, QUERY_INFO)?;
         let mut plaintext = Zeroizing::new(context.open(aad, ciphertext)?);
         let dns_len = plaintext_dns_len(&plaintext)?;
         let nonce = onetdns_core::rng::random_array();
-        let mut secret = Zeroizing::new([0u8; N_K]);
-        context.export(b"odoh response", &mut *secret)?;
-        let (key, aead_nonce) = response_keys(&secret, &plaintext, &nonce)?;
+        let key = response_key(context.export(RESPONSE_LABEL), &plaintext, &nonce);
         plaintext.truncate(2 + dns_len);
         plaintext.drain(..2);
-        let response = ResponseKey {
-            nonce,
-            key,
-            aead_nonce,
-        };
-        Ok((plaintext, response))
+        Ok((plaintext, ResponseKey { nonce, key }))
     }
 }
 
 pub struct ResponseKey {
     nonce: [u8; RESPONSE_NONCE_LEN],
-    key: Zeroizing<[u8; N_K]>,
-    aead_nonce: [u8; N_N],
+    key: MessageKey,
 }
 
 impl ResponseKey {
@@ -131,7 +122,7 @@ impl ResponseKey {
         let start = message.len();
         put_padded(&mut message, dns, padding);
         let (head, plaintext) = message.split_at_mut(start);
-        let tag = hpke::seal(&self.key, &self.aead_nonce, &head[..aad], plaintext);
+        let tag = self.key.seal(&head[..aad], plaintext);
         message.extend_from_slice(&tag);
         Ok(message)
     }
@@ -152,8 +143,8 @@ impl PublicConfig {
         contents.extend_from_slice(&hpke::AEAD_ID.to_be_bytes());
         put_u16_len(&mut contents, &public_key);
         let mut key_id = [0u8; N_H];
-        hpke::expand(&hpke::extract(b"", &contents), b"odoh key id", &mut key_id)
-            .expect("N_H is within the HKDF limit");
+        let (_, kdf) = Kdf::extract(Hash::Sha256, b"", &[&contents]);
+        kdf.expand(&[b"odoh key id"], &mut key_id);
         Self {
             public_key,
             contents,
@@ -212,30 +203,18 @@ pub struct PendingQuery {
 impl PendingQuery {
     pub fn open_response(&self, message: &[u8]) -> Result<Vec<u8>, OdohError> {
         let (nonce, aad, encrypted) = parse_message(message, RESPONSE)?;
-        let mut secret = Zeroizing::new([0u8; N_K]);
-        self.context.export(b"odoh response", &mut *secret)?;
-        let (key, aead_nonce) = response_keys(&secret, &self.plaintext, nonce)?;
-        let plaintext = Zeroizing::new(hpke::open(&key, &aead_nonce, aad, encrypted)?);
+        let key = response_key(self.context.export(RESPONSE_LABEL), &self.plaintext, nonce);
+        let plaintext = Zeroizing::new(key.open(aad, encrypted)?);
         let dns_len = plaintext_dns_len(&plaintext)?;
         Ok(plaintext[2..2 + dns_len].to_vec())
     }
 }
 
 /// derive_secrets of RFC 9230.
-fn response_keys(
-    secret: &[u8; N_K],
-    query_plaintext: &[u8],
-    nonce: &[u8],
-) -> Result<(Zeroizing<[u8; N_K]>, [u8; N_N]), OdohError> {
-    let mut salt = Zeroizing::new(Vec::with_capacity(query_plaintext.len() + 2 + nonce.len()));
-    salt.extend_from_slice(query_plaintext);
-    put_u16_len(&mut salt, nonce);
-    let prk = hpke::extract(&salt, secret);
-    let mut key = Zeroizing::new([0u8; N_K]);
-    let mut aead_nonce = [0u8; N_N];
-    hpke::expand(&prk, b"odoh key", &mut *key)?;
-    hpke::expand(&prk, b"odoh nonce", &mut aead_nonce)?;
-    Ok((key, aead_nonce))
+fn response_key(secret: Zeroizing<[u8; N_K]>, query_plaintext: &[u8], nonce: &[u8]) -> MessageKey {
+    let nonce_len = (nonce.len() as u16).to_be_bytes();
+    let salt = Zeroizing::new([query_plaintext, &nonce_len, nonce].concat());
+    MessageKey::derive(&salt, &*secret, b"odoh key", b"odoh nonce")
 }
 
 fn padding(dns: usize, block: usize, overhead: usize) -> Result<usize, OdohError> {

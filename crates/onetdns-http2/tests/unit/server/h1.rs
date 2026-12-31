@@ -365,7 +365,7 @@ fn heads_that_could_be_read_two_ways_are_refused() {
         b"POST /dns-query?x HTTP/1.1\r\nhost:\tdns.test \r\nCONTENT-LENGTH: 3\r\nContent-Type: application/dns-message",
     )
     .expect("정상 헤더를 거절했습니다");
-    assert_eq!(head.method, b"POST");
+    assert_eq!(head.method, Method::Post);
     assert_eq!(head.target, b"/dns-query?x");
     assert_eq!(head.content_length, Some(3));
     assert!(
@@ -391,6 +391,7 @@ fn post_bodies_are_read_by_their_declared_length() {
         ("길이 없음", post("", "dns"), "411"),
         ("DNS 메시지보다 긴 본문", post(&too_long, ""), "413"),
         ("DoH 요청 예산보다 긴 본문", past_budget.into_bytes(), "413"),
+        ("빈 본문", post("Content-Length: 0\r\n", ""), "400"),
         (
             "선언보다 긴 본문",
             post("Content-Length: 2\r\n", "dns"),

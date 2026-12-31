@@ -3,7 +3,7 @@ use crate::testing::hex;
 
 fn expanded(suite: Suite, secret: &[u8], label: &str, len: usize) -> Vec<u8> {
     let mut out = vec![0; len];
-    suite.expand(secret, label, &mut out);
+    suite.kdf(secret).expand_label(label, b"", &mut out);
     out
 }
 
@@ -34,7 +34,7 @@ fn initial_suite_is_tls_aes_128_gcm_sha256() {
 
 #[test]
 fn rfc9001_a1_initial_keys() {
-    let (client, server) = crate::initial_secrets(&hex("8394c8f03e515708"));
+    let [client, server] = crate::initial_secrets(&hex("8394c8f03e515708"));
     assert_eq!(
         client[..],
         hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
@@ -82,7 +82,7 @@ fn sha384_suite_derives_with_sha384() {
         hex("307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5")
     );
     assert_eq!(
-        *suite.next_secret(&secret),
+        suite.kdf(&secret).derive("quic ku", b"")[..],
         hex("d21f524277390ba96b86484d9c687f850f1e4d1f997033bba06051129179a762a94067d065f3f715e83d65a7bf8c79b9")
     );
 }
@@ -92,7 +92,7 @@ fn rfc9001_a5_next_phase_secret() {
     let suite = Suite::from_tls(0x1303).unwrap();
     let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
     assert_eq!(
-        *suite.next_secret(&secret),
+        suite.kdf(&secret).derive("quic ku", b"")[..],
         hex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")
     );
 }

@@ -72,7 +72,7 @@ const EXPORTS: [(&str, &str); 3] = [
 fn vector_contexts() -> ([u8; N_ENC], SenderContext, ReceiverContext) {
     let sk_e = PrivateKey::derive(&hex(IKM_E));
     let sk_r = PrivateKey::derive(&hex(IKM_R));
-    let (enc, sender) = setup_sender_with(&hex(PK_RM), &hex(INFO), &sk_e).unwrap();
+    let (enc, sender) = setup_sender_with(&array(PK_RM), &hex(INFO), &sk_e).unwrap();
     let receiver = setup_receiver(&enc, &sk_r, &hex(INFO)).unwrap();
     (enc, sender, receiver)
 }
@@ -91,11 +91,11 @@ fn derived_key_pairs_match_the_rfc_vectors() {
 fn both_sides_reach_the_rfc_key_schedule() {
     let sk_e = PrivateKey::derive(&hex(IKM_E));
     let sk_r = PrivateKey::derive(&hex(IKM_R));
-    let sent = sk_e.dh(&hex(PK_RM)).unwrap();
-    let received = sk_r.dh(&hex(PK_EM)).unwrap();
+    let sent = sk_e.dh(&array(PK_RM)).unwrap();
+    let received = sk_r.dh(&array(PK_EM)).unwrap();
     for dh in [sent, received] {
         assert_eq!(
-            *extract_and_expand(&dh, &hex(PK_EM), &hex(PK_RM)),
+            *extract_and_expand(&dh, &array(PK_EM), &array(PK_RM)),
             array::<32>(SHARED_SECRET)
         );
     }
@@ -134,19 +134,8 @@ fn sealing_in_sequence_matches_the_rfc_ciphertexts() {
 fn exports_match_the_rfc_values() {
     let (_, sender, receiver) = vector_contexts();
     for (context, want) in EXPORTS {
-        for exported in [
-            {
-                let mut out = [0u8; 32];
-                sender.export(&hex(context), &mut out).unwrap();
-                out
-            },
-            {
-                let mut out = [0u8; 32];
-                receiver.export(&hex(context), &mut out).unwrap();
-                out
-            },
-        ] {
-            assert_eq!(exported, array::<32>(want), "context {context:?}");
+        for exported in [sender.export(&hex(context)), receiver.export(&hex(context))] {
+            assert_eq!(*exported, array::<32>(want), "context {context:?}");
         }
     }
 }
@@ -163,14 +152,10 @@ fn a_failed_open_leaves_the_sequence_where_it_was() {
 }
 
 #[test]
-fn low_order_and_malformed_public_keys_are_refused() {
+fn low_order_public_keys_are_refused() {
     // The all-zero point is of low order: any private key gives the all-zero secret.
     assert_eq!(
         setup_sender(&[0u8; 32], b"").err(),
-        Some(HpkeError::InvalidKey)
-    );
-    assert_eq!(
-        setup_sender(&[9u8; 31], b"").err(),
         Some(HpkeError::InvalidKey)
     );
     let sk_r = PrivateKey::generate();
@@ -194,11 +179,17 @@ fn fresh_ephemeral_keys_still_reach_the_receiver() {
     assert_eq!(wrong_info.open(b"aad", &ct), Err(HpkeError::Open));
 }
 
+/// These come from Node's crypto.
 #[test]
-fn export_length_is_bounded_by_the_kdf() {
-    let (_, sender, _) = vector_contexts();
-    let mut at_limit = vec![0u8; 255 * N_H];
-    assert!(sender.export(b"", &mut at_limit).is_ok());
-    let mut over = vec![0u8; 255 * N_H + 1];
-    assert_eq!(sender.export(b"", &mut over), Err(HpkeError::TooLong));
+fn a_message_key_and_its_nonce_have_labels_of_their_own() {
+    let derived = MessageKey::derive(b"salt", b"secret", b"a key", b"a nonce");
+    assert_eq!(*derived.key, array("13c8baef667352e9f3f8628cddea4642"));
+    assert_eq!(derived.nonce, array("cd7355536505594ce9b19ce0"));
+}
+
+#[test]
+fn the_hash_of_no_psk_id_is_what_the_kdf_makes_of_it() {
+    let labeled = [LABEL_PREFIX, &HPKE_SUITE, b"psk_id_hash", b""];
+    let (hash, _) = Kdf::extract(Hash::Sha256, b"", &labeled);
+    assert_eq!(hash[..], PSK_ID_HASH);
 }

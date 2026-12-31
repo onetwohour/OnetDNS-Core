@@ -16,15 +16,18 @@ fn token_depends_on_the_key_and_the_connection_id() {
 
 #[test]
 fn the_sockets_of_an_address_make_different_tokens() {
-    let key = |secret: &[u8], socket| ResetKey::derive(secret).for_socket(socket).0;
-    assert_eq!(key(b"private key", 1), key(b"private key", 1));
-    assert_ne!(key(b"private key", 0), key(b"private key", 1));
-    assert_ne!(key(b"private key", 1), key(b"other key", 1));
+    let token = |secret: &[u8], socket| {
+        let key = ResetKey::derive(secret).for_socket(socket);
+        key.token(b"SERVERID")
+    };
+    assert_eq!(token(b"private key", 1), token(b"private key", 1));
+    assert_ne!(token(b"private key", 0), token(b"private key", 1));
+    assert_ne!(token(b"private key", 1), token(b"other key", 1));
 }
 
 #[test]
 fn reset_is_a_short_header_packet_smaller_than_what_it_answers() {
-    let key = ResetKey::generate();
+    let key = ResetKey::derive(b"private key");
     let mut reset = Vec::new();
     for received in [0, 1, 20, MIN_RESET_LEN] {
         assert!(

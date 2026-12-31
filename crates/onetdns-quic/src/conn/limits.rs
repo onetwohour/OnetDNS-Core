@@ -1,6 +1,6 @@
 use super::cid::PEER_CID_LIMIT;
 use crate::cid::MAX_CID_LEN;
-use crate::params::{TransportParams, MAX_STREAMS_LIMIT};
+use crate::params::{TransportParams, DEFAULT_MAX_ACK_DELAY_MS, MAX_STREAMS_LIMIT};
 use crate::varint;
 
 /// RFC 9000: a smaller datagram with an Initial is dropped.
@@ -41,6 +41,12 @@ pub(super) const fn close_reason_room(token: usize) -> usize {
         - MAX_SHORT_HEADER_OVERHEAD;
     frames / 3 - MAX_CLOSE_FRAME_OVERHEAD
 }
+
+/// Windows ends a wait at a tick, of 64 a second.
+const WAIT_OVERRUN_MS: u64 = if cfg!(windows) { 16 } else { 1 };
+
+/// Peers allow for the default delay anyway, so waiting this long slows no loss recovery.
+pub(super) const ACK_DELAY_MS: u64 = DEFAULT_MAX_ACK_DELAY_MS - WAIT_OVERRUN_MS;
 
 /// A client repeats it in every Initial, beside the longest ACK and three close frames.
 pub(crate) const MAX_RETRY_TOKEN: usize = {

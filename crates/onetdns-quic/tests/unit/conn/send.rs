@@ -1,6 +1,6 @@
 use super::*;
 use crate::conn::limits::{
-    MAX_ACK_FRAME, MAX_LONG_HEADER_OVERHEAD, MAX_RECV_UDP_PAYLOAD, MAX_RETRY_TOKEN,
+    ACK_DELAY_MS, MAX_ACK_FRAME, MAX_LONG_HEADER_OVERHEAD, MAX_RECV_UDP_PAYLOAD, MAX_RETRY_TOKEN,
 };
 use crate::conn::queue::StreamRange;
 use crate::conn::recovery::ack_ranges;
@@ -240,9 +240,9 @@ fn the_longest_ack_fits_beside_the_longest_token() {
     let mut space = SpaceState::default();
     let first = 1 << 40;
     for pn in (first..first + u64::from(u128::BITS)).step_by(2) {
-        assert!(space.accept_packet_number(pn));
+        assert!(space.accept_packet_number(pn, 0));
     }
-    let ack = space.ack().unwrap();
+    let ack = space.ack(0).unwrap();
     let Frame::Ack { ranges, .. } = &ack else {
         panic!("ACK frame expected");
     };
@@ -389,6 +389,76 @@ fn a_ping_is_acknowledged() {
     client.recv_copy(&ack).unwrap();
     assert_eq!(client.bytes_in_flight(), 0);
     assert_eq!(client.last_activity_ms(), 1_040);
+}
+
+fn query_arriving_at(now: u64) -> (Connection, Connection) {
+    let (mut client, mut server) = established_doq_pair();
+    client.set_now(now);
+    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    let query = client.due_datagram().expect("질의 패킷");
+    server.set_now(now);
+    server.recv_copy(&query).unwrap();
+    assert_eq!(server.take_stream_requests().len(), 1);
+    (client, server)
+}
+
+#[test]
+fn an_answer_takes_the_ack_of_its_query_along() {
+    let (mut client, mut server) = query_arriving_at(1_000);
+    assert_eq!(server.due_datagram(), None, "답보다 먼저 ACK 만 보냈습니다");
+    let answered = 1_000 + ACK_DELAY_MS - 1;
+    server.set_now(answered);
+    server.send_dns_message(0, b"\x00\x00 ANSWER").unwrap();
+    let answer = server.due_datagram().expect("답 패킷");
+    assert_eq!(server.due_datagram(), None);
+    let before = client.srtt_ms();
+    client.set_now(answered);
+    client.recv_copy(&answer).unwrap();
+    assert_eq!(client.bytes_in_flight(), 0, "답에 ACK 가 없습니다");
+    assert_eq!(
+        client.srtt_ms(),
+        before,
+        "ACK 가 기다린 시간을 왕복 시간으로 셌습니다"
+    );
+    server.set_now(answered + ACK_DELAY_MS);
+    assert_eq!(server.due_datagram(), None, "ACK 를 두 번 보냈습니다");
+}
+
+#[test]
+fn an_ack_that_nothing_takes_along_leaves_by_itself() {
+    let (mut client, mut server) = query_arriving_at(1_000);
+    let due = 1_000 + ACK_DELAY_MS;
+    assert_eq!(server.next_timeout_ms(), Some(due));
+    server.set_now(due - 1);
+    assert_eq!(server.due_datagram(), None);
+    server.on_timeout(due);
+    let ack = server.due_datagram().expect("기한이 된 ACK");
+    client.set_now(due);
+    client.recv_copy(&ack).unwrap();
+    assert_eq!(client.bytes_in_flight(), 0);
+    assert!(server.next_timeout_ms().is_none_or(|at| at > due));
+}
+
+#[test]
+fn a_second_packet_and_one_after_a_gap_are_acknowledged_at_once() {
+    let ping = |client: &mut Connection| {
+        client.ping();
+        client.due_datagram().expect("PING 을 실은 패킷")
+    };
+    let (mut client, mut server) = query_arriving_at(1_000);
+    server.recv_copy(&ping(&mut client)).unwrap();
+    assert!(server.due_datagram().is_some(), "두 번째 패킷");
+
+    server.recv_copy(&ping(&mut client)).unwrap();
+    assert_eq!(server.due_datagram(), None);
+    server.hurry_ack();
+    assert!(server.due_datagram().is_some());
+
+    let late = ping(&mut client);
+    server.recv_copy(&ping(&mut client)).unwrap();
+    assert!(server.due_datagram().is_some(), "하나를 건너뛴 패킷");
+    server.recv_copy(&late).unwrap();
+    assert!(server.due_datagram().is_some(), "늦게 온 패킷");
 }
 
 #[test]

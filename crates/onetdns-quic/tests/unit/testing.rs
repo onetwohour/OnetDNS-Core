@@ -5,7 +5,7 @@ use onetdns_core::test_alloc::Counting;
 use crate::frame::{frames, Frame};
 use crate::h3::FRAME_HEADERS;
 use crate::packet::{begin, seal, Header};
-use crate::protect::PacketKeys;
+use crate::protect::{PacketKey, PacketKeys, Suite};
 use crate::retry::write_retry;
 use crate::varint;
 
@@ -17,6 +17,15 @@ pub(crate) fn hex(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
+}
+
+pub(crate) fn packet_keys(suite: Suite, secret: &[u8]) -> PacketKeys {
+    suite.keys(&suite.kdf(secret))
+}
+
+pub(crate) fn next_key(suite: Suite, secret: &[u8]) -> PacketKey {
+    let next = suite.kdf(secret).derive("quic ku", b"");
+    suite.packet_key(&suite.kdf(&next))
 }
 
 pub(crate) fn parse_frames(payload: &[u8]) -> Option<Vec<Frame>> {
