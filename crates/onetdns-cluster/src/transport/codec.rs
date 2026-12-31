@@ -1,9 +1,10 @@
-use crate::raft::bytes::{put_bytes, put_entries, put_u64, Reader};
-use crate::raft::{Config, Msg};
+use super::frame::MAX_MESSAGE;
+use crate::raft::bytes::{put_bytes, put_entries, put_u64, Reader, ENTRY_HEADER_LEN};
+use crate::raft::Msg;
 
-pub(super) fn max_message(cfg: &Config) -> usize {
-    1 + 8 * 5 + 4 + cfg.max_append_bytes()
-}
+const APPEND_FIELDS: usize = 1 + 8 * 5 + 4;
+
+pub(crate) const PART_BYTES: usize = MAX_MESSAGE - APPEND_FIELDS - ENTRY_HEADER_LEN;
 
 pub fn encode_msg(message: &Msg) -> Vec<u8> {
     let mut out = Vec::new();
@@ -56,11 +57,15 @@ pub fn encode_msg(message: &Msg) -> Vec<u8> {
             term,
             success,
             match_index,
+            capacity,
+            listed,
         } => {
             out.push(4);
             put_u64(&mut out, *term);
             out.push(u8::from(*success));
             put_u64(&mut out, *match_index);
+            put_u64(&mut out, *capacity);
+            put_u64(&mut out, *listed);
         }
         Msg::InstallSnapshot {
             term,
@@ -143,6 +148,8 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
             term: body.u64()?,
             success: body.flag()?,
             match_index: body.u64()?,
+            capacity: body.u64()?,
+            listed: body.u64()?,
         },
         5 => Msg::InstallSnapshot {
             term: body.u64()?,

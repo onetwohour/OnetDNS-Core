@@ -1,13 +1,15 @@
 use super::*;
+use onetdns_core::json::{parse, Json};
+
 use crate::update::manifest::Asset;
 
-fn status_for(release_check: bool, channel: UpdateChannel) -> onetdns_core::json::Json {
+fn status_for(release_check: bool, channel: UpdateChannel) -> String {
     let cfg = Config {
         release_check,
         update_channel: channel,
         ..Config::default()
     };
-    onetdns_core::json::parse(&status_json(&cfg)).expect("상태 JSON")
+    status_json(&cfg)
 }
 
 fn found(version: &str) {
@@ -34,11 +36,10 @@ fn tasks_run_one_at_a_time_and_apply_only_the_checked_version() {
         .err()
         .expect("두 번째 작업은 거절해야 합니다");
     assert!(refused.contains("check"), "{refused}");
+    let running = status_for(true, UpdateChannel::Stable);
     assert_eq!(
-        status_for(true, UpdateChannel::Stable)
-            .get("task")
-            .and_then(|task| task.as_str()),
-        Some("check")
+        parse(&running).unwrap().get("task"),
+        Some(&Json::Str("check".into()))
     );
     drop(check);
     drop(begin(Task::Rollback).expect("앞 작업이 끝난 뒤"));
@@ -57,10 +58,8 @@ fn tasks_run_one_at_a_time_and_apply_only_the_checked_version() {
         confirmed("0.2.0", UpdateChannel::Alpha).is_err(),
         "다른 채널에서 확인한 결과"
     );
-    assert!(matches!(
-        status_for(true, UpdateChannel::Alpha).get("result"),
-        Some(onetdns_core::json::Json::Null)
-    ));
+    let unchecked = status_for(true, UpdateChannel::Alpha);
+    assert_eq!(parse(&unchecked).unwrap().get("result"), Some(&Json::Null));
     let other = confirmed("0.3.0", UpdateChannel::Stable).expect_err("다른 버전");
     assert!(other.contains("0.2.0"), "{other}");
     *LAST.lock_recover() = Some(Checked {
@@ -75,6 +74,7 @@ fn tasks_run_one_at_a_time_and_apply_only_the_checked_version() {
 
     found("0.2.0");
     let status = status_for(false, UpdateChannel::Stable);
+    let status = parse(&status).unwrap();
     assert_eq!(
         status.get("result").and_then(|value| value.as_str()),
         Some("available")
@@ -109,7 +109,8 @@ fn tasks_run_one_at_a_time_and_apply_only_the_checked_version() {
 #[test]
 fn the_status_says_whether_raft_peers_share_this_nodes_settings() {
     let clustered = |cfg: &Config| {
-        let status = onetdns_core::json::parse(&status_json(cfg)).expect("상태 JSON");
+        let text = status_json(cfg);
+        let status = onetdns_core::json::parse(&text).expect("상태 JSON");
         match status.get("clustered") {
             Some(onetdns_core::json::Json::Bool(clustered)) => *clustered,
             other => panic!("clustered 가 참거짓이 아닙니다: {other:?}"),

@@ -173,16 +173,14 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         explain: bind!(deps.explain(body: &str)),
         cluster_status: bind!(deps.cluster_status()),
         cluster_propose: Box::new(runtime::cluster_propose),
+        cluster_voters: Box::new(runtime::cluster_voters),
         cluster_write: Box::new(config_write),
         listeners_status: bind!(deps.listeners_status()),
         net_adapters: Box::new(system::net_adapters),
         firewall_set: Box::new(system::firewall_set),
         dns_client_set: bind!(deps.dns_client_set(body: &str)),
         boot_service_status: Box::new(system::boot_service_status),
-        #[cfg(windows)]
         boot_service_set: bind!(deps.boot_service_set(body: &str)),
-        #[cfg(not(windows))]
-        boot_service_set: Box::new(system::boot_service_set),
         dns_client_restore: bind!(deps.dns_client_restore(body: &str)),
         update_status: bind!(deps.update_status()),
         update_check: bind!(deps.update_check()),

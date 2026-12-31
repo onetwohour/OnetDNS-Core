@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role};
+use super::{Kind, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role};
 
 impl RaftNode {
     /// Nodes that start elections together split the vote.
@@ -13,9 +13,6 @@ impl RaftNode {
 
     /// A node cut off from the rest would raise its term each timeout and unseat the leader.
     pub(super) fn start_pre_vote(&mut self) -> Vec<Output> {
-        if self.quorum() == 1 {
-            return self.start_election();
-        }
         let Some(term) = self.current_term.checked_add(1) else {
             self.fail_stop("Raft term overflowed");
             return Vec::new();
@@ -30,15 +27,24 @@ impl RaftNode {
             );
         }
         self.reset_election_timeout();
+        if !self.is_voter(self.id) {
+            return Vec::new();
+        }
+        if self.votes_to_win() == 1 {
+            return self.start_election();
+        }
         self.pre_votes = Some((term, HashSet::from([self.id])));
-        let msg = Msg::PreVote {
+        self.ask_voters(&Msg::PreVote {
             term,
             candidate: self.id,
             last_log_index: self.last_index(),
             last_log_term: self.last_log_term(),
-        };
-        self.peers
-            .iter()
+        })
+    }
+
+    fn ask_voters(&self, msg: &Msg) -> Vec<Output> {
+        let voting = self.peers.iter().filter(|peer| self.is_voter(peer.id));
+        voting
             .map(|peer| Output {
                 to: peer.id,
                 msg: msg.clone(),
@@ -70,25 +76,17 @@ impl RaftNode {
             return Vec::new();
         }
 
-        if self.quorum() == 1 {
+        if self.votes_to_win() == 1 {
             return self.become_leader();
         }
-        let msg = Msg::RequestVote {
+        self.ask_voters(&Msg::RequestVote {
             term: self.current_term,
             candidate: self.id,
             last_log_index: self.last_index(),
             last_log_term: self.last_log_term(),
-        };
-        self.peers
-            .iter()
-            .map(|peer| Output {
-                to: peer.id,
-                msg: msg.clone(),
-            })
-            .collect()
+        })
     }
 
-    /// An empty entry of this term commits what earlier leaders left.
     fn become_leader(&mut self) -> Vec<Output> {
         self.role = Role::Leader;
         onetdns_core::info!(
@@ -98,27 +96,29 @@ impl RaftNode {
             "Elected Raft leader"
         );
         self.leader_id = Some(self.id);
-        let Some(noop_index) = self.last_index().checked_add(1) else {
-            self.fail_stop("Raft leader no-op index overflowed");
+        let Some(first) = self.last_index().checked_add(1) else {
+            self.fail_stop("The Raft log index overflowed");
             return Vec::new();
         };
-        let no_op = LogEntry {
+        let voters = LogEntry {
             term: self.current_term,
-            index: noop_index,
-            data: Vec::new(),
+            index: first,
+            kind: Kind::Voters,
+            data: self.voters_data().to_vec(),
         };
-        if !self.log_has_room(&no_op) {
-            self.fail_stop("The Raft log has no room for the leader no-op entry");
+        if !self.log_has_room(std::slice::from_ref(&voters)) {
+            self.fail_stop("The Raft log has no room for the first entry of a leader");
             return Vec::new();
         }
         // Peers may have replaced what they acknowledged in an earlier term of this node.
         for peer in &mut self.peers {
             *peer = Peer {
-                next: noop_index,
+                next: first,
+                capacity: peer.capacity,
                 ..Peer::new(peer.id)
             };
         }
-        self.log.push(no_op);
+        self.log.push(voters);
         self.advance_commit();
         if self.persist().is_err() {
             return Vec::new();
@@ -130,7 +130,8 @@ impl RaftNode {
 
     /// The heartbeats of a leader without a majority would keep others from electing one.
     pub(super) fn check_quorum(&mut self) {
-        let heard = self.peers.iter().filter(|peer| peer.heard).count() + 1;
+        let answers = |id| id == self.id || self.peer(id).is_some_and(|peer| peer.heard);
+        let heard = self.voters().filter(|&id| answers(id)).count();
         if heard < self.quorum() {
             onetdns_core::warn!(
                 event = "raft.quorum_lost",
@@ -192,9 +193,9 @@ impl RaftNode {
         if self.role != Role::Candidate || term != self.current_term {
             return Vec::new();
         }
-        if granted {
+        if granted && self.is_voter(from) {
             self.votes.insert(from);
-            if self.votes.len() >= self.quorum() {
+            if self.votes.len() >= self.votes_to_win() {
                 return self.become_leader();
             }
         }
@@ -233,15 +234,15 @@ impl RaftNode {
         term: u64,
         granted: bool,
     ) -> Vec<Output> {
-        let quorum = self.quorum();
+        let (needed, votes) = (self.votes_to_win(), self.is_voter(from));
         let Some((asked, grants)) = self.pre_votes.as_mut() else {
             return Vec::new();
         };
-        if !granted || term != *asked || self.role == Role::Leader {
+        if !granted || !votes || term != *asked || self.role == Role::Leader {
             return Vec::new();
         }
         grants.insert(from);
-        if grants.len() >= quorum {
+        if grants.len() >= needed {
             return self.start_election();
         }
         Vec::new()

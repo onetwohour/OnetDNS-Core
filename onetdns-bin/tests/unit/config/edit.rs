@@ -41,13 +41,13 @@ fn config_patch_rejects_redacted_or_destructive_secret_placeholders() {
             "zones_mysql",
             Json::Str("mysql://dns:<redacted>@localhost/zones".into()),
         ),
-        ("cluster_raft_secret", Json::Str(String::new())),
+        ("cluster_raft_secret", Json::Str("".into())),
         ("control_admin_tokens", Json::Arr(Vec::new())),
     ] {
-        assert!(validate_config_patch_values(&[(pair.0.to_string(), pair.1)]).is_err());
+        assert!(validate_config_patch_values(&[(pair.0.into(), pair.1)]).is_err());
     }
     assert!(validate_config_patch_values(&[(
-        "zones_postgres".to_string(),
+        "zones_postgres".into(),
         Json::Str("postgres://dns:new-secret@localhost/zones".into()),
     )])
     .is_ok());
@@ -124,12 +124,12 @@ fn edits_leave_the_indentation_of_other_lines() {
 #[test]
 fn deleting_a_key_skips_value_checks() {
     use onetdns_core::json::Json;
-    let pairs = vec![("control_token".to_string(), Json::Null)];
+    let pairs = vec![("control_token".into(), Json::Null)];
     assert!(
         validate_config_patch_values(&pairs).is_ok(),
         "지우기는 넣기 규칙에 걸리면 안 됩니다"
     );
-    let typo = vec![("contrl_token".to_string(), Json::Null)];
+    let typo = vec![("contrl_token".into(), Json::Null)];
     assert!(
         validate_config_patch_values(&typo).is_err(),
         "없는 설정 이름을 지우는 요청을 받아들였습니다"

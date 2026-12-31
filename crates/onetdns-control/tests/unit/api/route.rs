@@ -232,12 +232,11 @@ fn client_setup_is_admin_only_and_the_profile_keeps_its_media_type() {
 }
 
 #[test]
-fn raft_proposals_use_log_ordering_instead_of_the_http_mutation_lock() {
-    assert!(is_state_changing_request("POST", "/v1/cluster/propose"));
-    assert!(!requires_control_mutation_lock(
-        "POST",
-        "/v1/cluster/propose"
-    ));
+fn raft_changes_use_log_ordering_instead_of_the_http_mutation_lock() {
+    for path in ["/v1/cluster/propose", "/v1/cluster/voters"] {
+        assert!(is_state_changing_request("POST", path));
+        assert!(!requires_control_mutation_lock("POST", path));
+    }
     assert!(requires_control_mutation_lock("POST", "/v1/config/set"));
 }
 
@@ -1179,6 +1178,38 @@ fn health_ready_cluster_endpoints() {
         .0,
         403
     );
+}
+
+#[test]
+fn a_voter_change_says_why_it_did_not_happen() {
+    let st = |answer: fn(&str) -> Result<String, ChangeError>| AppState {
+        controls: Arc::new(Controls {
+            cluster_voters: Box::new(answer),
+            ..Controls::noop()
+        }),
+        ..test_state("adm", "ro")
+    };
+    let change =
+        |st: &AppState, token| call(st, "POST", "/v1/cluster/voters", token, r#"{"add":4}"#);
+    let taken = st(|body| {
+        assert_eq!(body, r#"{"add":4}"#);
+        Ok("{}".into())
+    });
+    assert_eq!(change(&taken, "adm"), (200, "{}".to_string()));
+    assert_eq!(change(&taken, "ro").0, 403);
+    for (answer, status) in [
+        (
+            (|_: &str| Err(ChangeError::Invalid("why".into()))) as fn(&str) -> _,
+            400,
+        ),
+        (|_: &str| Err(ChangeError::Refused("why".into())), 409),
+        (|_: &str| Err(ChangeError::Failed("why".into())), 500),
+    ] {
+        assert_eq!(
+            change(&st(answer), "adm"),
+            (status, r#"{"error":"why"}"#.to_string())
+        );
+    }
 }
 
 #[test]

@@ -32,9 +32,9 @@ fn a_change_that_cannot_be_saved_is_undone() {
     assert_eq!(
         listed,
         [(
-            applied,
+            &applied,
             u32::from(Ipv4Addr::new(192, 168, 1, 50)),
-            Some("printer".to_string())
+            Some("printer")
         )],
         "저장하지 못한 변경이 할당을 바꿨습니다"
     );

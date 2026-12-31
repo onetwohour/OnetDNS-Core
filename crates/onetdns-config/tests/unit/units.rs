@@ -51,7 +51,8 @@ fn values_with_a_wrong_unit_are_refused() {
 
 #[test]
 fn the_schema_lists_the_units_a_field_takes() {
-    let fields = onetdns_core::json::parse(&crate::schema::schema_json().to_string()).unwrap();
+    let text = crate::schema::Schema.to_string();
+    let fields = onetdns_core::json::parse(&text).unwrap();
     let units = |key: &str| {
         let field = fields
             .as_array()

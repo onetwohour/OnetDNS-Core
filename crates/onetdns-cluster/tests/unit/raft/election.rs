@@ -2,7 +2,7 @@ use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
 use crate::raft::log::Log;
-use crate::raft::testing::{tick_until_vote_request, Cluster};
+use crate::raft::testing::{entry, tick_until_vote_request, Cluster};
 use crate::raft::Config;
 
 fn elect(cluster: &mut Cluster) -> NodeId {
@@ -36,7 +36,7 @@ fn an_isolated_node_rejoins_without_unseating_the_leader() {
         "고립된 노드가 term을 올렸다"
     );
 
-    cluster.node_mut(leader).propose(b"after".to_vec()).unwrap();
+    cluster.node_mut(leader).propose(b"after").unwrap();
     let none = HashSet::new();
     for _ in 0..100 {
         cluster.step_all(&none);
@@ -118,11 +118,7 @@ fn a_follower_that_hears_its_leader_refuses_pre_votes() {
 fn a_refused_pre_vote_passes_on_the_higher_term() {
     let mut cluster = Cluster::new(3);
     let entries = |count: u64| {
-        let entries = (1..=count).map(|index| LogEntry {
-            term: 5,
-            index,
-            data: Vec::new(),
-        });
+        let entries = (1..=count).map(|index| entry(5, index, Vec::new()));
         Log::stored(entries.collect())
     };
     cluster.node_mut(1).current_term = 5;
@@ -191,11 +187,7 @@ fn hearing_the_leader_drops_the_pre_vote_under_way() {
 fn new_leader_noop_commits_inherited_entry_without_client_proposal() {
     let mut candidate = RaftNode::new(1, vec![1, 2, 3], Config::default());
     candidate.current_term = 1;
-    candidate.log.push(LogEntry {
-        term: 1,
-        index: 1,
-        data: b"inherited".to_vec(),
-    });
+    candidate.log.push(entry(1, 1, b"inherited".to_vec()));
     let mut voter = RaftNode::new(2, vec![1, 2, 3], Config::default());
 
     let request = candidate
@@ -231,8 +223,8 @@ fn new_leader_noop_commits_inherited_entry_without_client_proposal() {
     assert!(candidate.is_leader());
     assert_eq!(candidate.last_index(), 2);
     assert_eq!(candidate.commit_index(), 2);
-    assert_eq!(candidate.next_committed()[0].data, b"inherited");
-    candidate.mark_applied(1, 1).unwrap();
+    assert_eq!(*candidate.next_committed()[0].data, *b"inherited");
+    candidate.mark_applied(1).unwrap();
     assert!(candidate.next_committed()[0].data.is_empty());
 }
 
@@ -261,7 +253,7 @@ fn compacted_nodes_compare_logs_by_snapshot_term() {
 
     dropped.insert(lagging);
     for value in [b"one".as_slice(), b"two", b"three"] {
-        cluster.node_mut(leader).propose(value.to_vec()).unwrap();
+        cluster.node_mut(leader).propose(value).unwrap();
     }
     for _ in 0..20 {
         cluster.step_all(&dropped);
@@ -274,8 +266,7 @@ fn compacted_nodes_compare_logs_by_snapshot_term() {
             committed,
             "다수파는 모든 항목을 커밋했다"
         );
-        node.mark_applied(node.last_applied() + 1, committed)
-            .unwrap();
+        node.mark_applied(committed).unwrap();
         node.compact(b"state".to_vec()).unwrap();
         assert_eq!(node.retained_log_len(), 0, "적용한 항목을 모두 압축했다");
     }
@@ -316,11 +307,7 @@ fn restarted_compacted_node_requests_votes_with_snapshot_term() {
     let mut node =
         RaftNode::new_persistent(1, vec![1, 2, 3], Config::default(), path.clone()).unwrap();
     node.current_term = 3;
-    let entries = (1..=4).map(|index| LogEntry {
-        term: 3,
-        index,
-        data: vec![index as u8],
-    });
+    let entries = (1..=4).map(|index| entry(3, index, vec![index as u8]));
     node.log = Log::stored(entries.collect());
     node.commit_index = 4;
     node.last_applied = 4;

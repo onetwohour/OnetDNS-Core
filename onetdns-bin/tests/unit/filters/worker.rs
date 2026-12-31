@@ -103,7 +103,8 @@ fn a_failed_build_is_reported_and_the_next_success_clears_it() {
     let failing = counted(&builds, Err("bad \"rule\"".to_string()));
     Worker::spawn(&deferred, ON_REQUEST, failing)
         .stop_when(|| builds.load(Ordering::SeqCst) == 1 && !pending(&deferred));
-    let status = onetdns_core::json::parse(&deferred.status_json()).unwrap();
+    let text = deferred.status_json();
+    let status = onetdns_core::json::parse(&text).unwrap();
     let error = status.get("error").and_then(|error| error.as_str());
     assert_eq!(error, Some("bad \"rule\""));
     let failed_ms = status.get("failed_ms").and_then(|ms| ms.as_u64()).unwrap();

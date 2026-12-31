@@ -41,7 +41,7 @@ fn a_later_change_replaces_a_binding_and_the_same_one_sent_again_does_not() {
         "HA 로 받은 벽시계 만료는 부팅 이후 시간으로 바꿔 두어야 합니다: {held}"
     );
     assert!(
-        (now + 3_595..=now + 3_605).contains(&pool.snapshot()[0].expiry_unix),
+        (now + 3_595..=now + 3_605).contains(&pool.by_address()[0].expiry_unix),
         "보여 줄 때는 벽시계 시각으로 바꿔야 합니다"
     );
 
@@ -53,7 +53,7 @@ fn a_later_change_replaces_a_binding_and_the_same_one_sent_again_does_not() {
         "시계를 다시 읽어 만료가 1초 달라진 같은 판은 새 판이 아닙니다"
     );
     assert_eq!(pool.merge(vec![lease_of(0, 100, 9)]), Ok(0));
-    assert_eq!(pool.snapshot()[0].hostname.as_deref(), Some("peer"));
+    assert_eq!(pool.by_address()[0].hostname, Some("peer"));
     assert_eq!(pool.merge(vec![lease_of(0, 101, 11)]), Ok(1));
     assert_eq!(held_ip(&pool, 0), Some(ip(101)));
 
@@ -78,7 +78,7 @@ fn a_new_name_on_an_endless_lease_reaches_peers() {
     assert!(here.commit(&identity_for(0), mac_for(0), ip(100), Some("new".into())));
     assert_eq!(peer.merge(here.peer_snapshot()), Ok(1));
     assert_eq!(
-        peer.snapshot()[0].hostname.as_deref(),
+        peer.by_address()[0].hostname,
         Some("new"),
         "끝나지 않는 임대의 새 이름이 다른 서버에 전해지지 않습니다"
     );
@@ -335,7 +335,7 @@ fn a_lease_this_server_would_not_give_fails_the_batch() {
         assert!(pool.merge(vec![lease_of(2, 102, 1), refused]).is_err());
     }
     assert!(
-        pool.snapshot().is_empty(),
+        pool.by_address().is_empty(),
         "거부한 묶음이 임대를 남겼습니다"
     );
 

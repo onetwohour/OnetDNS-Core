@@ -37,11 +37,11 @@ fn dhcp_lease_lifetime_is_lossless_at_runtime_boundaries() {
     assert!(wire_dhcp_lease_secs(u64::from(u32::MAX) + 1).is_err());
     assert_eq!(wire_dhcp_lease_secs(u64::from(u32::MAX)), Ok(u32::MAX));
     assert_eq!(
-        lease_time_json(u64::MAX, 123),
+        written(|out| write_lease_time(u64::MAX, 123, out)),
         "\"expires\":null,\"remaining\":null,\"infinite\":true"
     );
     assert_eq!(
-        lease_time_json(200, 123),
+        written(|out| write_lease_time(200, 123, out)),
         "\"expires\":200,\"remaining\":77,\"infinite\":false"
     );
 }
@@ -100,6 +100,50 @@ fn the_leases_say_which_families_run() {
     assert_eq!(running(&none, "v4_running"), Some(false));
 }
 
+#[test]
+fn leases_and_reservations_are_listed_by_address() {
+    let dir = ScratchDir::new();
+    let forever = u64::MAX;
+    let (v4_file, v6_file) = (dir.join("v4"), dir.join("v6"));
+    let v4 = format!(
+        "ONETDNS-DHCP4-LEASES-V3\nid:0a0b 020000000001 192.168.1.102 {forever} hostname=printer\n\
+         mac:b827eb000001 b827eb000001 192.168.1.100 {forever}\n"
+    );
+    let v6 = format!(
+        "ONETDNS-DHCP6-LEASES-V2\n000100 00000001 2001:db8::10 {forever}\n\
+         000100 00000002 2001:db8::9 {forever}\n"
+    );
+    std::fs::write(&v4_file, v4).unwrap();
+    std::fs::write(&v6_file, v6).unwrap();
+    let v4 = pool_saving_to(Some(v4_file), None);
+    let cfg = Config {
+        dhcp6_enable: true,
+        dhcp6_range_start: Some("2001:db8::1".to_string()),
+        dhcp6_range_end: Some("2001:db8::ff".to_string()),
+        dhcp6_lease_file: Some(v6_file.display().to_string()),
+        ..Config::default()
+    };
+    let v6 = dhcp6::Lease6Pool::new(&build_dhcp6_config(&cfg, None).unwrap());
+    let vendor = mac::VendorDb::builtin();
+    let endless = r#""expires":null,"remaining":null,"infinite":true"#;
+    let named = vendor.lookup([0xb8, 0x27, 0xeb, 0, 0, 1]).unwrap();
+    assert_eq!(
+        written(|out| write_leases(Some(&v4), Some(&Arc::new(Mutex::new(v6))), &vendor, out)),
+        format!(
+            r#"{{"v4_running":true,"v6_running":true,"v4":[{{"ip":"192.168.1.100","identity":"mac:b827eb000001","mac":"b8:27:eb:00:00:01","vendor":"{named}","random":false,"hostname":null,{endless}}},{{"ip":"192.168.1.102","identity":"id:0a0b","mac":"02:00:00:00:00:01","vendor":null,"random":true,"hostname":"printer",{endless}}}],"v6":[{{"ip":"2001:db8::9","duid":"000100","iaid":"00000002",{endless}}},{{"ip":"2001:db8::10","duid":"000100","iaid":"00000001",{endless}}}]}}"#
+        )
+    );
+
+    for (identity, ip) in [("id:0c0d", 21), ("id:0a0b", 20)] {
+        let body = format!(r#"{{"identity":"{identity}","ip":"192.168.1.{ip}"}}"#);
+        apply_static_add(&v4, &body).unwrap();
+    }
+    assert_eq!(
+        written(|out| write_static_reservations(Some(&v4), out)),
+        r#"{"available":true,"reservations":[{"ip":"192.168.1.20","identity":"id:0a0b","hostname":null},{"ip":"192.168.1.21","identity":"id:0c0d","hostname":null}]}"#
+    );
+}
+
 fn pool_saving_reservations_to(
     static_file: Option<std::path::PathBuf>,
 ) -> Arc<Mutex<dhcp::LeasePool>> {
@@ -129,7 +173,7 @@ fn the_edge_part_lends_the_lease_file_of_a_stopped_pool_only() {
     };
     let reads_again = || {
         assert!(kept.lock_recover().take_lease_file());
-        !kept.lock_recover().snapshot().is_empty()
+        !kept.lock_recover().by_address().is_empty()
     };
 
     services
@@ -241,7 +285,7 @@ fn an_unsaved_reservation_ends_no_lease() {
         let saved = apply_static_add(&pool, body).is_ok();
         dhcp::save_unlocked(&pool);
         let restarted = pool_saving_to(Some(lease_file), None);
-        let kept = !restarted.lock_recover().snapshot().is_empty();
+        let kept = !restarted.lock_recover().by_address().is_empty();
         (saved, kept)
     };
     assert_eq!(

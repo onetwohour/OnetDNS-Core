@@ -19,26 +19,26 @@ fn persistence_roundtrip_and_snapshot() {
         let ip = pool.allocate(&identity).unwrap();
         assert!(pool.commit(&identity, mac, ip, Some("host1".to_string())));
         pool.save();
-        let snap = pool.snapshot();
+        let snap = pool.by_address();
         assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].identity, identity);
+        assert_eq!(*snap[0].identity, identity);
         assert_eq!(snap[0].mac, mac);
         assert_eq!(snap[0].ip, Ipv4Addr::new(192, 168, 1, 100));
-        assert_eq!(snap[0].hostname.as_deref(), Some("host1"));
+        assert_eq!(snap[0].hostname, Some("host1"));
     }
 
     let pool2 = LeasePool::new(&c);
-    let snap = pool2.snapshot();
+    let snap = pool2.by_address();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].ip, Ipv4Addr::new(192, 168, 1, 100));
-    assert_eq!(snap[0].hostname.as_deref(), Some("host1"));
+    assert_eq!(snap[0].hostname, Some("host1"));
 
     std::fs::write(
         &path,
         format!("aabbccddeeff 192.168.1.100 {} host1\n", unix_now() + 60),
     )
     .unwrap();
-    assert!(LeasePool::new(&c).snapshot().is_empty());
+    assert!(LeasePool::new(&c).by_address().is_empty());
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn a_lease_write_that_lost_the_race_does_not_bring_back_older_leases() {
 
     let restored = LeasePool::new(&c);
     assert_eq!(
-        restored.snapshot().len(),
+        restored.by_address().len(),
         2,
         "늦게 끝난 옛 쓰기가 새 내용을 덮으면 안 됩니다"
     );
@@ -98,11 +98,11 @@ fn opaque_client_identity_persistence_roundtrip() {
     };
 
     let pool = LeasePool::new(&c);
-    let snapshot = pool.snapshot();
+    let snapshot = pool.by_address();
     assert_eq!(snapshot.len(), 1);
-    assert_eq!(snapshot[0].identity, identity);
+    assert_eq!(*snapshot[0].identity, identity);
     assert_eq!(snapshot[0].mac, mac);
-    assert_eq!(snapshot[0].hostname.as_deref(), Some("opaque"));
+    assert_eq!(snapshot[0].hostname, Some("opaque"));
     assert_ne!(changed, 0);
     assert_eq!(
         pool.peer_snapshot()[0].changed,
@@ -260,9 +260,9 @@ fn reservation_persistence_roundtrip() {
     let pool2 = LeasePool::new(&c);
     let r = pool2.reservations();
     assert_eq!(r.len(), 1);
-    assert_eq!(r[0].identity, identity);
+    assert_eq!(*r[0].identity, identity);
     assert_eq!(r[0].ip, Ipv4Addr::new(192, 168, 1, 250));
-    assert_eq!(r[0].hostname.as_deref(), Some("nas"));
+    assert_eq!(r[0].hostname, Some("nas"));
 
     {
         let mut pool = LeasePool::new(&c);

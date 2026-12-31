@@ -15,7 +15,10 @@ use crate::raft::NodeId;
 
 const CONTEXT_LEN: usize = 32;
 
-const LENGTH_LEN: usize = 4;
+/// This many bytes are held before the sender is known, so the length itself bounds them.
+type Length = u16;
+
+const LENGTH_LEN: usize = size_of::<Length>();
 
 pub(super) const NONCE_LEN: usize = 24;
 
@@ -35,7 +38,7 @@ const BODY_AT: usize = CONTEXT_LEN + HEADER_LEN;
 const MIN_FRAME: usize = HEADER_LEN + TAG_LEN + SIGNED_LEN;
 
 /// Other numbers are dropped unread, so nodes on different ones cannot see each other.
-const RAFT_FRAME_VERSION: u8 = 3;
+const RAFT_FRAME_VERSION: u8 = 4;
 
 type KeyId = [u8; KEY_ID_LEN];
 
@@ -47,6 +50,12 @@ fn key_id(key: &VerifyingKey) -> KeyId {
 
 pub(super) const MAX_VERSION_LEN: usize = u8::MAX as usize;
 
+pub(super) const MAX_MESSAGE: usize = Length::MAX as usize
+    - HEADER_LEN
+    - (1 + MAX_VERSION_LEN)
+    - TAG_LEN
+    - MAX_SIGNATURES * SIGNED_LEN;
+
 pub fn node_public_key(seed: &[u8; 32]) -> [u8; 32] {
     SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
@@ -57,7 +66,6 @@ pub(super) struct FrameKeys {
     signing: Box<[(KeyId, SigningKey)]>,
     peers: HashMap<NodeId, (KeyId, VerifyingKey)>,
     context: [u8; CONTEXT_LEN],
-    max_frame: usize,
 }
 
 impl FrameKeys {
@@ -67,7 +75,6 @@ impl FrameKeys {
         seed: &[u8; 32],
         next_seed: Option<&[u8; 32]>,
         peers: &HashMap<NodeId, Peer>,
-        max_message: usize,
     ) -> Result<Self, String> {
         if secret.len() < 32 {
             return Err("The Raft secret must be at least 32 bytes".into());
@@ -98,17 +105,11 @@ impl FrameKeys {
         }
         let digest: Zeroizing<[u8; 32]> = Zeroizing::new(Sha256::digest(secret).into());
         Ok(Self {
-            context: cluster_context(&digest, peers.keys().copied().chain([id])),
+            context: cluster_context(&digest),
             cipher: XChaCha20Poly1305::new(Key::from_slice(digest.as_slice())),
             id,
             signing: signing.into(),
             peers: verifying,
-            max_frame: HEADER_LEN
-                + 1
-                + MAX_VERSION_LEN
-                + max_message
-                + TAG_LEN
-                + MAX_SIGNATURES * SIGNED_LEN,
         })
     }
 
@@ -121,8 +122,8 @@ impl FrameKeys {
         stream
             .read_exact(&mut length)
             .map_err(|_| Unopened::Invalid)?;
-        let length = u32::from_be_bytes(length) as usize;
-        if !(MIN_FRAME..=self.max_frame).contains(&length) {
+        let length = usize::from(Length::from_be_bytes(length));
+        if length < MIN_FRAME {
             return Err(Unopened::Invalid);
         }
         buffer.clear();
@@ -209,20 +210,11 @@ impl Header {
     }
 }
 
-/// Keys stay out, or a node changing its key would cut off those yet to list it.
-fn cluster_context(
-    secret_digest: &[u8; 32],
-    members: impl Iterator<Item = NodeId>,
-) -> [u8; CONTEXT_LEN] {
-    let mut members: Vec<NodeId> = members.collect();
-    members.sort_unstable();
-
+/// The nodes stay out, or changing the settings of one would cut it off from the others.
+fn cluster_context(secret_digest: &[u8; 32]) -> [u8; CONTEXT_LEN] {
     let mut hash = Sha256::new();
     hash.update(b"onetdns-raft-frame-v1");
     hash.update(secret_digest);
-    for id in members {
-        hash.update(id.to_be_bytes());
-    }
     hash.finalize().into()
 }
 
@@ -269,9 +261,7 @@ impl FrameSealer {
         let signing = &self.keys.signing;
         let body_len = 1 + self.version.len() + message.len();
         let frame_len = HEADER_LEN + body_len + TAG_LEN + signing.len() * SIGNED_LEN;
-        if frame_len > self.keys.max_frame {
-            return None;
-        }
+        let length = Length::try_from(frame_len).ok()?.to_be_bytes();
         let mut buffer = Vec::with_capacity(CONTEXT_LEN + frame_len);
         buffer.extend_from_slice(&self.keys.context);
         buffer.push(RAFT_FRAME_VERSION);
@@ -296,7 +286,6 @@ impl FrameSealer {
             buffer.extend_from_slice(&signature.to_bytes());
         }
         // The context stays here; its last bytes make room for the length.
-        let length = u32::try_from(frame_len).ok()?.to_be_bytes();
         buffer[CONTEXT_LEN - LENGTH_LEN..CONTEXT_LEN].copy_from_slice(&length);
         buffer.drain(..CONTEXT_LEN - LENGTH_LEN);
         Some(buffer)

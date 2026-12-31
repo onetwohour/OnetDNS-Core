@@ -37,6 +37,11 @@ impl ControlDeps {
         ))
     }
 
+    #[cfg(not(windows))]
+    pub(super) fn boot_service_set(&self, _body: &str) -> Result<String, String> {
+        Err("Boot-time service registration is available only on Windows".to_string())
+    }
+
     #[cfg(windows)]
     pub(super) fn boot_service_set(&self, body: &str) -> Result<String, String> {
         let j = onetdns_core::json::parse(body)
@@ -200,11 +205,6 @@ pub(super) fn boot_service_status() -> String {
 #[cfg(not(windows))]
 pub(super) fn boot_service_status() -> String {
     "{\"supported\":false,\"installed\":false,\"running\":false}".to_string()
-}
-
-#[cfg(not(windows))]
-pub(super) fn boot_service_set(_body: &str) -> Result<String, String> {
-    Err("Boot-time service registration is available only on Windows".to_string())
 }
 
 /// Not joined by the generation: DNS pauses during a switch, a download takes minutes.

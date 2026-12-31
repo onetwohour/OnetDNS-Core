@@ -66,7 +66,9 @@ fn applied_fields(applied: &ZoneApplyResult) -> String {
 }
 
 /// Left out, a value that is not text would delete every record of the type.
-fn named_record(body: &Json) -> Result<(&str, &str, Option<&str>), ChangeError> {
+fn named_record<'a>(
+    body: &'a Json<'_>,
+) -> Result<(&'a str, &'a str, Option<&'a str>), ChangeError> {
     let text = |key: &str| body.get(key).and_then(Json::as_str);
     let value = match body.get("value") {
         None | Some(Json::Null) => None,

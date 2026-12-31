@@ -4,10 +4,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use onetdns_core::json::Json;
-use onetdns_core::memory::Paid;
+use onetdns_core::memory::{Buffer, Paid};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::SUSPECT_AFTER;
 use onetdns_core::{read_base64, to_base64};
+use onetdns_http::json_of;
 use onetdns_tls::TrustStore;
 use sha2::{Digest, Sha256};
 
@@ -138,15 +139,16 @@ impl EtcdZoneSource {
             onetdns_core::json::escape(pass.as_str())
         );
         let answer = self.request(AUTHENTICATE, &body)?;
-        let token = answer
+        let token = read_json(&answer)?
             .get("token")
             .and_then(|v| v.as_str())
+            .map(str::to_string)
             .ok_or_else(|| "The etcd authentication response has no token".to_string())?;
-        self.token = Some(token.to_string().into());
+        self.token = Some(token.into());
         Ok(self.token.clone())
     }
 
-    fn request(&mut self, path: &str, body: &str) -> Result<Paid<Json>, String> {
+    fn request(&mut self, path: &str, body: &str) -> Result<Buffer, String> {
         let endpoint = self.checked_endpoint()?;
         if endpoint.https && self.tls.is_none() {
             return Err(
@@ -173,7 +175,7 @@ impl EtcdZoneSource {
     }
 
     /// A redirect is an error: `check` judged the endpoint, not where it leads.
-    fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<Paid<Json>, HttpError> {
+    fn post(&self, url: &str, body: &str, token: Option<&str>) -> Result<Buffer, HttpError> {
         let mut req = onetdns_http::post(url, None)
             .silent_for(SUSPECT_AFTER)
             .budget(budget().clone())
@@ -194,7 +196,7 @@ impl EtcdZoneSource {
         }
         let resp = req.call()?;
         match resp.status {
-            200 => Ok(resp.into_json()?),
+            200 => Ok(resp.into_bytes()?),
             401 => Err(HttpError::Unauthorized),
             status => {
                 let mut said = Vec::new();
@@ -207,7 +209,7 @@ impl EtcdZoneSource {
         }
     }
 
-    fn range(&mut self, keys_only: bool) -> Result<Paid<Json>, String> {
+    fn range(&mut self, keys_only: bool) -> Result<Buffer, String> {
         let key = to_base64(self.prefix.as_bytes());
         let range_end = to_base64(&prefix_end(self.prefix.as_bytes()));
         let keys_only = if keys_only { ",\"keys_only\":true" } else { "" };
@@ -217,12 +219,13 @@ impl EtcdZoneSource {
 
     fn read_changes(&mut self) -> Result<Option<ZoneStore>, String> {
         if self.seen.is_some() {
-            let now = Revisions::of(&*self.range(true)?);
+            let now = Revisions::of(&*read_json(&self.range(true)?)?);
             if self.seen.as_ref() == Some(&now) {
                 return Ok(None);
             }
         }
         let answer = self.range(false)?;
+        let answer = read_json(&answer)?;
         let mut read = BTreeMap::new();
         for entry in entries(&answer) {
             let key = text_field(entry, "key").map_err(|error| format!("An etcd key: {error}"))?;
@@ -259,7 +262,11 @@ impl ZoneSource for EtcdZoneSource {
     }
 }
 
-fn entries(answer: &Json) -> impl Iterator<Item = &Json> {
+fn read_json(answer: &Buffer) -> Result<Paid<Json<'_>>, String> {
+    json_of(answer).map_err(|error| error.to_string())
+}
+
+fn entries<'a>(answer: &'a Json<'_>) -> impl Iterator<Item = &'a Json<'a>> {
     let pairs = answer.get("kvs").and_then(Json::as_array);
     pairs.into_iter().flatten()
 }

@@ -43,10 +43,15 @@ impl Contacts {
         true
     }
 
-    pub(super) fn since(&self, peer: NodeId) -> Option<Duration> {
-        let stamp = self.peers.get(&peer)?.last.load(Ordering::Relaxed);
-        let at = Duration::from_millis(stamp.checked_sub(1)?);
-        Some(self.origin.elapsed().saturating_sub(at))
+    pub(super) fn within(&self, peer: NodeId, window: Duration) -> bool {
+        let last = |contact: &Contact| contact.last.load(Ordering::Relaxed).checked_sub(1);
+        self.peers.get(&peer).and_then(last).is_some_and(|at| {
+            let age = self
+                .origin
+                .elapsed()
+                .saturating_sub(Duration::from_millis(at));
+            age <= window
+        })
     }
 
     pub(super) fn version(&self, peer: NodeId) -> Option<String> {

@@ -110,16 +110,19 @@ fn only_what_is_kept_takes_memory() {
     assert!(matches!(read(&head), Err(HttpError::NoRoom)));
 
     let json = |text: &str| read(&[b"HTTP/1.1 200 OK\r\n\r\n", text.as_bytes()].concat());
-    let parsed = json("{\"a\":[1,2]}").unwrap().into_json().unwrap();
-    assert_eq!(budget.used(), json::memory_bound("{\"a\":[1,2]}"));
+    let body = json("{\"a\":[1,2]}").unwrap().into_bytes().unwrap();
+    let text = budget.used();
+    let parsed = json_of(&body).unwrap();
+    let bound = json::memory_bound("{\"a\":[1,2]}");
+    assert_eq!(budget.used(), text + bound);
     assert_eq!(parsed.to_string(), "{\"a\":[1,2]}");
     drop(parsed);
-    assert!(matches!(
-        json(&format!("[{}]", "{},".repeat(1000)))
-            .unwrap()
-            .into_json(),
-        Err(HttpError::NoRoom)
-    ));
+    assert_eq!(budget.used(), text);
+    drop(body);
+    let long = json(&format!("[{}]", "{},".repeat(1000))).unwrap();
+    let long = long.into_bytes().unwrap();
+    assert!(matches!(json_of(&long), Err(HttpError::NoRoom)));
+    drop(long);
     assert_eq!(budget.used(), 0);
 }
 
@@ -196,7 +199,7 @@ fn malformed_bytes_never_panic() {
             read(BufReader::with_capacity(read_at_once, bytes))
         };
         if let (Ok(whole), Ok(listed)) = (response(), response()) {
-            let _ = whole.into_json();
+            let _ = whole.into_bytes().map(|body| json_of(&body).is_ok());
             let _ = listed.for_each_json(|_| {});
         }
     }

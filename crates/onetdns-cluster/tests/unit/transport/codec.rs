@@ -1,5 +1,6 @@
 use super::*;
-use crate::raft::LogEntry;
+use crate::raft::testing::entry;
+use crate::raft::{Kind, LogEntry};
 
 #[test]
 fn codec_roundtrip_all_variants() {
@@ -31,15 +32,10 @@ fn codec_roundtrip_all_variants() {
             prev_log_term: 8,
             entries: vec![
                 LogEntry {
-                    term: 9,
-                    index: 3,
-                    data: b"hello".to_vec(),
+                    kind: Kind::Part,
+                    ..entry(9, 3, b"hello".to_vec())
                 },
-                LogEntry {
-                    term: 9,
-                    index: 4,
-                    data: Vec::new(),
-                },
+                entry(9, 4, Vec::new()),
             ],
             leader_commit: 2,
         },
@@ -47,6 +43,8 @@ fn codec_roundtrip_all_variants() {
             term: 9,
             success: false,
             match_index: 0,
+            capacity: 5,
+            listed: 6,
         },
         Msg::InstallSnapshot {
             term: 10,
@@ -117,11 +115,7 @@ fn append(entries: Vec<LogEntry>) -> Msg {
 
 #[test]
 fn a_message_cut_short_or_followed_by_more_is_refused() {
-    let mut encoded = encode_msg(&append(vec![LogEntry {
-        term: 1,
-        index: 1,
-        data: b"change".to_vec(),
-    }]));
+    let mut encoded = encode_msg(&append(vec![entry(1, 1, b"change".to_vec())]));
     for length in 0..encoded.len() {
         assert_eq!(decode_msg(&encoded[..length]), None, "{length}바이트");
     }
@@ -139,14 +133,8 @@ fn an_entry_count_the_message_cannot_hold_is_refused() {
 
 #[test]
 fn a_full_append_is_the_longest_message() {
-    let cfg = Config::default();
-    let entry = LogEntry {
-        term: 1,
-        index: 1,
-        data: vec![0; cfg.max_entry_bytes],
-    };
-    let full = encode_msg(&append(vec![entry]));
-    assert_eq!(full.len(), max_message(&cfg));
+    let full = encode_msg(&append(vec![entry(1, 1, vec![0; PART_BYTES])]));
+    assert_eq!(full.len(), MAX_MESSAGE);
 
     let chunk = encode_msg(&Msg::InstallSnapshot {
         term: 1,
@@ -154,8 +142,8 @@ fn a_full_append_is_the_longest_message() {
         last_included_index: 8,
         last_included_term: 1,
         offset: 0,
-        data: vec![0; cfg.max_entry_bytes],
+        data: vec![0; PART_BYTES],
         done: true,
     });
-    assert!(chunk.len() < max_message(&cfg));
+    assert!(chunk.len() < MAX_MESSAGE);
 }

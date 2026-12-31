@@ -44,14 +44,14 @@ pub(super) fn is_state_changing_request(method: &str, path: &str) -> bool {
 
 /// Requests not locked here also skip cluster consensus.
 fn requires_control_mutation_lock(method: &str, path: &str) -> bool {
-    is_state_changing_request(method, path)
-        && path != "/v1/cluster/propose"
-        && !path.starts_with("/v1/system/update/")
-        && !(method == "POST"
+    let locks_later = path.starts_with("/v1/cluster/")
+        || path.starts_with("/v1/system/update/")
+        || method == "POST"
             && matches!(
                 path,
                 "/v1/filter/subscriptions" | "/v1/filter/subscriptions/refresh"
-            ))
+            );
+    is_state_changing_request(method, path) && !locks_later
 }
 
 fn acme_http01() -> &'static Mutex<HashMap<String, String>> {
@@ -605,6 +605,7 @@ fn system_route(r: &Request) -> Option<ApiResponse> {
         },
         ("POST", "/v1/system/update/rollback") => conflict_resp((controls.update_rollback)()),
         ("POST", "/v1/cluster/propose") => result_resp((controls.cluster_propose)(body)),
+        ("POST", "/v1/cluster/voters") => change_resp((controls.cluster_voters)(body)),
         ("POST", "/v1/dhcp/leases") => change_resp((controls.dhcp_lease_put)(body)),
         ("POST", "/v1/dhcp/static") => change_resp((controls.dhcp_static_add)(body)),
         ("DELETE", "/v1/dhcp/static") => {

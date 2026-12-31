@@ -13,10 +13,10 @@ const WRITE_ENV: &str = "ONETDNS_WRITE_API_DOC";
 struct Operation<'a> {
     method: String,
     path: &'a str,
-    spec: &'a Json,
+    spec: &'a Json<'a>,
 }
 
-fn items(value: Option<&Json>) -> &[Json] {
+fn items<'a>(value: Option<&'a Json<'_>>) -> &'a [Json<'a>] {
     value.and_then(Json::as_array).unwrap_or(&[])
 }
 
@@ -44,7 +44,7 @@ fn response_text(raw: &str) -> String {
 
 fn literal(value: &Json) -> String {
     match value {
-        Json::Str(text) => text.clone(),
+        Json::Str(text) => text.to_string(),
         other => other
             .as_u64()
             .map_or_else(|| other.to_string(), |number| number.to_string()),
@@ -153,7 +153,7 @@ fn render_body(out: &mut String, body: &Json) {
                 "Request body (`{media}`):\n\n| Field | Type | Required |\n|---|---|---|\n"
             ));
             for (name, property) in properties {
-                let needed = if required.contains(&name.as_str()) {
+                let needed = if required.contains(&&**name) {
                     "yes"
                 } else {
                     "no"
@@ -204,7 +204,7 @@ fn render() -> String {
             fields(Some(item))
                 .iter()
                 .filter(|(method, _)| {
-                    matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete")
+                    matches!(&**method, "get" | "post" | "put" | "patch" | "delete")
                 })
                 .map(move |(method, spec)| Operation {
                     method: method.to_ascii_uppercase(),

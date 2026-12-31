@@ -1,10 +1,8 @@
-use std::time::Duration;
-
 use onetdns_core::json::{array, escape, nullable};
 use onetdns_core::MutexExt;
 
-use super::RaftHandle;
-use crate::raft::{majority_without, NodeId, Role};
+use super::{RaftHandle, Shared};
+use crate::raft::{has_majority, NodeId, Role};
 
 impl RaftHandle {
     pub fn status_json(&self, backend: &str, listeners: usize) -> String {
@@ -19,22 +17,23 @@ impl RaftHandle {
         let healthy = node.fatal_error().is_none();
         let leader = node.leader();
         let leading = node.is_leader();
-        let heard = |id: NodeId| {
-            peer_health(
-                shared.contacts.since(id),
-                shared.contact_window,
-                leading || leader == Some(id),
-            )
+        let health = |id| {
+            let (heard, expected) = (shared.hears(id), leading || leader == Some(id));
+            json_bool((heard || expected).then_some(heard))
         };
-        let voters = node.voters();
+        let voters: Vec<_> = node.voters().collect();
         let keeps_majority = |removed: NodeId| {
-            let up = |id: NodeId| id == node.id() || heard(id) == Some(true);
-            json_bool(leading.then(|| majority_without(&voters, removed, up)))
+            let left = voters.iter().copied().filter(|&id| id != removed);
+            let up = |id| id == node.id() || shared.hears(id);
+            let removable = leading && voters.contains(&removed);
+            json_bool(removable.then(|| has_majority(left, up)))
         };
-        let mut peers: Vec<_> = shared.peers.iter().collect();
-        peers.sort_unstable_by_key(|(id, _)| **id);
-        let peers = array(&peers, |&(&id, peer), out| {
-            let healthy = json_bool(heard(id));
+        let unlisted = |id: &NodeId| *id != node.id() && !shared.peers.contains_key(id);
+        let mut peers: Vec<_> = shared.peers.keys().copied().collect();
+        peers.extend(voters.iter().copied().filter(unlisted));
+        peers.sort_unstable();
+        let peers = array(&peers, |&id, out| {
+            let healthy = health(id);
             let role = if leader == Some(id) {
                 "leader"
             } else {
@@ -43,8 +42,10 @@ impl RaftHandle {
             let version = nullable(shared.contacts.version(id).map(escape));
             write!(
                 out,
-                "{{\"id\":{id},\"url\":\"{}\",\"healthy\":{healthy},\"role\":\"{role}\",\"rtt_ms\":null,\"match_index\":{},\"majority_without\":{},\"version\":{version}}}",
-                    peer.address,
+                "{{\"id\":{id},\"url\":{},\"healthy\":{healthy},\"role\":\"{role}\",\"votes\":{},\"same_peers\":{},\"rtt_ms\":null,\"match_index\":{},\"majority_without\":{},\"version\":{version}}}",
+                    nullable(shared.peers.get(&id).map(|peer| escape(peer.address))),
+                    voters.contains(&id),
+                    json_bool(node.lists_the_same(id)),
                     nullable(node.matched(id)),
                     keeps_majority(id),
                 )
@@ -75,14 +76,8 @@ fn json_bool(value: Option<bool>) -> &'static str {
     }
 }
 
-fn peer_health(since: Option<Duration>, window: Duration, expected: bool) -> Option<bool> {
-    match since {
-        Some(age) if age <= window => Some(true),
-        _ if expected => Some(false),
-        _ => None,
+impl Shared {
+    pub(super) fn hears(&self, peer: NodeId) -> bool {
+        self.contacts.within(peer, self.contact_window)
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/transport/status.rs"]
-mod tests;

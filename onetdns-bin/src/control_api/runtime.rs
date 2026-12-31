@@ -1,9 +1,10 @@
 use super::query_explain::{backend_label, explain_query, simulate_policy};
 use super::*;
 use crate::cluster::{
-    peer_cluster_status_json, propose_config_patch, raft_handle, standalone_cluster_status_json,
-    with_raft_identity,
+    change_voters, peer_cluster_status_json, propose_config_patch, raft_handle,
+    standalone_cluster_status_json, with_raft_identity,
 };
+use onetdns_control::ChangeError;
 use std::sync::atomic::Ordering;
 
 impl ControlDeps {
@@ -101,10 +102,15 @@ impl ControlDeps {
 }
 
 pub(super) fn cluster_propose(body: &str) -> Result<String, String> {
-    let idx = propose_config_patch(body)?;
-    Ok(format!(
-        "{{\"committed\":true,\"applied\":true,\"index\":{idx}}}"
-    ))
+    propose_config_patch(body).map(agreed)
+}
+
+pub(super) fn cluster_voters(body: &str) -> Result<String, ChangeError> {
+    change_voters(body).map(agreed)
+}
+
+fn agreed(index: u64) -> String {
+    format!("{{\"committed\":true,\"applied\":true,\"index\":{index}}}")
 }
 
 pub(super) fn metrics_extra(out: &mut dyn Write) -> fmt::Result {

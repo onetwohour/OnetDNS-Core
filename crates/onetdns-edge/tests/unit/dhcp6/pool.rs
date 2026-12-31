@@ -38,11 +38,36 @@ fn the_ias_of_a_client_end_independently() {
     assert!(pool.release(&ia(1), |_| true));
     assert!(!pool.release(&ia(3), |_| true), "만료된 임대");
     assert_eq!(pool.active(), 1);
-    assert_eq!(pool.snapshot()[0].iaid, [0, 0, 0, 4]);
+    assert_eq!(pool.by_address()[0].iaid, [0, 0, 0, 4]);
     for id in 1..=3 {
         assert!(pool.free.take(first + id), "돌려받은 주소는 비어 있다");
     }
     assert!(!pool.free.take(first + 4));
+}
+
+#[test]
+fn a_listing_holds_the_running_leases_in_address_order() {
+    let mut c = cfg();
+    c.range_end = "2001:db8::110".parse().unwrap();
+    let mut pool = Lease6Pool::new(&c);
+    let first = u128::from(c.range_start);
+    let now = uptime().as_secs();
+    for id in (0..9u8).rev() {
+        let expiry = if id == 4 { now } else { now + 3_600 };
+        let ip = first + u128::from(id);
+        bind(
+            &mut pool,
+            &ia(b"client", [0, 0, 0, id]),
+            ip,
+            expiry,
+            id != 6,
+        );
+    }
+    let addresses = pool
+        .by_address()
+        .into_iter()
+        .map(|lease| u128::from(lease.ip));
+    assert!(addresses.eq([0, 1, 2, 3, 5, 7, 8].map(|id| first + id)));
 }
 
 #[test]
@@ -222,7 +247,7 @@ fn a_narrower_range_drops_the_leases_outside_it() {
     pool.reconfigure(&c).unwrap();
 
     assert_eq!(pool.bindings.len(), 1);
-    assert_eq!(pool.snapshot()[0].duid, b"inside");
+    assert_eq!(pool.by_address()[0].duid, b"inside");
     assert_eq!(pool.offer(&ia(b"new", [0; 4])), Some(first + 2));
     assert_eq!(pool.offer(&ia(b"full", [0; 4])), None);
 }
@@ -249,7 +274,7 @@ fn going_back_to_a_wider_range_brings_its_dhcp6_leases_back() {
 
     pool.reconfigure(&wide).unwrap();
     assert_eq!(
-        pool.snapshot()[0].duid,
+        pool.by_address()[0].duid,
         b"outside",
         "되돌린 범위의 임대가 사라졌습니다"
     );
@@ -272,7 +297,7 @@ fn an_offer_in_the_narrower_range_does_not_replace_the_lease_set_aside() {
     );
 
     pool.reconfigure(&wide).unwrap();
-    let held = pool.snapshot();
+    let held = pool.by_address();
     assert_eq!(
         held.iter()
             .map(|lease| u128::from(lease.ip))
@@ -295,14 +320,14 @@ fn a_dhcp6_pool_that_serves_again_takes_in_the_leases_saved_since() {
     after.take_save().unwrap().write().unwrap();
     assert!(before.take_lease_file());
     assert!(
-        before.snapshot().is_empty(),
+        before.by_address().is_empty(),
         "빌려주지 않은 임대 파일을 다시 읽었습니다"
     );
 
     before.lend_lease_file();
     assert!(before.take_lease_file());
     assert_eq!(
-        before.snapshot().len(),
+        before.by_address().len(),
         1,
         "다른 프로세스가 저장한 임대를 다시 읽지 않았습니다"
     );
@@ -344,11 +369,7 @@ fn a_dhcp6_lease_file_it_cannot_read_holds_the_pool_until_it_can() {
         before.take_lease_file(),
         "다시 읽을 수 있는 임대 파일을 두고 응답하지 않습니다"
     );
-    let held: Vec<_> = before
-        .snapshot()
-        .iter()
-        .map(|lease| lease.duid.clone())
-        .collect();
+    let held: Vec<_> = before.by_address().iter().map(|lease| lease.duid).collect();
     assert_eq!(
         held,
         [b"after".to_vec()],
@@ -520,7 +541,7 @@ fn persistence_roundtrip_and_snapshot() {
             assert_eq!(pool.lease(&ia, |_| true), ip);
         }
         pool.take_save().unwrap().write().unwrap();
-        let snap = pool.snapshot();
+        let snap = pool.by_address();
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0].duid, b"duid-x".to_vec());
         assert_eq!(snap[0].iaid, [1, 2, 3, 4]);
@@ -531,7 +552,7 @@ fn persistence_roundtrip_and_snapshot() {
     }
 
     let mut pool2 = Lease6Pool::new(&c);
-    let snap = pool2.snapshot();
+    let snap = pool2.by_address();
     assert_eq!(snap.len(), 2);
     assert_eq!(snap[0].duid, b"duid-x".to_vec());
     assert_eq!(snap[0].iaid, [1, 2, 3, 4]);
@@ -555,7 +576,7 @@ fn persistence_roundtrip_and_snapshot() {
         format!("647569642d78 2001:db8::100 {}\n", unix_now() + 60),
     )
     .unwrap();
-    assert!(Lease6Pool::new(&c).snapshot().is_empty());
+    assert!(Lease6Pool::new(&c).by_address().is_empty());
 }
 
 #[test]
@@ -588,7 +609,7 @@ fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
         "바뀐 임대만 줄로 덧붙여야 합니다"
     );
     assert_eq!(
-        Lease6Pool::new(&c).snapshot().len(),
+        Lease6Pool::new(&c).by_address().len(),
         4,
         "끝난 임대의 주소를 받은 임대가 파일 전체를 버리게 하면 안 됩니다"
     );
@@ -620,7 +641,7 @@ fn a_dhcp6_lease_file_it_cannot_read_at_start_holds_the_pool_until_it_can() {
     std::fs::write(&path, &text).unwrap();
     assert!(pool.take_lease_file());
     assert_eq!(
-        pool.snapshot().len(),
+        pool.by_address().len(),
         1,
         "다시 읽은 파일의 임대를 받지 않았습니다"
     );

@@ -105,6 +105,7 @@ fn connections_borrow_what_other_holders_leave() {
         UpstreamResponses,
         HandshakeMessages,
         QueryLogWrites,
+        ClusterState,
     ] {
         let lender = Share::new(holder.budget().clone());
         let before = memory();
@@ -112,7 +113,7 @@ fn connections_borrow_what_other_holders_leave() {
         assert_eq!(memory(), before - CONNECTION_BYTES, "{holder:?}");
     }
     let lent = memory() - OpenConnections.bytes();
-    assert_eq!(lent, 8 * OpenConnections.bytes());
+    assert_eq!(lent, 9 * OpenConnections.bytes());
 
     let contents = ConnectionLimiter::of_process().share();
     assert!(contents.resize(0, CONNECTION_BYTES));

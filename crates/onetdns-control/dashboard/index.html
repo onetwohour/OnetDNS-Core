@@ -945,6 +945,8 @@
                   <span class="od-mono" style="font-size:12.5px;color:var(--fg2)">{{ p.versionLabel }}</span>
                   <span class="od-mono" style="font-size:12.5px;color:var(--fg2);min-width:54px;text-align:right">{{ p.rttLabel }}</span>
                   <span style="font-size:12.5px;font-weight:600;color:{{ p.labelColor }};min-width:64px;text-align:right">{{ p.label }}</span>
+                  <sc-if value="{{ p.canAdd }}"><button onClick="{{ p.onAdd }}" class="od-btn">투표 노드로 추가</button></sc-if>
+                  <sc-if value="{{ p.canRemove }}"><button onClick="{{ p.onRemove }}" class="od-btn">투표 노드에서 제외</button></sc-if>
                 </span>
               </div>
             </sc-for>

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::memory::Buffer;
 use onetdns_core::signal::Signal;
 use onetdns_core::Uptime;
 use onetdns_filter::services::{self, Catalog};
@@ -90,7 +91,6 @@ pub(crate) fn load_cache(cache_dir: Option<&Path>) {
     }
 }
 
-/// True when a newer catalog replaced the current one.
 fn fetch(
     resolver: &HostResolver,
     cache_dir: Option<&Path>,
@@ -109,16 +109,21 @@ fn fetch(
             response.status
         ));
     }
-    let received = response.into_json().map_err(failed)?;
-    let catalog = Catalog::from_json(&received)?;
+    take(&response.into_bytes().map_err(failed)?, cache_dir)
+}
+
+/// True when a newer catalog replaced the current one.
+fn take(received: &Buffer, cache_dir: Option<&Path>) -> Result<bool, String> {
+    let json = onetdns_http::json_of(received)
+        .map_err(|error| format!("Could not read the service catalog: {error}"))?;
+    let catalog = Catalog::from_json(&json)?;
     let revision = catalog.revision;
     if !services::adopt(catalog)? {
         return Ok(false);
     }
     if let Some(dir) = cache_dir {
-        let text = received.to_string();
         if let Err(error) = std::fs::create_dir_all(dir)
-            .and_then(|()| crate::atomic_file::atomic_write(&dir.join(CACHE_FILE), text.as_bytes()))
+            .and_then(|()| crate::atomic_file::atomic_write(&dir.join(CACHE_FILE), received))
         {
             onetdns_core::warn!(
                 event = "filter.services_cache_failed",

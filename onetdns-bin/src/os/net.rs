@@ -280,7 +280,7 @@ fn parse_windows_adapters(json: &str) -> Result<Vec<Adapter>, String> {
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect(),
-            Some(Json::Str(s)) => vec![s.clone()],
+            Some(Json::Str(s)) => vec![s.to_string()],
             _ => vec![],
         };
         out.push(Adapter { name, dns });

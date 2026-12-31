@@ -77,10 +77,7 @@ pub(super) fn run(shared: &Shared, peer: NodeId, mut sealer: FrameSealer) {
             continue;
         };
         // A write does not tell that the other end is gone; the silence of the peer does.
-        let silent = shared
-            .contacts
-            .since(peer)
-            .is_none_or(|silence| silence > window);
+        let silent = !shared.hears(peer);
         link = link
             .filter(|link| !silent || link.opened.elapsed() <= window)
             .and_then(|link| link.write(&frame))

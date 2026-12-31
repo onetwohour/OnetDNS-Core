@@ -15,17 +15,18 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::PathBuf;
 
-use log::Log;
+pub use log::Change;
+use log::{changes, Log};
 use snapshot::IncomingSnapshot;
 use storage::{load_state, StableState};
 
 pub use bytes::{skip_later_values, MUST_UNDERSTAND};
-pub(crate) use voters::majority_without;
+pub(crate) use voters::has_majority;
+pub use voters::VoterChange;
+
+use crate::transport::PART_BYTES;
 
 pub type NodeId = u64;
-
-/// Room for a change as large as one may be beside as much that stays.
-pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -38,21 +39,31 @@ pub enum Role {
 pub struct LogEntry {
     pub term: u64,
     pub index: u64,
+    pub kind: Kind,
     pub data: Vec<u8>,
 }
 
-fn follows(index: u64, entries: &[LogEntry], max_entry_bytes: usize) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Part,
+    End,
+    Voters,
+}
+
+fn follows(index: u64, entries: &[LogEntry]) -> bool {
+    let indexes = (1..).map(|step| index.saturating_add(step));
     entries
         .iter()
-        .zip((1..).map(|step| index.saturating_add(step)))
-        .all(|(entry, index)| entry.index == index && entry.data.len() <= max_entry_bytes)
+        .map(|entry| entry.index)
+        .eq(indexes.take(entries.len()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub index: u64,
     pub term: u64,
-    pub data: Vec<u8>,
+    /// The state of the machine, then who votes, then the length of that list.
+    data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +100,8 @@ pub enum Msg {
         term: u64,
         success: bool,
         match_index: u64,
+        capacity: u64,
+        listed: u64,
     },
     InstallSnapshot {
         term: u64,
@@ -118,34 +131,26 @@ pub struct Output {
 pub struct Config {
     pub election_base: u32,
     pub heartbeat: u32,
-    pub max_entry_bytes: usize,
-    pub(crate) snapshot_log_bytes: usize,
+    pub(crate) capacity: usize,
+    pub(crate) part_bytes: usize,
 }
 
 impl Config {
-    /// A snapshot waits for as much log as the largest one takes, so it never costs more.
-    pub fn new(max_entry_bytes: usize) -> Self {
+    /// The machine's state and its next, the snapshot and one coming in, what applies, a WAL frame.
+    const COPIES: usize = 6 + LOG_COPIES;
+
+    pub fn new(memory: usize) -> Self {
         Self {
             election_base: 10,
             heartbeat: 3,
-            max_entry_bytes,
-            snapshot_log_bytes: MAX_SNAPSHOT_BYTES,
+            capacity: memory.saturating_sub(PART_BYTES) / Self::COPIES,
+            part_bytes: PART_BYTES,
         }
     }
-
-    pub(crate) fn max_append_bytes(&self) -> usize {
-        bytes::ENTRY_HEADER_LEN + self.max_entry_bytes
-    }
-
-    /// The change that makes a snapshot due, another during it, and a new leader's entry.
-    fn max_log_bytes(&self) -> usize {
-        self.snapshot_log_bytes + 3 * self.max_append_bytes()
-    }
-
-    fn max_state_bytes(&self) -> usize {
-        storage::STATE_OVERHEAD + MAX_SNAPSHOT_BYTES + self.max_log_bytes()
-    }
 }
+
+/// As much as makes a snapshot due, the change that does, and another during it.
+const LOG_COPIES: usize = 3;
 
 #[derive(Clone, Copy)]
 struct Peer {
@@ -154,6 +159,8 @@ struct Peer {
     matched: u64,
     snapshot_offset: u64,
     heard: bool,
+    capacity: Option<u64>,
+    listed: Option<u64>,
 }
 
 impl Peer {
@@ -164,6 +171,8 @@ impl Peer {
             matched: 0,
             snapshot_offset: 0,
             heard: false,
+            capacity: None,
+            listed: None,
         }
     }
 }
@@ -171,6 +180,8 @@ impl Peer {
 pub struct RaftNode {
     id: NodeId,
     peers: Vec<Peer>,
+    listed: Vec<u8>,
+    listed_digest: u64,
     role: Role,
     current_term: u64,
     voted_for: Option<NodeId>,
@@ -192,7 +203,7 @@ pub struct RaftNode {
     boot_counter: u64,
     snapshot: Option<Snapshot>,
     incoming_snapshot: Option<IncomingSnapshot>,
-    /// A WAL frame carries neither the snapshot nor the voters.
+    /// A WAL frame does not carry the snapshot.
     rewrite_state: bool,
 
     base_digest: Option<[u8; 32]>,
@@ -212,18 +223,14 @@ impl RaftNode {
         cfg: Config,
         storage_path: PathBuf,
     ) -> Result<Self, String> {
-        let mut loaded = load_state(&storage_path, &cfg)?;
-        let recorded = loaded.state.voters.take();
+        let loaded = load_state(&storage_path)?;
         let mut node = Self::from_stable(id, peers, cfg, Some(storage_path), loaded.state);
         node.base_digest = loaded.base_digest;
         node.wal_len = loaded.wal_len;
-        let voters = node.voters();
-        if recorded.as_ref() != Some(&voters) {
-            if let Some(recorded) = recorded {
-                voters::check_voter_change(&recorded, &voters)?;
-            }
-            node.rewrite_state = true;
-            node.persist()?;
+        let room = node.cfg.part_bytes;
+        if node.listed.len() > room {
+            let most = room / size_of::<NodeId>();
+            return Err(format!("A Raft cluster has at most {most} nodes"));
         }
         Ok(node)
     }
@@ -239,8 +246,11 @@ impl RaftNode {
         peers.retain(|peer| *peer != id);
         peers.sort_unstable();
         peers.dedup();
+        let listed = voters::listing(id, &peers);
         let mut node = Self {
             id,
+            listed_digest: voters::digest(&listed),
+            listed,
             peers: peers.into_iter().map(Peer::new).collect(),
             role: Role::Follower,
             current_term: stable.current_term,
@@ -274,8 +284,34 @@ impl RaftNode {
         self.id
     }
 
-    pub(crate) fn config(&self) -> &Config {
-        &self.cfg
+    fn capacity(&self) -> usize {
+        self.cfg.capacity.max(self.snapshot_bytes())
+    }
+
+    fn snapshot_bytes(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.data.len())
+    }
+
+    pub(crate) fn check_state(&self, bytes: usize) -> Result<(), String> {
+        self.check_size(
+            "The configuration the cluster shares, with this change,",
+            bytes + self.voters_data().len() + Snapshot::LENGTH,
+        )
+    }
+
+    pub(crate) fn check_size(&self, what: &str, bytes: usize) -> Result<(), String> {
+        let known = |peer: &Peer| Some((peer.capacity?, peer.id));
+        let own = (self.capacity() as u64, self.id);
+        let voting = self.peers.iter().filter(|peer| self.is_voter(peer.id));
+        let (room, node) = voting.filter_map(known).fold(own, Ord::min);
+        if bytes as u64 <= room {
+            return Ok(());
+        }
+        Err(format!(
+            "{what} takes {bytes} bytes, but cluster node {node} has memory for only {room}"
+        ))
     }
 
     pub fn election_timeout_ceiling(&self) -> u32 {
@@ -350,10 +386,6 @@ impl RaftNode {
         self.peers.iter_mut().find(|peer| peer.id == id)
     }
 
-    fn quorum(&self) -> usize {
-        self.peers.len().div_ceil(2) + 1
-    }
-
     fn next_random(&mut self) -> u64 {
         let mut x = self.rng_state;
         x ^= x << 13;
@@ -375,11 +407,10 @@ impl RaftNode {
     }
 
     fn batch_after(&self, index: u64) -> impl Iterator<Item = &LogEntry> {
-        let max = self.cfg.max_append_bytes();
-        let mut bytes = 0;
-        self.log_after(index).iter().take_while(move |entry| {
-            bytes += entry.encoded_len();
-            bytes <= max
+        let room = bytes::ENTRY_HEADER_LEN + self.cfg.part_bytes;
+        self.log_after(index).iter().scan(room, |room, entry| {
+            *room = room.checked_sub(entry.encoded_len())?;
+            Some(entry)
         })
     }
 
@@ -513,7 +544,9 @@ impl RaftNode {
                 term,
                 success,
                 match_index,
-            } => self.handle_append_resp(from, term, success, match_index),
+                capacity,
+                listed,
+            } => self.handle_append_resp(from, term, success, match_index, capacity, listed),
             Msg::InstallSnapshot {
                 term,
                 leader,

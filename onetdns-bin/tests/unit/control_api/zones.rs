@@ -66,7 +66,8 @@ fn the_dnssec_status_lists_a_key_published_for_a_rollover() {
     let next = ZoneSigner::generate_split(origin.clone(), [32; 32], [33; 32]).dnskey();
     let signer = ZoneSigner::generate_split(origin, [30; 32], [31; 32])
         .with_published_keys(vec![next.clone()]);
-    let status = parse(&dnssec_json(&signed("signed.test", &signer, 0), true)).unwrap();
+    let text = dnssec_json(&signed("signed.test", &signer, 0), true);
+    let status = parse(&text).unwrap();
     let mut keys: Vec<(u64, String, bool)> = status
         .get("dnskeys")
         .and_then(Json::as_array)
@@ -101,7 +102,8 @@ fn the_dnssec_status_lists_a_key_published_for_a_rollover() {
 fn the_dnssec_status_shows_a_zone_signed_elsewhere() {
     let signer = ZoneSigner::generate(Name::from_str("ext.test").unwrap(), [4; 32]);
     let status = |zone: &Zone| {
-        let status = parse(&dnssec_json(zone, false)).unwrap();
+        let text = dnssec_json(zone, false);
+        let status = parse(&text).unwrap();
         let flag = |key: &str| status.get(key).and_then(Json::as_bool).unwrap();
         let ds = status
             .get("ds")

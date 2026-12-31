@@ -200,27 +200,6 @@ pub(crate) fn shared(name: &str) -> bool {
     spec(name).is_some_and(|spec| spec.scope == Scope::Shared)
 }
 
-pub(crate) struct KeyTotals {
-    pub(crate) count: usize,
-    pub(crate) name_bytes: usize,
-}
-
-pub(crate) const SHARED: KeyTotals = {
-    let mut totals = KeyTotals {
-        count: 0,
-        name_bytes: 0,
-    };
-    let mut index = 0;
-    while index < KEYS.len() {
-        if matches!(KEYS[index].scope, Scope::Shared) {
-            totals.count += 1;
-            totals.name_bytes += KEYS[index].key.len();
-        }
-        index += 1;
-    }
-    totals
-};
-
 pub(crate) fn lane_open(lane: Lane, cfg: &Config) -> bool {
     let closing = KEYS.iter().filter_map(|spec| spec.lanes.0);
     !closing

@@ -49,11 +49,11 @@ fn peers_get_only_the_leases_the_settings_give() {
     let (c, _, _) = moved_to_a_static_address(&dir);
     let pool = LeasePool::new(&c);
     let every_lease = pool
-        .snapshot()
+        .by_address()
         .into_iter()
         .map(|lease| {
             peer_lease(
-                lease.identity,
+                lease.identity.clone(),
                 lease.mac,
                 u32::from(lease.ip),
                 lease.expiry_unix,
@@ -64,7 +64,7 @@ fn peers_get_only_the_leases_the_settings_give() {
         LeasePool::new(&c).merge(every_lease).is_err(),
         "대조군이 무효입니다: 다른 서버가 전체 임대를 받습니다"
     );
-    assert_eq!(pool.snapshot().len(), 1);
+    assert_eq!(pool.by_address().len(), 1);
     assert!(pool.peer_snapshot().is_empty());
     assert_eq!(LeasePool::new(&c).merge(pool.peer_snapshot()), Ok(0));
 }

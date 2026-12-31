@@ -421,13 +421,15 @@ fn load_or_create_server_duid6(
 }
 
 /// Infinity on the wire is a value of its own.
-fn lease_time_json(expiry: u64, now: u64) -> String {
+fn write_lease_time(expiry: u64, now: u64, out: &mut dyn Write) -> fmt::Result {
     if expiry == u64::MAX {
-        "\"expires\":null,\"remaining\":null,\"infinite\":true".to_string()
-    } else {
-        let remaining = expiry.saturating_sub(now);
-        format!("\"expires\":{expiry},\"remaining\":{remaining},\"infinite\":false")
+        return out.write_str("\"expires\":null,\"remaining\":null,\"infinite\":true");
     }
+    let remaining = expiry.saturating_sub(now);
+    write!(
+        out,
+        "\"expires\":{expiry},\"remaining\":{remaining},\"infinite\":false"
+    )
 }
 
 pub(crate) fn write_leases(
@@ -438,37 +440,62 @@ pub(crate) fn write_leases(
 ) -> fmt::Result {
     use onetdns_core::MutexExt;
     let now = onetdns_core::unix_now();
-    let (v4_running, v6_running) = (v4.is_some(), v6.is_some());
-    // The pools answer clients while their leases are formatted.
-    let v4 = v4.map_or_else(Vec::new, |pool| pool.lock_recover().snapshot());
-    let v6 = v6.map_or_else(Vec::new, |pool| pool.lock_recover().snapshot());
-    let v4 = array(&v4, |lease, out| {
+    write!(
+        out,
+        "{{\"v4_running\":{},\"v6_running\":{},\"v4\":",
+        v4.is_some(),
+        v6.is_some()
+    )?;
+    match v4 {
+        Some(pool) => write_v4_leases(&pool.lock_recover(), vendor, now, out)?,
+        None => out.write_str("[]")?,
+    }
+    out.write_str(",\"v6\":")?;
+    match v6 {
+        Some(pool) => write_v6_leases(&pool.lock_recover(), now, out)?,
+        None => out.write_str("[]")?,
+    }
+    out.write_char('}')
+}
+
+fn write_v4_leases(
+    pool: &dhcp::LeasePool,
+    vendor: &mac::VendorDb,
+    now: u64,
+    out: &mut dyn Write,
+) -> fmt::Result {
+    let leases = pool.by_address();
+    let leases = array(&leases, |lease, out| {
         write!(
             out,
-            "{{\"ip\":\"{}\",\"identity\":{},\"mac\":\"{}\",\"vendor\":{},\"random\":{},\"hostname\":{},{}}}",
+            "{{\"ip\":\"{}\",\"identity\":{},\"mac\":\"{}\",\"vendor\":{},\"random\":{},\"hostname\":{},",
             lease.ip,
             escape(lease.identity.to_text()),
             MacText::new(lease.mac),
             nullable(vendor.lookup(lease.mac).map(escape)),
             vendor.is_random(lease.mac),
-            nullable(lease.hostname.as_deref().map(escape)),
-            lease_time_json(lease.expiry_unix, now)
-        )
+            nullable(lease.hostname.map(escape))
+        )?;
+        write_lease_time(lease.expiry_unix, now, out)?;
+        out.write_char('}')
     });
-    let v6 = array(&v6, |lease, out| {
+    write!(out, "{leases}")
+}
+
+fn write_v6_leases(pool: &dhcp6::Lease6Pool, now: u64, out: &mut dyn Write) -> fmt::Result {
+    let leases = pool.by_address();
+    let leases = array(&leases, |lease, out| {
         write!(
             out,
-            "{{\"ip\":\"{}\",\"duid\":\"{}\",\"iaid\":\"{}\",{}}}",
+            "{{\"ip\":\"{}\",\"duid\":\"{}\",\"iaid\":\"{}\",",
             lease.ip,
-            onetdns_core::to_hex(&lease.duid),
-            onetdns_core::to_hex(&lease.iaid),
-            lease_time_json(lease.expiry_unix, now)
-        )
+            onetdns_core::to_hex(lease.duid),
+            onetdns_core::to_hex(&lease.iaid)
+        )?;
+        write_lease_time(lease.expiry_unix, now, out)?;
+        out.write_char('}')
     });
-    write!(
-        out,
-        "{{\"v4_running\":{v4_running},\"v6_running\":{v6_running},\"v4\":{v4},\"v6\":{v6}}}"
-    )
+    write!(out, "{leases}")
 }
 
 /// Without a pool there is nowhere to put one, which an empty list would not tell.
@@ -480,14 +507,15 @@ pub(crate) fn write_static_reservations(
     let Some(pool) = pool else {
         return out.write_str("{\"available\":false,\"reservations\":[]}");
     };
-    let reservations = pool.lock_recover().reservations();
+    let pool = pool.lock_recover();
+    let reservations = pool.reservations();
     let reservations = array(&reservations, |reservation, out| {
         write!(
             out,
             "{{\"ip\":\"{}\",\"identity\":{},\"hostname\":{}}}",
             reservation.ip,
             escape(reservation.identity.to_text()),
-            nullable(reservation.hostname.as_deref().map(escape))
+            nullable(reservation.hostname.map(escape))
         )
     });
     write!(

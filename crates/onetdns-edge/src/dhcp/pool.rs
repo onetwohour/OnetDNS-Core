@@ -47,7 +47,8 @@ const ENTRY_BYTES: usize = map_entry_bytes::<(ClientIdentity, Lease)>()
     + MAX_HOSTNAME
     + LeaseNames::LEASE_BYTES
     + LeaseHolders::LEASE_BYTES
-    + AddressUse::ADDRESS_BYTES;
+    + AddressUse::ADDRESS_BYTES
+    + size_of::<LeaseInfo>();
 
 fn dynamic_cap() -> usize {
     Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
@@ -227,18 +228,18 @@ impl Leases {
     }
 }
 
-pub struct LeaseInfo {
-    pub identity: ClientIdentity,
+pub struct LeaseInfo<'a> {
+    pub identity: &'a ClientIdentity,
     pub mac: [u8; 6],
     pub ip: Ipv4Addr,
     pub expiry_unix: u64,
-    pub hostname: Option<String>,
+    pub hostname: Option<&'a str>,
 }
 
-pub struct ReservationInfo {
-    pub identity: ClientIdentity,
+pub struct ReservationInfo<'a> {
+    pub identity: &'a ClientIdentity,
     pub ip: Ipv4Addr,
-    pub hostname: Option<String>,
+    pub hostname: Option<&'a str>,
 }
 
 pub struct LeasePool {
@@ -1025,17 +1026,17 @@ impl LeasePool {
         }))
     }
 
-    pub fn reservations(&self) -> Vec<ReservationInfo> {
-        let mut out: Vec<ReservationInfo> = self
+    pub fn reservations(&self) -> Vec<ReservationInfo<'_>> {
+        let mut out: Vec<_> = self
             .reservations
             .iter()
-            .map(|(identity, (ip, h))| ReservationInfo {
-                identity: identity.clone(),
+            .map(|(identity, (ip, hostname))| ReservationInfo {
+                identity,
                 ip: Ipv4Addr::from(*ip),
-                hostname: h.clone(),
+                hostname: hostname.as_deref(),
             })
             .collect();
-        out.sort_by_key(|r| u32::from(r.ip));
+        out.sort_unstable_by_key(|reservation| reservation.ip);
         out
     }
 
@@ -1143,8 +1144,7 @@ impl LeasePool {
     }
 
     pub(crate) fn active(&self) -> usize {
-        let now = uptime().as_secs();
-        self.leases.values().filter(|l| l.expiry > now).count()
+        self.leased().count()
     }
 
     pub fn names(&self) -> LeaseNameIndex {
@@ -1162,21 +1162,24 @@ impl LeasePool {
         Some((name.to_owned(), clocks.wall.saturating_sub(ago)))
     }
 
-    pub fn snapshot(&self) -> Vec<LeaseInfo> {
+    pub fn leased(&self) -> impl Iterator<Item = LeaseInfo<'_>> {
         let clocks = Clocks::now();
-        let mut out: Vec<LeaseInfo> = self
-            .leases
+        self.leases
             .iter()
-            .filter(|(_, l)| l.expiry > clocks.uptime)
-            .map(|(identity, l)| LeaseInfo {
-                identity: identity.clone(),
-                mac: l.mac,
-                ip: Ipv4Addr::from(l.ip),
-                expiry_unix: clocks.wall_of(l.expiry),
-                hostname: l.hostname.clone(),
+            .filter(move |(_, lease)| lease.expiry > clocks.uptime)
+            .map(move |(identity, lease)| LeaseInfo {
+                identity,
+                mac: lease.mac,
+                ip: Ipv4Addr::from(lease.ip),
+                expiry_unix: clocks.wall_of(lease.expiry),
+                hostname: lease.hostname.as_deref(),
             })
-            .collect();
-        out.sort_by_key(|i| u32::from(i.ip));
+    }
+
+    pub fn by_address(&self) -> Vec<LeaseInfo<'_>> {
+        let mut out = Vec::with_capacity(self.leases.len());
+        out.extend(self.leased());
+        out.sort_unstable_by_key(|lease| lease.ip);
         out
     }
 

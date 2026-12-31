@@ -3,9 +3,18 @@ use onetdns_core::test_scratch::ScratchDir;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
+use onetdns_core::json::Json;
 
 use crate::config::edit::{json_to_raft_toml_literal, rewrite_config_kv, MAX_RAFT_VALUE_DEPTH};
 use crate::config::HotConfigApply;
+
+fn one<'a>(key: &'a str, value: Json<'a>) -> Vec<Field<'a>> {
+    vec![(key.into(), value)]
+}
+
+fn agreed(command: &[u8]) -> RaftConfigSnapshot {
+    RaftConfigSnapshot::of(&decode_raft_command_patch(command).unwrap()).unwrap()
+}
 
 #[test]
 fn raft_config_patch_rejects_secret_material() {
@@ -23,11 +32,10 @@ fn raft_config_patch_rejects_secret_material() {
         "zones_postgres",
         "zones_mysql",
     ] {
-        let patch =
-            onetdns_core::json::parse(&format!(r#"{{"{key}":"secret"}}"#)).expect("valid JSON");
+        let patch = one(key, Json::Str("secret".into()));
         assert!(validate_raft_patch_scope(&patch).is_err(), "{key}");
     }
-    let safe = onetdns_core::json::parse(r#"{"cache_size":4096}"#).unwrap();
+    let safe = one("cache_size", Json::Num(4096.0));
     assert!(validate_raft_patch_scope(&safe).is_ok());
 }
 
@@ -40,46 +48,32 @@ fn raft_config_patch_rejects_node_local_identity() {
         "cluster_raft_node_key",
         "cluster_raft_next_node_key",
     ] {
-        let patch = onetdns_core::json::Json::Obj(vec![(
-            key.to_string(),
-            onetdns_core::json::Json::Str("replacement".into()),
-        )]);
+        let patch = one(key, Json::Str("replacement".into()));
         assert!(validate_raft_patch_scope(&patch).is_err(), "{key}");
     }
 }
 
 #[test]
 fn raft_config_snapshot_is_compact_typed_and_last_write_wins() {
-    let mut state = RaftConfigSnapshot::default();
-    state.merge(
-        decode_raft_command_patch(br#"{"patch":{"cache_size":1024,"mode":"personal"}}"#).unwrap(),
-    );
-    state.merge(
-        decode_raft_command_patch(
-            br#"{"patch":{"cache_size":4096,"blocklist_urls":["https://example.test/a"]}}"#,
-        )
-        .unwrap(),
-    );
+    let mut state = agreed(br#"{"patch":{"cache_size":1024,"mode":"personal"}}"#);
+    let change =
+        agreed(br#"{"patch":{"cache_size":4096,"blocklist_urls":["https://example.test/a"]}}"#);
+    let expected = state.len_after(&change);
+    state.merge(change);
 
     let encoded = state.encode().unwrap();
+    assert_eq!(encoded.len(), expected, "담기 전에 안 길이");
     assert!(encoded.len() < 512, "최신 값만 보유해 로그보다 작아야 함");
-    let decoded = RaftConfigSnapshot::decode(&encoded).unwrap();
-    assert_eq!(
-        decoded.values.get("cache_size"),
-        Some(&onetdns_core::json::Json::Num(4096.0))
-    );
-    assert!(decoded.values.contains_key("mode"));
-    assert!(decoded.values.contains_key("acl_allow"));
-    assert!(decoded.values.contains_key("blocklist_urls"));
-    assert_eq!(
-        decoded.encode().unwrap(),
-        encoded,
-        "정렬된 canonical 인코딩"
-    );
+    let decoded = decode_raft_config_snapshot(&encoded).unwrap();
+    let keys: Vec<_> = decoded.iter().map(|(key, _)| &**key).collect();
+    assert_eq!(keys, ["acl_allow", "blocklist_urls", "cache_size", "mode"]);
+    assert_eq!(decoded[2].1, Json::Num(4096.0));
+    let again = RaftConfigSnapshot::of(&decoded).unwrap();
+    assert_eq!(again.encode().unwrap(), encoded, "정렬된 canonical 인코딩");
 
     let mut trailing = encoded;
     trailing.push(0);
-    assert!(RaftConfigSnapshot::decode(&trailing).is_err());
+    assert!(decode_raft_config_snapshot(&trailing).is_err());
 }
 
 #[test]
@@ -94,18 +88,19 @@ fn raft_entries_and_snapshots_skip_what_a_later_release_adds() {
         "patch 가 없는 명령은 거부해야 합니다"
     );
 
-    let mut state = RaftConfigSnapshot::default();
-    state.merge(decode_raft_command_patch(command).unwrap());
-    let encoded = state.encode().unwrap();
+    let encoded = agreed(command).encode().unwrap();
     let later = |kind: u64| {
         let mut bytes = encoded.clone();
         bytes.extend_from_slice(&kind.to_be_bytes());
         bytes.extend_from_slice(&5u32.to_be_bytes());
         bytes.extend_from_slice(b"later");
-        RaftConfigSnapshot::decode(&bytes).map(|state| state.values)
+        bytes
     };
-    assert_eq!(later(7).unwrap(), state.values);
-    let refused = later(onetdns_cluster::raft::MUST_UNDERSTAND | 7)
+    assert_eq!(
+        decode_raft_config_snapshot(&later(7)),
+        decode_raft_command_patch(command)
+    );
+    let refused = decode_raft_config_snapshot(&later(onetdns_cluster::raft::MUST_UNDERSTAND | 7))
         .err()
         .unwrap_or_default();
     assert!(refused.contains("later release"), "{refused}");
@@ -135,62 +130,13 @@ fn an_empty_state_still_snapshots() {
 }
 
 #[test]
-fn an_entry_whose_state_the_snapshot_cannot_hold_is_refused() {
-    use onetdns_core::json::Json;
-    let rules = Json::Arr(vec![Json::Str("x".repeat(1000)); 240]);
-    let change = |n: usize| vec![(format!("key{n}"), rules.clone())];
-    let mut state = RaftConfigSnapshot::default();
-
-    let mut accepted = 0;
-    while accepted < 16 && state.check_change(&change(accepted)).is_ok() {
-        state.merge(change(accepted));
-        accepted += 1;
-    }
-    assert!(
-        (2..16).contains(&accepted),
-        "항목마다 작지만 쌓인 상태는 상한에 닿아야 합니다: {accepted}"
-    );
-    state.encode().unwrap();
-    assert!(
-        state.check_change(&change(0)).is_ok(),
-        "같은 키의 값을 바꾸면 크기가 그대로입니다"
-    );
-    assert_eq!(state.values.len(), accepted);
-}
-
-#[test]
-fn the_largest_change_fits_in_an_entry() {
+fn a_change_may_name_every_shared_setting() {
     let dir = ScratchDir::new();
-    use onetdns_core::json::Json;
     let (_, context) = applying_to_file(&dir, "");
-    let change = |rule_len: usize| {
-        let mut patch: Vec<_> = onetdns_config::KEYS
-            .iter()
-            .map(|key| key.name)
-            .filter(|&name| !keys::node_local(name) && name != "block_rules")
-            .map(|name| (name.to_string(), Json::Null))
-            .collect();
-        let rule = Json::Str("x".repeat(rule_len));
-        patch.push(("block_rules".to_string(), Json::Arr(vec![rule])));
-        assert_eq!(patch.len(), MAX_RAFT_KEYS);
-        raft_command(Json::Obj(patch))
-    };
-    let filled = crate::config::edit::MAX_CHANGE_BYTES - "block_rules = [\"\"]\n".len();
-
-    let longest = change(filled);
-    context.config_after(&longest).unwrap();
-    assert!(
-        longest.len() <= MAX_RAFT_COMMAND_BYTES,
-        "{} > {MAX_RAFT_COMMAND_BYTES}",
-        longest.len()
-    );
-
-    let mut too_many = vec![("cache_size".to_string(), Json::Num(1.0))];
-    too_many.extend((0..MAX_RAFT_KEYS).map(|n| (format!("key{n}"), Json::Null)));
-    assert!(
-        decode_raft_command_patch(&raft_command(Json::Obj(too_many))).is_err(),
-        "공유 키보다 많은 키를 댄 항목을 받아들였습니다"
-    );
+    let shared = onetdns_config::KEYS.iter().map(|key| key.name);
+    let shared = shared.filter(|name| !keys::node_local(name));
+    let all: Vec<_> = shared.map(|name| (name.into(), Json::Null)).collect();
+    context.after(&raft_command(all)).unwrap();
 }
 
 const CLUSTER_FIXTURE: &str = "listen = [\"127.0.0.1:53\"]\ncontrol_listen = \"127.0.0.1:8080\"\nblock_rules = [\"ads.example\"]\ncache_size = 4096\nsafe_browsing = true\n\n[[clients]]\nname = \"kid \\\"room\\\"\"\nids = [\"192.0.2.0/24\"]\nblock = [\"games.example\"]\nsafe_search = true\n\n[[local_zones]]\nname = \"lan\"\nkind = \"static\"\nrecords = [\"nas.lan 192.0.2.10\", \"lan 192.0.2.1\"]\n\n[[rewrites]]\ndomain = \"rw.example\"\nanswer = \"192.0.2.53\"\n";
@@ -198,7 +144,7 @@ const CLUSTER_FIXTURE: &str = "listen = [\"127.0.0.1:53\"]\ncontrol_listen = \"1
 #[test]
 fn cluster_changes_replay_to_identical_values_on_another_node() {
     let changes = cluster_config_changes("", CLUSTER_FIXTURE).unwrap();
-    let keys: Vec<&str> = changes.iter().map(|(key, _)| key.as_str()).collect();
+    let keys: Vec<&str> = changes.iter().map(|(key, _)| &**key).collect();
     assert_eq!(
         keys,
         [
@@ -211,16 +157,10 @@ fn cluster_changes_replay_to_identical_values_on_another_node() {
         ]
     );
 
-    let command = onetdns_core::json::Json::Obj(vec![(
-        "patch".to_string(),
-        onetdns_core::json::Json::Obj(changes),
-    )])
-    .to_string();
-    let patch = decode_raft_command_patch(command.as_bytes()).unwrap();
-    let mut snapshot = RaftConfigSnapshot::default();
-    snapshot.merge(patch.clone());
-    let restored = RaftConfigSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
-    assert_eq!(restored.patch(), snapshot.patch());
+    let text = raft_command(changes);
+    let patch = decode_raft_command_patch(&text).unwrap();
+    let snapshot = RaftConfigSnapshot::of(&patch).unwrap().encode().unwrap();
+    assert_eq!(decode_raft_config_snapshot(&snapshot).unwrap(), patch);
 
     let follower = "listen = [\"127.0.0.1:5353\"]\ncontrol_listen = \"127.0.0.1:9090\"\n";
     let mut replayed = follower.to_string();
@@ -262,22 +202,16 @@ fn raft_values_refuse_floats() {
 fn cluster_changes_carry_removed_keys_as_null() {
     let after = CLUSTER_FIXTURE.replace("safe_browsing = true\n", "");
     let changes = cluster_config_changes(CLUSTER_FIXTURE, &after).unwrap();
+    assert_eq!(changes, one("safe_browsing", Json::Null));
+    let snapshot = agreed(br#"{"patch":{"safe_browsing":null}}"#).encode();
     assert_eq!(
-        changes,
-        vec![("safe_browsing".to_string(), onetdns_core::json::Json::Null)]
-    );
-    let mut snapshot = RaftConfigSnapshot::default();
-    snapshot.merge(decode_raft_command_patch(br#"{"patch":{"safe_browsing":null}}"#).unwrap());
-    let restored = RaftConfigSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
-    assert_eq!(
-        restored.values.get("safe_browsing"),
-        Some(&onetdns_core::json::Json::Null)
+        decode_raft_config_snapshot(&snapshot.unwrap()).unwrap(),
+        one("safe_browsing", Json::Null)
     );
 }
 
 #[test]
 fn raft_snapshot_rejects_nested_null_and_excessive_depth() {
-    use onetdns_core::json::Json;
     let mut out = Vec::new();
     assert!(encode_raft_snapshot_value(&Json::Arr(vec![Json::Null]), &mut out, 0).is_err());
     let mut deep = Json::Bool(true);
@@ -298,34 +232,46 @@ fn raft_snapshot_rejects_nested_null_and_excessive_depth() {
 
 #[test]
 fn a_long_array_of_short_values_replicates() {
-    use onetdns_core::json::Json;
-    let rules = vec![Json::Str("a".to_string()); 150_000];
-    let command = raft_command(Json::Obj(vec![(
-        "block_rules".to_string(),
-        Json::Arr(rules.clone()),
-    )]));
-    assert!(command.len() <= MAX_RAFT_COMMAND_BYTES);
-    let mut state = RaftConfigSnapshot::default();
-    state.merge(decode_raft_command_patch(&command).unwrap());
-    let restored = RaftConfigSnapshot::decode(&state.encode().unwrap()).unwrap();
-    assert_eq!(restored.values.get("block_rules"), Some(&Json::Arr(rules)));
+    let rules = Json::Arr(vec![Json::Str("a".into()); 150_000]);
+    let patch = one("block_rules", rules);
+    let snapshot = agreed(&raft_command(patch.clone())).encode().unwrap();
+    assert_eq!(decode_raft_config_snapshot(&snapshot).unwrap(), patch);
 }
 
 #[test]
 fn only_shared_setting_names_replicate() {
     let dir = ScratchDir::new();
-    use onetdns_core::json::Json;
     let (_, context) = applying_to_file(&dir, "blocked_response_ttl = 10\n");
-    let listen = Json::Arr(vec![Json::Str("127.0.0.1:5353".to_string())]);
+    let listen = Json::Arr(vec![Json::Str("127.0.0.1:5353".into())]);
     for key in ["cache_size = 1\nlisten", "Cache_Size", "no_such_setting"] {
-        let entry = raft_command(Json::Obj(vec![(key.to_string(), listen.clone())]));
-        assert!(context.config_after(&entry).is_err(), "{key:?}");
-        let mut state = RaftConfigSnapshot::default();
-        state.merge(vec![(key.to_string(), listen.clone())]);
-        assert!(
-            RaftConfigSnapshot::decode(&state.encode().unwrap()).is_err(),
-            "{key:?}"
-        );
+        let patch = one(key, listen.clone());
+        let snapshot = RaftConfigSnapshot::of(&patch).unwrap().encode().unwrap();
+        assert!(decode_raft_config_snapshot(&snapshot).is_err(), "{key:?}");
+        assert!(context.after(&raft_command(patch)).is_err(), "{key:?}");
+    }
+}
+
+#[test]
+fn a_snapshot_holds_each_setting_once_as_a_toml_value() {
+    let snapshot = |settings: &[(&str, f64)]| {
+        let mut bytes = RAFT_CONFIG_SNAPSHOT_MAGIC.to_vec();
+        bytes.extend_from_slice(&(settings.len() as u32).to_be_bytes());
+        for (key, value) in settings {
+            bytes.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(key.as_bytes());
+            encode_raft_snapshot_value(&Json::Num(*value), &mut bytes, 0).unwrap();
+        }
+        bytes
+    };
+    let mut good = snapshot(&[("cache_size", 1.0), ("blocked_response_ttl", 2.0)]);
+    assert!(decode_raft_config_snapshot(&good).is_ok());
+    good[0] ^= 1;
+    for bad in [
+        good,
+        snapshot(&[("cache_size", 1.0), ("cache_size", 2.0)]),
+        snapshot(&[("cache_size", 1e18)]),
+    ] {
+        assert!(decode_raft_config_snapshot(&bad).is_err());
     }
 }
 
@@ -339,7 +285,7 @@ fn snapshot_tables_reject_duplicate_keys() {
             bytes.extend_from_slice(key);
             bytes.push(2);
         }
-        decode_raft_snapshot_value(&bytes, &mut 0, 0)
+        decode_raft_snapshot_value(&bytes, &mut 0, 0).map(drop)
     };
     assert!(table(b"j").is_ok());
     assert!(
@@ -429,21 +375,20 @@ fn node_numbers_past_what_a_double_holds_are_shown_exactly() {
 
 #[test]
 fn cluster_proposal_needs_a_patch_object_with_entries() {
-    let patch = parse_cluster_proposal(r#" { "patch" : { "cache_size" : 4.096e3 } } "#).unwrap();
+    let patch =
+        decode_raft_command_patch(br#" { "patch" : { "cache_size" : 4.096e3 } } "#).unwrap();
     assert_eq!(raft_command(patch), br#"{"patch":{"cache_size":4096}}"#);
     for invalid in [
         r#"{"cache_size":4096}"#,
         r#"{"patch":{}}"#,
         r#"{"patch":[]}"#,
+        r#"{"patch":{"cache_size":1,"cache_size":2}}"#,
+        r#"{"patch":{"no_such_setting":1}}"#,
         "[]",
     ] {
-        assert!(parse_cluster_proposal(invalid).is_err(), "{invalid}");
+        let refused = decode_raft_command_patch(invalid.as_bytes());
+        assert!(refused.is_err(), "{invalid}");
     }
-    let keys = (0..=MAX_RAFT_KEYS)
-        .map(|n| (format!("key{n}"), onetdns_core::json::Json::Null))
-        .collect();
-    let too_many = raft_command(onetdns_core::json::Json::Obj(keys));
-    assert!(parse_cluster_proposal(std::str::from_utf8(&too_many).unwrap()).is_err());
 }
 
 #[test]
@@ -598,13 +543,10 @@ fn a_revert_this_node_cannot_run_is_saved_and_reported() {
 
 #[test]
 fn a_request_the_last_run_left_pending_is_reverted() {
-    use onetdns_core::json::Json;
     let dir = ScratchDir::new();
     let file_path = dir.join("raft-pending.toml");
     let request = "blocked_response_ttl = 20\ncache_size = 512\n";
     std::fs::write(&file_path, request).unwrap();
-    let mut agreed = RaftConfigSnapshot::default();
-    agreed.merge(vec![("cache_size".to_string(), Json::Num(256.0))]);
     let context = RaftApplyContext::new(
         Some(file_path.clone()),
         Arc::new(Mutex::new(None)),
@@ -613,7 +555,7 @@ fn a_request_the_last_run_left_pending_is_reverted() {
             reload: Arc::default(),
             hot_apply: Arc::new(|_, _| panic!("a start applies nothing")),
         },
-        agreed,
+        agreed(br#"{"patch":{"cache_size":256}}"#),
     );
     let record = RequestRecord::path(&file_path);
 
@@ -636,11 +578,10 @@ fn a_request_the_last_run_left_pending_is_reverted() {
 #[test]
 fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
     let dir = ScratchDir::new();
-    use onetdns_core::json::Json;
     let file_path = dir.join("raft-check.toml");
     std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
     let hot_apply: HotConfigApply = Arc::new(|_, _| panic!("a check applies nothing"));
-    let context = |path, state| {
+    let context = |path| {
         RaftApplyContext::new(
             path,
             Arc::new(Mutex::new(None)),
@@ -649,27 +590,18 @@ fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
                 reload: Arc::default(),
                 hot_apply: hot_apply.clone(),
             },
-            state,
+            agreed(br#"{"patch":{"cache_size":256,"safe_browsing":true}}"#),
         )
     };
-    let with_file = context(Some(file_path.clone()), RaftConfigSnapshot::default());
-    let rules_entry = |rule: &str| {
-        Json::Obj(vec![(
-            "patch".to_string(),
-            Json::Obj(vec![(
-                "block_rules".to_string(),
-                Json::Arr(vec![Json::Str(rule.to_string())]),
-            )]),
-        )])
-        .to_string()
-    };
+    let with_file = context(Some(file_path.clone()));
 
-    let config = with_file
-        .config_after(br#"{"patch":{"blocked_response_ttl":11}}"#)
-        .unwrap();
-    assert_eq!(config.blocked_response_ttl, 11);
+    let change = br#"{"patch":{"blocked_response_ttl":11,"cache_size":2}}"#;
+    let (config, snapshot_bytes) = with_file.after(change).unwrap();
+    assert_eq!((config.blocked_response_ttl, config.cache_size), (11, 2));
+    let whole = br#"{"patch":{"blocked_response_ttl":11,"cache_size":2,"safe_browsing":true}}"#;
+    assert_eq!(snapshot_bytes, agreed(whole).encode().unwrap().len());
     with_file
-        .config_after(br#"{"patch":{"blocked_response_ttl":null}}"#)
+        .after(br#"{"patch":{"blocked_response_ttl":null}}"#)
         .unwrap();
     for refused in [
         r#"{"patch":{"blocked_response_ttl":"11"}}"#,
@@ -677,32 +609,13 @@ fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
         r#"{"patch":{"block_rules":[1]}}"#,
         r#"{"patch":{"no_such_setting":1}}"#,
     ] {
-        assert!(
-            with_file.config_after(refused.as_bytes()).is_err(),
-            "{refused}"
-        );
+        assert!(with_file.after(refused.as_bytes()).is_err(), "{refused}");
     }
-
-    let large = rules_entry(&"x".repeat(200_000));
-    with_file.config_after(large.as_bytes()).unwrap();
-    let mut nearly_full = RaftConfigSnapshot::default();
-    nearly_full.merge(vec![(
-        "key0".to_string(),
-        Json::Str("x".repeat(onetdns_cluster::raft::MAX_SNAPSHOT_BYTES - 100_000)),
-    )]);
-    assert!(
-        context(Some(file_path.clone()), nearly_full)
-            .config_after(large.as_bytes())
-            .is_err(),
-        "스냅숏에 담지 못할 상태를 받아들였습니다"
-    );
     assert_eq!(
         std::fs::read_to_string(&file_path).unwrap(),
         "blocked_response_ttl = 10\n"
     );
-    assert!(context(None, RaftConfigSnapshot::default())
-        .config_after(br#"{"patch":{"blocked_response_ttl":11}}"#)
-        .is_err());
+    assert!(context(None).after(change).is_err());
 }
 
 #[test]
@@ -810,9 +723,9 @@ fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
     let dir = ScratchDir::new();
     const INITIAL: &str = "cache_size = 4096\n";
     let (file_path, context) = applying_to_file(&dir, INITIAL);
-    let mut agreed = RaftConfigSnapshot::default();
-    agreed.merge(decode_raft_command_patch(br#"{"patch":{"cache_size":2048}}"#).unwrap());
-    let snapshot = agreed.encode().unwrap();
+    let snapshot = agreed(br#"{"patch":{"cache_size":2048}}"#)
+        .encode()
+        .unwrap();
 
     let held = config_write_lock().lock();
     let entry = {
@@ -840,7 +753,6 @@ fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
 #[test]
 fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
     let dir = ScratchDir::new();
-    use onetdns_core::json::Json;
     const INITIAL: &str = "cache_size = 4096\n";
     const SECRET: &[u8] = &[7; 32];
     let (file_path, context) = applying_to_file(&dir, INITIAL);
@@ -858,11 +770,7 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
         version: crate::update::VERSION,
         listener,
         peers: HashMap::new(),
-        node: onetdns_cluster::RaftNode::new(
-            1,
-            vec![1],
-            onetdns_cluster::Config::new(MAX_RAFT_COMMAND_BYTES),
-        ),
+        node: onetdns_cluster::RaftNode::new(1, vec![1], onetdns_cluster::Config::new(1 << 20)),
         tick: Duration::from_millis(10),
         secret: SECRET,
         seed: &identity.node_seed,
@@ -876,6 +784,7 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
         identity,
         apply: context,
         handle,
+        _memory: Share::new(Holder::ClusterState.budget().clone()),
     };
     assert!(
         within(|| runtime.handle.is_leader()),
@@ -885,12 +794,11 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
     let held = config_write_lock().lock();
     let proposal = {
         let handle = runtime.handle.clone();
-        std::thread::spawn(move || {
-            handle.propose(br#"{"patch":{"cache_size":8192}}"#.to_vec(), |_| Ok(()))
-        })
+        std::thread::spawn(move || handle.propose(br#"{"patch":{"cache_size":8192}}"#, |_| Ok(0)))
     };
     let committed = || {
-        let status = onetdns_core::json::parse(&runtime.handle.status_json("Native", 1)).unwrap();
+        let text = runtime.handle.status_json("Native", 1);
+        let status = onetdns_core::json::parse(&text).unwrap();
         let index = |key| {
             status
                 .get("self")
@@ -916,18 +824,41 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
 }
 
 #[test]
+fn a_voter_change_names_one_node_to_add_or_remove() {
+    for (body, change) in [
+        (r#"{"add":4}"#, VoterChange::Add(4)),
+        (r#"{"remove":4}"#, VoterChange::Remove(4)),
+    ] {
+        assert_eq!(voter_change(body), Ok(change));
+    }
+    for body in [
+        "{}",
+        r#"{"add":4,"remove":3}"#,
+        r#"{"add":0}"#,
+        r#"{"add":1.5}"#,
+        r#"{"add":-1}"#,
+        r#"{"add":"4"}"#,
+        "[4]",
+        "",
+    ] {
+        assert!(voter_change(body).is_err(), "{body}");
+    }
+}
+
+#[test]
 fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
     let dir = ScratchDir::new();
     let file_path = dir.join("onetdns.toml");
-    let config = |raft: bool, secret: &str| {
-        Config::from_toml_str(&format!(
+    let text = |raft: bool, secret: &str| {
+        format!(
             "cluster_raft = {raft}\ncluster_node_id = 1\ncluster_raft_listen = \"127.0.0.1:0\"\n\
              cluster_raft_secret = \"{}\"\ncluster_raft_node_key = \"{}\"\n",
             secret.repeat(32),
             "11".repeat(32)
-        ))
-        .unwrap()
+        )
     };
+    let config = |raft, secret| Config::from_toml_str(&text(raft, secret)).unwrap();
+    std::fs::write(&file_path, text(true, "a")).unwrap();
     let slot: RaftSlot = Mutex::new(None);
     let ensure = |cfg: &Config, reload: &Arc<Signal>| {
         ensure_raft_runtime(
@@ -965,6 +896,11 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
         within(|| handle.is_leader()),
         "혼자인 노드는 리더가 되어야 합니다"
     );
+    let memory = Holder::ClusterState.budget();
+    assert!(
+        memory.used() >= memory.limit(),
+        "노드가 쓸 수 있는 메모리는 모두 노드의 몫이어야 합니다"
+    );
     let elected = term(&handle);
 
     let reload = Arc::default();
@@ -983,11 +919,19 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
         "남긴 리더는 선거 없이 리더로 남아야 합니다"
     );
 
+    let change = br#"{"patch":{"cache_size":8192}}"#;
+    handle.propose(change, |_| Ok(0)).unwrap();
     ensure(&config(true, "b"), &Arc::default());
     let (replaced, _) = running().unwrap();
     assert!(
         !Arc::ptr_eq(&kept, &replaced),
         "공유 비밀이 바뀌면 노드를 새로 시작해야 합니다"
+    );
+    let restored = replaced.state.lock().unwrap().values.clone();
+    assert_eq!(
+        restored,
+        agreed(change).values,
+        "다시 시작한 노드가 로그에 남은 변경을 잃었습니다"
     );
 
     ensure(&config(false, "b"), &Arc::default());

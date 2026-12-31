@@ -513,7 +513,7 @@ fn parse_stats(root: &Json) -> Result<SavedStats, String> {
     Ok(out)
 }
 
-fn object<'a>(parent: &'a Json, key: &str) -> Result<Option<&'a Json>, String> {
+fn object<'a>(parent: &'a Json, key: &str) -> Result<Option<&'a Json<'a>>, String> {
     match parent.get(key) {
         None => Ok(None),
         Some(value @ Json::Obj(_)) => Ok(Some(value)),

@@ -2,7 +2,10 @@ use super::*;
 use std::collections::HashSet;
 
 use crate::raft::log::Log;
-use crate::raft::testing::{tick_until_vote_request, Cluster, MAX_ENTRY_BYTES};
+use crate::raft::testing::{
+    acknowledged, entry, formed, listing, tick_until_vote_request, voters, win_election, Cluster,
+    CAPACITY, PART,
+};
 use crate::raft::{Config, Snapshot};
 
 #[test]
@@ -35,7 +38,7 @@ fn minority_partition_cannot_commit_and_converges_after_heal() {
     let committed_before = cluster.node(old_leader).commit_index();
     let term_before = cluster.node(old_leader).term();
 
-    let _ = cluster.node_mut(old_leader).propose(b"minority".to_vec());
+    let _ = cluster.node_mut(old_leader).propose(b"minority");
     for _ in 0..200 {
         cluster.step_partitioned(&groups);
     }
@@ -54,7 +57,7 @@ fn minority_partition_cannot_commit_and_converges_after_heal() {
     );
     cluster
         .node_mut(new_leader)
-        .propose(b"majority".to_vec())
+        .propose(b"majority")
         .expect("다수파 제안");
     for _ in 0..200 {
         cluster.step_partitioned(&groups);
@@ -93,7 +96,7 @@ fn elects_and_replicates_in_batches() {
     let leader_index = cluster.idx(leader);
     for n in 0..600 {
         cluster.nodes[leader_index]
-            .propose(format!("entry-{n}").into_bytes())
+            .propose(format!("entry-{n}").as_bytes())
             .unwrap();
     }
     for _ in 0..100 {
@@ -112,11 +115,11 @@ fn applied_index_only_moves_after_mark() {
         node.tick();
     }
     assert!(node.next_committed()[0].data.is_empty());
-    node.mark_applied(1, 1).unwrap();
-    node.propose(b"x".to_vec()).unwrap();
-    assert_eq!(node.next_committed()[0].data, b"x");
+    node.mark_applied(1).unwrap();
+    node.propose(b"x").unwrap();
+    assert_eq!(*node.next_committed()[0].data, *b"x");
     assert_eq!(node.last_applied(), 1);
-    node.mark_applied(2, 2).unwrap();
+    node.mark_applied(2).unwrap();
     assert_eq!(node.last_applied(), 2);
 }
 
@@ -126,48 +129,158 @@ fn proposed_entries_are_handed_out_and_marked_in_order() {
     for _ in 0..20 {
         node.tick();
     }
-    node.mark_applied(1, 1).unwrap();
+    node.mark_applied(1).unwrap();
 
     let entries = [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
     for (entry, index) in entries.iter().zip(2..) {
-        assert_eq!(node.propose(entry.clone()), Ok(index));
+        assert_eq!(node.propose(entry), Ok(index));
     }
     let committed = node.next_committed();
     assert_eq!(committed.len(), 3);
     for (entry, (index, expected)) in committed.iter().zip((2..).zip(&entries)) {
         assert_eq!(entry.index, index);
-        assert_eq!(&entry.data, expected);
+        assert_eq!(*entry.data, **expected);
     }
-    node.mark_applied(2, 4).unwrap();
+    node.mark_applied(4).unwrap();
     assert_eq!(node.last_applied(), 4);
-    assert!(node.mark_applied(6, 6).is_err());
+    for index in [3, 4, 6] {
+        assert!(node.mark_applied(index).is_err(), "{index}");
+    }
 
     let before = node.last_index();
-    assert!(node.propose(Vec::new()).is_err());
-    assert!(node.propose(vec![0; MAX_ENTRY_BYTES + 1]).is_err());
+    assert!(node.propose(&[]).is_err());
     assert_eq!(node.last_index(), before);
 }
 
-fn win_election(node: &mut RaftNode, voter: NodeId) {
-    let Msg::RequestVote { term, .. } = tick_until_vote_request(node) else {
-        unreachable!();
+#[test]
+fn committed_changes_are_handed_out_a_message_at_a_time() {
+    let mut node = RaftNode::new(1, vec![1], Config::default());
+    win_election(&mut node);
+    node.mark_applied(1).unwrap();
+    for _ in 0..3 {
+        node.propose(&[1; PART / 2 + 1]).unwrap();
+    }
+    assert_eq!(node.next_committed().len(), 2);
+    node.mark_applied(3).unwrap();
+    assert_eq!(node.next_committed().len(), 1);
+}
+
+#[test]
+fn a_change_longer_than_a_message_reaches_every_node_whole() {
+    let mut cluster = Cluster::new(3);
+    let none = HashSet::new();
+    while cluster.leader().is_none() {
+        cluster.step_all(&none);
+    }
+    let leader = cluster.leader().unwrap();
+    let change: Vec<u8> = (0..PART * 5 + 3).map(|at| at as u8).collect();
+    let last = cluster.node_mut(leader).propose(&change).unwrap();
+    assert_eq!(last, 1 + 6, "여섯 조각으로 나눕니다");
+    let after = cluster.node_mut(leader).propose(b"after").unwrap();
+    for _ in 0..50 {
+        cluster.step_all(&none);
+    }
+    for node in &mut cluster.nodes {
+        let mut applied = Vec::new();
+        while let Some(last) = node.next_committed().last() {
+            applied.extend(
+                node.next_committed()
+                    .iter()
+                    .map(|change| change.data.to_vec()),
+            );
+            node.mark_applied(last.index).unwrap();
+        }
+        assert_eq!(applied, [Vec::new(), change.clone(), b"after".to_vec()]);
+        assert_eq!(node.last_applied(), after);
+    }
+}
+
+#[test]
+fn a_change_whose_parts_are_not_all_committed_waits() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    win_election(&mut node);
+    let last = node.propose(&[7; PART + 1]).unwrap();
+    let acknowledge = |node: &mut RaftNode, match_index| {
+        node.step(2, acknowledged(node, match_index));
+        let changes = node.next_committed();
+        changes
+            .iter()
+            .map(|change| change.index)
+            .collect::<Vec<_>>()
     };
-    node.step(
-        voter,
-        Msg::RequestVoteResp {
-            term,
-            granted: true,
-        },
+    assert_eq!(acknowledge(&mut node, last - 1), [1]);
+    assert_eq!(acknowledge(&mut node, last), [1, last]);
+}
+
+#[test]
+fn a_change_fits_the_smallest_node_that_has_answered() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    win_election(&mut node);
+    let room = |node: &RaftNode| {
+        let fits = |bytes: &usize| node.check_size("It", *bytes).is_ok();
+        (0..).take_while(fits).last().unwrap()
+    };
+    assert_eq!(room(&node), CAPACITY);
+    for (peer, capacity, expected) in [
+        (2, CAPACITY as u64 + 1, CAPACITY),
+        (3, 1_000, 1_000),
+        (2, 2_000, 1_000),
+        (3, 3_000, 2_000),
+    ] {
+        node.step(
+            peer,
+            Msg::AppendEntriesResp {
+                term: node.term(),
+                success: true,
+                match_index: 1,
+                capacity,
+                listed: 0,
+            },
+        );
+        assert_eq!(room(&node), expected);
+    }
+    assert_eq!(
+        node.check_size("The change", 2_001).unwrap_err(),
+        "The change takes 2001 bytes, but cluster node 2 has memory for only 2000"
     );
-    assert!(node.is_leader(), "표를 받고도 리더가 되지 못했다");
+    let end = node.last_index();
+    assert!(node.propose(&[0; 2_000]).is_err(), "머리도 셉니다");
+    assert_eq!(node.last_index(), end);
+    assert!(node.propose(&[0; 1_500]).is_ok());
+
+    let term = node.term() + 1;
+    node.step(3, append(term, node.last_index(), node.term(), 0, 0));
+    win_election(&mut node);
+    assert_eq!(room(&node), 2_000, "앞서 들은 크기를 기억합니다");
+}
+
+#[test]
+fn a_follower_tells_the_leader_how_much_it_has_room_for() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    let told = |node: &mut RaftNode| match node.step(3, append(1, 0, 0, 1, 0)).as_slice() {
+        [Output {
+            msg: Msg::AppendEntriesResp { capacity, .. },
+            ..
+        }] => *capacity,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(told(&mut node), CAPACITY as u64);
+    let larger = Snapshot::new(1, 1, vec![0; CAPACITY], &listing(&[1, 2, 3]));
+    let bytes = larger.data.len() as u64;
+    node.snapshot = Some(larger);
+    assert_eq!(
+        told(&mut node),
+        bytes,
+        "이미 담은 상태보다 작게 말하지 않는다"
+    );
 }
 
 #[test]
 fn entry_term_reveals_overwritten_proposal() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
-    win_election(&mut node, 2);
+    win_election(&mut node);
     let proposal_term = node.term();
-    let index = node.propose(b"mine".to_vec()).unwrap();
+    let index = node.propose(b"mine").unwrap();
     assert_eq!(node.entry_term(index), proposal_term);
 
     node.step(
@@ -178,16 +291,8 @@ fn entry_term_reveals_overwritten_proposal() {
             prev_log_index: 0,
             prev_log_term: 0,
             entries: vec![
-                LogEntry {
-                    term: proposal_term + 1,
-                    index: 1,
-                    data: Vec::new(),
-                },
-                LogEntry {
-                    term: proposal_term + 1,
-                    index,
-                    data: b"theirs".to_vec(),
-                },
+                entry(proposal_term + 1, 1, Vec::new()),
+                entry(proposal_term + 1, index, b"theirs".to_vec()),
             ],
             leader_commit: index,
         },
@@ -212,11 +317,7 @@ fn failed_append_uses_follower_tail_hint_without_skipping_backtracking() {
         },
     );
     let entries = (1..=100)
-        .map(|index| LogEntry {
-            term: 1,
-            index,
-            data: vec![index as u8],
-        })
+        .map(|index| entry(1, index, vec![index as u8]))
         .collect();
     node.step(
         3,
@@ -229,7 +330,7 @@ fn failed_append_uses_follower_tail_hint_without_skipping_backtracking() {
             leader_commit: 0,
         },
     );
-    win_election(&mut node, 2);
+    win_election(&mut node);
     let term = node.term();
     assert_eq!(node.last_index(), 101, "새 term no-op 포함");
 
@@ -239,6 +340,8 @@ fn failed_append_uses_follower_tail_hint_without_skipping_backtracking() {
             term,
             success: false,
             match_index: 5,
+            capacity: CAPACITY as u64,
+            listed: 0,
         },
     );
     let [Output {
@@ -296,11 +399,7 @@ fn stale_term_append_rejected() {
 fn committed_log_conflict_fails_before_mutation() {
     let mut node = RaftNode::new(1, vec![1, 2], Config::default());
     node.current_term = 1;
-    node.log.push(LogEntry {
-        term: 1,
-        index: 1,
-        data: b"committed".to_vec(),
-    });
+    node.log.push(entry(1, 1, b"committed".to_vec()));
     node.commit_index = 1;
     let term = node.term().saturating_add(1);
 
@@ -311,11 +410,7 @@ fn committed_log_conflict_fails_before_mutation() {
             leader: 2,
             prev_log_index: 0,
             prev_log_term: 0,
-            entries: vec![LogEntry {
-                term,
-                index: 1,
-                data: b"replacement".to_vec(),
-            }],
+            entries: vec![entry(term, 1, b"replacement".to_vec())],
             leader_commit: 1,
         },
     );
@@ -331,23 +426,12 @@ fn stale_success_response_cannot_regress_peer_progress() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     node.role = Role::Leader;
     node.current_term = 1;
-    node.log = Log::stored(vec![
-        LogEntry {
-            term: 1,
-            index: 1,
-            data: vec![1],
-        },
-        LogEntry {
-            term: 1,
-            index: 2,
-            data: vec![2],
-        },
-    ]);
+    node.log = Log::stored(vec![entry(1, 1, vec![1]), entry(1, 2, vec![2])]);
     let peer = node.peer_mut(2).unwrap();
     peer.matched = 2;
     peer.next = 3;
 
-    node.handle_append_resp(2, 1, true, 1);
+    node.handle_append_resp(2, 1, true, 1, 0, 0);
 
     let peer = node.peer(2).unwrap();
     assert_eq!((peer.matched, peer.next), (2, 3));
@@ -360,17 +444,13 @@ fn a_follower_that_lost_its_log_catches_up_without_waiting_for_heartbeats() {
     node.current_term = 1;
     node.log = Log::stored(
         (1..=3)
-            .map(|index| LogEntry {
-                term: 1,
-                index,
-                data: vec![1; MAX_ENTRY_BYTES],
-            })
+            .map(|index| entry(1, index, vec![1; PART]))
             .collect(),
     );
     let peer = node.peer_mut(2).unwrap();
     (peer.matched, peer.next) = (3, 4);
     let mut answer = |success, match_index| match node
-        .handle_append_resp(2, 1, success, match_index)
+        .handle_append_resp(2, 1, success, match_index, 0, 0)
         .as_slice()
     {
         [Output {
@@ -396,16 +476,11 @@ fn a_follower_that_lost_its_log_catches_up_without_waiting_for_heartbeats() {
 
 #[test]
 fn malformed_appends_leave_the_log_alone() {
-    let entry = |index, len| LogEntry {
-        term: 1,
-        index,
-        data: vec![0; len],
-    };
+    let entry = |index| entry(1, index, vec![0]);
     let cases = [
-        ("첫 항목이 이어지지 않음", vec![entry(2, 1)]),
-        ("번호를 건너뜀", vec![entry(1, 1), entry(3, 1)]),
-        ("번호가 겹침", vec![entry(1, 1), entry(1, 1)]),
-        ("항목이 너무 큼", vec![entry(1, MAX_ENTRY_BYTES + 1)]),
+        ("첫 항목이 이어지지 않음", vec![entry(2)]),
+        ("번호를 건너뜀", vec![entry(1), entry(3)]),
+        ("번호가 겹침", vec![entry(1), entry(1)]),
     ];
     for (case, entries) in cases {
         let mut node = RaftNode::new(1, vec![1, 2], Config::default());
@@ -437,11 +512,7 @@ fn malformed_appends_leave_the_log_alone() {
 #[test]
 fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
     let mut node = RaftNode::new(1, vec![1, 2], Config::default());
-    node.snapshot = Some(Snapshot {
-        index: 10,
-        term: 1,
-        data: b"state".to_vec(),
-    });
+    node.snapshot = Some(Snapshot::new(10, 1, b"state".to_vec(), &listing(&[1, 2])));
     let sent = |node: &RaftNode| {
         let Msg::AppendEntries {
             prev_log_index,
@@ -455,11 +526,7 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
     };
     let entries = |len| {
         (11..=13)
-            .map(|index| LogEntry {
-                term: 1,
-                index,
-                data: vec![1; len],
-            })
+            .map(|index| entry(1, index, vec![1; len]))
             .collect()
     };
     node.log = Log::stored(entries(1));
@@ -468,19 +535,15 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
         assert_eq!(sent(&node), expected);
     }
 
-    node.log = Log::stored(entries(MAX_ENTRY_BYTES));
+    node.log = Log::stored(entries(PART));
     node.peer_mut(2).unwrap().next = 11;
     assert_eq!(sent(&node), (10, 1), "헤더까지 더하면 둘은 들어가지 않는다");
 }
 
 fn fill(node: &mut RaftNode, smallest: usize) {
-    let mut entry = LogEntry {
-        term: 1,
-        index: 1,
-        data: vec![0; MAX_ENTRY_BYTES],
-    };
+    let mut entry = entry(1, 1, vec![0; PART]);
     while entry.data.len() >= smallest {
-        while node.log_has_room(&entry) {
+        while node.log_has_room(std::slice::from_ref(&entry)) {
             node.log.push(entry.clone());
             entry.index += 1;
         }
@@ -489,57 +552,65 @@ fn fill(node: &mut RaftNode, smallest: usize) {
 }
 
 #[test]
-fn a_full_log_refuses_changes_and_takes_the_no_op() {
+fn a_full_log_refuses_changes_and_takes_the_first_entry_of_a_leader() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     node.current_term = 1;
     fill(&mut node, 1);
     let full = node.last_index();
-    win_election(&mut node, 2);
-    assert_eq!(node.last_index(), full + 1, "no-op은 들어간다");
-    assert!(node.propose(b"x".to_vec()).is_err());
+    let spare = LOG_COPIES * CAPACITY - node.log.bytes();
+    assert!(spare <= size_of::<LogEntry>(), "{spare}바이트가 남았다");
+    win_election(&mut node);
+    assert_eq!(node.last_index(), full + 1, "리더의 첫 항목은 들어간다");
+    assert!(node.propose(b"x").is_err());
     assert!(node.fatal_error().is_none());
 
-    node.step(
-        2,
-        Msg::AppendEntriesResp {
-            term: node.term(),
-            success: true,
-            match_index: full + 1,
-        },
-    );
-    let entries = node.next_committed();
-    node.mark_applied(1, entries.last().unwrap().index).unwrap();
+    node.step(2, acknowledged(&node, full + 1));
+    while let Some(last) = node.next_committed().last() {
+        node.mark_applied(last.index).unwrap();
+    }
     node.compact(b"state".to_vec()).unwrap();
-    assert!(node.propose(b"x".to_vec()).is_ok());
+    assert!(node.propose(b"x").is_ok());
 }
 
 #[test]
-fn a_full_log_takes_the_no_ops_of_repeated_elections() {
+fn a_change_enters_the_log_whole_or_not_at_all() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    node.current_term = 1;
+    fill(&mut node, PART);
+    let full = node.last_index();
+    node.log.truncate(full as usize - 3);
+    win_election(&mut node);
+    let first = node.last_index();
+    let free = LOG_COPIES * CAPACITY - node.log.bytes();
+    let parts = free / (size_of::<LogEntry>() + PART);
+    assert!(parts > 1);
+    assert!(node.propose(&vec![0; (parts + 1) * PART]).is_err());
+    assert_eq!(node.last_index(), first);
+    assert_eq!(
+        node.propose(&vec![0; parts * PART]),
+        Ok(first + parts as u64)
+    );
+}
+
+#[test]
+fn a_full_log_takes_the_first_entries_of_repeated_elections() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     fill(&mut node, 1);
-    let mut no_op = LogEntry {
-        term: 1,
-        index: node.last_index() + 1,
-        data: Vec::new(),
-    };
-    for _ in 0..1_000 {
-        assert!(node.log_has_room(&no_op));
-        node.log.push(no_op.clone());
-        no_op.index += 1;
+    let mut first = voters(1, node.last_index() + 1, &[1, 2, 3]);
+    for _ in 0..PART / (size_of::<LogEntry>() + first.data.len()) {
+        assert!(node.log_has_room(std::slice::from_ref(&first)));
+        node.log.push(first.clone());
+        first.index += 1;
     }
 }
 
 #[test]
 fn a_follower_takes_what_its_log_has_room_for() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
-    fill(&mut node, MAX_ENTRY_BYTES);
+    fill(&mut node, PART);
     let full = node.last_index();
     node.log.truncate(full as usize - 1);
-    let entry = |index| LogEntry {
-        term: 1,
-        index,
-        data: vec![0; MAX_ENTRY_BYTES],
-    };
+    let entry = |index| entry(1, index, vec![0; PART]);
     let offer = |prev_log_index, entries| Msg::AppendEntries {
         term: 1,
         leader: 3,
@@ -555,7 +626,7 @@ fn a_follower_takes_what_its_log_has_room_for() {
     assert!(node.fatal_error().is_none());
 
     node.commit_index = full;
-    node.mark_applied(1, full).unwrap();
+    node.mark_applied(full).unwrap();
     node.compact(b"state".to_vec()).unwrap();
     assert_eq!(matched(&mut node, rest), Some(full + 1));
 }
@@ -563,26 +634,12 @@ fn a_follower_takes_what_its_log_has_room_for() {
 #[test]
 fn a_leader_waits_for_the_heartbeat_when_nothing_new_was_taken() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
-    win_election(&mut node, 2);
-    node.propose(b"a".to_vec()).unwrap();
-    node.propose(b"b".to_vec()).unwrap();
-    let acknowledged = |node: &mut RaftNode, match_index| {
-        node.step(
-            3,
-            Msg::AppendEntriesResp {
-                term: node.term(),
-                success: true,
-                match_index,
-            },
-        )
-        .len()
-    };
-    assert_eq!(
-        acknowledged(&mut node, 2),
-        1,
-        "나아갔으면 나머지를 바로 보낸다"
-    );
-    assert_eq!(acknowledged(&mut node, 2), 0);
+    win_election(&mut node);
+    node.propose(b"a").unwrap();
+    node.propose(b"b").unwrap();
+    let sent = |node: &mut RaftNode| node.step(3, acknowledged(node, 2)).len();
+    assert_eq!(sent(&mut node), 1, "나아갔으면 나머지를 바로 보낸다");
+    assert_eq!(sent(&mut node), 0);
     let heartbeat = node.force_replicate();
     assert!(heartbeat.iter().any(
         |output| matches!(&output.msg, Msg::AppendEntries { prev_log_index: 2, entries, .. } if entries.len() == 1)
@@ -596,11 +653,7 @@ fn append(term: u64, prev_log_index: u64, prev_log_term: u64, count: u64, commit
         prev_log_index,
         prev_log_term,
         entries: (prev_log_index + 1..=prev_log_index + count)
-            .map(|index| LogEntry {
-                term,
-                index,
-                data: vec![index as u8],
-            })
+            .map(|index| entry(term, index, vec![index as u8]))
             .collect(),
         leader_commit: commit,
     }
@@ -639,7 +692,7 @@ fn an_append_commits_only_the_entries_it_covers() {
 fn appends_that_start_behind_the_snapshot_are_accepted() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     assert_eq!(matched(&mut node, append(1, 0, 0, 10, 10)), Some(10));
-    node.mark_applied(1, 10).unwrap();
+    node.mark_applied(10).unwrap();
     node.compact(b"state".to_vec()).unwrap();
 
     for (prev_log_index, count, expected) in [(8, 2, 10), (0, 4, 10), (5, 0, 10), (8, 4, 12)] {
@@ -659,15 +712,8 @@ fn appends_that_start_behind_the_snapshot_are_accepted() {
 fn a_leader_elected_again_forgets_its_earlier_progress() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     assert_eq!(matched(&mut node, append(1, 0, 0, 5, 0)), Some(5));
-    win_election(&mut node, 2);
-    node.step(
-        2,
-        Msg::AppendEntriesResp {
-            term: node.term(),
-            success: true,
-            match_index: 5,
-        },
-    );
+    win_election(&mut node);
+    node.step(2, acknowledged(&node, 5));
     assert_eq!(
         node.commit_index(),
         0,
@@ -677,13 +723,13 @@ fn a_leader_elected_again_forgets_its_earlier_progress() {
     let replacing = append(node.term() + 1, 0, 0, 1, 0);
     assert_eq!(matched(&mut node, replacing), Some(1));
     assert_eq!(node.last_index(), 1, "다른 리더가 나머지를 잘라 냈다");
-    win_election(&mut node, 2);
+    win_election(&mut node);
     assert_eq!(node.commit_index(), 0);
 }
 
 #[test]
-fn a_new_leader_sends_its_no_op_at_once() {
-    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+fn a_new_leader_sends_its_first_entry_at_once() {
+    let mut node = formed(1, vec![1, 2, 3], Config::default());
     let Msg::RequestVote { term, .. } = tick_until_vote_request(&mut node) else {
         unreachable!();
     };
@@ -697,7 +743,7 @@ fn a_new_leader_sends_its_no_op_at_once() {
     assert_eq!(output.len(), 2);
     for Output { msg, .. } in output {
         assert!(
-            matches!(&msg, Msg::AppendEntries { prev_log_index: 0, entries, .. } if entries.len() == 1),
+            matches!(&msg, Msg::AppendEntries { prev_log_index: 1, entries, .. } if entries.len() == 1),
             "{msg:?}"
         );
     }

@@ -5,10 +5,19 @@ use std::io::Write;
 
 use sha2::Digest;
 
-use crate::raft::bytes::{encoded_len, MUST_UNDERSTAND};
+use crate::raft::bytes::{put_bytes, put_entries, MUST_UNDERSTAND};
 use crate::raft::log::Log;
-use crate::raft::testing::MAX_ENTRY_BYTES;
-use crate::raft::{Config, Msg, Output};
+use crate::raft::testing::{entry, listing};
+use crate::raft::{Config, Kind, Msg, Output};
+
+/// Term, vote, commit index, applied index and boot counter.
+const PROGRESS_LEN: usize = 8 + (1 + 8) + 8 + 8 + 8;
+
+fn encoded(node: &RaftNode) -> Vec<u8> {
+    let mut out = Vec::new();
+    node.write_state(&mut out).unwrap();
+    out
+}
 
 #[test]
 fn stable_state_roundtrip_and_checksum() {
@@ -18,9 +27,9 @@ fn stable_state_roundtrip_and_checksum() {
     for _ in 0..20 {
         node.tick();
     }
-    node.propose(b"persisted".to_vec()).unwrap();
-    node.mark_applied(1, 1).unwrap();
-    node.mark_applied(2, 2).unwrap();
+    node.propose(b"persisted").unwrap();
+    node.mark_applied(1).unwrap();
+    node.mark_applied(2).unwrap();
     drop(node);
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     assert_eq!(restored.last_index(), 2);
@@ -32,6 +41,36 @@ fn stable_state_roundtrip_and_checksum() {
 }
 
 #[test]
+fn a_snapshot_is_absent_only_when_all_of_it_is() {
+    let read = |index: u64, term: u64| {
+        let mut state = vec![0; PROGRESS_LEN];
+        state.extend_from_slice(&index.to_be_bytes());
+        state.extend_from_slice(&term.to_be_bytes());
+        put_bytes(&mut state, &[]);
+        put_entries(&mut state, &[]);
+        StableState::read(&mut Reader::new(&state)).map(|state| state.snapshot)
+    };
+    assert_eq!(read(0, 0), Some(None));
+    assert_eq!(read(3, 0), None);
+    assert_eq!(read(0, 3), None);
+}
+
+#[test]
+fn a_cluster_lists_no_more_nodes_than_a_message_holds() {
+    let dir = ScratchDir::new();
+    let cfg = Config::default();
+    let most = cfg.part_bytes / size_of::<NodeId>();
+    let start = |count: usize| {
+        let peers = (1..=count as NodeId).collect();
+        let path = dir.join(format!("{count}.state"));
+        RaftNode::new_persistent(1, peers, cfg.clone(), path).map(drop)
+    };
+    assert_eq!(start(most), Ok(()));
+    let refused = Err(format!("A Raft cluster has at most {most} nodes"));
+    assert_eq!(start(most + 1), refused);
+}
+
+#[test]
 fn state_and_log_files_are_readable_only_by_the_owner() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");
@@ -39,7 +78,7 @@ fn state_and_log_files_are_readable_only_by_the_owner() {
     for _ in 0..20 {
         node.tick();
     }
-    node.propose(b"persisted".to_vec()).unwrap();
+    node.propose(b"persisted").unwrap();
     drop(node);
     for file in [path.clone(), wal_path(&path)] {
         #[cfg(windows)]
@@ -84,11 +123,7 @@ fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
         leader: 2,
         prev_log_index: 0,
         prev_log_term: 0,
-        entries: vec![LogEntry {
-            term: 1,
-            index: 1,
-            data: b"change".to_vec(),
-        }],
+        entries: vec![entry(1, 1, b"change".to_vec())],
         leader_commit: 0,
     };
     assert!(matches!(
@@ -119,8 +154,8 @@ fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
     );
     assert_eq!(restored.commit_index(), 0, "commit-only 진전은 재통지된다");
     restored.step(2, commit);
-    assert_eq!(restored.next_committed()[0].data, b"change");
-    restored.mark_applied(1, 1).unwrap();
+    assert_eq!(*restored.next_committed()[0].data, *b"change");
+    restored.mark_applied(1).unwrap();
     drop(restored);
 
     let applied = RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
@@ -136,11 +171,11 @@ fn wal_appends_without_rewriting_base() {
     for _ in 0..20 {
         node.tick();
     }
-    node.propose(b"one".to_vec()).unwrap();
+    node.propose(b"one").unwrap();
     let base_snapshot = fs::read(&path).unwrap();
     let wal = wal_path(&path);
     let wal_before = fs::metadata(&wal).unwrap().len();
-    node.propose(b"two".to_vec()).unwrap();
+    node.propose(b"two").unwrap();
     assert_eq!(
         fs::read(&path).unwrap(),
         base_snapshot,
@@ -166,11 +201,7 @@ fn wal_replays_conflict_truncation() {
             leader: 2,
             prev_log_index: 0,
             prev_log_term: 0,
-            entries: vec![LogEntry {
-                term: 1,
-                index: 1,
-                data: b"old".to_vec(),
-            }],
+            entries: vec![entry(1, 1, b"old".to_vec())],
             leader_commit: 0,
         },
     );
@@ -181,11 +212,7 @@ fn wal_replays_conflict_truncation() {
             leader: 3,
             prev_log_index: 0,
             prev_log_term: 0,
-            entries: vec![LogEntry {
-                term: 2,
-                index: 1,
-                data: b"new".to_vec(),
-            }],
+            entries: vec![entry(2, 1, b"new".to_vec())],
             leader_commit: 1,
         },
     );
@@ -195,10 +222,10 @@ fn wal_replays_conflict_truncation() {
     let committed = restored.next_committed();
     assert_eq!(committed.len(), 1);
     assert_eq!(
-        committed[0].data, b"new",
+        *committed[0].data, *b"new",
         "충돌로 덮인 항목이 재생돼야 한다"
     );
-    restored.mark_applied(1, 1).unwrap();
+    restored.mark_applied(1).unwrap();
     assert!(restored.next_committed().is_empty());
 }
 
@@ -211,37 +238,15 @@ fn a_full_wal_starts_over_from_a_new_state_file() {
         node.tick();
     }
     let wal_len = || fs::metadata(wal_path(&path)).unwrap().len();
-    node.propose(b"first".to_vec()).unwrap();
+    node.propose(b"first").unwrap();
     assert!(wal_len() > WAL_HEADER_LEN as u64);
-    node.wal_len = node.cfg.max_state_bytes() as u64;
-    node.propose(b"second".to_vec()).unwrap();
+    node.wal_len = node.capacity() as u64;
+    node.propose(b"second").unwrap();
     assert_eq!(wal_len(), WAL_HEADER_LEN as u64);
     drop(node);
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     assert_eq!(restored.last_index(), 3);
     assert_eq!(restored.commit_index(), 3);
-}
-
-#[test]
-fn a_state_too_long_to_read_back_is_not_written() {
-    let dir = ScratchDir::new();
-    let path = dir.join("node.state");
-    let mut node = RaftNode::new(1, vec![1], Config::default());
-    let entries = node.cfg.max_state_bytes() / MAX_ENTRY_BYTES + 1;
-    node.log = Log::stored(
-        (1..=entries as u64)
-            .map(|index| LogEntry {
-                term: 0,
-                index,
-                data: vec![0; MAX_ENTRY_BYTES],
-            })
-            .collect(),
-    );
-    assert_eq!(
-        node.store_state(&path),
-        Err("Raft state file exceeds the size limit".to_string())
-    );
-    assert!(!path.exists());
 }
 
 #[test]
@@ -252,8 +257,8 @@ fn stale_wal_from_interrupted_compaction_is_discarded() {
     for _ in 0..20 {
         node.tick();
     }
-    node.propose(b"a".to_vec()).unwrap();
-    node.propose(b"b".to_vec()).unwrap();
+    node.propose(b"a").unwrap();
+    node.propose(b"b").unwrap();
     drop(node);
 
     let interrupted =
@@ -272,8 +277,8 @@ fn torn_wal_tail_is_ignored_and_repaired() {
     for _ in 0..20 {
         node.tick();
     }
-    node.propose(b"a".to_vec()).unwrap();
-    node.propose(b"b".to_vec()).unwrap();
+    node.propose(b"a").unwrap();
+    node.propose(b"b").unwrap();
     let frame = node.encode_wal_frame().unwrap();
     let mut last_index = node.last_index();
     drop(node);
@@ -293,7 +298,7 @@ fn torn_wal_tail_is_ignored_and_repaired() {
         for _ in 0..20 {
             restored.tick();
         }
-        last_index = restored.propose(b"c".to_vec()).unwrap();
+        last_index = restored.propose(b"c").unwrap();
         drop(restored);
         let after = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
         assert_eq!(after.last_index(), last_index, "잘라 낸 자리에 이어 쓴다");
@@ -308,8 +313,8 @@ fn corrupted_wal_frame_before_a_valid_frame_is_rejected() {
     for _ in 0..20 {
         node.tick();
     }
-    node.propose(b"first".to_vec()).unwrap();
-    node.propose(b"second".to_vec()).unwrap();
+    node.propose(b"first").unwrap();
+    node.propose(b"second").unwrap();
     drop(node);
 
     let wal = wal_path(&path);
@@ -336,20 +341,16 @@ fn corrupted_wal_frame_before_a_valid_frame_is_rejected() {
 
 #[test]
 fn non_current_state_version_is_rejected() {
-    let mut bytes = RaftNode::new(1, vec![1], Config::default())
-        .encode_state()
-        .unwrap();
+    let mut bytes = encoded(&RaftNode::new(1, vec![1], Config::default()));
     let sealed = |bytes: &[u8]| [bytes, &Sha256::digest(bytes)].concat();
-    assert!(decode_state(&sealed(&bytes), MAX_ENTRY_BYTES).is_ok());
-    bytes[STATE_MAGIC.len() - 1] = 2;
-    assert!(decode_state(&sealed(&bytes), MAX_ENTRY_BYTES).is_err());
+    assert!(decode_state(&sealed(&bytes)).is_ok());
+    bytes[STATE_MAGIC.len() - 1] += 1;
+    assert!(decode_state(&sealed(&bytes)).is_err());
 }
 
 #[test]
 fn later_values_are_skipped_unless_marked_must_understand() {
-    let state = RaftNode::new(1, vec![1], Config::default())
-        .encode_state()
-        .unwrap();
+    let state = encoded(&RaftNode::new(1, vec![1], Config::default()));
     let frame = [
         [0; PROGRESS_LEN].as_slice(),
         &0u64.to_be_bytes(),
@@ -363,9 +364,8 @@ fn later_values_are_skipped_unless_marked_must_understand() {
         bytes
     };
     let sealed = |bytes: &[u8]| [bytes, &Sha256::digest(bytes)].concat();
-    let read_state = |bytes: &[u8]| decode_state(&sealed(bytes), MAX_ENTRY_BYTES);
-    let read_frame =
-        |bytes: &[u8]| apply_wal_frame(&mut StableState::default(), bytes, MAX_ENTRY_BYTES);
+    let read_state = |bytes: &[u8]| decode_state(&sealed(bytes));
+    let read_frame = |bytes: &[u8]| apply_wal_frame(&mut StableState::default(), bytes);
 
     assert!(read_state(&later(&state, 7)).is_ok());
     assert!(read_frame(&later(&frame, 7)).is_ok());
@@ -387,35 +387,57 @@ fn later_values_are_skipped_unless_marked_must_understand() {
 }
 
 #[test]
-fn stored_entries_over_the_limit_are_refused() {
+fn a_node_whose_memory_shrank_keeps_the_state_it_has() {
     let dir = ScratchDir::new();
     let path = dir.join("node.state");
-    let start = |max| RaftNode::new_persistent(1, vec![1], Config::new(max), path.clone());
-    let mut node = start(64).unwrap();
-    for _ in 0..20 {
-        node.tick();
-    }
-    node.propose(vec![1; 64]).unwrap();
-    drop(node);
-    assert_eq!(start(64).unwrap().last_index(), 2);
-    let Err(error) = start(63) else {
-        panic!("WAL 에 남은 긴 항목을 받아들이면 안 됩니다");
+    let start = |capacity| {
+        let cfg = Config {
+            capacity,
+            ..Config::default()
+        };
+        let mut node = RaftNode::new_persistent(1, vec![1], cfg, path.clone()).unwrap();
+        while !node.is_leader() {
+            node.tick();
+        }
+        node
     };
-    assert!(error.contains("WAL"), "{error}");
+    let mut node = start(2_000);
+    let last = node.propose(&[1; 1_500]).unwrap();
+    node.mark_applied(last).unwrap();
+    node.compact(vec![2; 1_500]).unwrap();
+    drop(node);
 
-    let mut node = RaftNode::new(1, vec![1], Config::new(64));
-    node.log = Log::stored(vec![LogEntry {
-        term: 1,
-        index: 1,
-        data: vec![1; 64],
-    }]);
-    let bytes = node.encode_state().unwrap();
-    let sealed = [bytes.as_slice(), &Sha256::digest(&bytes)].concat();
-    assert!(decode_state(&sealed, 64).is_ok());
-    assert!(
-        decode_state(&sealed, 63).is_err(),
-        "상태 파일의 긴 항목을 받아들이면 안 됩니다"
-    );
+    let mut node = start(100);
+    let state = fs::read(&path).unwrap();
+    assert_eq!(node.snapshot().unwrap().state(), [2; 1_500]);
+    assert!(node.check_state(1_500).is_ok());
+    assert!(node.check_state(1_501).is_err());
+    assert!(node.propose(&[3; 200]).is_ok());
+    assert_eq!(fs::read(&path).unwrap(), state, "WAL 에 덧붙인다");
+}
+
+#[test]
+fn a_wal_frame_that_does_not_follow_the_log_is_refused() {
+    let frame = |kept: u64, indexes: &[u64]| {
+        let mut frame = vec![0; PROGRESS_LEN];
+        put_u64(&mut frame, kept);
+        let entries: Vec<_> = indexes.iter().map(|&at| entry(1, at, vec![])).collect();
+        put_entries(&mut frame, &entries);
+        frame
+    };
+    let apply = |frame: &[u8]| {
+        let mut state = StableState {
+            log: vec![entry(1, 1, vec![])],
+            ..StableState::default()
+        };
+        apply_wal_frame(&mut state, frame).map(|()| state.log.len())
+    };
+    assert_eq!(apply(&frame(1, &[2, 3])), Ok(3));
+    assert_eq!(apply(&frame(0, &[1])), Ok(1));
+    for (kept, indexes) in [(1, [3, 4]), (1, [2, 4]), (0, [2, 3]), (2, [3, 4])] {
+        assert!(apply(&frame(kept, &indexes)).is_err(), "{kept} {indexes:?}");
+    }
+    assert!(apply(&[]).is_err());
 }
 
 #[test]
@@ -424,25 +446,26 @@ fn state_and_wal_files_keep_their_format() {
     let path = dir.join("node.state");
     let mut node =
         RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
-    let entry = |index, data: &[u8]| LogEntry {
-        term: 3,
-        index,
-        data: data.to_vec(),
+    let entry = |index, more, data: &[u8]| LogEntry {
+        kind: if more { Kind::Part } else { Kind::End },
+        ..entry(3, index, data.to_vec())
     };
     node.current_term = 3;
     node.voted_for = Some(2);
     node.commit_index = 6;
     node.last_applied = 5;
     node.boot_counter = 9;
-    node.snapshot = Some(Snapshot {
-        index: 5,
-        term: 2,
-        data: b"state".to_vec(),
-    });
-    node.log = Log::stored(vec![entry(6, b"x")]);
+    let snapshot = [
+        b"state".as_slice(),
+        &listing(&[1, 2, 3]),
+        &24u32.to_be_bytes(),
+    ]
+    .concat();
+    node.snapshot = Snapshot::read(5, 2, snapshot.clone());
+    node.log = Log::stored(vec![entry(6, false, b"x")]);
     node.rewrite_state = true;
     node.persist().unwrap();
-    node.log.push(entry(7, b"yz"));
+    node.log.push(entry(7, true, b"yz"));
     node.persist().unwrap();
 
     let progress = [
@@ -455,30 +478,23 @@ fn state_and_wal_files_keep_their_format() {
     ]
     .concat();
     let mut state = [
-        b"ONETRAFT\0\0\0\x01".as_slice(),
+        b"ONETRAFT\0\0\0\x02".as_slice(),
         &progress,
         &5u64.to_be_bytes(),
         &2u64.to_be_bytes(),
-        &5u32.to_be_bytes(),
-        b"state",
+        &33u32.to_be_bytes(),
+        &snapshot,
         &1u32.to_be_bytes(),
         &3u64.to_be_bytes(),
         &6u64.to_be_bytes(),
+        &[1],
         &1u32.to_be_bytes(),
         b"x",
-        &1u64.to_be_bytes(),
-        &16u32.to_be_bytes(),
-        &1u64.to_be_bytes(),
-        &2u64.to_be_bytes(),
     ]
     .concat();
     let state_digest = Sha256::digest(&state);
     state.extend_from_slice(&state_digest);
     assert_eq!(fs::read(&path).unwrap(), state);
-    assert_eq!(
-        state.len(),
-        STATE_OVERHEAD + b"state".len() + encoded_len(&node.log[..1]) + 8 + 4 + 2 * 8
-    );
 
     let frame = [
         progress.as_slice(),
@@ -486,6 +502,7 @@ fn state_and_wal_files_keep_their_format() {
         &1u32.to_be_bytes(),
         &3u64.to_be_bytes(),
         &7u64.to_be_bytes(),
+        &[0],
         &2u32.to_be_bytes(),
         b"yz",
     ]
@@ -508,64 +525,4 @@ fn state_and_wal_files_keep_their_format() {
     assert_eq!(restored.boot_counter, 9);
     assert_eq!(restored.snapshot, node.snapshot);
     assert_eq!(*restored.log, *node.log);
-}
-
-#[test]
-fn voters_more_than_one_node_from_the_last_start_are_refused() {
-    let dir = ScratchDir::new();
-    let path = dir.join("node.state");
-    let start = |peers: &[NodeId]| {
-        RaftNode::new_persistent(1, peers.to_vec(), Config::default(), path.clone()).map(drop)
-    };
-
-    start(&[2, 3, 4, 5]).unwrap();
-    let error = start(&[2, 3]).unwrap_err();
-    assert!(
-        error.contains("added: none; removed: 4, 5"),
-        "두 노드를 한꺼번에 뺐습니다: {error}"
-    );
-    start(&[2, 3, 4]).unwrap();
-    start(&[2, 3]).unwrap();
-    assert!(
-        start(&[2, 6]).is_err(),
-        "노드 교체는 빼고 더하는 두 단계입니다"
-    );
-    start(&[2]).unwrap();
-    start(&[2, 6]).unwrap();
-}
-
-#[test]
-fn a_state_file_without_voters_records_them_on_start() {
-    let dir = ScratchDir::new();
-    let path = dir.join("node.state");
-    let state = RaftNode::new(1, vec![2], Config::default())
-        .encode_state()
-        .unwrap();
-    let unlisted = &state[..state.len() - (8 + 4 + 2 * 8)];
-    fs::write(&path, [unlisted, &Sha256::digest(unlisted)].concat()).unwrap();
-
-    RaftNode::new_persistent(1, vec![2, 3, 4], Config::default(), path.clone()).unwrap();
-    assert!(
-        RaftNode::new_persistent(1, vec![2], Config::default(), path).is_err(),
-        "처음 시작할 때 투표 노드를 기록하지 않았습니다"
-    );
-}
-
-#[test]
-fn malformed_voter_lists_are_refused() {
-    let ids = |ids: &[u64]| {
-        ids.iter()
-            .flat_map(|id| id.to_be_bytes())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(read_voters(&ids(&[1, 2, 9])), Some(vec![1, 2, 9]));
-    for (bytes, why) in [
-        (ids(&[]), "빈 목록"),
-        (ids(&[0, 1]), "번호 0"),
-        (ids(&[2, 1]), "내림차순"),
-        (ids(&[1, 1]), "중복"),
-        (ids(&[1])[..7].to_vec(), "잘린 번호"),
-    ] {
-        assert_eq!(read_voters(&bytes), None, "{why}");
-    }
 }

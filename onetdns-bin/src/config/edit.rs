@@ -8,7 +8,8 @@ pub(crate) use tables::{
 
 use std::collections::{HashMap, HashSet};
 
-use crate::config::keys::KeyTotals;
+use onetdns_core::json::{Field, Json, MAX_SAFE_INTEGER};
+
 use crate::native::config::stable_resource_id;
 
 pub(crate) fn rewrite_config_string_array<T: AsRef<str>>(
@@ -406,9 +407,7 @@ fn toml_num(n: f64) -> Result<String, String> {
     Ok(format!("{}", n as i64))
 }
 
-pub(crate) fn materialize_mode_acl_patch(
-    pairs: &mut Vec<(String, onetdns_core::json::Json)>,
-) -> Result<(), String> {
+pub(crate) fn materialize_mode_acl_patch(pairs: &mut Vec<Field>) -> Result<(), String> {
     if pairs.iter().any(|(key, _)| key == "acl_allow") {
         return Ok(());
     }
@@ -425,10 +424,10 @@ pub(crate) fn materialize_mode_acl_patch(
     };
     pairs.push((
         "acl_allow".into(),
-        onetdns_core::json::Json::Arr(
+        Json::Arr(
             mode.preset_acl_allow()
                 .into_iter()
-                .map(|cidr| onetdns_core::json::Json::Str(cidr.to_string()))
+                .map(|cidr| Json::Str(cidr.to_string().into()))
                 .collect(),
         ),
     ));
@@ -436,10 +435,7 @@ pub(crate) fn materialize_mode_acl_patch(
 }
 
 /// A redacted value sent back would overwrite the real secret with the mask.
-pub(crate) fn validate_config_patch_values(
-    pairs: &[(String, onetdns_core::json::Json)],
-) -> Result<(), String> {
-    use onetdns_core::json::Json;
+pub(crate) fn validate_config_patch_values(pairs: &[Field]) -> Result<(), String> {
     const TOKEN_ARRAYS: &[&str] = &["control_admin_tokens", "control_readonly_tokens"];
     /// Never read back.
     const WRITE_ONLY_STRINGS: &[&str] = &[
@@ -462,12 +458,12 @@ pub(crate) fn validate_config_patch_values(
         if matches!(value, Json::Null) {
             continue;
         }
-        if TOKEN_ARRAYS.contains(&key.as_str()) {
+        if TOKEN_ARRAYS.contains(&&**key) {
             return Err(format!(
                 "{key} cannot be changed in the general settings editor; use the access token screen"
             ));
         }
-        if REDACTED_URLS.contains(&key.as_str()) {
+        if REDACTED_URLS.contains(&&**key) {
             let Some(text) = value.as_str() else {
                 return Err(format!("{key} needs a connection string"));
             };
@@ -478,7 +474,7 @@ pub(crate) fn validate_config_patch_values(
                 ));
             }
         }
-        if WRITE_ONLY_STRINGS.contains(&key.as_str()) {
+        if WRITE_ONLY_STRINGS.contains(&&**key) {
             match value {
                 Json::Str(text)
                     if !text.trim().is_empty()
@@ -495,8 +491,7 @@ pub(crate) fn validate_config_patch_values(
     Ok(())
 }
 
-pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<String, String> {
-    use onetdns_core::json::Json;
+pub(crate) fn json_to_toml_literal(v: &Json) -> Result<String, String> {
     Ok(match v {
         Json::Bool(b) => b.to_string(),
         Json::Num(n) => toml_num(*n)?,
@@ -522,24 +517,15 @@ pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<Strin
     })
 }
 
-/// The config lines one change through the cluster may carry. Heartbeats wait behind its frame.
-pub(crate) const MAX_CHANGE_BYTES: usize = 1024 * 1024;
-
-/// A `key = value` line is never shorter than the `"key":value,` of the patch.
-pub(crate) const fn max_patch_bytes(keys: &KeyTotals) -> usize {
-    MAX_CHANGE_BYTES + "{}".len() + keys.name_bytes + keys.count * r#""":null,"#.len()
-}
-
 pub(crate) const MAX_RAFT_VALUE_DEPTH: usize = 8;
 
 /// JSON does not tell `2.0` from `2`, nor hold every integer exactly.
 pub(crate) fn toml_value_to_json(
     value: &onetdns_config::toml::Value,
-) -> Result<onetdns_core::json::Json, String> {
+) -> Result<Json<'static>, String> {
     use onetdns_config::toml::Value;
-    use onetdns_core::json::{Json, MAX_SAFE_INTEGER};
     Ok(match value {
-        Value::String(text) => Json::Str(text.to_string()),
+        Value::String(text) => Json::Str(text.to_string().into()),
         Value::Int(number) if number.unsigned_abs() <= MAX_SAFE_INTEGER => {
             Json::Num(*number as f64)
         }
@@ -559,18 +545,14 @@ pub(crate) fn toml_value_to_json(
         Value::Table(fields) => Json::Obj(
             fields
                 .iter()
-                .map(|(key, value)| Ok((key.clone(), toml_value_to_json(value)?)))
+                .map(|(key, value)| Ok((key.clone().into(), toml_value_to_json(value)?)))
                 .collect::<Result<_, String>>()?,
         ),
     })
 }
 
 /// Tables become inline tables. A top-level null is the caller's to handle.
-pub(crate) fn json_to_raft_toml_literal(
-    value: &onetdns_core::json::Json,
-    depth: usize,
-) -> Result<String, String> {
-    use onetdns_core::json::Json;
+pub(crate) fn json_to_raft_toml_literal(value: &Json, depth: usize) -> Result<String, String> {
     if depth > MAX_RAFT_VALUE_DEPTH {
         return Err("Raft configuration value is nested too deeply".into());
     }

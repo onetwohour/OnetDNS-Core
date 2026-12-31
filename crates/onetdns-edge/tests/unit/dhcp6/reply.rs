@@ -336,7 +336,7 @@ fn request_commits_the_address_advertised_to_each_duid() {
     let request = about_address(REQUEST, b"duid-a", [1, 0, 0, 1], address, &c);
     let reply = answer(&request, &mut pool, &c).unwrap();
     assert_eq!(assigned_address(&reply), address);
-    assert_eq!(pool.snapshot()[0].ip, address);
+    assert_eq!(pool.by_address()[0].ip, address);
 }
 
 #[test]
@@ -576,8 +576,8 @@ fn multiple_identity_associations_have_independent_lifecycles() {
         Some(STATUS_SUCCESS.to_be_bytes().as_slice())
     );
     assert_eq!(pool.active(), 1);
-    assert_eq!(pool.snapshot()[0].iaid, assigned[1].0);
-    assert_eq!(pool.snapshot()[0].ip, assigned[1].1);
+    assert_eq!(pool.by_address()[0].iaid, assigned[1].0);
+    assert_eq!(pool.by_address()[0].ip, assigned[1].1);
 }
 
 #[test]
@@ -669,7 +669,7 @@ fn rebind_extends_the_leases_this_server_holds() {
     );
     let ends = unix_now() + u64::from(longer.lease_secs);
     assert!(
-        (ends - 5..=ends + 5).contains(&pool.snapshot()[0].expiry_unix),
+        (ends - 5..=ends + 5).contains(&pool.by_address()[0].expiry_unix),
         "REBIND 는 임대를 새 수명만큼 늘려야 합니다"
     );
 

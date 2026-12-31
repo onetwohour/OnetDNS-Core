@@ -68,16 +68,6 @@ impl Resp {
         Ok(Paid::new(text, share))
     }
 
-    pub fn into_json(self) -> Result<Paid<Json>, HttpError> {
-        let text = self.into_bytes()?;
-        let (json, _) = parse_json(&text)?;
-        let (text, share) = text.into_parts();
-        let room = text.capacity();
-        drop(text);
-        share.resize(room, 0);
-        Ok(Paid::new(json, share))
-    }
-
     pub fn for_each_json(self, mut each: impl FnMut(&Json)) -> Result<(), HttpError> {
         let (mut element, mut bytes) = (self.head, self.body.bytes());
         element.consume(element.len());
@@ -107,10 +97,7 @@ impl Resp {
             }
             let last = byte == b']';
             if !(first && last && element.trim_ascii().is_empty()) {
-                let (json, held) = parse_json(&element)?;
-                each(&json);
-                drop(json);
-                element.share().resize(held, 0);
+                each(&*json_of(&element)?);
             }
             if last {
                 return Ok(());
@@ -238,17 +225,16 @@ fn ended_early() -> io::Error {
     protocol("The connection closed before the response ended")
 }
 
-fn parse_json(text: &Buffer) -> Result<(Json, usize), HttpError> {
-    let share = text.share();
-    let text = std::str::from_utf8(text)
+pub fn json_of(body: &Buffer) -> Result<Paid<Json<'_>>, HttpError> {
+    let text = std::str::from_utf8(body)
         .map_err(|error| HttpError::Protocol(format!("Body is not UTF-8: {error}")))?;
-    let held = json::memory_bound(text);
-    if !share.resize(0, held) {
+    let share = Share::new(body.share().budget().clone());
+    if !share.resize(0, json::memory_bound(text)) {
         return Err(HttpError::NoRoom);
     }
     let json = json::parse(text)
         .map_err(|error| HttpError::Protocol(format!("Body is not JSON: {error}")))?;
-    Ok((json, held))
+    Ok(Paid::new(json, share))
 }
 
 /// A middlebox may not take a bare LF for the end of a line.

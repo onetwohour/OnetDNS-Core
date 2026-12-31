@@ -80,7 +80,7 @@ fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
 fn entry_key(line: &str) -> Option<String> {
     let entry = line.strip_prefix("  ")?.strip_suffix(',')?;
     match parse(&format!("{{{entry}}}")) {
-        Ok(Json::Obj(fields)) => fields.into_iter().next().map(|(key, _)| key),
+        Ok(Json::Obj(fields)) => fields.first().map(|(key, _)| key.to_string()),
         _ => None,
     }
 }

@@ -4,16 +4,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Barrier;
 
 use super::*;
-use crate::raft::testing::MAX_ENTRY_BYTES;
-use crate::raft::Config;
+use crate::raft::testing::{has_followed, CAPACITY, PART};
+use crate::raft::{Config, VoterChange};
 use crate::transport::proposal::PROPOSAL_TIMEOUT;
 use crate::transport::testing::{peer, seed, TEST_VERSION};
 
 const QUICK_ELECTION: Config = Config {
     election_base: 2,
     heartbeat: 1,
-    max_entry_bytes: MAX_ENTRY_BYTES,
-    snapshot_log_bytes: 256,
+    capacity: CAPACITY,
+    part_bytes: PART,
 };
 
 const SLOW_ELECTION: Config = Config {
@@ -24,6 +24,7 @@ const SLOW_ELECTION: Config = Config {
 /// Every listener is bound up front, so no other socket takes a late node's address.
 struct Cluster {
     timing: Config,
+    voting: Vec<NodeId>,
     members: Vec<(NodeId, SocketAddr)>,
     listeners: HashMap<NodeId, TcpListener>,
     nodes: HashMap<NodeId, RaftHandle>,
@@ -36,6 +37,7 @@ impl Cluster {
             .collect();
         Self {
             timing,
+            voting: Vec::new(),
             members: listeners
                 .iter()
                 .map(|(&id, listener)| (id, listener.local_addr().unwrap()))
@@ -59,17 +61,18 @@ impl Cluster {
         machine: impl StateMachine,
     ) -> Result<(), String> {
         let others = self.members.iter().filter(|(member, _)| *member != id);
+        let ids = self.members.iter().map(|(member, _)| *member).collect();
+        let mut node = RaftNode::new(id, ids, self.timing.clone());
+        if self.voting.contains(&id) {
+            has_followed(&mut node, &self.voting);
+        }
         let handle = RaftServer {
             version,
             listener: self.listeners.remove(&id).unwrap(),
             peers: others
                 .map(|&(member, address)| (member, peer(member, address)))
                 .collect(),
-            node: RaftNode::new(
-                id,
-                self.members.iter().map(|(member, _)| *member).collect(),
-                self.timing.clone(),
-            ),
+            node,
             tick: Duration::from_millis(10),
             secret: &[7; 32],
             seed: &seed(id),
@@ -187,7 +190,7 @@ fn propose_together(
             let start = start.clone();
             std::thread::spawn(move || {
                 start.wait();
-                node.propose(entry.into_bytes(), |_| Ok(()))
+                node.propose(entry.as_bytes(), |_| Ok(0))
             })
         })
         .collect();
@@ -212,7 +215,7 @@ fn shutdown_drains_an_already_appended_proposal() {
     let node = cluster.node(1);
 
     let proposer = node.clone();
-    let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec(), |_| Ok(())));
+    let proposal = std::thread::spawn(move || proposer.propose(b"change", |_| Ok(0)));
     assert!(wait_until(
         || node.shared.node.lock_recover().last_index() == 2
     ));
@@ -229,7 +232,7 @@ fn shutdown_does_not_wait_for_an_entry_the_machine_gives_up() {
     let node = cluster.node(1);
 
     let proposer = node.clone();
-    let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec(), |_| Ok(())));
+    let proposal = std::thread::spawn(move || proposer.propose(b"change", |_| Ok(0)));
     assert!(wait_until(|| node.shared.stopped.is_raised()));
     let started = Instant::now();
     node.shutdown();
@@ -259,7 +262,7 @@ fn a_stop_does_not_wait_out_a_slow_apply() {
     let node = cluster.node(1);
 
     let proposer = node.clone();
-    let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec(), |_| Ok(())));
+    let proposal = std::thread::spawn(move || proposer.propose(b"change", |_| Ok(0)));
     assert!(wait_until(
         || node.shared.node.lock_recover().last_index() == 2
     ));
@@ -281,8 +284,13 @@ fn a_refused_proposal_never_enters_the_log() {
     let node = cluster.node(1);
 
     assert_eq!(
-        node.propose(b"change".to_vec(), |_| Err("refused".into())),
+        node.propose(b"change", |_| Err("refused".into())),
         Err(ProposalError::Refused("refused".into()))
+    );
+    let too_large = node.propose(b"change", |_| Ok(CAPACITY + 1));
+    assert!(
+        matches!(too_large, Err(ProposalError::Refused(_))),
+        "{too_large:?}"
     );
     assert_eq!(node.shared.node.lock_recover().last_index(), 1);
 }
@@ -292,9 +300,9 @@ fn a_proposal_whose_check_outlasts_the_stop_never_enters_the_log() {
     let cluster = Cluster::single(Record::default());
     let node = cluster.node(1);
 
-    let proposed = node.propose(b"change".to_vec(), |_| {
+    let proposed = node.propose(b"change", |_| {
         node.shared.halt();
-        Ok(())
+        Ok(0)
     });
     assert!(
         matches!(proposed, Err(ProposalError::Rejected(_))),
@@ -316,14 +324,14 @@ fn a_proposal_is_checked_after_every_earlier_entry_applies() {
     }));
     let node = cluster.node(1);
     let proposer = node.clone();
-    let slow = std::thread::spawn(move || proposer.propose(b"slow".to_vec(), |_| Ok(())));
+    let slow = std::thread::spawn(move || proposer.propose(b"slow", |_| Ok(0)));
     assert!(wait_until(
         || node.shared.node.lock_recover().last_index() == 2
     ));
 
-    let next = node.propose(b"next".to_vec(), |_| {
+    let next = node.propose(b"next", |_| {
         if applied.load(Ordering::Acquire) {
-            Ok(())
+            Ok(0)
         } else {
             Err("앞선 항목이 적용되기 전에 검사했습니다".into())
         }
@@ -338,11 +346,11 @@ fn a_proposal_overtaken_by_another_is_checked_again() {
     let node = cluster.node(1);
     let checks = AtomicUsize::new(0);
 
-    let second = node.propose(b"second".to_vec(), |_| {
+    let second = node.propose(b"second", |_| {
         if checks.fetch_add(1, Ordering::Relaxed) == 0 {
-            assert_eq!(node.propose(b"first".to_vec(), |_| Ok(())), Ok(2));
+            assert_eq!(node.propose(b"first", |_| Ok(0)), Ok(2));
         }
-        Ok(())
+        Ok(0)
     });
     assert_eq!(second, Ok(3));
     assert_eq!(
@@ -377,7 +385,7 @@ fn applied_state_is_snapshotted_and_log_prefix_is_reclaimed() {
     let cluster = Cluster::single(Record::default());
     let node = cluster.node(1);
     for index in 0..10 {
-        node.propose(format!("change-{index}").into_bytes(), |_| Ok(()))
+        node.propose(format!("change-{index}").as_bytes(), |_| Ok(0))
             .unwrap();
     }
     assert!(
@@ -387,7 +395,7 @@ fn applied_state_is_snapshotted_and_log_prefix_is_reclaimed() {
 
     let raft = node.shared.node.lock_recover();
     let snapshot = raft.snapshot().unwrap();
-    assert!(!snapshot.data.is_empty());
+    assert!(!snapshot.state().is_empty());
     assert!(
         raft.retained_log_len() < raft.last_index() as usize,
         "적용된 접두사 메모리 회수"
@@ -409,6 +417,7 @@ fn offline_follower_recovers_state_through_authenticated_snapshot_transport() {
             ..Config::default()
         },
     );
+    cluster.voting = vec![1, 2, 3];
     for (id, record) in (1..).zip(&records[..2]) {
         cluster.start(id, TEST_VERSION, record.clone()).unwrap();
     }
@@ -505,7 +514,7 @@ fn slow_state_machine_application_does_not_starve_heartbeats() {
     let initial_term = term(leader);
 
     let proposer = cluster.node(leader).clone();
-    let proposal = std::thread::spawn(move || proposer.propose(b"slow-apply".to_vec(), |_| Ok(())));
+    let proposal = std::thread::spawn(move || proposer.propose(b"slow-apply", |_| Ok(0)));
     assert!(wait_until(|| applying.load(Ordering::Acquire)));
     std::thread::sleep(Duration::from_millis(220));
 
@@ -525,7 +534,7 @@ fn an_entry_that_fails_to_apply_is_not_applied_again() {
         Err(ApplyError::Failed("refused".into()))
     }));
 
-    let proposal = cluster.node(1).propose(b"change".to_vec(), |_| Ok(()));
+    let proposal = cluster.node(1).propose(b"change", |_| Ok(0));
     std::thread::sleep(Duration::from_millis(200));
 
     assert_eq!(
@@ -544,7 +553,7 @@ fn proposal_after_shutdown_is_rejected_immediately() {
 
     let started = Instant::now();
     assert_eq!(
-        cluster.node(1).propose(b"change".to_vec(), |_| Ok(())),
+        cluster.node(1).propose(b"change", |_| Ok(0)),
         Err(ProposalError::Rejected(
             "Cannot propose a change to a stopped Raft node".into()
         ))
@@ -652,6 +661,83 @@ fn an_ipv4_peer_may_connect_to_an_ipv6_listener() {
 }
 
 #[test]
+fn a_node_joins_and_a_leader_leaves_while_the_cluster_runs() {
+    let records = [(); 4].map(|()| Record::default());
+    let mut cluster = Cluster::new(
+        4,
+        Config {
+            election_base: 20,
+            heartbeat: 2,
+            ..Config::default()
+        },
+    );
+    cluster.voting = vec![1, 2, 3];
+    for (id, record) in (1..).zip(&records) {
+        cluster.start(id, TEST_VERSION, record.clone()).unwrap();
+    }
+    let voters = |id| {
+        let status = cluster.node(id).status_json("Native", 1);
+        let (_, rest) = status.split_once("\"voters\":").unwrap();
+        rest[..=rest.find(']').unwrap()].to_string()
+    };
+    let leader = cluster.elect(&[1, 2, 3, 4]);
+    assert_eq!(voters(leader), "[1,2,3]");
+    let joined = |id| wait_until(|| voters(id) == "[1,2,3,4]");
+    let status = cluster.node(leader).status_json("Native", 1);
+    let entries = |id| status.matches(&format!("{{\"id\":{id},")).count();
+    assert_eq!([1, 2, 3, 4].map(entries), [1; 4], "{status}");
+    let new = cluster.view(leader, 4);
+    assert!(new.contains("\"votes\":false"), "{new}");
+    assert!(new.contains("\"majority_without\":null"), "{new}");
+    let follower = leader % 3 + 1;
+    assert_eq!(
+        cluster.node(follower).change_voters(VoterChange::Add(4)),
+        Err(ProposalError::Rejected(
+            "This node is not the leader".into()
+        ))
+    );
+
+    assert!(
+        wait_until(|| cluster
+            .node(leader)
+            .change_voters(VoterChange::Add(4))
+            .is_ok()),
+        "따라잡은 노드가 들어오지 못했습니다"
+    );
+    assert!((1..=4).all(joined), "모든 노드가 새 목록을 받아야 합니다");
+    let new = cluster.view(leader, 4);
+    assert!(new.contains("\"votes\":true,\"same_peers\":true"), "{new}");
+    assert!(cluster
+        .view(follower, 4)
+        .contains("\"votes\":true,\"same_peers\":null"));
+
+    let left = cluster
+        .node(leader)
+        .change_voters(VoterChange::Remove(leader));
+    assert!(left.is_ok(), "{left:?}");
+    assert!(!cluster.node(leader).is_leader());
+    let others: Vec<_> = (1..=4).filter(|id| *id != leader).collect();
+    let next = cluster.elect(&others);
+    cluster.node(next).propose(b"after", |_| Ok(0)).unwrap();
+    assert!(others
+        .iter()
+        .all(|id| wait_until(|| records[*id as usize - 1].bytes() == b"after")));
+    let gone = cluster.view(next, leader);
+    assert!(gone.contains("\"votes\":false"), "{gone}");
+}
+
+#[test]
+fn a_voting_node_the_settings_no_longer_list_is_shown() {
+    let mut cluster = Cluster::new(2, SLOW_ELECTION);
+    cluster.voting = vec![1, 2, 9];
+    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
+    assert!(cluster
+        .view(1, 9)
+        .contains("\"url\":null,\"healthy\":null,\"role\":\"member\",\"votes\":true"));
+    assert!(cluster.view(1, 2).contains("\"url\":\"127.0.0.1:"));
+}
+
+#[test]
 fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
     let records = [(); 3].map(|()| Record::default());
     let mut cluster = Cluster::new(
@@ -662,6 +748,7 @@ fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
             ..Config::default()
         },
     );
+    cluster.voting = vec![1, 2, 3];
     let versions = [TEST_VERSION, TEST_VERSION, "2.0.0"];
     for (id, (record, version)) in (1..).zip(records.iter().zip(versions)) {
         cluster.start(id, version, record.clone()).unwrap();
@@ -677,10 +764,7 @@ fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
         "버전이 다른 노드끼리도 서로의 버전을 알아야 합니다"
     );
 
-    assert_eq!(
-        cluster.node(leader).propose(b"change".to_vec(), |_| Ok(())),
-        Ok(2)
-    );
+    assert_eq!(cluster.node(leader).propose(b"change", |_| Ok(0)), Ok(3));
     assert!(
         wait_until(|| records[follower as usize - 1].bytes() == b"change"),
         "같은 버전의 팔로워에 적용되어야 합니다"

@@ -12,6 +12,7 @@ mod status;
 mod testing;
 mod threads;
 
+pub(crate) use codec::PART_BYTES;
 pub use codec::{decode_msg, encode_msg};
 pub use frame::node_public_key;
 pub use proposal::ProposalError;
@@ -94,15 +95,7 @@ impl RaftServer<'_> {
         if let Some(error) = node.fatal_error() {
             return Err(error.to_string());
         }
-        let max_message = codec::max_message(node.config());
-        let keys = Arc::new(FrameKeys::new(
-            node.id(),
-            secret,
-            seed,
-            next_seed,
-            &peers,
-            max_message,
-        )?);
+        let keys = Arc::new(FrameKeys::new(node.id(), secret, seed, next_seed, &peers)?);
         let session = node
             .next_boot_session()
             .map_err(|error| format!("Could not prepare the Raft session counter: {error}"))?;

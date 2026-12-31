@@ -34,7 +34,8 @@ fn a_source_tells_a_file_from_a_subscription_and_the_rules_of_no_list() {
             rules: 2,
             hits: 1,
         }];
-        let json = onetdns_core::json::parse(&array(&stats, write_source).to_string()).unwrap();
+        let text = array(&stats, write_source).to_string();
+        let json = onetdns_core::json::parse(&text).unwrap();
         let json = &json.as_array().unwrap()[0];
         let text = |key: &str| json.get(key).and_then(Json::as_str).unwrap().to_string();
         assert_eq!(text("kind"), expected);

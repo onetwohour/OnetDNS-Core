@@ -6,6 +6,7 @@ use onetdns_core::MutexExt;
 
 use super::threads::Progress;
 use super::RaftHandle;
+use crate::raft::{RaftNode, VoterChange};
 
 pub(super) const PROPOSAL_TIMEOUT: Duration = SUSPECT_AFTER;
 
@@ -81,49 +82,100 @@ impl From<ProposalError> for String {
 
 const STOPPED: &str = "Cannot propose a change to a stopped Raft node";
 
+struct Patience {
+    until: Instant,
+    committed: u64,
+}
+
+impl Patience {
+    fn new(committed: u64, now: Instant) -> Self {
+        Self {
+            until: now + PROPOSAL_TIMEOUT,
+            committed,
+        }
+    }
+
+    fn left(&mut self, committed: u64, now: Instant) -> Option<Duration> {
+        if committed > self.committed {
+            *self = Self::new(committed, now);
+        }
+        self.until.checked_duration_since(now)
+    }
+}
+
 impl RaftHandle {
+    /// `check` says how large a snapshot is after the change.
     pub fn propose(
         &self,
-        data: Vec<u8>,
-        check: impl Fn(&[u8]) -> Result<(), String>,
+        change: &[u8],
+        check: impl Fn(&[u8]) -> Result<usize, String>,
     ) -> Result<u64, ProposalError> {
         let shared = &*self.shared;
-        let undetermined = |reason: &str| Err(ProposalError::Undetermined(reason.to_string()));
         let Some(_pending) = shared.proposals.begin(&shared.progress) else {
             return Err(ProposalError::Rejected(STOPPED.into()));
         };
 
-        let settle_by = Instant::now() + PROPOSAL_TIMEOUT;
+        let mut patience = Patience::new(0, Instant::now());
         let (index, term) = loop {
-            let end = self.settled(settle_by)?;
-            check(&data).map_err(ProposalError::Refused)?;
+            let end = self.settled(&mut patience)?;
+            let bytes = check(change).map_err(ProposalError::Refused)?;
             let mut node = shared.node.lock_recover();
             if (node.last_index(), node.term()) != end {
                 continue;
             }
-            // The stop is set under this lock, so nothing enters the log of a stopped node.
-            if shared.stopped.is_raised() {
-                return Err(ProposalError::Rejected(STOPPED.into()));
-            }
-            let failed_before = node.fatal_error().is_some();
-            match node.propose(data) {
-                Ok(index) => {
-                    shared.send(node.force_replicate());
-                    break (index, node.term());
-                }
-                // The entry may have reached the disk before the write failed.
-                Err(error) if !failed_before && node.fatal_error().is_some() => {
-                    return Err(ProposalError::Undetermined(error));
-                }
-                Err(error) => return Err(ProposalError::Rejected(error)),
-            }
+            node.check_state(bytes).map_err(ProposalError::Refused)?;
+            break self.enter(&mut node, |node| node.propose(change))?;
         };
+        self.applied(index, term)
+    }
+
+    pub fn change_voters(&self, change: VoterChange) -> Result<u64, ProposalError> {
+        let shared = &*self.shared;
+        let Some(_pending) = shared.proposals.begin(&shared.progress) else {
+            return Err(ProposalError::Rejected(STOPPED.into()));
+        };
+        let mut node = shared.node.lock_recover();
+        let entered = self.enter(&mut node, |node| {
+            node.change_voters(change, |id| shared.hears(id))
+        });
+        drop(node);
+        let (index, term) = entered?;
+        self.applied(index, term)
+    }
+
+    fn enter(
+        &self,
+        node: &mut RaftNode,
+        append: impl FnOnce(&mut RaftNode) -> Result<u64, String>,
+    ) -> Result<(u64, u64), ProposalError> {
+        let shared = &*self.shared;
+        // The stop is set under this lock, so nothing enters the log of a stopped node.
+        if shared.stopped.is_raised() {
+            return Err(ProposalError::Rejected(STOPPED.into()));
+        }
+        let failed_before = node.fatal_error().is_some();
+        match append(node) {
+            Ok(index) => {
+                shared.send(node.force_replicate());
+                Ok((index, node.term()))
+            }
+            // The entry may have reached the disk before the write failed.
+            Err(error) if !failed_before && node.fatal_error().is_some() => {
+                Err(ProposalError::Undetermined(error))
+            }
+            Err(error) => Err(ProposalError::Rejected(error)),
+        }
+    }
+
+    fn applied(&self, index: u64, term: u64) -> Result<u64, ProposalError> {
+        let shared = &*self.shared;
+        let undetermined = |reason: &str| Err(ProposalError::Undetermined(reason.to_string()));
         shared.progress.signal();
 
-        let deadline = Instant::now() + PROPOSAL_TIMEOUT;
+        let mut patience = Patience::new(0, Instant::now());
         loop {
             let seen = shared.progress.count();
-            {
+            let committed = {
                 let node = shared.node.lock_recover();
                 if node.last_applied() >= index {
                     return outcome(index, term, node.entry_term(index));
@@ -134,25 +186,26 @@ impl RaftHandle {
                 if !node.is_leader() {
                     return undetermined("Lost leadership before the proposal was committed");
                 }
-            }
+                node.commit_index()
+            };
             if shared.stopped.is_raised() {
                 return undetermined("The Raft node stopped before the change was applied");
             }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(left) = patience.left(committed, Instant::now()) else {
                 return undetermined("The Raft change request was not agreed and applied in time");
             };
             shared.progress.wait_past_within(seen, left);
         }
     }
 
-    fn settled(&self, deadline: Instant) -> Result<(u64, u64), ProposalError> {
+    fn settled(&self, patience: &mut Patience) -> Result<(u64, u64), ProposalError> {
         let shared = &*self.shared;
         loop {
             let seen = shared.progress.count();
             if shared.stopped.is_raised() {
                 return Err(ProposalError::Rejected(STOPPED.into()));
             }
-            {
+            let committed = {
                 let node = shared.node.lock_recover();
                 if !node.is_leader() {
                     let reason = node.fatal_error().unwrap_or("This node is not the leader");
@@ -161,8 +214,9 @@ impl RaftHandle {
                 if node.last_applied() >= node.last_index() {
                     return Ok((node.last_index(), node.term()));
                 }
-            }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                node.commit_index()
+            };
+            let Some(left) = patience.left(committed, Instant::now()) else {
                 return Err(ProposalError::Rejected(
                     "Earlier Raft changes were not applied in time".into(),
                 ));

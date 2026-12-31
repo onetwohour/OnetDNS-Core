@@ -18,7 +18,8 @@ fn a_search_pages_through_the_store_and_the_recent_log() {
         }
         recorder.save_now().unwrap();
         let page = |query: &LogQuery| {
-            let page = json::parse(&stats.search_json(query, 2, usize::MAX)).unwrap();
+            let text = stats.search_json(query, 2, usize::MAX);
+            let page = json::parse(&text).unwrap();
             let names: Vec<String> = page
                 .get("queries")
                 .and_then(json::Json::as_array)
@@ -661,7 +662,8 @@ fn a_run_with_anonymization_masks_what_earlier_runs_saved() {
     };
     let found = |stats: &Stats| {
         let (query, _) = LogQuery::from_params("client=192.0.2.1").unwrap();
-        let page = json::parse(&stats.search_json(&query, 8, usize::MAX)).unwrap();
+        let text = stats.search_json(&query, 8, usize::MAX);
+        let page = json::parse(&text).unwrap();
         page.get("queries")
             .and_then(json::Json::as_array)
             .unwrap()
@@ -730,7 +732,8 @@ fn a_search_leaves_out_records_past_retention() {
     ask(&recorder, "old.example", Action::Resolved, true);
     recorder.save_now().unwrap();
     let found = || {
-        let page = json::parse(&stats.search_json(&LogQuery::default(), 8, usize::MAX)).unwrap();
+        let text = stats.search_json(&LogQuery::default(), 8, usize::MAX);
+        let page = json::parse(&text).unwrap();
         page.get("queries")
             .and_then(json::Json::as_array)
             .unwrap()

@@ -7,10 +7,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use onetdns_core::json::{self, Json};
-use onetdns_core::memory::Paid;
 use onetdns_core::signal::Signal;
 use onetdns_core::{to_base64url, MutexExt};
-use onetdns_http::Resp;
+use onetdns_http::{json_of, Resp};
 use onetdns_tls::x509::{certificate_request, generate_p256};
 use onetdns_tls::{p256_from_pem, p256_to_pem};
 
@@ -171,12 +170,14 @@ impl AcmeClient {
         resolver: onetdns_http::HostResolver,
         stop: Arc<Signal>,
     ) -> Result<Self, String> {
+        let failed = |e| format!("Could not fetch the ACME directory: {e}");
         let directory = onetdns_http::get(directory_url, None)
             .resolver(resolver.clone())
             .stop_on(stop.clone())
             .call()
-            .and_then(Resp::into_json)
-            .map_err(|e| format!("Could not fetch the ACME directory: {e}"))?;
+            .and_then(Resp::into_bytes)
+            .map_err(failed)?;
+        let directory = json_of(&directory).map_err(failed)?;
         let get = |k: &str| directory.get(k)?.as_str().map(String::from);
         let dir = Directory {
             new_nonce: get("newNonce").ok_or("ACME directory has no newNonce URL")?,
@@ -234,12 +235,18 @@ impl AcmeClient {
         answer.map_err(|problem| format!("{failed} (HTTP {}): {}", problem.status, problem.detail))
     }
 
-    fn object(&mut self, url: &str) -> Result<(Paid<Json>, Option<Duration>), String> {
+    fn object<T>(
+        &mut self,
+        url: &str,
+        read: impl FnOnce(&Json) -> T,
+    ) -> Result<(T, Option<Duration>), String> {
         let failed = format!("Could not read the ACME server's answer ({url})");
         let resp = self.post(url, "", false, &failed)?;
         let retry_after = retry_after(&resp);
-        let object = resp.into_json().map_err(|e| format!("{failed}: {e}"))?;
-        Ok((object, retry_after))
+        let failed = |e| format!("{failed}: {e}");
+        let object = resp.into_bytes().map_err(failed)?;
+        let read = read(&*json_of(&object).map_err(failed)?);
+        Ok((read, retry_after))
     }
 
     /// As long as it has waited so far, so the reads grow with the time's logarithm.
@@ -250,8 +257,8 @@ impl AcmeClient {
     ) -> Result<T, String> {
         let started = Instant::now();
         loop {
-            let (object, retry_after) = self.object(url)?;
-            if let Some(result) = settled(&object) {
+            let (result, retry_after) = self.object(url, &settled)?;
+            if let Some(result) = result {
                 return result;
             }
             let wait = retry_after.unwrap_or_default().max(started.elapsed());
@@ -312,9 +319,9 @@ impl AcmeClient {
             .header("location")
             .ok_or("Order response has no Location header")?
             .to_string();
-        let order = resp
-            .into_json()
-            .map_err(|e| format!("Could not read the ACME certificate order: {e}"))?;
+        let failed = |e| format!("Could not read the ACME certificate order: {e}");
+        let order = resp.into_bytes().map_err(failed)?;
+        let order = json_of(&order).map_err(failed)?;
         let finalize = order
             .get("finalize")
             .and_then(|v| v.as_str())
@@ -329,37 +336,19 @@ impl AcmeClient {
 
     /// Cleared afterwards, or the name keeps answering the challenge value.
     fn do_authz(&mut self, authz_url: &str, provision: &Provision) -> Result<(), String> {
-        let (authz, _) = self.object(authz_url)?;
-        if status(&authz) == Some("valid") {
-            return Ok(());
-        }
-        let domain = authz
-            .get("identifier")
-            .and_then(|i| i.get("value"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let challenges = authz.get("challenges").and_then(|v| v.as_array());
         let want_type = match provision {
             Provision::Dns01(_) => "dns-01",
             Provision::Http01(_) => "http-01",
         };
-        let (chall_url, token) = challenges
-            .into_iter()
-            .flatten()
-            .find_map(|c| {
-                let t = c.get("type").and_then(|v| v.as_str())?;
-                if t != want_type {
-                    return None;
-                }
-                Some((
-                    c.get("url").and_then(|v| v.as_str())?.to_string(),
-                    c.get("token").and_then(|v| v.as_str())?.to_string(),
-                ))
-            })
-            .ok_or(format!(
-                "No {want_type} challenge in the domain authorization"
-            ))?;
+        let (challenge, _) = self.object(authz_url, |authz| {
+            (status(authz) != Some("valid")).then(|| Challenge::of(authz, want_type))
+        })?;
+        let Some(challenge) = challenge else {
+            return Ok(());
+        };
+        let Challenge { domain, url, token } = challenge.ok_or(format!(
+            "No {want_type} challenge in the domain authorization"
+        ))?;
 
         match provision {
             Provision::Dns01(f) => {
@@ -373,7 +362,7 @@ impl AcmeClient {
 
         let failed = format!("Could not ask the CA to validate {domain}");
         let result = self
-            .post(&chall_url, "{}", false, &failed)
+            .post(&url, "{}", false, &failed)
             .and_then(|_| self.poll_authz(authz_url));
         match provision {
             Provision::Dns01(_) => clear_dns01(&format!("_acme-challenge.{domain}")),
@@ -423,7 +412,31 @@ fn replay_nonce(resp: &Resp) -> Option<String> {
     resp.header("replay-nonce").map(String::from)
 }
 
-fn status(object: &Json) -> Option<&str> {
+struct Challenge {
+    domain: String,
+    url: String,
+    token: String,
+}
+
+impl Challenge {
+    fn of(authz: &Json, kind: &str) -> Option<Self> {
+        let domain = authz
+            .get("identifier")
+            .and_then(|i| i.get("value"))
+            .and_then(|v| v.as_str());
+        authz.get("challenges")?.as_array()?.iter().find_map(|c| {
+            let text = |key| c.get(key).and_then(Json::as_str);
+            (text("type")? == kind).then_some(())?;
+            Some(Self {
+                domain: domain.unwrap_or_default().to_string(),
+                url: text("url")?.to_string(),
+                token: text("token")?.to_string(),
+            })
+        })
+    }
+}
+
+fn status<'a>(object: &'a Json<'_>) -> Option<&'a str> {
     object.get("status")?.as_str()
 }
 

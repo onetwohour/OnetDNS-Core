@@ -111,6 +111,13 @@ I18N.ko = {
   "This server makes these records itself when it signs the DNS zone: ": "이 서버가 영역에 서명하면서 직접 만드는 레코드입니다: ",
   "The DNS zone file was changed outside this server after it was last loaded, so the change was not saved. The file is reloaded shortly; retry after that: ": "영역 파일이 서버 밖에서 바뀌어 저장하지 않았습니다. 잠시 후 다시 시도하세요: ",
   "Could not save the DNS zone file: ": "DNS 영역 파일을 저장하지 못했습니다: ",
+  "The cluster has not agreed on who votes yet; try again shortly": "클러스터가 투표 노드에 아직 합의하지 못했습니다. 잠시 후 다시 시도하세요",
+  "Too few of the nodes that would vote are running": "투표할 노드 가운데 작동 중인 노드가 부족합니다",
+  "Already a voting cluster node: ": "이미 투표 노드입니다: ",
+  "Not a voting cluster node: ": "투표 노드가 아닙니다: ",
+  "Not listed in cluster_raft_peers: ": "cluster_raft_peers에 없는 노드입니다: ",
+  "The node has not caught up with the leader yet: ": "노드가 아직 리더를 따라잡지 못했습니다: ",
+  "cluster_raft_peers may list different nodes here and on node ": "cluster_raft_peers에 적힌 노드가 이 노드와 다를 수 있습니다. 노드 번호: ",
   "This DNS zone is signed outside this server, which cannot sign a change to it. Sign the changed zone again and replace it whole, with an SOA serial past ": "서버 밖에서 서명한 영역입니다. 다시 서명한 영역 전체로 교체하세요. SOA 일련번호는 다음보다 커야 합니다: ",
   "No static assignment for this client identifier: ": "이 식별자의 고정 할당이 없습니다: ",
 };

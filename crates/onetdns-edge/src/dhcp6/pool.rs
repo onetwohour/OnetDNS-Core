@@ -19,7 +19,8 @@ use crate::lease_log::LeaseLog;
 const ENTRY_BYTES: usize = map_entry_bytes::<(Box<[u8]>, Binding)>()
     + MAX_DUID_LEN
     + size_of::<[u8; 4]>()
-    + FreeAddresses::TAKEN_BYTES;
+    + FreeAddresses::TAKEN_BYTES
+    + size_of::<Lease6Info>();
 
 fn state_cap() -> usize {
     Holder::DhcpLeases.bytes() / 2 / ENTRY_BYTES
@@ -70,8 +71,8 @@ pub(super) fn lease_expiry(now: Duration, lease: u32) -> u64 {
     }
 }
 
-pub struct Lease6Info {
-    pub duid: Vec<u8>,
+pub struct Lease6Info<'a> {
+    pub duid: &'a [u8],
     pub iaid: [u8; 4],
     pub ip: Ipv6Addr,
     pub expiry_unix: u64,
@@ -378,33 +379,30 @@ impl Lease6Pool {
         Some(binding.ip)
     }
 
-    fn leases(&self) -> impl Iterator<Item = (&[u8], &Binding)> {
-        let now = uptime().as_secs();
+    fn leased(&self) -> impl Iterator<Item = Lease6Info<'_>> {
+        let clocks = Clocks::now();
         self.bindings
             .iter()
-            .filter(move |(_, binding)| binding.leased && binding.expiry > now)
-            .map(|(key, binding)| (&**key, binding))
-    }
-
-    pub(crate) fn active(&self) -> usize {
-        self.leases().count()
-    }
-
-    pub fn snapshot(&self) -> Vec<Lease6Info> {
-        let clocks = Clocks::now();
-        let mut out: Vec<Lease6Info> = self
-            .leases()
-            .map(|(key, binding)| {
+            .filter(move |(_, binding)| binding.leased && binding.expiry > clocks.uptime)
+            .map(move |(key, binding)| {
                 let (duid, iaid) = split_key(key);
                 Lease6Info {
-                    duid: duid.to_vec(),
+                    duid,
                     iaid,
                     ip: Ipv6Addr::from(binding.ip),
                     expiry_unix: clocks.wall_of(binding.expiry),
                 }
             })
-            .collect();
-        out.sort_by_key(|i| u128::from(i.ip));
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.leased().count()
+    }
+
+    pub fn by_address(&self) -> Vec<Lease6Info<'_>> {
+        let mut out = Vec::with_capacity(self.bindings.len());
+        out.extend(self.leased());
+        out.sort_unstable_by_key(|lease| lease.ip);
         out
     }
 

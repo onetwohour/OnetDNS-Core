@@ -1,15 +1,11 @@
-use super::LogEntry;
+use super::{voters, Kind, LogEntry};
 
-pub(super) const ENTRY_HEADER_LEN: usize = 8 + 8 + 4;
+pub(crate) const ENTRY_HEADER_LEN: usize = 8 + 8 + 1 + 4;
 
 impl LogEntry {
     pub(crate) fn encoded_len(&self) -> usize {
         ENTRY_HEADER_LEN + self.data.len()
     }
-}
-
-pub(crate) fn encoded_len(entries: &[LogEntry]) -> usize {
-    entries.iter().map(LogEntry::encoded_len).sum()
 }
 
 pub(crate) fn put_u64(out: &mut Vec<u8>, value: u64) {
@@ -24,13 +20,23 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 pub(crate) fn put_entries(out: &mut Vec<u8>, entries: &[LogEntry]) {
     put_len(out, entries.len());
     for entry in entries {
-        put_u64(out, entry.term);
-        put_u64(out, entry.index);
-        put_bytes(out, &entry.data);
+        put_entry_header(out, entry);
+        out.extend_from_slice(&entry.data);
     }
 }
 
-fn put_len(out: &mut Vec<u8>, len: usize) {
+pub(super) fn put_entry_header(out: &mut Vec<u8>, entry: &LogEntry) {
+    put_u64(out, entry.term);
+    put_u64(out, entry.index);
+    out.push(match entry.kind {
+        Kind::Part => 0,
+        Kind::End => 1,
+        Kind::Voters => 2,
+    });
+    put_len(out, entry.data.len());
+}
+
+pub(super) fn put_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u32).to_be_bytes());
 }
 
@@ -38,19 +44,11 @@ fn put_len(out: &mut Vec<u8>, len: usize) {
 pub const MUST_UNDERSTAND: u64 = 1 << 63;
 
 pub fn skip_later_values(bytes: &[u8], what: &str) -> Result<(), String> {
-    read_later_values(bytes, what, |_, _| Ok(false))
-}
-
-pub(crate) fn read_later_values<'a>(
-    bytes: &'a [u8],
-    what: &str,
-    mut known: impl FnMut(u64, &'a [u8]) -> Result<bool, String>,
-) -> Result<(), String> {
     let mut values = Reader::new(bytes);
     while !values.is_empty() {
         let kind = values.u64().ok_or_else(|| format!("Malformed {what}"))?;
-        let value = values.bytes().ok_or_else(|| format!("Malformed {what}"))?;
-        if !known(kind, value)? && kind & MUST_UNDERSTAND != 0 {
+        values.bytes().ok_or_else(|| format!("Malformed {what}"))?;
+        if kind & MUST_UNDERSTAND != 0 {
             return Err(format!("{what} needs a later release"));
         }
     }
@@ -96,10 +94,22 @@ impl<'a> Reader<'a> {
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
+            let (term, index) = (self.u64()?, self.u64()?);
+            let kind = match self.u8()? {
+                0 => Kind::Part,
+                1 => Kind::End,
+                2 => Kind::Voters,
+                _ => return None,
+            };
+            let data = self.bytes()?;
+            if kind == Kind::Voters && !voters::well_formed(data) {
+                return None;
+            }
             entries.push(LogEntry {
-                term: self.u64()?,
-                index: self.u64()?,
-                data: self.bytes()?.to_vec(),
+                term,
+                index,
+                kind,
+                data: data.to_vec(),
             });
         }
         Some(entries)

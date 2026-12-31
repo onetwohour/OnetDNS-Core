@@ -64,7 +64,7 @@ pub(super) fn rotations(
     }
     if !away.is_empty() {
         let listed: HashSet<[u8; 6]> = listed_by.iter().flatten().copied().collect();
-        for lease in pool.snapshot() {
+        for lease in pool.leased() {
             // Another client identity may still lease the address one of them gave up.
             away.remove(&lease.mac);
             let Some(name) = lease.hostname else {
@@ -77,7 +77,7 @@ pub(super) fn rotations(
             };
             let stranger = vendors.is_random(lease.mac) && !listed.contains(&lease.mac);
             *holder = match holder {
-                NameHolder::Nobody if stranger => NameHolder::Stranger(lease.mac, name),
+                NameHolder::Nobody if stranger => NameHolder::Stranger(lease.mac, name.into()),
                 _ => NameHolder::Taken,
             };
         }

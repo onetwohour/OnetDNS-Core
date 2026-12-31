@@ -5,6 +5,7 @@ use crate::config::{
     ConfigApplyMode, SavedText,
 };
 use onetdns_control::FilterApply;
+use onetdns_core::json::{Field, Json};
 
 use crate::config::edit::{
     edit_config_keys, json_to_toml_literal, materialize_mode_acl_patch, merge_config_snippet,
@@ -51,7 +52,7 @@ impl ControlDeps {
     pub(super) fn config_set(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let pairs = config_patch(body)?;
         let result = self.edit_config_with(apply, |text| apply_config_patch(text, &pairs))?;
-        let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
+        let keys: Vec<&str> = pairs.iter().map(|(key, _)| &**key).collect();
         onetdns_core::info!(
             event = "config.keys_applied",
             count = pairs.len(),
@@ -79,7 +80,7 @@ impl ControlDeps {
             strings(keys()),
             hot,
             strings(&conditional),
-            onetdns_config::schema::schema_json()
+            onetdns_config::schema::Schema
         )
     }
 
@@ -163,8 +164,8 @@ fn current_config_text(
     }
 }
 
-fn config_patch(body: &str) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
-    let onetdns_core::json::Json::Obj(mut pairs) = onetdns_core::json::parse(body)
+fn config_patch(body: &str) -> Result<Vec<Field<'_>>, String> {
+    let Json::Obj(mut pairs) = onetdns_core::json::parse(body)
         .map_err(|_| "Could not parse the JSON request body".to_string())?
     else {
         return Err("The request body must be a top-level object of keys and values".to_string());
@@ -177,18 +178,15 @@ fn config_patch(body: &str) -> Result<Vec<(String, onetdns_core::json::Json)>, S
     Ok(pairs)
 }
 
-fn apply_config_patch(
-    text: &str,
-    pairs: &[(String, onetdns_core::json::Json)],
-) -> Result<String, String> {
+fn apply_config_patch(text: &str, pairs: &[Field]) -> Result<String, String> {
     let edits = pairs
         .iter()
         .map(|(key, value)| {
             let literal = match value {
-                onetdns_core::json::Json::Null => None,
+                Json::Null => None,
                 value => Some(json_to_toml_literal(value)?),
             };
-            Ok((key.as_str(), literal))
+            Ok((&**key, literal))
         })
         .collect::<Result<Vec<_>, String>>()?;
     edit_config_keys(text, &edits)

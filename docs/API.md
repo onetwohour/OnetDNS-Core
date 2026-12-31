@@ -1203,12 +1203,13 @@ Cluster node status and Raft config proposals.
 |---|---|---|---|
 | GET | `/v1/cluster/nodes` | read-only | Cluster node status. With consensus enabled, includes role, term, leader, and apply position |
 | POST | `/v1/cluster/propose` | admin | Propose a config change to the Raft leader (admin only): replicates {patch:{key:value}} to every node and applies it. A null value removes the entry. Node-local settings are rejected, and so is a patch that would not apply to the leader's configuration or would leave the shared settings too large for a Raft snapshot; nothing is replicated then. With Raft enabled, other config-changing management requests are also accepted only on the leader and replicated the same way; followers reject them with 409, and the leader reverts one with 409 when it would leave the shared settings too large for a snapshot |
+| POST | `/v1/cluster/voters` | admin | Add a node to the voting nodes of the Raft cluster, or remove one (admin only, on the leader). Give either add or remove. cluster_raft_peers only says how to reach a node; a node counts toward the majority once it is added here. Rejected while the last change is not agreed on yet, or when too few of the nodes that would vote are running. A node to add must have caught up with the leader, and every running node must list the same nodes in cluster_raft_peers |
 
 #### `GET /v1/cluster/nodes`
 
 | Status | Response |
 |---|---|
-| 200 | {self:{id,role,backend,listeners,leader,term,commit_index,last_applied,last_index,snapshot_index,retained_log_entries,voters,majority_without,fatal,healthy,version},peers:[{id,url,healthy,role,rtt_ms,match_index,majority_without,version}],identity:{node_id,public_key,peer_entry}}. identity.public_key is the public half of cluster_raft_next_node_key while it is set and of cluster_raft_node_key otherwise, and peer_entry is the entry to add as-is to cluster_raft_peers on other nodes. Both are null without a signing key. self.voters lists the Raft node IDs this node runs with, itself included. On the leader, peers[].match_index is the last log entry known to be on that node, and majority_without says whether the nodes left after removing that node, or this one on self, still have a running majority; both are null on other nodes. self.version is this node's OnetDNS version. peers[].version is the version in the last authenticated cluster message from that node, null until one arrives. Nodes ignore cluster messages from nodes that run a different version |
+| 200 | {self:{id,role,backend,listeners,leader,term,commit_index,last_applied,last_index,snapshot_index,retained_log_entries,voters,majority_without,fatal,healthy,version},peers:[{id,url,healthy,role,votes,same_peers,rtt_ms,match_index,majority_without,version}],identity:{node_id,public_key,peer_entry}}. identity.public_key is the public half of cluster_raft_next_node_key while it is set and of cluster_raft_node_key otherwise, and peer_entry is the entry to add as-is to cluster_raft_peers on other nodes. Both are null without a signing key. self.voters lists the node IDs that vote, as this node knows them, and peers[].votes says whether that node is one of them. peers also has the voting nodes that cluster_raft_peers no longer lists, with a null url. On the leader, peers[].match_index is the last log entry known to be on that node, same_peers says whether its cluster_raft_peers lists the same nodes as the leader's, and majority_without says whether the voting nodes left after removing that node, or this one on self, still have a running majority; all three are null on other nodes, and majority_without also is for a node that does not vote. self.version is this node's OnetDNS version. peers[].version is the version in the last authenticated cluster message from that node, null until one arrives. Nodes ignore cluster messages from nodes that run a different version |
 
 #### `POST /v1/cluster/propose`
 
@@ -1222,6 +1223,22 @@ Request body (`application/json`):
 |---|---|
 | 200 | `{committed,applied,index}` |
 | 400 | `{error}` |
+
+#### `POST /v1/cluster/voters`
+
+Request body (`application/json`):
+
+| Field | Type | Required |
+|---|---|---|
+| `add` | integer | no |
+| `remove` | integer | no |
+
+| Status | Response |
+|---|---|
+| 200 | `{committed,applied,index}` |
+| 400 | `{error}` |
+| 409 | {error}. Nothing was changed |
+| 500 | {error}. The nodes may still agree on the change; check self.voters |
 
 ### Jobs
 

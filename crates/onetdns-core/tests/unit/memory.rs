@@ -421,6 +421,7 @@ fn the_holders_together_keep_at_most_half() {
         RateLimitBuckets,
         DhcpLeases,
         TsigSignatures,
+        ClusterState,
     ];
     assert_eq!(holders.len(), super::Holder::COUNT);
     assert!(holders.iter().all(|holder| holder.bytes() > 0));

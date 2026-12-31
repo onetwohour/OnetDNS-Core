@@ -52,10 +52,11 @@ pub enum Holder {
     RateLimitBuckets,
     DhcpLeases,
     TsigSignatures,
+    ClusterState,
 }
 
 /// Those that count what they keep, so others may borrow the rest.
-const LENDERS: [Holder; 7] = [
+const LENDERS: [Holder; 8] = [
     Holder::SharedCacheWrites,
     Holder::Connections,
     Holder::ControlRequests,
@@ -63,10 +64,11 @@ const LENDERS: [Holder; 7] = [
     Holder::UpstreamResponses,
     Holder::HandshakeMessages,
     Holder::QueryLogWrites,
+    Holder::ClusterState,
 ];
 
 impl Holder {
-    const COUNT: usize = 17;
+    const COUNT: usize = 18;
 
     pub fn bytes(self) -> usize {
         // Naming every holder makes a new one fail to compile until it is counted.
@@ -87,7 +89,8 @@ impl Holder {
             | Self::QueryLogWrites
             | Self::RateLimitBuckets
             | Self::DhcpLeases
-            | Self::TsigSignatures => limit() / 2 / Self::COUNT,
+            | Self::TsigSignatures
+            | Self::ClusterState => limit() / 2 / Self::COUNT,
         }
     }
 

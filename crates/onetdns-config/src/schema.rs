@@ -92,10 +92,15 @@ fn write_field(key: &Key, defaults: &Json, out: &mut Formatter<'_>) -> fmt::Resu
     )
 }
 
-pub fn schema_json() -> impl Display {
-    let defaults = json::parse(&crate::Config::default().effective_json().to_string())
-        .expect("the default configuration serializes to valid JSON");
-    array(KEYS, move |key, out| write_field(key, &defaults, out))
+pub struct Schema;
+
+impl Display for Schema {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        let defaults = crate::Config::default().effective_json().to_string();
+        let defaults =
+            json::parse(&defaults).expect("the default configuration serializes to valid JSON");
+        array(KEYS, |key, out| write_field(key, &defaults, out)).fmt(out)
+    }
 }
 
 #[cfg(test)]

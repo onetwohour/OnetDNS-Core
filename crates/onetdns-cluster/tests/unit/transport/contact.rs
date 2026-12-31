@@ -3,11 +3,26 @@ use super::*;
 #[test]
 fn contact_is_recorded_only_for_configured_peers() {
     let contacts = Contacts::new([2].into_iter());
-    assert_eq!(contacts.since(2), None);
+    assert!(!contacts.within(2, Duration::MAX));
     contacts.record(2, "1.0.0");
     contacts.record(9, "1.0.0");
-    assert!(contacts.since(2).expect("기록") < Duration::from_secs(5));
-    assert_eq!(contacts.since(9), None, "설정에 없는 노드는 적지 않는다");
+    assert!(contacts.within(2, Duration::MAX));
+    assert!(
+        !contacts.within(9, Duration::MAX),
+        "설정에 없는 노드는 적지 않는다"
+    );
+}
+
+#[test]
+fn a_contact_counts_until_the_window_has_passed() {
+    let window = Duration::from_secs(60 * 60);
+    let mut contacts = Contacts::new([2].into_iter());
+    contacts.record(2, "1.0.0");
+    assert!(contacts.within(2, window));
+    contacts.origin -= window * 3 / 4;
+    assert!(contacts.within(2, window));
+    contacts.origin -= window / 4 + Duration::from_millis(1);
+    assert!(!contacts.within(2, window));
 }
 
 #[test]

@@ -1,12 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_cluster::transport::{ApplyError, Peer, RaftHandle, RaftServer, StateMachine};
+use onetdns_cluster::transport::{
+    ApplyError, Peer, ProposalError, RaftHandle, RaftServer, StateMachine,
+};
+use onetdns_cluster::VoterChange;
 use onetdns_config::{Config, RaftPeer};
-use onetdns_core::json::{escape, nullable};
+use onetdns_control::ChangeError;
+use onetdns_core::json::{self, escape, nullable, Field, Json};
+use onetdns_core::memory::{Holder, Share};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::INITIAL_TIMEOUT;
 use onetdns_core::{to_hex, MutexExt};
@@ -105,10 +110,11 @@ impl RaftApplyContext {
     fn reverted(&self, before: &str, after: &str, current: &str) -> Result<String, String> {
         let agreed = self.state.lock_recover();
         let keys = changed_config_keys(before, after)?;
-        let patch: Vec<_> = keys
+        let patch = keys
             .iter()
-            .filter_map(|key| Some((key.clone(), agreed.values.get(key)?.clone())))
-            .collect();
+            .filter_map(|key| Some((key.as_str().into(), agreed.values.get(key)?.as_slice())))
+            .map(|(key, value)| Ok((key, decode_raft_snapshot_value(value, &mut 0, 0)?)))
+            .collect::<Result<Vec<_>, String>>()?;
         let own: Vec<&str> = keys
             .iter()
             .filter(|key| !agreed.values.contains_key(*key))
@@ -171,16 +177,18 @@ impl RaftApplyContext {
 
     fn apply_command(&self, data: &[u8]) -> Result<(), ApplyError> {
         let patch = decode_raft_command_patch(data)?;
+        let change = RaftConfigSnapshot::of(&patch)?;
         let _write_guard = self.write_lock()?;
         apply_raft_patch_locked(self, &patch)?;
-        self.state.lock_recover().merge(patch);
+        self.state.lock_recover().merge(change);
         Ok(())
     }
 
     /// Applying writes values in its own form, which can be longer than the request's.
-    fn config_after(&self, entry: &[u8]) -> Result<Config, String> {
+    fn after(&self, entry: &[u8]) -> Result<(Config, usize), String> {
         let patch = decode_raft_command_patch(entry)?;
-        self.state.lock_recover().check_change(&patch)?;
+        let change = RaftConfigSnapshot::of(&patch)?;
+        let snapshot_bytes = self.state.lock_recover().len_after(&change);
         let path = self
             .path
             .as_deref()
@@ -188,8 +196,9 @@ impl RaftApplyContext {
         let current =
             onetdns_core::SecretString::from(Config::read_text(path).map_err(|e| e.to_string())?);
         let edited = onetdns_core::SecretString::from(raft_patch_edit(&current, &patch)?);
-        Config::from_toml_str(&edited)
-            .map_err(|e| format!("The changed configuration is invalid: {e}"))
+        let config = Config::from_toml_str(&edited)
+            .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
+        Ok((config, snapshot_bytes))
     }
 }
 
@@ -207,10 +216,11 @@ impl StateMachine for ReplicatedConfig {
     }
 
     fn install(&mut self, snapshot: &[u8]) -> Result<(), ApplyError> {
-        let next = RaftConfigSnapshot::decode(snapshot)?;
+        let patch = decode_raft_config_snapshot(snapshot)?;
+        let next = RaftConfigSnapshot::of(&patch)?;
         let _write_guard = self.context.write_lock()?;
-        if !next.values.is_empty() {
-            apply_raft_patch_locked(&self.context, &next.patch())?;
+        if !patch.is_empty() {
+            apply_raft_patch_locked(&self.context, &patch)?;
         }
         *self.context.state.lock_recover() = next;
         Ok(())
@@ -221,6 +231,8 @@ struct RaftRuntime {
     identity: RaftRuntimeIdentity,
     apply: Arc<RaftApplyContext>,
     handle: RaftHandle,
+    /// Its state may grow to the whole of it at any time.
+    _memory: Share,
 }
 
 impl RaftRuntime {
@@ -349,10 +361,11 @@ fn ensure_raft_runtime(
 
     stop(slot);
 
+    let memory = Holder::ClusterState.budget();
     let node = onetdns_cluster::RaftNode::new_persistent(
         cfg.cluster_node_id,
         peers.keys().copied().collect(),
-        onetdns_cluster::Config::new(MAX_RAFT_COMMAND_BYTES),
+        onetdns_cluster::Config::new(memory.limit()),
         state_path.clone(),
     )
     .map_err(|error| {
@@ -362,13 +375,13 @@ fn ensure_raft_runtime(
         )
     })?;
     let mut state = match node.snapshot() {
-        Some(snapshot) => RaftConfigSnapshot::decode(&snapshot.data)?,
+        Some(snapshot) => RaftConfigSnapshot::of(&decode_raft_config_snapshot(snapshot.state())?)?,
         None => RaftConfigSnapshot::default(),
     };
-    for entry in node.applied_entries_after_snapshot() {
-        if !entry.data.is_empty() {
-            state.merge(decode_raft_command_patch(&entry.data)?);
-        }
+    for change in node.applied_changes() {
+        state.merge(RaftConfigSnapshot::of(&decode_raft_command_patch(
+            &change.data,
+        )?)?);
     }
     let context = Arc::new(RaftApplyContext::new(
         path.clone(),
@@ -400,10 +413,13 @@ fn ensure_raft_runtime(
         context: context.clone(),
     })
     .map_err(|error| format!("Could not start Raft: {error}"))?;
+    let claimed = Share::new(memory.clone());
+    claimed.charge(0, memory.limit());
     *slot.lock_recover() = Some(RaftRuntime {
         identity,
         apply: context,
         handle,
+        _memory: claimed,
     });
     onetdns_core::info!(event = "raft.consensus_started",
         node = cfg.cluster_node_id,
@@ -442,11 +458,8 @@ pub(crate) fn raft_restart(
 }
 
 /// Replicating per-node settings would give every node the same secret.
-pub(crate) fn validate_raft_patch_scope(value: &onetdns_core::json::Json) -> Result<(), String> {
-    let onetdns_core::json::Json::Obj(pairs) = value else {
-        return Err("A configuration change sent through Raft must be a JSON object".to_string());
-    };
-    for (key, _) in pairs {
+fn validate_raft_patch_scope(patch: &[Field]) -> Result<(), String> {
+    for (key, _) in patch {
         if keys::node_local(key) {
             return Err(format!(
                 "{key} is a per-node setting and cannot be replicated through Raft; set it on each node"
@@ -473,10 +486,8 @@ fn cluster_follower_must_reject(path: &str, body: &str) -> bool {
         | "/v1/clients/tokens"
         | "/v1/upstreams"
         | "/v1/config/rollback" => true,
-        "/v1/config/set" => match onetdns_core::json::parse(body) {
-            Ok(onetdns_core::json::Json::Obj(fields)) => {
-                fields.iter().any(|(key, _)| !keys::node_local(key))
-            }
+        "/v1/config/set" => match json::parse(body) {
+            Ok(Json::Obj(fields)) => fields.iter().any(|(key, _)| !keys::node_local(key)),
             _ => false,
         },
         "/v1/config/apply" => match onetdns_config::toml::parse(body) {
@@ -511,10 +522,7 @@ fn cluster_not_leader_message(leader: Option<u64>) -> String {
     }
 }
 
-fn cluster_config_changes(
-    before: &str,
-    after: &str,
-) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
+fn cluster_config_changes(before: &str, after: &str) -> Result<Vec<Field<'static>>, String> {
     let keys: Vec<String> = changed_config_keys(before, after)?
         .into_iter()
         .filter(|key| !keys::node_local(key))
@@ -527,9 +535,9 @@ fn cluster_config_changes(
         .map(|key| {
             let value = match parsed.get(&key) {
                 Some(value) => toml_value_to_json(value)?,
-                None => onetdns_core::json::Json::Null,
+                None => Json::Null,
             };
-            Ok((key, value))
+            Ok((key.into(), value))
         })
         .collect()
 }
@@ -584,17 +592,17 @@ pub(crate) fn cluster_routed_write(
         Ok(changes) if changes.is_empty() => return response,
         Ok(_) if !leader => ("409 Conflict", cluster_not_leader_message(handle.leader())),
         Ok(changes) => {
-            let command = raft_command(onetdns_core::json::Json::Obj(changes));
+            let command = raft_command(changes);
             // Reverted even when the outcome is unknown: a late commit writes it here again.
-            match handle.propose(command, |entry| {
-                context.config_after(entry).map(drop)
+            match handle.propose(&command, |entry| {
+                context.after(entry).map(|(_, snapshot_bytes)| snapshot_bytes)
             }) {
                 Ok(_) => return response,
-                Err(onetdns_cluster::transport::ProposalError::Refused(reason)) => (
+                Err(ProposalError::Refused(reason)) => (
                     "409 Conflict",
                     format!("The Raft cluster cannot take this change, so it was reverted: {reason}"),
                 ),
-                Err(onetdns_cluster::transport::ProposalError::Undetermined(error)) => (
+                Err(ProposalError::Undetermined(error)) => (
                     "503 Service Unavailable",
                     format!("Could not yet confirm that the Raft cluster agreed on this change, so it was reverted on this node ({error}). If a majority of nodes connect and agree, it will be applied to every node; otherwise it will not be applied. Check the configuration again shortly"),
                 ),
@@ -669,27 +677,35 @@ const RAFT_CONFIG_SNAPSHOT_MAGIC: &[u8; 12] = b"ONETCFGSNAP1";
 /// A later release adds values after them (`raft::skip_later_values`).
 #[derive(Default)]
 struct RaftConfigSnapshot {
-    values: std::collections::BTreeMap<String, onetdns_core::json::Json>,
+    values: BTreeMap<String, Vec<u8>>,
 }
 
 impl RaftConfigSnapshot {
-    fn merge(&mut self, patch: Vec<(String, onetdns_core::json::Json)>) {
-        self.values.extend(patch);
+    fn of(patch: &[Field]) -> Result<Self, String> {
+        let values = patch.iter().map(|(key, value)| {
+            let mut encoded = Vec::new();
+            encode_raft_snapshot_value(value, &mut encoded, 0)?;
+            Ok((key.to_string(), encoded))
+        });
+        Ok(Self {
+            values: values.collect::<Result<_, String>>()?,
+        })
     }
 
-    fn check_change(&self, patch: &[(String, onetdns_core::json::Json)]) -> Result<(), String> {
-        let mut next = Self {
-            values: self.values.clone(),
-        };
-        next.merge(patch.to_vec());
-        next.encode().map(drop)
+    fn merge(&mut self, change: Self) {
+        self.values.extend(change.values);
+    }
+
+    fn len_after(&self, change: &Self) -> usize {
+        let kept = self.values.iter();
+        let kept = kept.filter(|(key, _)| !change.values.contains_key(*key));
+        let entries = kept.chain(&change.values);
+        let entries = entries.map(|(key, value)| size_of::<u16>() + key.len() + value.len());
+        RAFT_CONFIG_SNAPSHOT_MAGIC.len() + size_of::<u32>() + entries.sum::<usize>()
     }
 
     fn encode(&self) -> Result<Vec<u8>, String> {
-        if self.values.len() > MAX_RAFT_KEYS {
-            return Err("Raft configuration snapshot has too many entries".into());
-        }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.len_after(&Self::default()));
         out.extend_from_slice(RAFT_CONFIG_SNAPSHOT_MAGIC);
         out.extend_from_slice(&(self.values.len() as u32).to_be_bytes());
         for (key, value) in &self.values {
@@ -697,68 +713,39 @@ impl RaftConfigSnapshot {
                 .map_err(|_| "Raft configuration snapshot key is too long")?;
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(key.as_bytes());
-            encode_raft_snapshot_value(value, &mut out, 0)?;
-            if out.len() > onetdns_cluster::raft::MAX_SNAPSHOT_BYTES {
-                return Err("Raft configuration snapshot exceeds the size limit".into());
-            }
+            out.extend_from_slice(value);
         }
         Ok(out)
     }
+}
 
-    fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > onetdns_cluster::raft::MAX_SNAPSHOT_BYTES
-            || bytes.get(..RAFT_CONFIG_SNAPSHOT_MAGIC.len())
-                != Some(RAFT_CONFIG_SNAPSHOT_MAGIC.as_slice())
-        {
-            return Err("Raft configuration snapshot has an invalid header".into());
-        }
-        let mut pos = RAFT_CONFIG_SNAPSHOT_MAGIC.len();
-        let count = raft_snapshot_take_u32(bytes, &mut pos)? as usize;
-        if count > MAX_RAFT_KEYS {
-            return Err("Raft configuration snapshot has too many entries".into());
-        }
-        let mut values = std::collections::BTreeMap::new();
-        for _ in 0..count {
-            let key_len = raft_snapshot_take_u16(bytes, &mut pos)? as usize;
-            let key = std::str::from_utf8(raft_snapshot_take(bytes, &mut pos, key_len)?)
-                .map_err(|_| "Raft configuration snapshot key is not UTF-8")?
-                .to_string();
-            let value = decode_raft_snapshot_value(bytes, &mut pos, 0)?;
-            if values.insert(key, value).is_some() {
-                return Err("Raft configuration snapshot has a duplicate key".into());
-            }
-        }
-        onetdns_cluster::raft::skip_later_values(&bytes[pos..], "Raft configuration snapshot")?;
-        let patch = onetdns_core::json::Json::Obj(
-            values
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        );
-        validate_raft_patch_scope(&patch)?;
-        for value in values.values() {
-            if !matches!(value, onetdns_core::json::Json::Null) {
-                json_to_raft_toml_literal(value, 0)?;
-            }
-        }
-        Ok(Self { values })
+fn decode_raft_config_snapshot(bytes: &[u8]) -> Result<Vec<Field<'_>>, String> {
+    if !bytes.starts_with(RAFT_CONFIG_SNAPSHOT_MAGIC) {
+        return Err("Raft configuration snapshot has an invalid header".into());
     }
-
-    fn patch(&self) -> Vec<(String, onetdns_core::json::Json)> {
-        self.values
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect()
+    let mut pos = RAFT_CONFIG_SNAPSHOT_MAGIC.len();
+    let count = raft_snapshot_take_u32(bytes, &mut pos)? as usize;
+    let mut values = BTreeMap::new();
+    for _ in 0..count {
+        let key_len = raft_snapshot_take_u16(bytes, &mut pos)? as usize;
+        let key = std::str::from_utf8(raft_snapshot_take(bytes, &mut pos, key_len)?)
+            .map_err(|_| "Raft configuration snapshot key is not UTF-8")?;
+        let value = decode_raft_snapshot_value(bytes, &mut pos, 0)?;
+        if !matches!(value, Json::Null) {
+            json_to_raft_toml_literal(&value, 0)?;
+        }
+        if values.insert(key.into(), value).is_some() {
+            return Err("Raft configuration snapshot has a duplicate key".into());
+        }
     }
+    onetdns_cluster::raft::skip_later_values(&bytes[pos..], "Raft configuration snapshot")?;
+    let patch: Vec<_> = values.into_iter().collect();
+    validate_raft_patch_scope(&patch)?;
+    Ok(patch)
 }
 
 /// A top-level null records agreement to delete the key.
-fn encode_raft_snapshot_value(
-    value: &onetdns_core::json::Json,
-    out: &mut Vec<u8>,
-    depth: usize,
-) -> Result<(), String> {
-    use onetdns_core::json::Json;
+fn encode_raft_snapshot_value(value: &Json, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
     if depth > MAX_RAFT_VALUE_DEPTH {
         return Err("Raft configuration snapshot value is nested too deeply".into());
     }
@@ -804,12 +791,11 @@ fn encode_raft_snapshot_value(
     Ok(())
 }
 
-fn decode_raft_snapshot_value(
-    bytes: &[u8],
+fn decode_raft_snapshot_value<'a>(
+    bytes: &'a [u8],
     pos: &mut usize,
     depth: usize,
-) -> Result<onetdns_core::json::Json, String> {
-    use onetdns_core::json::Json;
+) -> Result<Json<'a>, String> {
     if depth > MAX_RAFT_VALUE_DEPTH {
         return Err("Raft configuration snapshot value is nested too deeply".into());
     }
@@ -836,9 +822,9 @@ fn decode_raft_snapshot_value(
             let len = raft_snapshot_take_u32(bytes, pos)? as usize;
             let text = std::str::from_utf8(raft_snapshot_take(bytes, pos, len)?)
                 .map_err(|_| "Raft configuration snapshot string is not UTF-8")?;
-            Ok(Json::Str(text.to_string()))
+            Ok(Json::Str(text.into()))
         }
-        // Not checked: every item takes at least a byte of the bounded snapshot.
+        // Not checked: every item takes at least a byte of the snapshot.
         5 => {
             let count = raft_snapshot_take_u32(bytes, pos)? as usize;
             let mut items = Vec::with_capacity(count.min(1_024));
@@ -849,7 +835,7 @@ fn decode_raft_snapshot_value(
         }
         6 => {
             let count = raft_snapshot_take_u32(bytes, pos)? as usize;
-            let mut fields: Vec<(String, Json)> = Vec::with_capacity(count.min(1_024));
+            let mut fields = Vec::with_capacity(count.min(1_024));
             let mut seen = std::collections::HashSet::new();
             for _ in 0..count {
                 let len = raft_snapshot_take_u16(bytes, pos)? as usize;
@@ -859,7 +845,7 @@ fn decode_raft_snapshot_value(
                     return Err("Raft configuration snapshot table has a duplicate key".into());
                 }
                 let value = decode_raft_snapshot_value(bytes, pos, depth + 1)?;
-                fields.push((key.to_string(), value));
+                fields.push((key.into(), value));
             }
             Ok(Json::Obj(fields))
         }
@@ -898,67 +884,45 @@ fn raft_snapshot_take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> 
     ))
 }
 
-pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::Json, String> {
-    let json = onetdns_core::json::parse(body)
-        .map_err(|error| format!("Could not parse the JSON request body: {error}"))?;
-    let Some(patch @ onetdns_core::json::Json::Obj(entries)) = json.get("patch") else {
-        return Err("A Raft configuration change must contain a patch object".into());
+fn take_patch(json: Json<'_>) -> Option<Vec<Field<'_>>> {
+    let Json::Obj(fields) = json else {
+        return None;
     };
-    if entries.is_empty() || entries.len() > MAX_RAFT_KEYS {
-        return Err("A Raft configuration change has too many or too few entries".into());
+    match fields.into_iter().find(|(key, _)| key == "patch")? {
+        (_, Json::Obj(patch)) => Some(patch),
+        _ => None,
     }
-    Ok(patch.clone())
 }
 
-/// JSON refuses a repeated key, so a change names each shared setting once.
-const MAX_RAFT_KEYS: usize = keys::SHARED.count;
-
-const MAX_RAFT_COMMAND_BYTES: usize =
-    crate::config::edit::max_patch_bytes(&keys::SHARED) + r#"{"patch":}"#.len();
-
-fn raft_command(patch: onetdns_core::json::Json) -> Vec<u8> {
-    onetdns_core::json::Json::Obj(vec![("patch".to_string(), patch)])
-        .to_string()
-        .into_bytes()
+fn raft_command(patch: Vec<Field>) -> Vec<u8> {
+    format!(r#"{{"patch":{}}}"#, Json::Obj(patch)).into_bytes()
 }
 
 /// Unknown fields are skipped; a command old versions must not skip omits `patch`.
-fn decode_raft_command_patch(
-    data: &[u8],
-) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
+fn decode_raft_command_patch(data: &[u8]) -> Result<Vec<Field<'_>>, String> {
     let text = std::str::from_utf8(data)
         .map_err(|error| format!("Raft command is not valid UTF-8: {error}"))?;
-    let json = onetdns_core::json::parse_with_limit(text, MAX_RAFT_COMMAND_BYTES)
-        .map_err(|error| format!("Raft command JSON is invalid: {error}"))?;
-    let patch_value = json
-        .get("patch")
-        .ok_or_else(|| "The Raft configuration change has no patch object".to_string())?;
-    let onetdns_core::json::Json::Obj(patch) = patch_value else {
-        return Err("The Raft configuration change has no patch object".into());
-    };
-    // Before the scope check, so a long patch costs no key lookups.
-    if patch.is_empty() || patch.len() > MAX_RAFT_KEYS {
-        return Err("A Raft configuration change has too many or too few entries".into());
+    let json =
+        json::parse(text).map_err(|error| format!("Raft command JSON is invalid: {error}"))?;
+    let mut patch = take_patch(json).ok_or("The Raft configuration change has no patch object")?;
+    if patch.is_empty() {
+        return Err("The Raft configuration change names no setting".into());
     }
-    validate_raft_patch_scope(patch_value)?;
-    let mut patch = patch.clone();
+    validate_raft_patch_scope(&patch)?;
     materialize_mode_acl_patch(&mut patch)?;
     Ok(patch)
 }
 
-fn raft_patch_edit(
-    text: &str,
-    patch: &[(String, onetdns_core::json::Json)],
-) -> Result<String, String> {
+fn raft_patch_edit(text: &str, patch: &[Field]) -> Result<String, String> {
     let edits = patch
         .iter()
         .map(|(key, value)| {
             let literal = match value {
                 // Deletes the key; an empty value would not restore the default.
-                onetdns_core::json::Json::Null => None,
+                Json::Null => None,
                 value => Some(json_to_raft_toml_literal(value, 0)?),
             };
-            Ok((key.as_str(), literal))
+            Ok((&**key, literal))
         })
         .collect::<Result<Vec<_>, String>>()?;
     edit_config_keys(text, &edits)
@@ -966,28 +930,46 @@ fn raft_patch_edit(
 
 /// An entry that fails to apply stops Raft on every node, so it must apply here first.
 pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
-    let command = raft_command(parse_cluster_proposal(body)?);
+    let command = raft_command(decode_raft_command_patch(body.as_bytes())?);
     let (handle, context) = RAFT
         .lock_recover()
         .as_ref()
         .map(|runtime| (runtime.handle.clone(), runtime.apply.clone()))
         .ok_or("Raft is not configured")?;
     let _proposal = cluster_proposal_lock().lock_recover();
-    Ok(handle.propose(command, |entry| {
-        crate::config::preflight::runtime_preflight(&context.config_after(entry)?)
-            .map_err(|e| format!("The changed configuration is invalid: {e}"))
+    Ok(handle.propose(&command, |entry| {
+        let (config, snapshot_bytes) = context.after(entry)?;
+        crate::config::preflight::runtime_preflight(&config)
+            .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
+        Ok(snapshot_bytes)
     })?)
 }
 
-fn apply_raft_patch_locked(
-    context: &RaftApplyContext,
-    patch: &[(String, onetdns_core::json::Json)],
-) -> Result<(), String> {
-    if patch.is_empty() || patch.len() > MAX_RAFT_KEYS {
-        return Err("Raft configuration state has too many or too few entries".into());
-    }
-    validate_raft_patch_scope(&onetdns_core::json::Json::Obj(patch.to_vec()))?;
+pub(crate) fn change_voters(body: &str) -> Result<u64, ChangeError> {
+    let change = voter_change(body).map_err(ChangeError::Invalid)?;
+    let running = RAFT
+        .lock_recover()
+        .as_ref()
+        .map(|runtime| runtime.handle.clone());
+    let handle = running.ok_or_else(|| ChangeError::Refused("Raft is not configured".into()))?;
+    handle.change_voters(change).map_err(|error| match error {
+        ProposalError::Undetermined(reason) => ChangeError::Failed(reason),
+        error => ChangeError::Refused(error.to_string()),
+    })
+}
 
+fn voter_change(body: &str) -> Result<VoterChange, String> {
+    let body = onetdns_core::json::parse(body)
+        .map_err(|error| format!("Invalid JSON request body: {error}"))?;
+    let node = |key| body.get(key).and_then(Json::as_u64).filter(|id| *id != 0);
+    match (node("add"), node("remove")) {
+        (Some(id), None) => Ok(VoterChange::Add(id)),
+        (None, Some(id)) => Ok(VoterChange::Remove(id)),
+        _ => Err("Give either `add` or `remove` with a node number".into()),
+    }
+}
+
+fn apply_raft_patch_locked(context: &RaftApplyContext, patch: &[Field]) -> Result<(), String> {
     let generation = context.generation.lock_recover().clone();
     let mode = apply_config_edit_smart_locked(
         &context.path,

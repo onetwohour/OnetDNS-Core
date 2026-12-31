@@ -30,7 +30,7 @@ fn every_control_character_is_escaped() {
     for control in (0..0x20).map(char::from) {
         let text = escape(control).to_string();
         assert!(text.bytes().all(|byte| byte >= 0x20), "{control:?}");
-        assert_eq!(parse(&text), Ok(Json::Str(control.to_string())));
+        assert_eq!(parse(&text), Ok(Json::Str(control.to_string().into())));
     }
 }
 
@@ -203,4 +203,81 @@ fn numbers_follow_json_grammar_and_integer_conversion_is_exact() {
     assert_eq!(parse("53.9").unwrap().as_u64(), None);
     assert_eq!(parse("-1").unwrap().as_u64(), None);
     assert_eq!(parse("9007199254740992").unwrap().as_u64(), None);
+}
+
+#[test]
+fn only_a_string_with_an_escape_is_copied() {
+    let text = r#"{"이름":"가나","\u0061":"b\nc"}"#;
+    let Ok(Json::Obj(fields)) = parse(text) else {
+        panic!("객체를 읽지 못했습니다");
+    };
+    let strings = fields.iter().flat_map(|(key, value)| match value {
+        Json::Str(value) => [key, value],
+        _ => panic!("문자열이 아닙니다"),
+    });
+    let copied: Vec<_> = strings
+        .map(|text| (&**text, matches!(text, Cow::Owned(_))))
+        .collect();
+    let expected = [
+        ("이름", false),
+        ("가나", false),
+        ("a", true),
+        ("b\nc", true),
+    ];
+    assert_eq!(copied, expected);
+
+    let bound = memory_bound(r#"["ab"]"#);
+    assert_eq!(memory_bound(r#"["abcdefgh"]"#), bound);
+    assert_eq!(memory_bound(r#"["ab\n"]"#), bound + r"ab\n".len());
+}
+
+#[test]
+fn a_unicode_escape_takes_four_hexadecimal_digits() {
+    assert_eq!(parse(r#""\u00eF1""#), Ok(Json::Str("ï1".into())));
+    assert_eq!(parse(r#""\ud83D\uDe00!""#), Ok(Json::Str("😀!".into())));
+    for refused in [
+        r#""\u+041""#,
+        r#""\u004""#,
+        r#""\u004g""#,
+        r#""\u가""#,
+        r#""\ud83d""#,
+        r#""\ud83d\u+e00""#,
+        r#""\ud83d\n""#,
+        r#""\ud83d\u0041""#,
+        r#""\ud83d\ue000""#,
+        r#""\ude00""#,
+    ] {
+        assert!(parse(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn a_string_takes_only_the_escapes_of_the_grammar() {
+    let read = |escaped: char| {
+        parse(&format!(r#""\{escaped}""#))
+            .ok()
+            .map(|text| text.to_string())
+    };
+    let accepted: String = ('\0'..='\x7f')
+        .filter(|escaped| read(*escaped).is_some())
+        .collect();
+    assert_eq!(accepted, r#""/\bfnrt"#);
+    assert_eq!(
+        parse(r#""\"\/\\\b\f\n\r\t""#),
+        Ok(Json::Str("\"/\\\u{8}\u{c}\n\r\t".into()))
+    );
+}
+
+#[test]
+fn a_string_holds_no_bare_control_character() {
+    let refused = ('\0'..='\x7f').filter(|text| parse(&format!(r#""a{text}b""#)).is_err());
+    assert!(refused.eq(('\0'..' ').chain(['"'])));
+}
+
+#[test]
+fn a_string_without_its_closing_quote_is_refused() {
+    for open in ["\"", "\"abc", r#""abc\""#, r#"["a","b]"#, r#"{"a"#] {
+        let refused = parse(open).unwrap_err();
+        assert_eq!(refused, "String is missing its closing quote", "{open}");
+    }
 }

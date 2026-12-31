@@ -1,8 +1,42 @@
 use std::collections::HashSet;
 
-use crate::raft::{Config, Msg, NodeId, RaftNode};
+use crate::raft::log::Log;
+use crate::raft::{Config, Kind, LogEntry, Msg, NodeId, RaftNode};
 
-pub(crate) const MAX_ENTRY_BYTES: usize = 256 * 1024;
+pub(crate) const PART: usize = 256;
+
+pub(crate) const CAPACITY: usize = 64 * PART;
+
+pub(crate) fn entry(term: u64, index: u64, data: Vec<u8>) -> LogEntry {
+    LogEntry {
+        term,
+        index,
+        kind: Kind::End,
+        data,
+    }
+}
+
+pub(crate) fn voters(term: u64, index: u64, ids: &[NodeId]) -> LogEntry {
+    LogEntry {
+        kind: Kind::Voters,
+        ..entry(term, index, listing(ids))
+    }
+}
+
+pub(crate) fn listing(ids: &[NodeId]) -> Vec<u8> {
+    ids.iter().flat_map(|id| id.to_be_bytes()).collect()
+}
+
+pub(crate) fn formed(id: NodeId, ids: Vec<NodeId>, cfg: Config) -> RaftNode {
+    let mut node = RaftNode::new(id, ids.clone(), cfg);
+    has_followed(&mut node, &ids);
+    node
+}
+
+pub(crate) fn has_followed(node: &mut RaftNode, voting: &[NodeId]) {
+    node.current_term = 1;
+    node.log = Log::stored(vec![voters(1, 1, voting)]);
+}
 
 pub(super) struct Cluster {
     pub(super) nodes: Vec<RaftNode>,
@@ -17,6 +51,14 @@ impl Cluster {
                 .map(|id| RaftNode::new(*id, ids.clone(), Config::default()))
                 .collect(),
         }
+    }
+
+    pub(super) fn joining(count: u64, voting: &[NodeId]) -> Self {
+        let mut cluster = Self::new(count);
+        for &id in voting {
+            has_followed(cluster.node_mut(id), voting);
+        }
+        cluster
     }
 
     pub(super) fn idx(&self, id: NodeId) -> usize {
@@ -92,6 +134,34 @@ impl Cluster {
             .filter(|id| self.node(*id).is_leader())
             .collect()
     }
+}
+
+pub(super) fn acknowledged(node: &RaftNode, match_index: u64) -> Msg {
+    Msg::AppendEntriesResp {
+        term: node.term(),
+        success: true,
+        match_index,
+        capacity: CAPACITY as u64,
+        listed: node.listed_digest,
+    }
+}
+
+pub(super) fn win_election(node: &mut RaftNode) {
+    if node.voters().len() == 1 {
+        for _ in 0..=node.election_timeout_ceiling() {
+            node.tick();
+        }
+        return assert!(node.is_leader());
+    }
+    let Msg::RequestVote { term, .. } = tick_until_vote_request(node) else {
+        unreachable!();
+    };
+    let voters: Vec<_> = node.voters().filter(|&id| id != node.id()).collect();
+    for voter in voters {
+        let granted = true;
+        node.step(voter, Msg::RequestVoteResp { term, granted });
+    }
+    assert!(node.is_leader(), "표를 받고도 리더가 되지 못했다");
 }
 
 pub(super) fn tick_until_vote_request(node: &mut RaftNode) -> Msg {

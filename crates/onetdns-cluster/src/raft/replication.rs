@@ -1,4 +1,7 @@
-use super::{follows, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role};
+use super::log::held;
+use super::{
+    changes, follows, Change, Kind, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, LOG_COPIES,
+};
 
 impl RaftNode {
     pub(super) fn broadcast_append(&self) -> Vec<Output> {
@@ -38,33 +41,56 @@ impl RaftNode {
         }
     }
 
-    pub fn propose(&mut self, data: Vec<u8>) -> Result<u64, String> {
-        if !self.is_leader() {
-            return Err(self
-                .fatal
-                .clone()
-                .unwrap_or_else(|| "This node is not the leader".to_string()));
+    pub(super) fn check_leads(&self) -> Result<(), String> {
+        if self.is_leader() {
+            return Ok(());
         }
-        let max = self.cfg.max_entry_bytes;
-        if data.is_empty() || data.len() > max {
-            return Err(format!("A Raft entry must be 1..={max} bytes"));
+        Err(self
+            .fatal
+            .clone()
+            .unwrap_or_else(|| "This node is not the leader".to_string()))
+    }
+
+    pub fn propose(&mut self, change: &[u8]) -> Result<u64, String> {
+        self.check_leads()?;
+        let count = change.len().div_ceil(self.cfg.part_bytes);
+        if count == 0 {
+            return Err("A Raft change cannot be empty".into());
         }
-        let index = self
+        let last = self
             .last_index()
-            .checked_add(1)
+            .checked_add(count as u64)
             .ok_or("Raft log index overflowed")?;
-        let entry = LogEntry {
-            term: self.current_term,
-            index,
-            data,
-        };
-        if !self.log_has_room(&entry) {
+        let parts: Vec<_> = change
+            .chunks(self.cfg.part_bytes)
+            .zip(self.last_index() + 1..)
+            .map(|(part, index)| LogEntry {
+                term: self.current_term,
+                index,
+                kind: if index < last { Kind::Part } else { Kind::End },
+                data: part.to_vec(),
+            })
+            .collect();
+        self.check_size("The change", held(&parts))?;
+        self.append(parts)
+    }
+
+    pub(super) fn append(&mut self, entries: Vec<LogEntry>) -> Result<u64, String> {
+        if !self.log_has_room(&entries) {
             return Err("The Raft log is full; earlier changes are not applied yet".into());
         }
-        self.log.push(entry);
+        for entry in entries {
+            self.log.push(entry);
+        }
         self.advance_commit();
         self.persist()?;
-        Ok(index)
+        Ok(self.last_index())
+    }
+
+    pub(super) fn log_has_room(&self, entries: &[LogEntry]) -> bool {
+        let voters = entries.iter().all(|entry| entry.kind == Kind::Voters);
+        let reserved = if voters { self.cfg.part_bytes } else { 0 };
+        self.log.bytes() + held(entries) <= LOG_COPIES * self.capacity() + reserved
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -106,7 +132,7 @@ impl RaftNode {
         let agrees = prev_log_index < base
             || (prev_log_index <= self.last_index()
                 && self.term_at(prev_log_index) == prev_log_term);
-        if !agrees || !follows(prev_log_index, &entries, self.cfg.max_entry_bytes) {
+        if !agrees || !follows(prev_log_index, &entries) {
             return vec![self.append_response(leader, false, self.last_index())];
         }
 
@@ -126,7 +152,7 @@ impl RaftNode {
                 log_changed = true;
             }
             if offset == self.log.len() {
-                if !self.log_has_room(&entry) {
+                if !self.log_has_room(std::slice::from_ref(&entry)) {
                     break;
                 }
                 self.log.push(entry);
@@ -149,6 +175,8 @@ impl RaftNode {
                 term: self.current_term,
                 success,
                 match_index,
+                capacity: self.capacity() as u64,
+                listed: self.listed_digest,
             },
         }
     }
@@ -160,6 +188,8 @@ impl RaftNode {
         term: u64,
         success: bool,
         match_index: u64,
+        capacity: u64,
+        listed: u64,
     ) -> Vec<Output> {
         if self.role != Role::Leader || term != self.current_term {
             return Vec::new();
@@ -169,6 +199,8 @@ impl RaftNode {
             return Vec::new();
         };
         peer.heard = true;
+        peer.capacity = Some(capacity);
+        peer.listed = Some(listed);
         let due = if success {
             let known = peer.matched;
             peer.matched = match_index.min(last).max(known);
@@ -190,8 +222,13 @@ impl RaftNode {
 
     /// An older term's entry on a majority can still be overwritten by a later leader.
     pub(super) fn advance_commit(&mut self) {
-        let mut held: Vec<u64> = self.peers.iter().map(|peer| peer.matched).collect();
-        held.push(self.last_index());
+        let last = self.last_index();
+        let holds = |id| match self.peer(id) {
+            Some(peer) => peer.matched,
+            None if id == self.id => last,
+            None => 0,
+        };
+        let mut held: Vec<u64> = self.voters().map(holds).collect();
         held.sort_unstable();
         // Terms never go down along the log.
         let index = held[held.len() - self.quorum()];
@@ -200,19 +237,30 @@ impl RaftNode {
         }
     }
 
-    pub fn next_committed(&self) -> Vec<LogEntry> {
-        self.batch_after(self.last_applied)
-            .take_while(|entry| entry.index <= self.commit_index)
-            .cloned()
+    /// Changes that end by the commit index, until they fill one message.
+    pub fn next_committed(&self) -> Vec<Change<'static>> {
+        let entries = self.log_after(self.last_applied);
+        let committed = (self.commit_index - self.last_applied) as usize;
+        let mut room = Some(self.cfg.part_bytes);
+        changes(&entries[..committed.min(entries.len())])
+            .take_while(|change| {
+                let taken = room.is_some();
+                room = room.and_then(|room| room.checked_sub(change.data.len()));
+                taken
+            })
+            .map(|change| Change {
+                index: change.index,
+                data: change.data.into_owned().into(),
+            })
             .collect()
     }
 
-    pub fn mark_applied(&mut self, first: u64, last: u64) -> Result<(), String> {
-        if first != self.last_applied.saturating_add(1) || last < first || last > self.commit_index
-        {
+    pub fn mark_applied(&mut self, index: u64) -> Result<(), String> {
+        if index <= self.last_applied || index > self.commit_index {
             return Err("Raft applied index went backwards".into());
         }
-        self.last_applied = last;
+        self.last_applied = index;
+        self.leave_if_removed();
         self.persist()
     }
 }

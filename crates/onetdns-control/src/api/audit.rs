@@ -99,7 +99,7 @@ fn body_detail(path: &str, body: &str) -> Vec<String> {
         return parts;
     }
     if let Ok(json::Json::Obj(fields)) = json::parse(body) {
-        let mut keys: Vec<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+        let mut keys: Vec<&str> = fields.iter().map(|(key, _)| &**key).collect();
         keys.sort_unstable();
         keys.dedup();
         if !keys.is_empty() {
@@ -141,7 +141,7 @@ fn changed_keys(answer: &json::Json) -> Option<String> {
 
 fn logged_value(value: &json::Json) -> Option<String> {
     match value {
-        json::Json::Str(value) => Some(value.clone()),
+        json::Json::Str(value) => Some(value.to_string()),
         json::Json::Num(value) => Some(value.to_string()),
         json::Json::Bool(value) => Some(value.to_string()),
         _ => None,

@@ -54,7 +54,7 @@ Network boot adds a TFTP/PXE role. Validate boot file paths, access permissions,
 
 The source includes Raft-based coordination for multiple OnetDNS nodes. A multi-node deployment needs stable peer addresses, unique node IDs, persistent state and a plan for lost quorum. Config replication is not a substitute for checking that each node can bind its own DNS listeners and reach its upstream resolvers. Before deploying, test how one node behaves when a peer or network link disappears and then returns.
 
-Do not copy an entire production node's identity or persistent cluster state onto a second node without understanding the cluster's join and recovery process.
+Do not copy an entire production node's identity or persistent cluster state onto a second node without understanding [how a node joins and how a cluster recovers](reference/cluster.md#cluster_raft_peers).
 
 ## Verifying a new service
 

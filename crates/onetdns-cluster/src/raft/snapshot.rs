@@ -1,5 +1,7 @@
-use super::bytes::encoded_len;
-use super::{LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES};
+use super::log::{held, latest_voters};
+use super::{
+    changes, voters, Change, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, Snapshot,
+};
 
 #[derive(Debug, Clone)]
 pub(super) struct IncomingSnapshot {
@@ -11,24 +13,55 @@ pub(super) struct IncomingSnapshot {
     complete: bool,
 }
 
-impl RaftNode {
-    pub fn snapshot_due(&self) -> bool {
-        let due = self.cfg.snapshot_log_bytes;
-        self.log.bytes() > due && encoded_len(self.applied_entries_after_snapshot()) > due
+impl Snapshot {
+    pub(super) const LENGTH: usize = size_of::<u32>();
+
+    pub(super) fn new(index: u64, term: u64, state: Vec<u8>, voters: &[u8]) -> Self {
+        let mut data = state;
+        data.reserve_exact(voters.len() + Self::LENGTH);
+        data.extend_from_slice(voters);
+        data.extend_from_slice(&(voters.len() as u32).to_be_bytes());
+        Self { index, term, data }
     }
 
-    pub fn applied_entries_after_snapshot(&self) -> &[LogEntry] {
+    pub(super) fn read(index: u64, term: u64, data: Vec<u8>) -> Option<Self> {
+        let (_, voters) = Self::split(&data)?;
+        voters::well_formed(voters).then_some(Self { index, term, data })
+    }
+
+    fn split(data: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (rest, length) = data.split_last_chunk()?;
+        let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+        rest.split_at_checked(rest.len().checked_sub(length)?)
+    }
+
+    pub fn state(&self) -> &[u8] {
+        Self::split(&self.data).map_or(&[], |(state, _)| state)
+    }
+
+    pub(super) fn voters_data(&self) -> &[u8] {
+        Self::split(&self.data).map_or(&[], |(_, voters)| voters)
+    }
+}
+
+impl RaftNode {
+    pub fn snapshot_due(&self) -> bool {
+        let message = self.cfg.part_bytes.min(self.cfg.capacity);
+        let due = self.snapshot_bytes().max(message);
+        self.log.bytes() > due && held(self.applied_entries()) > due
+    }
+
+    fn applied_entries(&self) -> &[LogEntry] {
         let count = self.last_applied.saturating_sub(self.snapshot_index());
         let count = usize::try_from(count).unwrap_or(usize::MAX);
         &self.log[..count.min(self.log.len())]
     }
 
-    pub fn compact(&mut self, data: Vec<u8>) -> Result<(), String> {
-        if data.is_empty() || data.len() > MAX_SNAPSHOT_BYTES {
-            return Err(format!(
-                "Raft snapshot size must be 1..={MAX_SNAPSHOT_BYTES} bytes"
-            ));
-        }
+    pub fn applied_changes(&self) -> impl Iterator<Item = Change<'_>> {
+        changes(self.applied_entries()).filter(|change| !change.data.is_empty())
+    }
+
+    pub fn compact(&mut self, state: Vec<u8>) -> Result<(), String> {
         let previous = self.snapshot_index();
         let included_index = self.last_applied;
         if included_index <= previous || included_index > self.commit_index {
@@ -43,12 +76,14 @@ impl RaftNode {
         if remove > self.log.len() {
             return Err("Raft snapshot log range is outside the retained log".into());
         }
+        let voters = match (latest_voters(&self.log[..remove]), &self.snapshot) {
+            (Some(at), _) => &self.log[at].data,
+            (None, Some(snapshot)) => snapshot.voters_data(),
+            (None, None) => &self.listed,
+        };
+        let snapshot = Snapshot::new(included_index, included_term, state, voters);
         self.log.drop_covered(remove);
-        self.snapshot = Some(Snapshot {
-            index: included_index,
-            term: included_term,
-            data,
-        });
+        self.snapshot = Some(snapshot);
         for peer in &mut self.peers {
             peer.snapshot_offset = 0;
         }
@@ -64,7 +99,7 @@ impl RaftNode {
             Some(rest) => (peer.snapshot_offset, rest),
             None => (0, snapshot.data.as_slice()),
         };
-        let chunk = &rest[..rest.len().min(self.cfg.max_entry_bytes)];
+        let chunk = &rest[..rest.len().min(self.cfg.part_bytes)];
         Output {
             to: peer.id,
             msg: Msg::InstallSnapshot {
@@ -91,11 +126,7 @@ impl RaftNode {
         data: Vec<u8>,
         done: bool,
     ) -> Vec<Output> {
-        if term != self.current_term
-            || last_included_index == 0
-            || last_included_term == 0
-            || data.len() > self.cfg.max_entry_bytes
-        {
+        if term != self.current_term || last_included_index == 0 || last_included_term == 0 {
             return vec![self.snapshot_response(leader, last_included_index, 0, false)];
         }
         self.role = Role::Follower;
@@ -129,6 +160,7 @@ impl RaftNode {
             });
         }
 
+        let capacity = self.cfg.capacity;
         let incoming = self
             .incoming_snapshot
             .as_mut()
@@ -146,20 +178,26 @@ impl RaftNode {
             }
             return vec![self.snapshot_response(leader, last_included_index, expected, false)];
         }
-        if offset != expected
-            || (data.is_empty() && !(done && offset > 0))
-            || incoming.data.len().saturating_add(data.len()) > MAX_SNAPSHOT_BYTES
-        {
+        if offset != expected || (data.is_empty() && !(done && offset > 0)) {
             return vec![self.snapshot_response(leader, last_included_index, expected, false)];
+        }
+        if incoming.data.len() + data.len() > capacity {
+            self.fail_stop(format!(
+                "The state of the cluster takes more than the {capacity} bytes this node has memory for"
+            ));
+            return Vec::new();
         }
         incoming.data.extend_from_slice(&data);
         incoming.complete = done;
         let received = incoming.data.len() as u64;
-        if done {
-            Vec::new()
-        } else {
-            vec![self.snapshot_response(leader, last_included_index, received, false)]
+        if !done {
+            return vec![self.snapshot_response(leader, last_included_index, received, false)];
         }
+        let voters = Snapshot::split(&incoming.data).map(|(_, voters)| voters);
+        if !voters.is_some_and(voters::well_formed) {
+            self.fail_stop("The Raft leader sent a malformed snapshot");
+        }
+        Vec::new()
     }
 
     fn snapshot_response(
@@ -184,10 +222,8 @@ impl RaftNode {
         self.incoming_snapshot
             .as_ref()
             .filter(|incoming| incoming.complete && incoming.index > self.last_applied)
-            .map(|incoming| Snapshot {
-                index: incoming.index,
-                term: incoming.term,
-                data: incoming.data.clone(),
+            .and_then(|incoming| {
+                Snapshot::read(incoming.index, incoming.term, incoming.data.clone())
             })
     }
 

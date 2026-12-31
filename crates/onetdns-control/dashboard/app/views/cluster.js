@@ -9,7 +9,7 @@ class ClusterView extends View {
   initial(){ return {cluster:null,forms:{cpKey:'',cpVal:''}}; }
   load(){ return [this.loadCluster()]; }
   refresh(){ this.loadCluster(true); }
-  async loadCluster(background){const r=await this.apiGet('/v1/cluster/nodes',background);if(!(r.ok&&r.body))return false;this.setState({cluster:{identity:r.body.identity||null,self:r.body.self||{role:'standalone',listeners:0},peers:(r.body.peers||[]).map(x=>({url:x.url,healthy:x.healthy,role:x.role,rtt:x.rtt_ms,version:x.version}))}});return true;}
+  async loadCluster(background){const r=await this.apiGet('/v1/cluster/nodes',background);if(!(r.ok&&r.body))return false;this.setState({cluster:{identity:r.body.identity||null,self:r.body.self||{role:'standalone',listeners:0},peers:(r.body.peers||[]).map(x=>({id:x.id,url:x.url,votes:x.votes,healthy:x.healthy,role:x.role,rtt:x.rtt_ms,version:x.version}))}});return true;}
   clusterPropose=()=>{const self=this.state.cluster&&this.state.cluster.self;if(this.state.authRole!=='admin'||!self||self.role!=='leader')return this.toastMsg('리더 관리자 노드에서만 설정 동기화 요청을 보낼 수 있습니다',true); const f=this.state.forms; const k=(f.cpKey||'').trim(); if(!k) return this.toastMsg('설정 항목을 입력하세요',true);
     const v=(f.cpVal||'').trim(); const fd=this.app.config.field(k)||{}; let pv=v;
     if(fd.kind==='bool'&&(v==='true'||v==='false'))pv=v==='true';
@@ -17,6 +17,12 @@ class ClusterView extends View {
     else if(fd.kind==='array'){pv=v.split(',').map(x=>x.trim()).filter(Boolean);if(fd.items==='int'){pv=pv.map(Number);if(!pv.every(Number.isSafeInteger))return this.toastMsg('정수를 입력하세요',true);}}
     const patch={[k]:pv};
     this.apiSend('/v1/cluster/propose','POST',{patch}).then(r=>this.toastMsg(r.ok?this.tr('클러스터 설정 동기화 요청을 보냈습니다 (인덱스 {index})',{index:(r.body&&r.body.index)||'?'}):(this.t('제안 실패: ')+this.errorText(r)),!r.ok)); };
+  setVotes=async(node,votes)=>{
+    if(!votes&&!await this.askConfirm('이 노드를 투표 노드에서 뺄까요?',node.url))return;
+    const r=await this.apiSend('/v1/cluster/voters','POST',votes?{add:node.id}:{remove:node.id});
+    this.toastMsg(r.ok?'투표 노드를 바꿨습니다':this.errorText(r),!r.ok);
+    this.loadCluster(true);
+  };
   copyRaftPeerEntry=async()=>{const id=this.state.cluster&&this.state.cluster.identity;if(id&&id.peer_entry&&await this.copy(id.peer_entry))this.toastMsg('피어 항목을 복사했습니다');};
   vals(){
     const s=this.state,read=!!s.cluster,cluster=s.cluster||{self:{},peers:[]};
@@ -27,7 +33,10 @@ class ClusterView extends View {
     // Nodes of other versions drop each other's cluster messages.
     const peers=cluster.peers.map(p=>{
       const otherVersion=typeof p.version==='string'&&typeof cself.version==='string'&&p.version!==cself.version;
-      return {...p,role:roleNames[p.role]||p.role,
+      const node={id:p.id,url:p.url||this.tr('노드 {id}',{id:p.id})};
+      return {...p,...node,role:p.votes===false?this.t('투표하지 않음'):roleNames[p.role]||p.role,
+        canAdd:clusterCanPropose&&p.votes===false,onAdd:()=>this.setVotes(node,true),
+        canRemove:clusterCanPropose&&p.votes===true,onRemove:()=>this.setVotes(node,false),
         dot:otherVersion?'var(--warn)':p.healthy===true?'var(--ok)':p.healthy===false?'var(--block)':'var(--muted)',
         label:this.t(otherVersion?'버전이 다릅니다':p.healthy===true?'정상':p.healthy===false?'응답 없음':'상태 불명'),
         labelColor:otherVersion?'var(--warn)':p.healthy===true?'var(--ok)':p.healthy===false?'var(--block)':'var(--muted)',

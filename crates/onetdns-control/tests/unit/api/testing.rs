@@ -424,6 +424,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         cluster_status: Box::new(|| {
             crate::api::cluster_status_without_raft("standalone", "unknown", 0, None, "")
         }),
+        cluster_voters: Box::new(|_| Ok("{}".to_string())),
         cluster_propose: Box::new(|body| {
             if body.contains('{') {
                 Ok("{\"proposed\":true,\"index\":1}".to_string())

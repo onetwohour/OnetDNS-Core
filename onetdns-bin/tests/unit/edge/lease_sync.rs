@@ -16,9 +16,9 @@ fn lease_sync_accepts_batch_and_single() {
         "{\"synced\":2}",
         "배열 스냅샷을 한 번에 반영해야"
     );
-    assert_eq!(pool.lock_recover().snapshot().len(), 2);
+    assert_eq!(pool.lock_recover().by_address().len(), 2);
     assert_eq!(
-        pool.lock_recover().snapshot()[0].identity.to_text(),
+        pool.lock_recover().by_address()[0].identity.to_text(),
         "id:0102"
     );
 
@@ -26,7 +26,7 @@ fn lease_sync_accepts_batch_and_single() {
         "{{\"identity\":\"mac:aabbccddee03\",\"mac\":\"aa:bb:cc:dd:ee:03\",\"ip\":\"192.168.1.102\",\"expiry\":\"{expiry}\"}}"
     );
     assert_eq!(apply_lease_sync(&pool, &single).unwrap(), "{\"synced\":1}");
-    assert_eq!(pool.lock_recover().snapshot().len(), 3);
+    assert_eq!(pool.lock_recover().by_address().len(), 3);
 
     assert_eq!(apply_lease_sync(&pool, &batch).unwrap(), "{\"synced\":0}");
 }
@@ -47,7 +47,7 @@ fn leases_sent_while_the_lent_file_cannot_be_read_are_refused() {
         apply_lease_sync(&pool, &body),
         Err(ChangeError::Refused(_))
     ));
-    assert!(pool.lock_recover().snapshot().is_empty());
+    assert!(pool.lock_recover().by_address().is_empty());
     std::fs::remove_file(&path).unwrap();
     assert_eq!(apply_lease_sync(&pool, &body).unwrap(), "{\"synced\":1}");
 }
@@ -137,7 +137,7 @@ fn lease_sync_preserves_infinite_expiry_exactly() {
     );
 
     assert_eq!(apply_lease_sync(&pool, &body).unwrap(), "{\"synced\":1}");
-    assert_eq!(pool.lock_recover().snapshot()[0].expiry_unix, u64::MAX);
+    assert_eq!(pool.lock_recover().by_address()[0].expiry_unix, u64::MAX);
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn lease_sync_rejects_whole_batch_on_any_bad_item() {
     );
     assert!(apply_lease_sync(&pool, &mixed).is_err());
     assert!(
-        pool.lock_recover().snapshot().is_empty(),
+        pool.lock_recover().by_address().is_empty(),
         "한 항목이라도 틀리면 앞 항목도 반영하지 않아야"
     );
 
@@ -181,7 +181,7 @@ fn lease_sync_rejects_whole_batch_on_any_bad_item() {
         .is_err(),
         "숫자로 온 바뀐 시각을 없는 값으로 읽으면 가장 오래된 판이 됩니다"
     );
-    assert!(pool.lock_recover().snapshot().is_empty());
+    assert!(pool.lock_recover().by_address().is_empty());
     assert!(apply_lease_sync(&pool, "not json").is_err());
     assert_eq!(apply_lease_sync(&pool, "[]").unwrap(), "{\"synced\":0}");
 }
@@ -197,7 +197,7 @@ fn lease_sync_rejects_duplicate_ip_batch_atomically() {
 
     assert!(apply_lease_sync(&pool, &duplicate).is_err());
     assert!(
-        pool.lock_recover().snapshot().is_empty(),
+        pool.lock_recover().by_address().is_empty(),
         "충돌 전 항목까지 반영하면 HA 노드의 임대 기록이 갈라집니다"
     );
 
@@ -206,7 +206,7 @@ fn lease_sync_rejects_duplicate_ip_batch_atomically() {
           {{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:02\",\"ip\":\"192.168.1.101\",\"expiry\":\"{expiry}\"}}]"
     );
     assert!(apply_lease_sync(&pool, &duplicate_identity).is_err());
-    assert!(pool.lock_recover().snapshot().is_empty());
+    assert!(pool.lock_recover().by_address().is_empty());
 }
 
 #[test]

@@ -1,22 +1,70 @@
+use std::borrow::Cow;
 use std::ops::Deref;
 
-use super::bytes::encoded_len;
-use super::{Config, LogEntry};
+use super::{Kind, LogEntry};
+
+pub(super) fn held(entries: &[LogEntry]) -> usize {
+    size_of_val(entries) + entries.iter().map(|entry| entry.data.len()).sum::<usize>()
+}
+
+pub struct Change<'a> {
+    pub index: u64,
+    pub data: Cow<'a, [u8]>,
+}
+
+/// The parts a lost leader left of a change are passed over.
+pub(super) fn changes(entries: &[LogEntry]) -> impl Iterator<Item = Change<'_>> {
+    let mut rest = entries;
+    std::iter::from_fn(move || loop {
+        let term = rest.first()?.term;
+        let goes_on = |entry: &&LogEntry| entry.kind == Kind::Part && entry.term == term;
+        let end = rest.iter().take_while(goes_on).count();
+        let last = rest.get(end)?;
+        if last.term != term {
+            rest = &rest[end..];
+            continue;
+        }
+        let (parts, after) = rest.split_at(end + 1);
+        rest = after;
+        let data = match parts {
+            _ if last.kind == Kind::Voters => Cow::default(),
+            [whole] => Cow::Borrowed(whole.data.as_slice()),
+            parts => {
+                let parts: Vec<_> = parts.iter().map(|part| part.data.as_slice()).collect();
+                Cow::Owned(parts.concat())
+            }
+        };
+        return Some(Change {
+            index: last.index,
+            data,
+        });
+    })
+}
+
+pub(super) fn latest_voters(entries: &[LogEntry]) -> Option<usize> {
+    entries.iter().rposition(|entry| entry.kind == Kind::Voters)
+}
 
 #[derive(Default)]
 pub(super) struct Log {
     entries: Vec<LogEntry>,
     bytes: usize,
     durable: usize,
+    voters: Option<usize>,
 }
 
 impl Log {
     pub(super) fn stored(entries: Vec<LogEntry>) -> Self {
         Self {
-            bytes: encoded_len(&entries),
+            bytes: held(&entries),
             durable: entries.len(),
+            voters: latest_voters(&entries),
             entries,
         }
+    }
+
+    pub(super) fn voters(&self) -> Option<&LogEntry> {
+        self.voters.map(|at| &self.entries[at])
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -31,31 +79,28 @@ impl Log {
         self.durable = self.entries.len();
     }
 
-    /// Room stays for a new leader's empty entry: nothing commits without it.
-    pub(super) fn has_room(&self, entry: &LogEntry, cfg: &Config, beside: usize) -> bool {
-        let reserved = if entry.data.is_empty() {
-            0
-        } else {
-            cfg.max_entry_bytes
-        };
-        self.bytes + entry.encoded_len() + reserved + beside <= cfg.max_log_bytes()
-    }
-
     pub(super) fn push(&mut self, entry: LogEntry) {
-        self.bytes += entry.encoded_len();
+        self.bytes += held(std::slice::from_ref(&entry));
+        if entry.kind == Kind::Voters {
+            self.voters = Some(self.entries.len());
+        }
         self.entries.push(entry);
     }
 
     pub(super) fn truncate(&mut self, len: usize) {
-        self.bytes -= encoded_len(&self.entries[len..]);
+        self.bytes -= held(&self.entries[len..]);
         self.entries.truncate(len);
         self.durable = self.durable.min(len);
+        if self.voters >= Some(len) {
+            self.voters = latest_voters(&self.entries);
+        }
     }
 
     pub(super) fn drop_covered(&mut self, count: usize) {
-        self.bytes -= encoded_len(&self.entries[..count]);
+        self.bytes -= held(&self.entries[..count]);
         self.entries.drain(..count);
         self.durable = 0;
+        self.voters = self.voters.and_then(|at| at.checked_sub(count));
     }
 }
 

@@ -35,7 +35,7 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, App
         node.pending_snapshot()
     };
     if let Some(snapshot) = pending {
-        machine.install(&snapshot.data).map_err(|error| {
+        machine.install(snapshot.state()).map_err(|error| {
             error.context(format_args!(
                 "Could not install Raft snapshot {} into the state machine",
                 snapshot.index
@@ -53,22 +53,19 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, App
         shared.node.lock_recover().compact(snapshot)?;
         return Ok(true);
     }
-    let entries = shared.node.lock_recover().next_committed();
-    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+    let changes = shared.node.lock_recover().next_committed();
+    let Some(last) = changes.last() else {
         return Ok(false);
     };
-    for entry in entries.iter().filter(|entry| !entry.data.is_empty()) {
-        machine.apply(&entry.data).map_err(|error| {
+    for change in changes.iter().filter(|change| !change.data.is_empty()) {
+        machine.apply(&change.data).map_err(|error| {
             error.context(format_args!(
                 "Could not apply Raft log entry {}",
-                entry.index
+                change.index
             ))
         })?;
     }
-    shared
-        .node
-        .lock_recover()
-        .mark_applied(first.index, last.index)?;
+    shared.node.lock_recover().mark_applied(last.index)?;
     Ok(true)
 }
 

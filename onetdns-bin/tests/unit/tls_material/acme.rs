@@ -204,6 +204,18 @@ fn an_authorization_without_a_status_is_a_failure() {
 }
 
 #[test]
+fn the_challenge_answered_is_the_kind_asked_for() {
+    let authz = r#"{"identifier":{"value":"a.test"},"challenges":[
+        {"type":"http-01","url":"u1","token":"t1"},{"type":"dns-01","url":"u2","token":"t2"}]}"#;
+    let authz = json::parse(authz).unwrap();
+    let of = |kind| Challenge::of(&authz, kind).map(|found| [found.domain, found.url, found.token]);
+    let expected = |url: &str, token: &str| Some(["a.test", url, token].map(String::from));
+    assert_eq!(of("http-01"), expected("u1", "t1"));
+    assert_eq!(of("dns-01"), expected("u2", "t2"));
+    assert_eq!(of("tls-alpn-01"), None);
+}
+
+#[test]
 fn a_valid_authorization_is_not_validated_again() {
     let valid = "{\"status\":\"valid\",\"identifier\":{\"type\":\"dns\",\"value\":\"a.test\"}}";
     let (mut client, base, seen) = fake_ca(3, move |_| reply("200 OK", "", valid));

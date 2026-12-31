@@ -80,9 +80,17 @@ cluster_raft_peers = ["2@192.0.2.20:7002#000000000000000000000000000000000000000
 
 Other nodes taking part in Raft, written as node-number@address:port#public-key. Each node's Cluster screen shows its entry ready to copy.
 
-Add or remove one node at a time. A node refuses to start when its nodes differ by more than one from those it last ran with, so replacing a node takes two changes: remove the old node, then add the new one. Finish each change on every node before the next, and check that `self.voters` in [`GET /v1/cluster/nodes`](../API.md#get-v1clusternodes) is the same on all of them. Otherwise a majority of the old nodes and a majority of the new ones need not share a node, and two leaders could be elected at once.
+This list says how to reach a node. Which nodes vote, and so count toward the majority, is agreed on by the cluster and kept on every node. The first leader needs the vote of every listed node, so start all of them the first time. After that, any majority is enough.
 
-To add a node, start it with every other node in its list, then add its entry to the other nodes one by one. Before removing a node, check `majority_without` for it on the leader: when it is false, the nodes left cannot agree on changes until a stopped node comes back.
+To add a node:
+
+1. Add its entry to `cluster_raft_peers` on every node, so that all of them list the same nodes.
+2. Start the new node. It copies what the cluster agreed on, but does not vote yet.
+3. On the leader, add it to the voting nodes on the Cluster screen or with [`POST /v1/cluster/voters`](../API.md#post-v1clustervoters).
+
+To remove a node, remove it from the voting nodes on the leader first, and then delete its entry on the other nodes. To replace a node, add the new one and then remove the old one. The cluster takes one change at a time, and refuses one that would leave too few voting nodes running.
+
+If more than half of the voting nodes are gone for good, the rest cannot agree on anything, not even on removing them. Start a new cluster from the nodes left: stop them, delete each one's Raft state files (next to the configuration file, ending in `.raft-<node number>.state` and `.raft-<node number>.state.wal`), list only these nodes in `cluster_raft_peers`, and start them all. The settings stay in each node's configuration file; make sure they are the same on all of them first.
 
 ### `cluster_raft_secret`
 

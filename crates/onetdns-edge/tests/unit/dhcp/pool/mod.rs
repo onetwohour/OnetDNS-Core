@@ -901,10 +901,43 @@ fn a_released_or_expired_lease_is_logged_gone_before_its_address_moves() {
         "바뀐 임대만 줄로 덧붙여야 합니다"
     );
     assert_eq!(
-        LeasePool::new(&c).snapshot().len(),
+        LeasePool::new(&c).by_address().len(),
         4,
         "끝난 임대의 주소를 받은 임대가 파일 전체를 버리게 하면 안 됩니다"
     );
+}
+
+#[test]
+fn a_listing_holds_the_running_leases_in_address_order() {
+    let mut pool = LeasePool::new(&cfg());
+    let start = u32::from(cfg().range_start);
+    for n in (0..9).rev() {
+        assert!(pool.commit(&identity_for(n), mac_for(n), start + n as u32, None));
+    }
+    let ended = pool.leases.map.get_mut(&identity_for(4)).unwrap();
+    ended.expiry = uptime().as_secs();
+
+    let listed = pool.by_address();
+    assert_eq!(listed.capacity(), pool.leases.map.len());
+    let addresses: Vec<_> = listed.iter().map(|lease| u32::from(lease.ip)).collect();
+    let running: Vec<_> = (0..9).filter(|n| *n != 4).map(|n| start + n).collect();
+    assert_eq!(addresses, running);
+    assert_eq!(pool.leased().count(), running.len());
+}
+
+#[test]
+fn reservations_are_listed_in_address_order() {
+    let mut pool = LeasePool::new(&cfg());
+    let first = u32::from(Ipv4Addr::new(192, 168, 1, 50));
+    for n in (0..9).rev() {
+        let save = pool.add_reservation(identity_for(n), first + n as u32, None);
+        save.unwrap().write().unwrap();
+    }
+    let addresses = pool
+        .reservations()
+        .into_iter()
+        .map(|held| u32::from(held.ip));
+    assert!(addresses.eq(first..first + 9));
 }
 
 #[test]
@@ -922,7 +955,7 @@ fn reserved_lease_outside_dynamic_range_survives_revalidation() {
 
     pool.revalidate_loaded_state();
 
-    assert_eq!(pool.snapshot().len(), 1);
+    assert_eq!(pool.by_address().len(), 1);
     assert_eq!(
         pool.leases.get(&identity).map(|lease| lease.ip),
         Some(reserved)
@@ -1412,7 +1445,7 @@ fn commit_keeps_hostname_and_prefers_the_reserved_one() {
     let ip = u32::from(Ipv4Addr::new(192, 168, 1, 100));
     assert!(pool.commit(&identity, mac, ip, Some("alpha".into())));
     assert!(pool.commit(&identity, mac, ip, None));
-    assert_eq!(pool.snapshot()[0].hostname.as_deref(), Some("alpha"));
+    assert_eq!(pool.by_address()[0].hostname, Some("alpha"));
 
     let reserved_mac = [0xcc, 0, 0, 0, 0, 3];
     let reserved = ClientIdentity::Hardware(reserved_mac);
@@ -1423,10 +1456,10 @@ fn commit_keeps_hostname_and_prefers_the_reserved_one() {
         .unwrap();
     assert!(pool.commit(&reserved, reserved_mac, reserved_ip, Some("npi1234".into())));
     let names: Vec<_> = pool
-        .snapshot()
+        .by_address()
         .into_iter()
-        .filter(|lease| lease.identity == reserved)
+        .filter(|lease| *lease.identity == reserved)
         .map(|lease| lease.hostname)
         .collect();
-    assert_eq!(names, vec![Some("printer".to_string())]);
+    assert_eq!(names, [Some("printer")]);
 }

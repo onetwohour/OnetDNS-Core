@@ -71,8 +71,8 @@ fn openapi_covers_all_control_routes() {
             panic!("OpenAPI path item must be an object");
         };
         for (method, _) in methods {
-            if matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete") {
-                documented.insert((method.clone(), path.clone()));
+            if matches!(&**method, "get" | "post" | "put" | "patch" | "delete") {
+                documented.insert((method.to_string(), path.to_string()));
             }
         }
     }
@@ -147,6 +147,12 @@ fn a_body_holds_only_the_fields_its_operation_lists() {
             "/v1/cluster/propose",
             r#"{"op":"set","patch":{}}"#,
             Some("op"),
+        ),
+        (
+            "POST",
+            "/v1/cluster/voters",
+            r#"{"add":4,"force":true}"#,
+            Some("force"),
         ),
         (
             "DELETE",

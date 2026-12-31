@@ -9,6 +9,7 @@ use onetdns_core::signal::Signal;
 use onetdns_core::tcp::SUSPECT_AFTER;
 use onetdns_core::MutexExt;
 use onetdns_edge::dhcp;
+use onetdns_http::json_of;
 
 use crate::config::RestartHook;
 use crate::threads::JobGroup;
@@ -92,7 +93,8 @@ fn answer(response: onetdns_http::Resp) -> Result<Answer, String> {
         200..=299 => Ok(Answer::Took),
         413 => Ok(Answer::TooLarge),
         status => {
-            let reply = response.into_json().ok();
+            let reply = response.into_bytes().ok();
+            let reply = reply.as_ref().and_then(|body| json_of(body).ok());
             let error = reply
                 .as_ref()
                 .and_then(|reply| reply.get("error")?.as_str());

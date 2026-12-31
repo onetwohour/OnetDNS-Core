@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use onetdns_core::json::{self, Json};
@@ -82,8 +83,9 @@ const SPEC: &str = r##"{
     "/v1/policies/simulate": { "post": { "tags": ["Resolution"], "summary": "Preview the policy and filter result for a DNS query", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "client": { "type": "string" }, "client_id": { "type": "string" }, "qname": { "type": "string" }, "qtype": { "type": "string" } }, "required": ["qname"], "additionalProperties": false } } } }, "responses": { "200": { "description": "{policy,filter,filter_stage,filter_matched,filter_list,decision}" } } } },
     "/v1/explain": { "post": { "tags": ["Resolution"], "summary": "Preview the decision for a DNS query: explains the policy, filter, response code, and handling without sending a real query or changing the cache", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "client": { "type": "string" }, "client_id": { "type": "string" }, "qname": { "type": "string" }, "qtype": { "type": "string" } }, "required": ["qname"], "additionalProperties": false } } } }, "responses": { "200": { "description": "{client,client_id,transport,qname,qtype,decision,rcode,policy,filter,filter_stage,filter_matched,filter_list,client_safe_search,matched,backend,route,dnssec,resolution,note}" } } } },
     "/readyz": { "get": { "tags": ["Service"], "summary": "DNS service readiness check", "security": [], "responses": { "200": { "description": "ready" }, "503": { "description": "not ready" } } } },
-    "/v1/cluster/nodes": { "get": { "tags": ["Cluster"], "summary": "Cluster node status. With consensus enabled, includes role, term, leader, and apply position", "responses": { "200": { "description": "{self:{id,role,backend,listeners,leader,term,commit_index,last_applied,last_index,snapshot_index,retained_log_entries,voters,majority_without,fatal,healthy,version},peers:[{id,url,healthy,role,rtt_ms,match_index,majority_without,version}],identity:{node_id,public_key,peer_entry}}. identity.public_key is the public half of cluster_raft_next_node_key while it is set and of cluster_raft_node_key otherwise, and peer_entry is the entry to add as-is to cluster_raft_peers on other nodes. Both are null without a signing key. self.voters lists the Raft node IDs this node runs with, itself included. On the leader, peers[].match_index is the last log entry known to be on that node, and majority_without says whether the nodes left after removing that node, or this one on self, still have a running majority; both are null on other nodes. self.version is this node's OnetDNS version. peers[].version is the version in the last authenticated cluster message from that node, null until one arrives. Nodes ignore cluster messages from nodes that run a different version" } } } },
+    "/v1/cluster/nodes": { "get": { "tags": ["Cluster"], "summary": "Cluster node status. With consensus enabled, includes role, term, leader, and apply position", "responses": { "200": { "description": "{self:{id,role,backend,listeners,leader,term,commit_index,last_applied,last_index,snapshot_index,retained_log_entries,voters,majority_without,fatal,healthy,version},peers:[{id,url,healthy,role,votes,same_peers,rtt_ms,match_index,majority_without,version}],identity:{node_id,public_key,peer_entry}}. identity.public_key is the public half of cluster_raft_next_node_key while it is set and of cluster_raft_node_key otherwise, and peer_entry is the entry to add as-is to cluster_raft_peers on other nodes. Both are null without a signing key. self.voters lists the node IDs that vote, as this node knows them, and peers[].votes says whether that node is one of them. peers also has the voting nodes that cluster_raft_peers no longer lists, with a null url. On the leader, peers[].match_index is the last log entry known to be on that node, same_peers says whether its cluster_raft_peers lists the same nodes as the leader's, and majority_without says whether the voting nodes left after removing that node, or this one on self, still have a running majority; all three are null on other nodes, and majority_without also is for a node that does not vote. self.version is this node's OnetDNS version. peers[].version is the version in the last authenticated cluster message from that node, null until one arrives. Nodes ignore cluster messages from nodes that run a different version" } } } },
     "/v1/cluster/propose": { "post": { "tags": ["Cluster"], "summary": "Propose a config change to the Raft leader (admin only): replicates {patch:{key:value}} to every node and applies it. A null value removes the entry. Node-local settings are rejected, and so is a patch that would not apply to the leader's configuration or would leave the shared settings too large for a Raft snapshot; nothing is replicated then. With Raft enabled, other config-changing management requests are also accepted only on the leader and replicated the same way; followers reject them with 409, and the leader reverts one with 409 when it would leave the shared settings too large for a snapshot", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "patch": { "type": "object" } }, "required": ["patch"], "additionalProperties": false } } } }, "responses": { "200": { "description": "{committed,applied,index}" }, "400": { "description": "{error}" } } } },
+    "/v1/cluster/voters": { "post": { "tags": ["Cluster"], "summary": "Add a node to the voting nodes of the Raft cluster, or remove one (admin only, on the leader). Give either add or remove. cluster_raft_peers only says how to reach a node; a node counts toward the majority once it is added here. Rejected while the last change is not agreed on yet, or when too few of the nodes that would vote are running. A node to add must have caught up with the leader, and every running node must list the same nodes in cluster_raft_peers", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "add": { "type": "integer" }, "remove": { "type": "integer" } }, "additionalProperties": false } } } }, "responses": { "200": { "description": "{committed,applied,index}" }, "400": { "description": "{error}" }, "409": { "description": "{error}. Nothing was changed" }, "500": { "description": "{error}. The nodes may still agree on the change; check self.voters" } } } },
     "/v1/listeners": { "get": { "tags": ["Resolution"], "summary": "Active DNS listen addresses and per-transport status", "responses": { "200": { "description": "{listeners:[...]}" } } } },
     "/v1/system/network-adapters": { "get": { "tags": ["System"], "summary": "List host network adapters", "responses": { "200": { "description": "Adapter JSON" }, "400": { "description": "Could not retrieve the information" } } } },
     "/v1/system/firewall": { "post": { "tags": ["System"], "summary": "Open a port in the host firewall for UDP, TCP, or both, or remove the rule for that port (admin only)", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "port": { "type": "integer" }, "udp": { "type": "boolean" }, "tcp": { "type": "boolean" }, "action": { "type": "string", "enum": ["allow", "remove"] } }, "required": ["port"], "additionalProperties": false } } } }, "responses": { "200": { "description": "Result" }, "400": { "description": "Could not apply the change" } } } },
@@ -161,7 +163,7 @@ pub(super) fn openapi_json() -> &'static str {
     SPEC
 }
 
-pub(super) fn fields(value: Option<&Json>) -> &[(String, Json)] {
+pub(super) fn fields<'a, 't>(value: Option<&'a Json<'t>>) -> &'a [json::Field<'t>] {
     match value {
         Some(Json::Obj(fields)) => fields,
         _ => &[],
@@ -170,8 +172,8 @@ pub(super) fn fields(value: Option<&Json>) -> &[(String, Json)] {
 
 struct Operation {
     method: String,
-    path: String,
-    closed: Option<Vec<String>>,
+    path: Cow<'static, str>,
+    closed: Option<Vec<Cow<'static, str>>>,
 }
 
 impl Operation {
@@ -224,10 +226,9 @@ pub(super) fn unlisted_field(method: &str, path: &str, body: &str) -> Option<Str
     let Ok(Json::Obj(fields)) = json::parse(body) else {
         return None;
     };
-    fields
-        .into_iter()
-        .map(|(name, _)| name)
-        .find(|name| !closed.contains(name))
+    let mut names = fields.into_iter().map(|(name, _)| name);
+    let unlisted = names.find(|name| !closed.contains(name))?;
+    Some(unlisted.into_owned())
 }
 
 fn fills_template(template: &str, path: &str) -> bool {

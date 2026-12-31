@@ -1,28 +1,30 @@
+use std::borrow::Cow;
 use std::fmt::{self, Display, Formatter, Write as _};
 
 /// The largest integer an f64 holds exactly.
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-/// A Vec keeps key order, which signed bodies and readers rely on.
+pub type Field<'a> = (Cow<'a, str>, Json<'a>);
+
+/// Strings borrow the text unless they hold an escape. A Vec keeps the order of the keys.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
-pub enum Json {
+pub enum Json<'a> {
     Null,
     Bool(bool),
     Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
+    Str(Cow<'a, str>),
+    Arr(Vec<Json<'a>>),
+    Obj(Vec<Field<'a>>),
 }
 
-impl Json {
-    pub fn get(&self, key: &str) -> Option<&Json> {
+impl<'a> Json<'a> {
+    pub fn get(&self, key: &str) -> Option<&Json<'a>> {
         match self {
             Json::Obj(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
-    pub fn as_array(&self) -> Option<&[Json]> {
+    pub fn as_array(&self) -> Option<&[Json<'a>]> {
         match self {
             Json::Arr(a) => Some(a),
             _ => None,
@@ -58,7 +60,7 @@ impl Json {
 }
 
 /// JSON has no non-finite numbers, so those become null.
-impl Display for Json {
+impl Display for Json<'_> {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Json::Null => out.write_str("null"),
@@ -187,6 +189,7 @@ where
 }
 
 struct P<'a> {
+    text: &'a str,
     s: &'a [u8],
     i: usize,
     sizes: std::vec::IntoIter<usize>,
@@ -202,7 +205,7 @@ impl<'a> P<'a> {
             self.i += 1;
         }
     }
-    fn value(&mut self, depth: usize) -> Result<Json, String> {
+    fn value(&mut self, depth: usize) -> Result<Json<'a>, String> {
         self.ws();
         match self.s.get(self.i) {
             Some(b'{') => self.object(depth + 1),
@@ -210,7 +213,7 @@ impl<'a> P<'a> {
             _ => self.scalar(),
         }
     }
-    fn scalar(&mut self) -> Result<Json, String> {
+    fn scalar(&mut self) -> Result<Json<'a>, String> {
         match self.s.get(self.i) {
             Some(b'"') => Ok(Json::Str(self.string()?)),
             Some(b't') => self.lit("true", Json::Bool(true)),
@@ -227,7 +230,7 @@ impl<'a> P<'a> {
             )),
         }
     }
-    fn lit(&mut self, kw: &str, v: Json) -> Result<Json, String> {
+    fn lit(&mut self, kw: &str, v: Json<'a>) -> Result<Json<'a>, String> {
         if self
             .s
             .get(self.i..)
@@ -239,81 +242,25 @@ impl<'a> P<'a> {
             Err(format!("Expected '{kw}'"))
         }
     }
-    /// An escape is longer than what it stands for, so the string never outgrows its text.
-    fn string(&mut self) -> Result<String, String> {
-        self.i += 1;
-        let mut out = String::with_capacity(closing_quote(self.s, self.i) - self.i);
-        loop {
-            let rest = &self.s[self.i..];
-            let run = rest
-                .iter()
-                .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
-                .unwrap_or(rest.len());
-            out.push_str(
-                std::str::from_utf8(&rest[..run]).map_err(|_| "JSON string is not valid UTF-8")?,
-            );
-            self.i += run;
-            let Some(&c) = self.s.get(self.i) else {
-                return Err("String is missing its closing quote".into());
-            };
-            self.i += 1;
-            match c {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let e = *self.s.get(self.i).ok_or("Input ended inside an escape")?;
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'u' => {
-                            let first = self.hex4()?;
-                            let cp = if (0xd800..=0xdbff).contains(&first) {
-                                if self.s.get(self.i..self.i.saturating_add(2)) != Some(b"\\u") {
-                                    return Err(
-                                        "High surrogate is not followed by a low surrogate".into(),
-                                    );
-                                }
-                                self.i += 2;
-                                let second = self.hex4()?;
-                                if !(0xdc00..=0xdfff).contains(&second) {
-                                    return Err("Invalid low surrogate".into());
-                                }
-                                0x1_0000
-                                    + (((first as u32 - 0xd800) << 10) | (second as u32 - 0xdc00))
-                            } else if (0xdc00..=0xdfff).contains(&first) {
-                                return Err("Lone low surrogate".into());
-                            } else {
-                                first as u32
-                            };
-                            out.push(char::from_u32(cp).ok_or("Invalid Unicode escape")?);
-                        }
-                        _ => return Err("Unsupported JSON escape".into()),
-                    }
-                }
-                _ => return Err("JSON string contains a control character".into()),
-            }
+    fn string(&mut self) -> Result<Cow<'a, str>, String> {
+        let start = self.i + 1;
+        let (end, escaped) = closing_quote(self.s, start);
+        if end == self.s.len() {
+            return Err("String is missing its closing quote".into());
         }
-    }
-    fn hex4(&mut self) -> Result<u16, String> {
-        let end = self.i.checked_add(4).ok_or("Unicode escape overflowed")?;
-        let raw = self
-            .s
-            .get(self.i..end)
-            .ok_or("Unicode escape is shorter than 4 digits")?;
-        let hex = std::str::from_utf8(raw).map_err(|_| "Unicode escape is not valid UTF-8")?;
-        let value =
-            u16::from_str_radix(hex, 16).map_err(|_| "Unicode escape is not hexadecimal")?;
-        self.i = end;
-        Ok(value)
+        self.i = end + 1;
+        let raw = &self.text[start..end];
+        if raw.bytes().any(|byte| byte < 0x20) {
+            return Err("JSON string contains a control character".into());
+        }
+        Ok(if escaped {
+            Cow::Owned(unescape(raw)?)
+        } else {
+            Cow::Borrowed(raw)
+        })
     }
     /// RFC 8259.
-    fn number(&mut self) -> Result<Json, String> {
+    fn number(&mut self) -> Result<Json<'a>, String> {
         let start = self.i;
         if self.s.get(self.i) == Some(&b'-') {
             self.i += 1;
@@ -366,7 +313,7 @@ impl<'a> P<'a> {
         Ok(self.sizes.next().unwrap_or(0))
     }
     /// RFC 8259 has no trailing comma.
-    fn array(&mut self, depth: usize) -> Result<Json, String> {
+    fn array(&mut self, depth: usize) -> Result<Json<'a>, String> {
         let mut out = Vec::with_capacity(self.open(depth)?);
         self.ws();
         if self.s.get(self.i) == Some(&b']') {
@@ -387,7 +334,7 @@ impl<'a> P<'a> {
         }
     }
     /// Readers disagree on which of two equal keys counts.
-    fn object(&mut self, depth: usize) -> Result<Json, String> {
+    fn object(&mut self, depth: usize) -> Result<Json<'a>, String> {
         let mut out = Vec::with_capacity(self.open(depth)?);
         self.ws();
         if self.s.get(self.i) == Some(&b'}') {
@@ -422,7 +369,67 @@ impl<'a> P<'a> {
     }
 }
 
-fn has_duplicate_key(order: &mut Vec<usize>, entries: &[(String, Json)]) -> bool {
+/// An escape is longer than what it stands for, so the string never outgrows its text.
+fn unescape(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let (escape, after) = rest.as_bytes()[at + 1..].split_first().unwrap_or((&0, &[]));
+        rest = rest.get(at + 2..).unwrap_or_default();
+        out.push(match escape {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'n' => '\n',
+            b't' => '\t',
+            b'r' => '\r',
+            b'b' => '\u{0008}',
+            b'f' => '\u{000c}',
+            b'u' => {
+                let (code, used) = code_point(after)?;
+                rest = &rest[used..];
+                code
+            }
+            _ => return Err("Unsupported JSON escape".into()),
+        });
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn code_point(after: &[u8]) -> Result<(char, usize), String> {
+    let first = hex4(after)?;
+    let (code, used) = match first {
+        0xd800..=0xdbff => {
+            let low = after[4..]
+                .strip_prefix(b"\\u")
+                .ok_or("High surrogate is not followed by a low surrogate")?;
+            let second = hex4(low)?;
+            if !(0xdc00..=0xdfff).contains(&second) {
+                return Err("Invalid low surrogate".into());
+            }
+            (0x1_0000 + ((first - 0xd800) << 10 | (second - 0xdc00)), 10)
+        }
+        _ => (first, 4),
+    };
+    let code = char::from_u32(code).ok_or("Lone low surrogate")?;
+    Ok((code, used))
+}
+
+fn hex4(text: &[u8]) -> Result<u32, String> {
+    let digits = text
+        .first_chunk::<4>()
+        .ok_or("Unicode escape is shorter than 4 digits")?;
+    digits
+        .iter()
+        .try_fold(0, |value, &digit| {
+            Some(value << 4 | char::from(digit).to_digit(16)?)
+        })
+        .ok_or_else(|| "Unicode escape is not hexadecimal".into())
+}
+
+fn has_duplicate_key(order: &mut Vec<usize>, entries: &[Field]) -> bool {
     if entries.len() < 2 {
         return false;
     }
@@ -443,13 +450,13 @@ struct Container {
 
 struct Scanned {
     containers: usize,
-    string_bytes: usize,
+    escaped_bytes: usize,
     widest_object: usize,
 }
 
 /// Finds sizes as the parser would, so everything is allocated once at its final size.
 fn scan(s: &[u8], mut each: impl FnMut(Container)) -> Scanned {
-    let (mut string_bytes, mut widest_object) = (0, 0);
+    let (mut escaped_bytes, mut widest_object) = (0, 0);
     let mut close = |container: Container| {
         if container.object {
             widest_object = widest_object.max(container.items);
@@ -492,8 +499,10 @@ fn scan(s: &[u8], mut each: impl FnMut(Container)) -> Scanned {
         }
         match byte {
             b'"' => {
-                let end = closing_quote(s, i);
-                string_bytes += end - i;
+                let (end, escaped) = closing_quote(s, i);
+                if escaped {
+                    escaped_bytes += end - i;
+                }
                 i = end + 1;
             }
             b'[' | b'{' if depth == MAX_JSON_DEPTH => break,
@@ -518,31 +527,34 @@ fn scan(s: &[u8], mut each: impl FnMut(Container)) -> Scanned {
     }
     Scanned {
         containers: opened,
-        string_bytes,
+        escaped_bytes,
         widest_object,
     }
 }
 
-fn closing_quote(s: &[u8], mut i: usize) -> usize {
+fn closing_quote(s: &[u8], mut i: usize) -> (usize, bool) {
+    let mut escaped = false;
     while let Some(offset) = s
         .get(i..)
         .and_then(|rest| rest.iter().position(|&b| b == b'"' || b == b'\\'))
     {
         i += offset;
         if s[i] == b'"' {
-            return i;
+            return (i, escaped);
         }
+        escaped = true;
         i += 2;
     }
-    s.len()
+    (s.len(), escaped)
 }
 
 /// Readers disagree on what trailing data means.
-pub fn parse(s: &str) -> Result<Json, String> {
-    let s = s.as_bytes();
+pub fn parse(text: &str) -> Result<Json<'_>, String> {
+    let s = text.as_bytes();
     let mut sizes = vec![0; scan(s, |_| {}).containers];
     let found = scan(s, |container| sizes[container.order] = container.items);
     let mut p = P {
+        text,
         s,
         i: 0,
         sizes: sizes.into_iter(),
@@ -556,7 +568,7 @@ pub fn parse(s: &str) -> Result<Json, String> {
     Ok(value)
 }
 
-pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
+pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json<'_>, String> {
     if s.len() > max_bytes {
         return Err("JSON input is too large".into());
     }
@@ -571,7 +583,7 @@ pub fn memory_bound(text: &str) -> usize {
     let mut slots = 0u128;
     let found = scan(s, |container| {
         let slot = if container.object {
-            size_of::<(String, Json)>()
+            size_of::<Field>()
         } else {
             size_of::<Json>()
         };
@@ -579,7 +591,7 @@ pub fn memory_bound(text: &str) -> usize {
     });
     let places = found.containers as u128 + found.widest_object as u128;
     let total =
-        slots + places * size_of::<usize>() as u128 + found.string_bytes as u128 + ERROR_BYTES;
+        slots + places * size_of::<usize>() as u128 + found.escaped_bytes as u128 + ERROR_BYTES;
     usize::try_from(total).unwrap_or(usize::MAX)
 }
 

@@ -11,7 +11,7 @@ use onetdns_core::signal::Signal;
 use onetdns_core::tcp::{time_left, DeadlineTcp, GIVE_UP_AFTER, SUSPECT_AFTER};
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
 
-pub use response::{Body, Resp};
+pub use response::{json_of, Body, Resp};
 use url::{host_header, parse_url, resolve_redirect, same_origin, Scheme, Url};
 
 /// The operating system's resolver may be this server.

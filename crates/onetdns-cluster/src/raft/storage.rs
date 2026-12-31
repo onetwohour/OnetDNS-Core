@@ -1,16 +1,16 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::bytes::{put_bytes, put_entries, put_u64, read_later_values, skip_later_values, Reader};
-use super::{follows, Config, LogEntry, NodeId, RaftNode, Snapshot, MAX_SNAPSHOT_BYTES};
+use super::bytes::{
+    put_bytes, put_entries, put_entry_header, put_len, put_u64, skip_later_values, Reader,
+};
+use super::{follows, LogEntry, NodeId, RaftNode, Snapshot};
 
 /// The last byte versions the fixed fields.
-const STATE_MAGIC: &[u8; 12] = b"ONETRAFT\0\0\0\x01";
-
-const VOTERS: u64 = 1;
+const STATE_MAGIC: &[u8; 12] = b"ONETRAFT\0\0\0\x02";
 
 const WAL_MAGIC: &[u8; 12] = b"ONETRAFTWAL1";
 
@@ -18,14 +18,6 @@ const DIGEST_LEN: usize = 32;
 
 /// Magic, then the hash of the state file.
 const WAL_HEADER_LEN: usize = WAL_MAGIC.len() + DIGEST_LEN;
-
-/// Term, vote, commit index, applied index and boot counter.
-const PROGRESS_LEN: usize = 8 + (1 + 8) + 8 + 8 + 8;
-
-const MIN_WAL_FRAME_BODY: usize = PROGRESS_LEN + 8 + 4;
-
-pub(super) const STATE_OVERHEAD: usize =
-    STATE_MAGIC.len() + PROGRESS_LEN + (8 + 8 + 4) + 4 + DIGEST_LEN;
 
 #[derive(Default)]
 pub(super) struct StableState {
@@ -37,8 +29,6 @@ pub(super) struct StableState {
     pub(super) boot_counter: u64,
     pub(super) snapshot: Option<Snapshot>,
     pub(super) log: Vec<LogEntry>,
-
-    pub(super) voters: Option<Vec<NodeId>>,
 }
 
 pub(super) struct LoadedState {
@@ -49,11 +39,6 @@ pub(super) struct LoadedState {
 }
 
 impl RaftNode {
-    pub(super) fn log_has_room(&self, entry: &LogEntry) -> bool {
-        let voters = 8 + 4 + 8 * (self.peers.len() + 1);
-        self.log.has_room(entry, &self.cfg, voters)
-    }
-
     pub(super) fn persist(&mut self) -> Result<(), String> {
         let Some(path) = self.storage_path.clone() else {
             return Ok(());
@@ -70,7 +55,7 @@ impl RaftNode {
             Some(_) if !self.rewrite_state => Some(self.encode_wal_frame()?),
             _ => None,
         };
-        let room = (self.cfg.max_state_bytes() as u64).saturating_sub(self.wal_len);
+        let room = (self.capacity() as u64).saturating_sub(self.wal_len);
         match frame.filter(|frame| frame.len() as u64 <= room) {
             Some(frame) => self.append_wal_frame(path, &frame)?,
             None => {
@@ -148,49 +133,54 @@ impl RaftNode {
     }
 
     fn store_state(&self, path: &Path) -> Result<[u8; DIGEST_LEN], String> {
-        let mut bytes = self.encode_state()?;
-        let digest: [u8; DIGEST_LEN] = Sha256::digest(&bytes).into();
-        bytes.extend_from_slice(&digest);
-        if bytes.len() > self.cfg.max_state_bytes() {
-            return Err("Raft state file exceeds the size limit".into());
-        }
-        write_state_file_atomic(path, &bytes)?;
-        Ok(digest)
-    }
-
-    fn encode_state(&self) -> Result<Vec<u8>, String> {
-        let snapshot = self.snapshot.as_ref();
         if !consistent(
             self.commit_index,
             self.last_applied,
-            snapshot,
+            self.snapshot.as_ref(),
             &self.log,
-            self.cfg.max_entry_bytes,
         ) {
             return Err("Raft persistent state has an invalid value range".into());
         }
-        let mut out = STATE_MAGIC.to_vec();
-        self.put_progress(&mut out);
-        put_u64(&mut out, self.snapshot_index());
-        put_u64(&mut out, snapshot.map_or(0, |snapshot| snapshot.term));
-        put_bytes(&mut out, snapshot.map_or(&[], |snapshot| &snapshot.data));
-        put_entries(&mut out, &self.log);
-        put_u64(&mut out, VOTERS);
-        let voters: Vec<u8> = self
-            .voters()
-            .iter()
-            .flat_map(|id| id.to_be_bytes())
-            .collect();
-        put_bytes(&mut out, &voters);
-        Ok(out)
+        write_atomic(path, |file| {
+            let mut out = Digested {
+                file: BufWriter::new(file),
+                hash: Sha256::new(),
+            };
+            self.write_state(&mut out)?;
+            let digest: [u8; DIGEST_LEN] = out.hash.finalize().into();
+            out.file.write_all(&digest)?;
+            out.file.flush()?;
+            Ok(digest)
+        })
+    }
+
+    fn write_state(&self, out: &mut impl Write) -> io::Result<()> {
+        let snapshot = self.snapshot.as_ref();
+        let data = snapshot.map_or(&[][..], |snapshot| &snapshot.data);
+        let mut fields = STATE_MAGIC.to_vec();
+        self.put_progress(&mut fields);
+        put_u64(&mut fields, self.snapshot_index());
+        put_u64(&mut fields, snapshot.map_or(0, |snapshot| snapshot.term));
+        put_len(&mut fields, data.len());
+        out.write_all(&fields)?;
+        out.write_all(data)?;
+        fields.clear();
+        put_len(&mut fields, self.log.len());
+        for entry in &*self.log {
+            put_entry_header(&mut fields, entry);
+            out.write_all(&fields)?;
+            out.write_all(&entry.data)?;
+            fields.clear();
+        }
+        out.write_all(&fields)
     }
 
     fn encode_wal_frame(&self) -> Result<Vec<u8>, String> {
         let kept = self.log.durable();
         let entries = &self.log[kept..];
         let first = self.snapshot_index().saturating_add(kept as u64);
-        if !follows(first, entries, self.cfg.max_entry_bytes) {
-            return Err("Invalid Raft WAL entry index or size".into());
+        if !follows(first, entries) {
+            return Err("Invalid Raft WAL entry index".into());
         }
         let mut body = Vec::new();
         self.put_progress(&mut body);
@@ -231,13 +221,11 @@ impl StableState {
     fn read(body: &mut Reader) -> Option<Self> {
         let progress = Self::read_progress(body)?;
         let (index, term, data) = (body.u64()?, body.u64()?, body.bytes()?);
-        let absent = index == 0 && term == 0 && data.is_empty();
         Some(Self {
-            snapshot: (!absent).then(|| Snapshot {
-                index,
-                term,
-                data: data.to_vec(),
-            }),
+            snapshot: match (index, term, data) {
+                (0, 0, []) => None,
+                _ => Some(Snapshot::read(index, term, data.to_vec())?),
+            },
             log: body.entries()?,
             ..progress
         })
@@ -249,23 +237,16 @@ fn consistent(
     last_applied: u64,
     snapshot: Option<&Snapshot>,
     log: &[LogEntry],
-    max_entry_bytes: usize,
 ) -> bool {
     let base = snapshot.map_or(0, |snapshot| snapshot.index);
-    snapshot.is_none_or(|snapshot| {
-        snapshot.index != 0
-            && snapshot.term != 0
-            && (1..=MAX_SNAPSHOT_BYTES).contains(&snapshot.data.len())
-    }) && follows(base, log, max_entry_bytes)
+    snapshot.is_none_or(|snapshot| snapshot.index != 0 && snapshot.term != 0)
+        && follows(base, log)
         && base <= last_applied
         && last_applied <= commit_index
         && commit_index <= base.saturating_add(log.len() as u64)
 }
 
-fn decode_state(
-    bytes: &[u8],
-    max_entry_bytes: usize,
-) -> Result<(StableState, [u8; DIGEST_LEN]), String> {
+fn decode_state(bytes: &[u8]) -> Result<(StableState, [u8; DIGEST_LEN]), String> {
     let (body, digest) = bytes
         .split_last_chunk()
         .ok_or("Invalid Raft state file size")?;
@@ -276,35 +257,17 @@ fn decode_state(
         body.strip_prefix(STATE_MAGIC)
             .ok_or("Raft state file identifier or version does not match the current format")?,
     );
-    let mut state = StableState::read(&mut body).ok_or("Malformed Raft state file")?;
-    read_later_values(body.rest(), "Raft state file", |kind, value| {
-        if kind != VOTERS {
-            return Ok(false);
-        }
-        state.voters = Some(read_voters(value).ok_or("Malformed Raft state file")?);
-        Ok(true)
-    })?;
+    let state = StableState::read(&mut body).ok_or("Malformed Raft state file")?;
+    skip_later_values(body.rest(), "Raft state file")?;
     if !consistent(
         state.commit_index,
         state.last_applied,
         state.snapshot.as_ref(),
         &state.log,
-        max_entry_bytes,
     ) {
         return Err("Malformed Raft state file".into());
     }
     Ok((state, *digest))
-}
-
-fn read_voters(bytes: &[u8]) -> Option<Vec<NodeId>> {
-    let mut reader = Reader::new(bytes);
-    let mut voters = Vec::with_capacity(bytes.len() / 8);
-    while !reader.is_empty() {
-        voters.push(reader.u64()?);
-    }
-    (voters.first().is_some_and(|first| *first != 0)
-        && voters.is_sorted_by(|before, after| before < after))
-    .then_some(voters)
 }
 
 fn wal_path(path: &Path) -> PathBuf {
@@ -315,11 +278,7 @@ fn wal_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.wal"))
 }
 
-fn apply_wal_frame(
-    state: &mut StableState,
-    body: &[u8],
-    max_entry_bytes: usize,
-) -> Result<(), String> {
+fn apply_wal_frame(state: &mut StableState, body: &[u8]) -> Result<(), String> {
     let mut body = Reader::new(body);
     let (next, kept, entries) = StableState::read_progress(&mut body)
         .and_then(|next| Some((next, body.u64()?, body.entries()?)))
@@ -344,7 +303,7 @@ fn apply_wal_frame(
     if kept > state.log.len() as u64 || last_kept < state.commit_index {
         return Err("Invalid Raft WAL truncate range".into());
     }
-    if !follows(last_kept, &entries, max_entry_bytes) {
+    if !follows(last_kept, &entries) {
         return Err("Malformed Raft WAL entry".into());
     }
     let mut log = std::mem::take(&mut state.log);
@@ -356,7 +315,6 @@ fn apply_wal_frame(
     *state = StableState {
         snapshot: state.snapshot.take(),
         log,
-        voters: state.voters.take(),
         ..next
     };
     Ok(())
@@ -366,21 +324,12 @@ fn load_wal(
     path: &Path,
     base_digest: &[u8; DIGEST_LEN],
     state: &mut StableState,
-    cfg: &Config,
 ) -> Result<u64, String> {
-    let limit = cfg.max_state_bytes();
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
+    let bytes = match onetdns_core::fs::read_regular(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
     };
-    let bytes = onetdns_core::fs::read_limited(file, limit as u64).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::FileTooLarge {
-            "Raft WAL file is too large".to_string()
-        } else {
-            format!("Could not read the Raft WAL: {error}")
-        }
-    })?;
     let (digest, mut frames) = bytes
         .strip_prefix(WAL_MAGIC)
         .and_then(|rest| rest.split_first_chunk::<DIGEST_LEN>())
@@ -393,9 +342,6 @@ fn load_wal(
             break;
         }
         let length = u32::from_be_bytes(*length) as usize;
-        if !(MIN_WAL_FRAME_BODY..=limit).contains(&length) {
-            return Err("Invalid Raft WAL frame length".into());
-        }
         let Some((body, rest)) = rest.split_at_checked(length) else {
             break;
         };
@@ -408,34 +354,26 @@ fn load_wal(
             }
             return Err("Checksum mismatch in a middle Raft WAL frame".into());
         }
-        apply_wal_frame(state, body, cfg.max_entry_bytes)?;
+        apply_wal_frame(state, body)?;
         frames = rest;
     }
     Ok((bytes.len() - frames.len()) as u64)
 }
 
-pub(super) fn load_state(path: &Path, cfg: &Config) -> Result<LoadedState, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+pub(super) fn load_state(path: &Path) -> Result<LoadedState, String> {
+    let bytes = match onetdns_core::fs::read_regular(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(LoadedState {
                 state: StableState::default(),
                 base_digest: None,
                 wal_len: 0,
             })
         }
-        Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
     };
-    let limit = cfg.max_state_bytes() as u64;
-    let bytes = onetdns_core::fs::read_limited(file, limit).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::FileTooLarge {
-            "Raft state file exceeds the size limit".to_string()
-        } else {
-            format!("Could not read the Raft state file: {error}")
-        }
-    })?;
-    let (mut state, base_digest) = decode_state(&bytes, cfg.max_entry_bytes)?;
-    let wal_len = load_wal(&wal_path(path), &base_digest, &mut state, cfg)?;
+    let (mut state, base_digest) = decode_state(&bytes)?;
+    let wal_len = load_wal(&wal_path(path), &base_digest, &mut state)?;
     Ok(LoadedState {
         state,
         base_digest: Some(base_digest),
@@ -444,17 +382,38 @@ pub(super) fn load_state(path: &Path, cfg: &Config) -> Result<LoadedState, Strin
 }
 
 fn reset_wal(path: &Path, base_digest: &[u8; DIGEST_LEN]) -> Result<(), String> {
-    write_state_file_atomic(path, &[WAL_MAGIC.as_slice(), base_digest].concat())
+    let header = [WAL_MAGIC.as_slice(), base_digest].concat();
+    write_atomic(path, |file| file.write_all(&header))
 }
 
-fn write_state_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_atomic<T>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+) -> Result<T, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             format!("Could not create the directory for the Raft state file: {error}")
         })?;
     }
-    onetdns_core::fs::atomic_write_private(path, bytes)
+    onetdns_core::fs::atomic_write_with(path, true, write)
         .map_err(|error| format!("Could not save the Raft state file: {error}"))
+}
+
+struct Digested<W> {
+    file: W,
+    hash: Sha256,
+}
+
+impl<W: Write> Write for Digested<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 #[cfg(test)]

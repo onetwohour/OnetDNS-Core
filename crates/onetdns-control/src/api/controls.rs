@@ -227,6 +227,8 @@ pub struct Controls {
 
     pub cluster_propose: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
 
+    pub cluster_voters: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
+
     /// Calls `dispatch` once, and undoes the change when the cluster does not commit it.
     pub cluster_write: Box<ClusterWrite>,
 
@@ -379,6 +381,11 @@ impl Controls {
             }),
             cluster_propose: Box::new(|_| {
                 Err("Raft high availability is not configured".to_string())
+            }),
+            cluster_voters: Box::new(|_| {
+                Err(ChangeError::Refused(
+                    "Raft high availability is not configured".to_string(),
+                ))
             }),
             cluster_write: Box::new(|_, _, _, dispatch| dispatch()),
             listeners_status: Box::new(|| "[]".to_string()),

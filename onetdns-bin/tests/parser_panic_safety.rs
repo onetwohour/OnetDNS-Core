@@ -347,12 +347,14 @@ fn parsers_never_panic_on_malformed_input() {
             onetdns_cluster::LogEntry {
                 term: 7,
                 index: 12,
+                kind: onetdns_cluster::raft::Kind::Part,
                 data: b"key=value".to_vec(),
             },
             onetdns_cluster::LogEntry {
                 term: 7,
                 index: 13,
-                data: Vec::new(),
+                kind: onetdns_cluster::raft::Kind::Voters,
+                data: [3u64, 5].map(u64::to_be_bytes).concat(),
             },
         ],
         leader_commit: 11,

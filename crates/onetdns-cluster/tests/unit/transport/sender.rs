@@ -13,6 +13,8 @@ fn acknowledged(match_index: u64) -> Msg {
         term: 1,
         success: true,
         match_index,
+        capacity: 0,
+        listed: 0,
     }
 }
 

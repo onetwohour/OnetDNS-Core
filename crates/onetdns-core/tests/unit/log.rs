@@ -166,7 +166,7 @@ fn json_lines_keep_each_field_under_its_own_key() {
         message,
     );
     let json = crate::json::parse(&line).unwrap();
-    fn text(value: Option<&crate::json::Json>) -> Option<&str> {
+    fn text<'a>(value: Option<&'a crate::json::Json<'_>>) -> Option<&'a str> {
         value.and_then(crate::json::Json::as_str)
     }
     assert_eq!(
