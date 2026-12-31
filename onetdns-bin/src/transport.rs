@@ -463,6 +463,15 @@ impl ListenerSet {
         }
     }
 
+    pub(crate) fn wake(&self) {
+        for (_, listener) in self.plain.lock_recover().iter() {
+            listener.wake();
+        }
+        if let Some((_, streams)) = &*self.streams.lock_recover() {
+            streams.wake();
+        }
+    }
+
     /// All are told before any is waited for, so their waits overlap.
     pub(crate) fn stop_reading(&self) {
         for (_, listener) in self.plain.lock_recover().iter_mut() {

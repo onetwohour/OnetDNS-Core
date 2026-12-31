@@ -134,7 +134,7 @@ impl CopiedRecords {
         copied
     }
 
-    fn push(&mut self, id: u64, record: &RecordView<'_>) {
+    pub(super) fn push(&mut self, id: u64, record: &RecordView<'_>) {
         self.ids.push(id);
         self.bytes.extend_from_slice(record.bytes());
     }
@@ -144,11 +144,17 @@ impl CopiedRecords {
         self.bytes.clear();
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, RecordView<'_>)> {
+        self.ids.iter().copied().zip(records(&self.bytes))
+    }
+
     pub(super) fn events(&self) -> impl Iterator<Item = QueryEvent> + '_ {
-        self.ids
-            .iter()
-            .zip(records(&self.bytes))
-            .map(|(id, record)| QueryEvent::from_record(*id, &record))
+        self.iter()
+            .map(|(id, record)| QueryEvent::from_record(id, &record))
     }
 }
 

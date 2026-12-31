@@ -104,6 +104,16 @@ fn respond_async_is_read_as_one_preference_among_others() {
 }
 
 #[test]
+fn every_overload_answer_says_when_to_ask_again() {
+    let head = |status: &str| {
+        let bytes = Response::new(status, "application/json", "", Vec::new()).into_bytes();
+        String::from_utf8(bytes).unwrap()
+    };
+    assert!(head("503 Service Unavailable").contains("\r\nRetry-After: 1\r\n"));
+    assert!(!head("500 Internal Server Error").contains("Retry-After"));
+}
+
+#[test]
 fn text_responses_declare_utf8() {
     let declared = |ctype| {
         let response = Response::new("200 OK", ctype, "", Vec::new());

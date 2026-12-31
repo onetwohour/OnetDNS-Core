@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 
-use onetdns_proto::{DnsClass, Message, Name, Record, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, RecordType, ResponseCode};
 
-use crate::keys::{extract_ds, ValidatedKeyEntry};
+use crate::keys::{DsEvidence, ValidatedKeyEntry};
 use crate::nameservers::NsLookups;
 use crate::response::{
     answer_zone_cut, extract_referral, hidden_zone_cut, is_authoritative_negative, is_closer,
@@ -29,6 +29,8 @@ pub(crate) struct Walk {
     collect_ds: bool,
 
     pub(crate) keys_seen: usize,
+
+    kept: usize,
 }
 
 pub(crate) struct NextQuery {
@@ -51,14 +53,29 @@ impl NextQuery {
 
 pub(crate) struct PendingReferral {
     pub(crate) zone: Name,
-    resp: Message,
+    ns_ttl: Option<u32>,
     ns_names: Vec<Name>,
 
     pub(crate) addrs: Vec<SocketAddr>,
     pub(crate) address_ttl: Option<u32>,
-    /// An answer carries no DS as a referral does, and without it a signed zone is Insecure.
-    pub(crate) ds_evidence: Option<Vec<Record>>,
+    pub(crate) ds: DsEvidence,
     pub(crate) lookups: NsLookups,
+}
+
+impl PendingReferral {
+    pub(crate) fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.zone.heap_bytes()
+            + names_bytes(&self.ns_names)
+            + self.addrs.capacity() * std::mem::size_of::<SocketAddr>()
+            + self.ds.footprint()
+            + self.lookups.footprint()
+    }
+}
+
+fn names_bytes(names: &Vec<Name>) -> usize {
+    let text = names.iter().map(Name::heap_bytes);
+    names.capacity() * std::mem::size_of::<Name>() + text.sum::<usize>()
 }
 
 pub(crate) enum StepOutcome {
@@ -106,29 +123,29 @@ impl Walk {
         } = start;
         let insecure = trust.as_ref().is_some_and(ValidatedKeyEntry::is_insecure);
         let depth = zone.num_labels();
-        let chain = vec![ZoneStep {
+        let step = ZoneStep {
             zone,
             servers,
             ns_names: vec![],
-            ds_records: vec![],
-            ds_rrsigs: vec![],
-            ds_nsec_records: vec![],
-            ds_nsec3_records: vec![],
-            ds_denial_rrsigs: vec![],
-            ds: vec![],
+            ds: DsEvidence::default(),
             start_trust: trust,
-        }];
+        };
         Self {
+            kept: step.footprint(),
+            chain: vec![step],
             qname,
             qtype,
             depth,
             minimize: true,
-            chain,
             failed: 0,
             lookups: NsLookups::default(),
             collect_ds: validate && !insecure,
             keys_seen: 0,
         }
+    }
+
+    pub(crate) fn footprint(&self) -> usize {
+        self.kept + self.lookups.footprint()
     }
 
     pub(crate) fn step(&self) -> &ZoneStep {
@@ -147,6 +164,7 @@ impl Walk {
         if let Some(step) = self.chain.last_mut() {
             self.failed = step.servers.len();
             step.servers.extend(found);
+            self.kept += std::mem::size_of_val(found);
         }
     }
 
@@ -173,18 +191,17 @@ pub(crate) struct ZoneStep {
     pub(crate) servers: Vec<SocketAddr>,
 
     pub(crate) ns_names: Vec<Name>,
-    pub(crate) ds_records: Vec<Record>,
-    pub(crate) ds_rrsigs: Vec<onetdns_dnssec::Rrsig>,
-    pub(crate) ds_nsec_records: Vec<Record>,
-    pub(crate) ds_nsec3_records: Vec<Record>,
-    pub(crate) ds_denial_rrsigs: Vec<Record>,
-    pub(crate) ds: Vec<onetdns_dnssec::Ds>,
+    pub(crate) ds: DsEvidence,
     pub(crate) start_trust: Option<ValidatedKeyEntry>,
 }
 
 impl ZoneStep {
-    pub(crate) fn has_supported_ds(&self) -> bool {
-        !self.ds_records.is_empty() && self.ds.iter().any(onetdns_dnssec::ds_is_supported)
+    pub(crate) fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.zone.heap_bytes()
+            + self.servers.capacity() * std::mem::size_of::<SocketAddr>()
+            + names_bytes(&self.ns_names)
+            + self.ds.footprint()
     }
 }
 
@@ -245,12 +262,12 @@ impl Recursor {
                         apex.to_ascii_lower()
                     );
                     let pending = PendingReferral {
+                        ns_ttl: min_ns_ttl(&resp, &apex),
                         zone: apex,
-                        resp,
                         ns_names: walk.step().ns_names.clone(),
                         addrs: walk.servers().to_vec(),
                         address_ttl: None,
-                        ds_evidence: None,
+                        ds: DsEvidence::default(),
                         lookups: walk.lookups.clone(),
                     };
                     return self.follow_cut(walk, pending);
@@ -296,12 +313,12 @@ impl Recursor {
             );
             let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
             let pending = PendingReferral {
+                ns_ttl: min_ns_ttl(&resp, &plan.mname),
                 zone: plan.mname.clone(),
-                resp,
                 ns_names,
                 addrs,
                 address_ttl,
-                ds_evidence: None,
+                ds: DsEvidence::default(),
                 lookups: NsLookups::of(missing),
             };
             return self.follow_cut(walk, pending);
@@ -324,13 +341,16 @@ impl Recursor {
         match referral_zone {
             Some(nz) if is_closer(&nz, walk.zone()) && is_within(&walk.qname, &nz) => {
                 let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
+                let ds = walk
+                    .collect_ds
+                    .then(|| DsEvidence::of(&resp.authorities, &nz));
                 let pending = PendingReferral {
+                    ns_ttl: min_ns_ttl(&resp, &nz),
                     zone: nz,
-                    resp,
                     ns_names,
                     addrs,
                     address_ttl,
-                    ds_evidence: None,
+                    ds: ds.unwrap_or_default(),
                     lookups: NsLookups::of(missing),
                 };
                 self.descend(walk, pending)
@@ -367,6 +387,7 @@ impl Recursor {
         }
     }
 
+    /// An answer carries no DS as a referral does, and without it a signed zone is Insecure.
     fn follow_cut(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
         if walk.collect_ds {
             StepOutcome::NeedDs(Box::new(pending))
@@ -391,11 +412,11 @@ impl Recursor {
     pub(crate) fn finish_referral(&self, walk: &mut Walk, pending: PendingReferral) -> StepOutcome {
         let PendingReferral {
             zone: nz,
-            resp,
+            ns_ttl,
             ns_names,
             mut addrs,
             address_ttl,
-            ds_evidence,
+            ds,
             lookups,
         } = pending;
         addrs.sort_unstable();
@@ -410,30 +431,20 @@ impl Recursor {
             nz.to_ascii_lower(),
             addrs.len()
         );
-        if let Some(ttl) = min_ns_ttl(&resp, &nz) {
+        if let Some(ttl) = ns_ttl {
             self.deleg_store(&nz, &addrs, address_ttl.map_or(ttl, |a| a.min(ttl)));
         }
 
-        let (ds_records, ds_rrsigs, ds_nsec_records, ds_nsec3_records, ds_denial_rrsigs, ds) =
-            if walk.collect_ds {
-                extract_ds(ds_evidence.as_deref().unwrap_or(&resp.authorities), &nz)
-            } else {
-                (vec![], vec![], vec![], vec![], vec![], vec![])
-            };
         let step = ZoneStep {
             zone: nz,
             servers: addrs,
             ns_names,
-            ds_records,
-            ds_rrsigs,
-            ds_nsec_records,
-            ds_nsec3_records,
-            ds_denial_rrsigs,
             ds,
             start_trust: None,
         };
-        walk.collect_ds &= step.has_supported_ds();
+        walk.collect_ds &= step.ds.is_supported();
         walk.depth = step.zone.num_labels();
+        walk.kept += step.footprint();
         walk.chain.push(step);
         walk.failed = 0;
         walk.lookups = lookups;

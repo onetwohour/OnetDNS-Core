@@ -1,4 +1,43 @@
 use super::*;
+
+#[test]
+fn glue_goes_to_the_name_servers_that_it_names() {
+    let names = |names: &[&str]| -> Vec<Name> {
+        let names = names.iter().map(|name| Name::from_str(name));
+        names.map(Result::unwrap).collect()
+    };
+    let glue = |name: &str, ttl, last| {
+        let rdata = RData::A(std::net::Ipv4Addr::new(9, 9, 9, last));
+        Record::new(Name::from_str(name).unwrap(), ttl, rdata)
+    };
+    let mut other_class = glue("late.zone.test", 1, 9);
+    other_class.class = DnsClass(3);
+    let mut resp = Message::default();
+    resp.additionals = vec![
+        glue("NS2.zone.TEST", 60, 2),
+        glue("ns1.zone.test", 30, 1),
+        glue("ns1.zone.test", 40, 2),
+        glue("nobody.zone.test", 2, 3),
+        glue("ns.elsewhere.test", 3, 4),
+        other_class,
+    ];
+    let servers = names(&[
+        "late.zone.test",
+        "ns2.zone.test",
+        "ns.elsewhere.test",
+        "a.zone.test",
+        "Ns1.zone.test",
+        "LATE.zone.test",
+    ]);
+    let recursor = Recursor::new(vec![], Duration::from_secs(1));
+    let zone = Name::from_str("zone.test").unwrap();
+    let (addrs, missing, ttl) = recursor.glue_addrs(&resp, &servers, &zone);
+    let at = |last| SocketAddr::from(([9, 9, 9, last], recursor.port));
+    assert_eq!(addrs, [at(1), at(2)]);
+    let wanted = names(&["late.zone.test", "ns.elsewhere.test", "a.zone.test"]);
+    assert_eq!(missing, wanted, "받은 순서대로 한 번씩만 찾아야 합니다");
+    assert_eq!(ttl, Some(30));
+}
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -356,10 +395,10 @@ fn recursive_state_caches_enforce_exact_lru_capacity() {
 
     let key1 = name_key("key1.test");
     let key2 = name_key("key2.test");
-    rec.dnskey_store(key1.clone(), vec![], vec![], 300);
-    rec.dnskey_store(key2.clone(), vec![], vec![], 300);
+    rec.dnskey_store(key1.clone(), Default::default(), 300);
+    rec.dnskey_store(key2.clone(), Default::default(), 300);
     assert!(rec.dnskey_cached(&key1).is_some());
-    rec.dnskey_store(name_key("key3.test"), vec![], vec![], 300);
+    rec.dnskey_store(name_key("key3.test"), Default::default(), 300);
     assert!(rec.dnskey_cached(&key2).is_none());
     assert_eq!(
         rec.dnskey_cache.each().map(|map| map.len()).sum::<usize>(),

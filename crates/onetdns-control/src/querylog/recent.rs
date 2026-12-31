@@ -97,10 +97,6 @@ impl Held {
 }
 
 impl RecentLog {
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
     /// IDs start at 1; 0 stands for none.
     pub(crate) fn next_id(&self) -> u64 {
         self.next_id.max(1)
@@ -211,6 +207,11 @@ impl RecentLog {
     }
 
     pub(crate) fn trim(&mut self, cap: usize, cutoff_us: u64) {
+        let mut held: usize = self.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
+        while self.chunks.len() > 1 && held > cap.saturating_mul(record::MAX_WITHOUT_TEXT) {
+            held -= self.chunks[0].bytes.len();
+            self.pop_chunk();
+        }
         while self.len > cap {
             let excess = self.len - cap;
             let front = &self.chunks[0];
@@ -305,28 +306,31 @@ impl RecentLog {
             }
             index -= kept;
         }
-        let (skip, skip_at) = (self.skip, self.skip_at);
-        self.chunks
-            .iter()
-            .enumerate()
-            .skip(start)
-            .flat_map(move |(at, chunk)| {
-                let (mut offset, mut id) = if at == 0 {
-                    (skip_at, chunk.first_id.saturating_add(skip as u64))
-                } else {
-                    (0, chunk.first_id)
-                };
-                let mut pass = if at == start { index } else { 0 };
-                std::iter::from_fn(move || loop {
-                    let record = RecordView::parse(chunk.bytes.get(offset..)?)?;
-                    offset += record.bytes().len();
-                    id = id.saturating_add(1);
-                    if pass == 0 {
-                        return Some((id - 1, record));
-                    }
-                    pass -= 1;
-                })
-            })
+        (start..self.chunks.len())
+            .flat_map(move |at| self.chunk(at).skip(if at == start { index } else { 0 }))
+    }
+
+    pub(crate) fn newest_first(&self) -> impl Iterator<Item = (u64, RecordView<'_>)> {
+        (0..self.chunks.len()).rev().flat_map(|at| {
+            let records: Vec<_> = self.chunk(at).collect();
+            records.into_iter().rev()
+        })
+    }
+
+    fn chunk(&self, at: usize) -> impl Iterator<Item = (u64, RecordView<'_>)> {
+        let chunk = &self.chunks[at];
+        let (skip, mut offset) = if at == 0 {
+            (self.skip, self.skip_at)
+        } else {
+            (0, 0)
+        };
+        let mut id = chunk.first_id.saturating_add(skip as u64);
+        std::iter::from_fn(move || {
+            let record = RecordView::parse(chunk.bytes.get(offset..)?)?;
+            offset += record.bytes().len();
+            id = id.saturating_add(1);
+            Some((id - 1, record))
+        })
     }
 
     pub(crate) fn index_after(&self, id: u64) -> usize {

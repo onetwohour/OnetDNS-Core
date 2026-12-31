@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use onetdns_config::Config;
@@ -27,7 +27,7 @@ use crate::resolver::upstream::build_forward_backend;
 use crate::resolver::PreparedChain;
 use crate::threads::JobGroup;
 use crate::tls_material::install_upstream_tls_policy;
-use crate::transport::{PreparedTls, TlsSlots};
+use crate::transport::{ListenerSet, PreparedTls, TlsSlots};
 use crate::zones::notify::NotifyTargets;
 use crate::zones::{check_zone_files, read_sources, Basis, SourceRead, ZoneBuild, ZoneState};
 use crate::{cache, native, os::mac, resolver};
@@ -119,6 +119,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
+    pub(crate) listeners: Arc<OnceLock<Weak<ListenerSet>>>,
     pub(crate) self_signed_tls: Option<std::path::PathBuf>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     pub(crate) mac_cache: Arc<mac::MacCache>,
@@ -976,6 +977,9 @@ impl HotApplyDeps {
         };
         let lanes = features.lanes;
         state.features.store(Arc::new(features));
+        if let Some(listeners) = self.listeners.get().and_then(Weak::upgrade) {
+            listeners.wake();
+        }
         if lanes != current.lanes {
             onetdns_core::debug!(
                 event = "do53.lane_switch",

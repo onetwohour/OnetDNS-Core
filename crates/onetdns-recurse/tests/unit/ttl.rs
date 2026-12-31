@@ -55,7 +55,7 @@ fn configured_max_ttl_bounds_every_recursive_cache() {
 
     rec.ns_addr_store(&ns, RecordType::A, &[address], 300);
     rec.deleg_store(&zone, &[SocketAddr::new(address, 53)], 300);
-    rec.dnskey_store(key.clone(), vec![], vec![], 300);
+    rec.dnskey_store(key.clone(), Default::default(), 300);
 
     let now = cache_now_millis();
     let configured_max = Duration::from_secs(5);

@@ -79,15 +79,16 @@ fn an_anonymizing_recorder_masks_loaded_and_carried_clients() {
     assert!(!text.contains("192.0.2.1"), "{text}");
     assert!(text.contains("192.0.2.0"), "{text}");
     new.save_now().unwrap();
-    let mut hits = crate::querylog::store::Hits::default();
+    let mut clients: Vec<String> = Vec::new();
     crate::querylog::store::search(
         &stats.disk.lock_recover().clone().unwrap().catalog(),
         &crate::querylog::LogQuery::default(),
-        usize::MAX,
-        u64::MAX,
-        &mut hits,
+        None,
+        |_, record| {
+            clients.push(record.client().to_string());
+            true
+        },
     );
-    let clients: Vec<String> = hits.iter().map(|(_, r)| r.client().to_string()).collect();
     assert_eq!(clients, ["192.0.2.0"], "저장소에 전체 주소가 남았다");
     drop((new, stats));
 }

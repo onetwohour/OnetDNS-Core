@@ -51,11 +51,8 @@ impl Signal {
         sleep(time, &[self])
     }
 
-    /// May end early.
     pub fn wait_readable(&self, socket: &dyn AsSocket, time: Duration) {
-        if !self.is_raised() {
-            wait_once(&[self], Some(socket), time);
-        }
+        wait_readable(&[self], &[socket], time);
     }
 }
 
@@ -69,29 +66,36 @@ pub fn sleep(time: Duration, signals: &[&Signal]) -> bool {
         if left.is_zero() {
             return false;
         }
-        wait_once(signals, None, left.min(RESUME_LAG));
+        wait_once(signals, &[], left.min(RESUME_LAG));
     }
 }
 
 pub fn wait_any(signals: &[&Signal]) {
     while !any_raised(signals) {
-        wait_once(signals, None, Duration::MAX);
+        wait_once(signals, &[], Duration::MAX);
     }
 }
 
-fn any_raised(signals: &[&Signal]) -> bool {
+/// May end early.
+pub fn wait_readable(signals: &[&Signal], sockets: &[&dyn AsSocket], time: Duration) {
+    if !any_raised(signals) {
+        wait_once(signals, sockets, time);
+    }
+}
+
+pub fn any_raised(signals: &[&Signal]) -> bool {
     signals.iter().any(|signal| signal.is_raised())
 }
 
 /// Ends early, after a pause, when the system refuses the wait.
-fn wait_once(signals: &[&Signal], socket: Option<&dyn AsSocket>, time: Duration) {
+fn wait_once(signals: &[&Signal], sockets: &[&dyn AsSocket], time: Duration) {
     if signals.iter().any(|signal| signal.socket().is_err()) {
         return;
     }
     let wakers = signals.iter().filter_map(|signal| signal.waker.get());
     let watched = wakers
         .map(|waker| waker.socket() as &dyn AsSocket)
-        .chain(socket)
+        .chain(sockets.iter().copied())
         .map(|socket| (socket, Interest::Read));
     if any_ready(watched, time).is_err() {
         std::thread::sleep(time.min(ACCEPT_RETRY));

@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
 use super::channel::{self, Reply, Start};
@@ -90,8 +91,8 @@ pub(crate) fn request_successor() -> Requested {
 }
 
 /// The supervisor's verdict decides, not `handed`.
-pub fn settle(handed: bool, abort: &dyn Fn() -> bool) -> bool {
-    let ends = channel::settle(handed, abort);
+pub fn settle(handed: bool, stop: &[&Signal]) -> bool {
+    let ends = channel::settle(handed, stop);
     if !ends {
         HANDING_OVER.store(false, Ordering::Release);
     }

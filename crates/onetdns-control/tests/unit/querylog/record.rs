@@ -47,7 +47,7 @@ fn a_record_keeps_the_client_entry_it_matched() {
     );
     let found = |params: &str, record: &RecordView| {
         let (query, _) = crate::querylog::LogQuery::from_params(params).unwrap();
-        query.matches(record, &mut Vec::new())
+        query.matches(record, &mut String::new())
     };
     assert!(found("profile=Kids&profile_by=mac", &record));
     assert!(
@@ -75,13 +75,12 @@ fn a_record_keeps_the_client_entry_it_matched() {
 
 #[test]
 fn a_full_record_keeps_the_whole_policy_and_what_matched_it() {
-    let long = "u".repeat(MAX_TEXT);
-    for fill in 0..=MAX_TEXT {
+    let long = "u".repeat(MAX_RECORD);
+    let bare = encode_one("ads.example", &diag()).len();
+    for fill in MAX_RECORD - bare - 40..=MAX_RECORD - bare {
         let diag = EventDiag {
+            reason: &long[..fill],
             stage: &long,
-            upstream: &long[..fill],
-            rule: &long,
-            list: &long,
             profile: Some(("Kids", ClientSource::Neighbor)),
             ..diag()
         };
@@ -90,22 +89,35 @@ fn a_full_record_keeps_the_whole_policy_and_what_matched_it() {
         assert_eq!(
             (record.text(Tag::Profile), record.profile_by()),
             ("Kids", Some(ClientSource::Neighbor)),
-            "업스트림 {fill}바이트"
+            "이유 {fill}바이트"
         );
     }
 
-    let policy = "k".repeat(MAX_RECORD);
-    let diag = EventDiag {
-        profile: Some((policy.as_str(), ClientSource::Neighbor)),
-        ..diag()
-    };
-    let bytes = encode_one("ads.example", &diag);
-    let record = RecordView::parse(&bytes).unwrap();
-    assert_eq!(
-        (record.text(Tag::Profile), record.profile_by()),
-        ("", None),
-        "레코드에 다 들어가지 않는 정책 이름은 잘라 쓰지 않아야 합니다"
-    );
+    let bare = encode_one("ads.example", &EventDiag::default()).len();
+    for len in MAX_RECORD - bare - 12..=MAX_RECORD - bare {
+        let text = &long[..len];
+        let policy = EventDiag {
+            profile: Some((text, ClientSource::Neighbor)),
+            ..Default::default()
+        };
+        let client = EventDiag {
+            client_id: text,
+            ..Default::default()
+        };
+        for diag in [policy, client] {
+            let bytes = encode_one("ads.example", &diag);
+            assert!(bytes.len() <= MAX_RECORD, "이름 {len}바이트");
+            let record = RecordView::parse(&bytes).unwrap();
+            let (policy, client) = (record.text(Tag::Profile), record.text(Tag::ClientId));
+            assert!(
+                [policy, client]
+                    .iter()
+                    .all(|kept| kept.is_empty() || *kept == text),
+                "레코드에 다 들어가지 않는 이름은 잘라 쓰지 않아야 합니다"
+            );
+            assert_eq!(policy.is_empty(), record.profile_by().is_none());
+        }
+    }
 }
 
 #[test]
@@ -287,7 +299,7 @@ fn malformed_bytes_are_refused_not_read() {
         "길이 64 레이블을 받아들였다"
     );
     let mut bad_text = bytes.clone();
-    let at = HEADER_LEN + bytes[NAME_LEN] as usize + 3;
+    let at = field_span(&bytes, Tag::Reason).unwrap().start + FIELD_HEAD;
     bad_text[at] = 0xFF;
     assert!(
         RecordView::parse(&bad_text).is_none(),
@@ -302,7 +314,7 @@ fn malformed_bytes_are_refused_not_read() {
 }
 
 #[test]
-fn long_fields_are_cut_and_the_record_stays_bounded() {
+fn long_fields_are_cut_only_where_the_record_ends() {
     let long = "é".repeat(5_000);
     let long_answers: Vec<Record> = (0..9)
         .map(|_| {
@@ -331,8 +343,12 @@ fn long_fields_are_cut_and_the_record_stays_bounded() {
         bytes.len()
     );
     let record = RecordView::parse(&bytes).expect("잘린 레코드가 깨졌다");
-    assert!(record.text(Tag::Reason).len() <= MAX_TEXT);
-    assert!(record.text(Tag::Reason).chars().all(|c| c == 'é'));
+    for whole in [Tag::ClientId, Tag::Reason, Tag::Rule] {
+        assert_eq!(record.text(whole), long, "{whole:?} 를 잘랐다");
+    }
+    let cut = record.text(Tag::Detail);
+    assert!(!cut.is_empty() && cut.len() < long.len());
+    assert!(cut.chars().all(|c| c == 'é'));
 }
 
 #[test]
@@ -352,10 +368,10 @@ fn answers_are_summarized_straight_into_the_record() {
     };
     let bytes = encode_one("a.example", &diag);
     let record = RecordView::parse(&bytes).unwrap();
-    let mut text = Vec::new();
-    record.answers_text(&mut text);
+    let mut text = String::new();
+    record.write_answers(&mut text);
     assert_eq!(
-        std::str::from_utf8(&text).unwrap(),
+        text,
         "A 192.0.2.1 · A 192.0.2.2 · A 192.0.2.3 · A 192.0.2.4 · A 192.0.2.5 · +2 more"
     );
 }
@@ -409,9 +425,9 @@ fn stored_answers_read_as_the_summary_did() {
             },
         );
         let record = RecordView::parse(&bytes).expect("저장한 답을 읽지 못했다");
-        let mut text = Vec::new();
-        record.answers_text(&mut text);
-        assert_eq!(std::str::from_utf8(&text).unwrap(), expected, "{rdata:?}");
+        let mut text = String::new();
+        record.write_answers(&mut text);
+        assert_eq!(text, expected, "{rdata:?}");
     }
 }
 
@@ -450,18 +466,19 @@ fn masking_rewrites_only_the_client() {
 
 #[test]
 fn name_text_reads_as_the_dashboard_shows_the_name() {
-    let mut out = Vec::new();
     for name in ["WWW.Example.COM.", r"My\032Printer.a\.b\200.test.", "."] {
         let name = Name::from_str(name).unwrap();
-        name_text(name.as_uncompressed_wire(), &mut out);
+        let mut out = String::new();
+        write_name_text(&mut out, name.as_uncompressed_wire());
         let shown = name.to_string().to_ascii_lowercase();
         let shown = if shown == "." {
             "."
         } else {
             shown.trim_end_matches('.')
         };
-        assert_eq!(std::str::from_utf8(&out).unwrap(), shown);
+        assert_eq!(out, shown);
     }
-    name_text(&[], &mut out);
+    let mut out = String::new();
+    write_name_text(&mut out, &[]);
     assert!(out.is_empty(), "질문이 없는 질의에 이름이 생겼다");
 }

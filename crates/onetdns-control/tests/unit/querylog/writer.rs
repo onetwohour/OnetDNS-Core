@@ -1,5 +1,5 @@
 use super::*;
-use crate::querylog::store::{search, Hits};
+use crate::querylog::store::search;
 use crate::querylog::testing::batch;
 use crate::querylog::LogQuery;
 use onetdns_core::test_scratch::ScratchDir;
@@ -30,9 +30,12 @@ fn a_mask_that_failed_is_tried_again() {
             client: Some("192.0.2.1/32".parse().unwrap()),
             ..LogQuery::default()
         };
-        let mut hits = Hits::default();
-        search(&disk.catalog(), &query, usize::MAX, u64::MAX, &mut hits);
-        hits.len()
+        let mut found = 0;
+        search(&disk.catalog(), &query, None, |_, _| {
+            found += 1;
+            true
+        });
+        found
     };
     disk.mask(AnonymizePrefixes { v4: 16, v6: 48 });
     disk.sync().unwrap();

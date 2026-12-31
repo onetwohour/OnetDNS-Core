@@ -3,8 +3,9 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::memory::queue_room;
 use onetdns_core::poll::{Interest, Poller, Ready, Watch, WAITER};
 use onetdns_core::udp::DRAIN_LIMIT;
@@ -22,11 +23,10 @@ pub(super) struct Post {
     listener: Watch,
     /// What the kernel would have spent had they stayed unread.
     capacity: usize,
-    poll: Duration,
 }
 
 impl Post {
-    pub(super) fn new(sock: &UdpSocket, poll: Duration) -> io::Result<Self> {
+    pub(super) fn new(sock: &UdpSocket) -> io::Result<Self> {
         let poller = Poller::new()?;
         let mut listener = Watch::default();
         listener.follow(&poller, sock, Interest::Read, WAITER)?;
@@ -34,7 +34,6 @@ impl Post {
             poller,
             listener,
             capacity: onetdns_core::udp::receive_buffer(sock)?,
-            poll,
         })
     }
 }
@@ -51,7 +50,6 @@ struct Driver<'a, H> {
     reader: &'a Reader<'a, H>,
     poller: &'a Poller,
     listener: &'a mut Watch,
-    poll: Duration,
     intake: Intake<'a>,
     batch: Batch,
     writer: Writer,
@@ -66,7 +64,6 @@ impl<'a, H: Handler> Driver<'a, H> {
             reader,
             poller,
             listener: &mut post.listener,
-            poll: post.poll,
             intake: Intake {
                 lane: reader.handler.lane(poller),
                 fallbacks: reader.fallbacks,
@@ -98,7 +95,7 @@ impl<'a, H: Handler> Driver<'a, H> {
         let spares = self.reader.fallbacks.work();
         self.now = Instant::now();
         while !self.reader.shutdown.load(Ordering::Relaxed) && !spares.owes() && !self.finished() {
-            self.turn(sock, self.now + self.poll);
+            self.turn(sock, None);
         }
     }
 
@@ -106,10 +103,10 @@ impl<'a, H: Handler> Driver<'a, H> {
     fn drain(&mut self, sock: &UdpSocket) {
         let _ = self.listener.end(self.poller, sock);
         self.now = Instant::now();
-        let until = self.reader.fallbacks.work().drain_until.get();
+        let until = self.reader.fallbacks.work().shared.drain_until.get();
         let until = until.copied().unwrap_or(self.now + DRAIN_LIMIT);
         while self.intake.busy() && self.now < until {
-            self.turn(sock, until);
+            self.turn(sock, Some(until));
         }
         FALLBACKS_DROPPED.add(self.intake.waiting.len() as u64);
     }
@@ -119,15 +116,16 @@ impl<'a, H: Handler> Driver<'a, H> {
     }
 
     /// One batch of each kind, or the exchanges in flight would wait behind a backlog.
-    fn turn(&mut self, sock: &UdpSocket, until: Instant) {
+    fn turn(&mut self, sock: &UdpSocket, until: Option<Instant>) {
         let until = if self.intake.has_next() {
-            self.now
+            Some(self.now)
         } else {
+            let retry = (!self.intake.waiting.is_empty()).then(|| self.now + ACCEPT_RETRY);
             let wake = self.intake.lane.next_wake();
-            wake.map_or(until, |wake| wake.min(until))
+            wake.into_iter().chain(retry).chain(until).min()
         };
-        let timeout = until.saturating_duration_since(self.now);
-        if let Err(error) = self.poller.wait(&mut self.ready, Some(timeout)) {
+        let timeout = until.map(|until| until.saturating_duration_since(self.now));
+        if let Err(error) = self.poller.wait(&mut self.ready, timeout) {
             recv_failed(&error);
         }
         let now = Now::read();

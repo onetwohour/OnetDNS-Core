@@ -56,6 +56,12 @@ impl PlainListener {
         self.tcp.as_ref().map(StreamListener::addr)
     }
 
+    pub(super) fn wake(&self) {
+        if let Some(udp) = &self.udp {
+            udp.wake();
+        }
+    }
+
     pub(super) fn signal_stop(&mut self) {
         if let Some(udp) = &mut self.udp {
             udp.signal_stop();

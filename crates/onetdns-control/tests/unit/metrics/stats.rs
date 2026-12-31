@@ -18,7 +18,7 @@ fn a_search_pages_through_the_store_and_the_recent_log() {
         }
         recorder.save_now().unwrap();
         let page = |query: &LogQuery| {
-            let page = json::parse(&stats.search_json(query, 2)).unwrap();
+            let page = json::parse(&stats.search_json(query, 2, usize::MAX)).unwrap();
             let names: Vec<String> = page
                 .get("queries")
                 .and_then(json::Json::as_array)
@@ -39,6 +39,45 @@ fn a_search_pages_through_the_store_and_the_recent_log() {
         assert_eq!(end, None);
         let (by_client, _) = page(&LogQuery::from_params("q=192.0.2.1").unwrap().0);
         assert_eq!(by_client.len(), 2, "q 가 클라이언트 주소를 찾지 못했다");
+        drop((recorder, stats));
+    }
+}
+
+#[test]
+fn a_page_ends_before_it_outgrows_the_memory_for_answers() {
+    const ROOM: usize = 4096;
+    let dir = ScratchDir::new();
+    for persist in [with_store(&dir), PersistOpts::default()] {
+        let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
+        for index in 0..40 {
+            ask(
+                &recorder,
+                &format!("n{index}.example"),
+                Action::Resolved,
+                true,
+            );
+        }
+        recorder.save_now().unwrap();
+        let (mut query, mut seen, mut pages) = (LogQuery::default(), 0, 0);
+        loop {
+            let page = stats.search_json(&query, usize::MAX, ROOM);
+            assert!(
+                page.capacity() <= ROOM,
+                "{}바이트를 쥐었다",
+                page.capacity()
+            );
+            let page = json::parse(&page).unwrap();
+            let found = page.get("queries").and_then(json::Json::as_array).unwrap();
+            assert!(!found.is_empty() || pages > 0);
+            seen += found.len();
+            pages += 1;
+            query.before = page.get("next_before").and_then(json::Json::as_u64);
+            if query.before.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, 40);
+        assert!(pages > 2, "{pages}쪽에 다 담았다");
         drop((recorder, stats));
     }
 }
@@ -522,7 +561,7 @@ fn searches_move_to_a_new_store_when_it_takes_over() {
     let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
     ask(&recorder, "old.example", Action::Resolved, true);
     recorder.save_now().unwrap();
-    let found = |stats: &Stats| stats.search_json(&LogQuery::default(), 10);
+    let found = |stats: &Stats| stats.search_json(&LogQuery::default(), 10, usize::MAX);
     let store = open_store(new.querylog_store.as_ref().unwrap()).unwrap();
     let (disk, base) = stats.start_writer(store, 3_600).unwrap();
     let during = found(&stats);
@@ -622,7 +661,7 @@ fn a_run_with_anonymization_masks_what_earlier_runs_saved() {
     };
     let found = |stats: &Stats| {
         let (query, _) = LogQuery::from_params("client=192.0.2.1").unwrap();
-        let page = json::parse(&stats.search_json(&query, 8)).unwrap();
+        let page = json::parse(&stats.search_json(&query, 8, usize::MAX)).unwrap();
         page.get("queries")
             .and_then(json::Json::as_array)
             .unwrap()
@@ -691,7 +730,7 @@ fn a_search_leaves_out_records_past_retention() {
     ask(&recorder, "old.example", Action::Resolved, true);
     recorder.save_now().unwrap();
     let found = || {
-        let page = json::parse(&stats.search_json(&LogQuery::default(), 8)).unwrap();
+        let page = json::parse(&stats.search_json(&LogQuery::default(), 8, usize::MAX)).unwrap();
         page.get("queries")
             .and_then(json::Json::as_array)
             .unwrap()

@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::poll::{Interest, Poller, Ready, Watch};
 use onetdns_proto::{Message, Writer};
 
@@ -62,6 +63,17 @@ impl Script {
 
     pub(crate) fn rounds(&self) -> usize {
         self.rounds.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn assert_only_retries(&self) {
+        let (rounds, began) = (self.rounds(), Instant::now());
+        std::thread::sleep(Duration::from_millis(200));
+        let rounds = self.rounds() - rounds;
+        let retries = began.elapsed().as_millis() / ACCEPT_RETRY.as_millis();
+        assert!(
+            rounds as u128 <= retries + 10,
+            "자리를 기다리는 동안 {rounds}번 헛돌았습니다"
+        );
     }
 }
 

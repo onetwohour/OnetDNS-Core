@@ -11,17 +11,6 @@ fn worker_count_logic() {
 }
 
 #[test]
-fn poll_interval_is_bounded_for_public_runtime_callers() {
-    let kept = Duration::from_millis(100);
-    assert_eq!(poll_interval(Duration::ZERO), Duration::from_millis(1));
-    assert_eq!(poll_interval(kept), kept);
-    assert_eq!(
-        poll_interval(Duration::from_secs(60)),
-        Duration::from_secs(1)
-    );
-}
-
-#[test]
 fn udp_sockets_are_grouped_so_workers_can_share_one_client() {
     let cpus = std::thread::available_parallelism()
         .map(|count| count.get())

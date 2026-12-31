@@ -177,17 +177,18 @@ impl Recursor {
             } else {
                 self.step_keys(step, fetched)?
             };
-            let below = decided.get(i + 1);
+            let below = decided.get(i + 1).map(|step| step.ds.clone());
+            let below = below.unwrap_or_default();
             links.push(onetdns_dnssec::ChainLink {
                 zone: step.zone.clone(),
                 dnskeys,
                 dnskey_rrsigs,
-                ds_records: below.map_or(vec![], |step| step.ds_records.clone()),
-                ds_rrsigs: below.map_or(vec![], |step| step.ds_rrsigs.clone()),
-                ds_nsec_records: below.map_or(vec![], |step| step.ds_nsec_records.clone()),
-                ds_nsec3_records: below.map_or(vec![], |step| step.ds_nsec3_records.clone()),
-                ds_denial_rrsigs: below.map_or(vec![], |step| step.ds_denial_rrsigs.clone()),
-                ds: below.map_or(vec![], |step| step.ds.clone()),
+                ds_records: below.records,
+                ds_rrsigs: below.rrsigs,
+                ds_nsec_records: below.nsec,
+                ds_nsec3_records: below.nsec3,
+                ds_denial_rrsigs: below.denial_rrsigs,
+                ds: below.parsed,
             });
         }
         Ok(links)

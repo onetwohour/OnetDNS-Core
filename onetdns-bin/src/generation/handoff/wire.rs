@@ -3,11 +3,12 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory;
+use onetdns_core::signal::{any_raised, Signal};
 use zeroize::Zeroizing;
 
 use super::{
     Carried, FromPredecessor, FromSuccessor, Link, LinkError, ListeningSocket, SocketPool,
-    SocketRole, LINK_POLL,
+    SocketRole,
 };
 use crate::transport::TicketKeys;
 
@@ -22,7 +23,9 @@ use windows as sys;
 
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) use sys::pair;
-pub(crate) use sys::{Passed, Stream};
+#[cfg(windows)]
+pub(crate) use sys::wait_for;
+pub(crate) use sys::{wait, Passed, Stream};
 
 /// Changes only for what a reader must not skip; values may be added at a message's end.
 pub(crate) const PROTOCOL: u32 = 1;
@@ -90,21 +93,21 @@ pub(crate) fn send(stream: &Stream, frame: &Frame) -> io::Result<()> {
 pub(crate) fn recv(
     stream: &Stream,
     deadline: Instant,
-    abort: &dyn Fn() -> bool,
+    stop: &[&Signal],
 ) -> Result<Frame, LinkError> {
     let mut reader = FrameReader::default();
     loop {
-        if abort() {
+        if any_raised(stop) {
             return Err(LinkError::Aborted);
+        }
+        if let Some(frame) = reader.read(stream)? {
+            return Ok(frame);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(LinkError::TimedOut);
         }
-        sys::set_read_timeout(stream, left.min(LINK_POLL)).map_err(|_| LinkError::Gone)?;
-        if let Some(frame) = reader.read(stream)? {
-            return Ok(frame);
-        }
+        wait(stop, &[stream], left);
     }
 }
 
@@ -163,14 +166,7 @@ impl FrameReader {
                 Ok(0) => return Err(LinkError::Gone),
                 Ok(received) => self.filled += received,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Ok(None)
-                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     return Err(LinkError::Unreadable)
                 }
@@ -201,12 +197,8 @@ impl<Out: Message, In: Message> Link<Out, In> {
         send(&self.stream, &message.encode()).map_err(|_| LinkError::Gone)
     }
 
-    pub(crate) fn recv(
-        &self,
-        deadline: Instant,
-        abort: &dyn Fn() -> bool,
-    ) -> Result<In, LinkError> {
-        In::decode(recv(&self.stream, deadline, abort)?)
+    pub(crate) fn recv(&self, deadline: Instant, stop: &[&Signal]) -> Result<In, LinkError> {
+        In::decode(recv(&self.stream, deadline, stop)?)
     }
 }
 
@@ -223,7 +215,7 @@ pub(crate) fn introduced(
     stream: &Stream,
     deadline: Instant,
 ) -> Result<Zeroizing<[u8; 32]>, LinkError> {
-    let frame = recv(stream, deadline, &|| false)?;
+    let frame = recv(stream, deadline, &[])?;
     if frame.kind != HELLO || !frame.fds.is_empty() {
         return Err(LinkError::Unreadable);
     }

@@ -15,7 +15,7 @@ use super::record::{self, Frame, RecordView};
 use crate::metrics::AnonymizePrefixes;
 
 mod search;
-pub(crate) use search::{search, Hits, Scan};
+pub(crate) use search::search;
 
 const DATA_MAGIC: [u8; 8] = *b"ONETQLOG";
 const INDEX_MAGIC: [u8; 8] = *b"ONETQIDX";
@@ -25,13 +25,7 @@ const FILE_HEADER: u64 = 64;
 const CHUNK_HEADER: usize = 24;
 const ENTRY_FIXED: usize = 80;
 const CHUNK_TARGET: usize = 64 * 1024;
-/// Filters are capped at `BLOOM_MAX`, so a bigger block would pass more searches.
-const BLOCK_TARGET: u64 = 64 * 1024;
-const SEGMENT_MAX: u64 = 64 << 20;
-/// A segment is closed after a day, so age limits delete at most a day late.
-const SEGMENT_SPAN_US: u64 = 86_400 * 1_000_000;
-const BLOOM_MIN: usize = 64;
-const BLOOM_MAX: usize = 4096;
+const BLOCK_TARGET: u64 = CHUNK_TARGET as u64;
 /// With four probes, about 1% of blocks pass a filter they do not match.
 const BLOOM_BITS_PER_ITEM: usize = 10;
 const BLOOM_PROBES: u32 = 4;
@@ -49,9 +43,15 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    /// Trimming deletes whole segments, so about three quarters of the limit always stay.
-    fn segment_bytes(&self) -> u64 {
-        (self.max_bytes / 4).min(SEGMENT_MAX)
+    /// As many as blocks in each, since a write copies one list or the other. One is still open.
+    fn segments(&self) -> u64 {
+        (self.max_bytes / BLOCK_TARGET).isqrt() + 1
+    }
+
+    fn fills(&self, files: &SegmentFiles, now_us: u64) -> bool {
+        let age = now_us.saturating_sub(files.header.created_us);
+        files.data_len >= self.max_bytes / self.segments()
+            || self.retention_us > 0 && age >= self.retention_us / self.segments()
     }
 
     fn expired(&self, ts_us: u64, now_us: u64) -> bool {
@@ -143,12 +143,6 @@ impl SegmentMeta {
     fn expired(&self, limits: Limits, now_us: u64) -> bool {
         !self.is_empty() && limits.expired(self.ts_max(), now_us)
     }
-
-    fn bloom_end(&self) -> u64 {
-        self.sealed
-            .last()
-            .map_or(0, |block| block.bloom_at + u64::from(block.bloom_len))
-    }
 }
 
 #[derive(Debug, Default)]
@@ -218,8 +212,7 @@ fn build_bloom(items: &mut Vec<u64>) -> Vec<u8> {
     items.dedup();
     let bytes = (items.len() * BLOOM_BITS_PER_ITEM)
         .div_ceil(8)
-        .next_power_of_two()
-        .clamp(BLOOM_MIN, BLOOM_MAX);
+        .next_power_of_two();
     let mut bloom = vec![0u8; bytes];
     for &item in items.iter() {
         for bit in probes(item, bytes * 8) {
@@ -683,7 +676,7 @@ fn read_index(
     let mut expected = FILE_HEADER;
     while let Some(entry) = bytes.get(at..at + ENTRY_FIXED) {
         let bloom_len = u32_at(entry, 4) as usize;
-        if entry[..4] != ENTRY_MAGIC || bloom_len > BLOOM_MAX {
+        if entry[..4] != ENTRY_MAGIC {
             break;
         }
         let Some(bloom) = bytes.get(at + ENTRY_FIXED..at + ENTRY_FIXED + bloom_len) else {
@@ -959,11 +952,8 @@ impl Store {
         masked: Option<AnonymizePrefixes>,
         now_us: u64,
     ) -> Result<(), (io::Error, bool)> {
-        let segment_bytes = self.limits.segment_bytes();
-        if self.current.as_ref().is_some_and(|files| {
-            files.data_len >= segment_bytes
-                || now_us.saturating_sub(files.header.created_us) >= SEGMENT_SPAN_US
-        }) {
+        let full = |files: &SegmentFiles| self.limits.fills(files, now_us);
+        if self.current.as_ref().is_some_and(full) {
             // A closed segment that failed to sync is synced again, and reported, by each sync.
             let _ = self.rotate();
         }

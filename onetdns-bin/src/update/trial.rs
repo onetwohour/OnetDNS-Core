@@ -10,7 +10,6 @@ use super::VERSION;
 pub(super) const STARTUP_LOCK_WAIT: Duration = Duration::from_secs(120);
 /// A Windows service passes each on, so its wait hint must outlast this.
 pub(crate) const WAIT_REPORT_INTERVAL: Duration = Duration::from_secs(5);
-const DEADLINE_POLL: Duration = Duration::from_secs(1);
 
 /// Exceeds a start from cached large blocklists on the slowest supported device.
 pub(crate) const TRIAL_DEADLINE: Duration = Duration::from_secs(300);
@@ -252,8 +251,12 @@ fn record_reverted(install: &Install, lock: &UpdateLock, record: &Record, reason
 }
 
 impl Trial {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.started + TRIAL_DEADLINE
+    }
+
     pub(crate) fn expired(&self) -> bool {
-        self.started.elapsed() >= TRIAL_DEADLINE
+        Instant::now() >= self.deadline()
     }
 
     /// The trial comes back on failure, as its record still says it is on trial.
@@ -328,21 +331,23 @@ pub(crate) fn start_deadline_timer() {
         .name("update-trial".to_string())
         .spawn(|| loop {
             let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
-            match active.as_ref().map(Trial::expired) {
-                None => return,
-                Some(false) => {
+            let Some(deadline) = active.as_ref().map(Trial::deadline) else {
+                return;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                drop(active);
+                std::thread::sleep(left);
+                continue;
+            }
+            // Under the lock, so a ready notice meanwhile commits a trial that stays.
+            match active.take().map(Trial::revert_expired) {
+                Some(Ok(())) => {
                     drop(active);
-                    std::thread::sleep(DEADLINE_POLL);
+                    super::launch::start_reverted();
                 }
-                // Under the lock, so a ready notice meanwhile commits a trial that stays.
-                Some(true) => match active.take().map(Trial::revert_expired) {
-                    Some(Ok(())) => {
-                        drop(active);
-                        super::launch::start_reverted();
-                    }
-                    Some(Err(trial)) => *active = Some(trial),
-                    None => return,
-                },
+                Some(Err(trial)) => *active = Some(trial),
+                None => return,
             }
         });
     if let Err(error) = spawned {
@@ -366,6 +371,10 @@ pub(crate) fn revert_after_error(error: &dyn std::fmt::Display) -> bool {
             .is_ok()
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/update/trial/testing.rs"]
+pub(crate) mod testing;
 
 #[cfg(test)]
 #[path = "../../tests/unit/update/trial.rs"]

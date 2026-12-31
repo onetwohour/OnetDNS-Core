@@ -96,16 +96,16 @@ fn dnskey_cache_honors_zero_ttl_and_expiry() {
         signature: vec![0; 64],
     }];
 
-    rec.dnskey_store(key.clone(), records.clone(), signatures.clone(), 0);
+    let keys = (records, signatures);
+    rec.dnskey_store(key.clone(), keys.clone(), 0);
     assert!(rec.dnskey_cached(&key).is_none());
 
-    rec.dnskey_store(key.clone(), records, signatures, 300);
+    rec.dnskey_store(key.clone(), keys, 300);
     assert!(rec.dnskey_cached(&key).is_some());
     rec.dnskey_cache.lock(&key).put(
         key.clone(),
         DnskeyEntry {
-            records: vec![],
-            signatures: vec![],
+            keys: KeySet::default(),
             lifetime: TtlLifetime::expired(),
         },
     );
@@ -140,7 +140,8 @@ fn key_caches_charge_what_a_key_set_holds() {
             signer: zone.clone(),
             signature: vec![0; BLOB],
         };
-        rec.dnskey_store(zone.canonical_key(), records, vec![signature; 4], 3600);
+        let keys = (records, vec![signature; 4]);
+        rec.dnskey_store(zone.canonical_key(), keys, 3600);
         let trust = ZoneTrust::Secure(vec![key.clone(); 8].into());
         rec.validated_keys_store(zone.canonical_key(), trust, anchors.clone(), 3600);
     }
@@ -191,27 +192,27 @@ fn ds_rrsig_ttl_bounds_validated_key_cache_lifetime() {
     let mut response = Message::default();
     response.authorities = vec![ds_record, signature_record];
 
-    let (ds_records, ds_rrsigs, _, _, _, parsed_ds) = extract_ds(&response.authorities, &child);
-    assert_eq!(ds_records[0].ttl, 7);
-    assert_eq!(ds_rrsigs.len(), 1);
-    assert_eq!(parsed_ds, vec![ds]);
+    let found = DsEvidence::of(&response.authorities, &child);
+    assert_eq!(found.records[0].ttl, 7);
+    assert_eq!(found.rrsigs.len(), 1);
+    assert_eq!(found.parsed, vec![ds]);
 
     let link = onetdns_dnssec::ChainLink {
         zone: child,
         dnskeys: vec![],
         dnskey_rrsigs: vec![],
-        ds_records,
-        ds_rrsigs,
+        ds_records: found.records,
+        ds_rrsigs: found.rrsigs,
         ds_nsec_records: vec![],
         ds_denial_rrsigs: vec![],
         ds_nsec3_records: vec![],
-        ds: parsed_ds,
+        ds: found.parsed,
     };
     assert_eq!(chain_validity_ttl(&[link], now_secs()), 5);
 }
 
 #[test]
-fn extract_ds_parses_each_denial_signature_once() {
+fn each_denial_signature_is_kept_once() {
     let (signing_key, key) = ecdsa_key(93);
     let child = Name::from_str("child.example").unwrap();
     let nsec = nsec_rec(
@@ -226,15 +227,16 @@ fn extract_ds_parses_each_denial_signature_once() {
         RecordType::NSEC.0,
         std::slice::from_ref(&nsec),
     );
-    let mut response = Message::default();
-    response.authorities = vec![nsec.clone(), nsec, signature];
+    let mut elsewhere = signature.clone();
+    elsewhere.name = Name::from_str("other.example").unwrap();
+    let authorities = [nsec.clone(), nsec, elsewhere, signature.clone()];
 
-    let (_, _, nsecs, _, nsec_sigs, _) = extract_ds(&response.authorities, &child);
-    assert_eq!(nsecs.len(), 2, "입력 RR은 손실 없이 보존한다");
+    let found = DsEvidence::of(&authorities, &child);
+    assert_eq!(found.nsec.len(), 2, "입력 RR은 손실 없이 보존한다");
     assert_eq!(
-        nsec_sigs.len(),
-        1,
-        "같은 owner의 NSEC가 중복돼도 RRSIG 한 개를 제곱 복제하면 안 된다"
+        found.denial_rrsigs,
+        [signature],
+        "NSEC가 있는 이름의 서명만 한 번씩 쥔다"
     );
 }
 
@@ -339,8 +341,6 @@ fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
             onetdns_core::unix_now(),
             &mode,
         );
-        let (ds_records, ds_rrsigs, ds_nsec_records, ds_nsec3_records, ds_denial_rrsigs, ds) =
-            extract_ds(&referral, &child);
         let chain = [
             ZoneStep {
                 start_trust: Some(ValidatedKeyEntry {
@@ -351,12 +351,7 @@ fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
                 ..bare_step(&parent)
             },
             ZoneStep {
-                ds_records,
-                ds_rrsigs,
-                ds_nsec_records,
-                ds_nsec3_records,
-                ds_denial_rrsigs,
-                ds,
+                ds: DsEvidence::of(&referral, &child),
                 ..bare_step(&child)
             },
         ];

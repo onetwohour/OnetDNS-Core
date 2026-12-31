@@ -280,8 +280,11 @@ fn install_copy(dir: &Path) -> PathBuf {
 fn sha256_hex(path: &Path) -> String {
     use sha2::{Digest, Sha256};
 
-    let bytes = std::fs::read(path).expect("해시할 파일을 읽지 못했습니다");
-    Sha256::digest(&bytes)
+    let mut file = std::fs::File::open(path).expect("해시할 파일을 열지 못했습니다");
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest).expect("해시할 파일을 읽지 못했습니다");
+    digest
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -339,13 +342,13 @@ impl Swapped {
     fn prepare(dir: &Path) -> Self {
         let program = install_copy(dir);
         let previous = dir.join(format!("OnetDNS.previous{}", std::env::consts::EXE_SUFFIX));
-        let mut image = std::fs::read(&program).expect("바이너리를 읽지 못했습니다");
-        image.extend_from_slice(b"\0previous\0");
         let exec = exec_lock();
-        std::fs::write(&previous, &image).expect("이전 실행 파일을 쓰지 못했습니다");
-        #[cfg(unix)]
-        std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o755))
-            .expect("이전 실행 파일 권한");
+        std::fs::copy(&program, &previous).expect("이전 실행 파일을 복사하지 못했습니다");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&previous)
+            .and_then(|mut file| file.write_all(b"\0previous\0"))
+            .expect("이전 실행 파일을 쓰지 못했습니다");
         drop(exec);
         let version = version_of(&program);
         let new_sha256 = sha256_hex(&program);

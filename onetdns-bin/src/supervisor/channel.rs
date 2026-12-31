@@ -1,6 +1,7 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 
 use super::sys;
@@ -25,7 +26,7 @@ pub(super) const END: u8 = 0x24;
 /// Answers SUCCESSOR, or follows LINK.
 pub(super) const CANCEL: u8 = 0x25;
 
-/// The supervisor answers within one poll, so this only bounds one that stopped working.
+/// The supervisor answers at once, so this only bounds one that stopped working.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// The successor is started and put on trial before the answer.
 const SUCCESSOR_WAIT: Duration = Duration::from_secs(120);
@@ -93,7 +94,7 @@ pub(super) fn join() -> BoxResult<Option<Start>> {
             "Could not introduce this process to the supervisor: {error}"
         ))
     })?;
-    let answer = wire::recv(&stream, Instant::now() + ANSWER_WAIT, &|| false)
+    let answer = wire::recv(&stream, Instant::now() + ANSWER_WAIT, &[])
         .map_err(|error| crate::anyhow!(format!("The supervisor did not answer: {error}")))?;
     let start = match answer.kind {
         RUN if is_bare(&answer, RUN) => Start::Fresh,
@@ -136,7 +137,7 @@ pub(super) fn request_successor() -> Result<Reply, String> {
     let channel = channel.lock_recover();
     wire::send(&channel, &Frame::new(SUCCESSOR))
         .map_err(|error| format!("Could not ask the supervisor: {error}"))?;
-    let answer = wire::recv(&channel, Instant::now() + SUCCESSOR_WAIT, &|| false)
+    let answer = wire::recv(&channel, Instant::now() + SUCCESSOR_WAIT, &[])
         .map_err(|error| format!("The supervisor did not answer: {error}"))?;
     let unreadable = |error: LinkError| format!("The supervisor's answer is unreadable: {error}");
     match answer.kind {
@@ -152,12 +153,12 @@ pub(super) fn request_successor() -> Result<Reply, String> {
 }
 
 /// Without an answer it goes by `handed`.
-pub(super) fn settle(handed: bool, abort: &dyn Fn() -> bool) -> bool {
+pub(super) fn settle(handed: bool, stop: &[&Signal]) -> bool {
     let Ok(channel) = channel() else {
         return handed;
     };
     let deadline = Instant::now() + crate::update::trial::TRIAL_DEADLINE;
-    match wire::recv(&channel.lock_recover(), deadline, abort) {
+    match wire::recv(&channel.lock_recover(), deadline, stop) {
         Ok(frame) if is_bare(&frame, END) => true,
         Ok(frame) if is_bare(&frame, CANCEL) => false,
         Ok(frame) => {

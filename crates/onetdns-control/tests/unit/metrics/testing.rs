@@ -49,18 +49,12 @@ pub(super) fn stored(stats: &Stats) -> Vec<(u64, String)> {
     let Some(disk) = stats.disk.lock_recover().clone() else {
         return Vec::new();
     };
-    let mut hits = crate::querylog::store::Hits::default();
-    crate::querylog::store::search(
-        &disk.catalog(),
-        &crate::querylog::LogQuery::default(),
-        usize::MAX,
-        u64::MAX,
-        &mut hits,
-    );
-    let mut found: Vec<(u64, String)> = hits
-        .iter()
-        .map(|(id, record)| (id, record.name().unwrap().to_string()))
-        .collect();
+    let mut found: Vec<(u64, String)> = Vec::new();
+    let everything = crate::querylog::LogQuery::default();
+    crate::querylog::store::search(&disk.catalog(), &everything, None, |id, record| {
+        found.push((id, record.name().unwrap().to_string()));
+        true
+    });
     found.reverse();
     found
 }

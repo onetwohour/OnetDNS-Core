@@ -1,9 +1,10 @@
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock, RwLockReadGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use onetdns_core::udp::Receivers;
 use onetdns_core::workers::{Pool, Refused, Work};
 use onetdns_core::{Counter, Uptime};
 use onetdns_proto::{Message, Writer};
@@ -51,14 +52,19 @@ enum Role {
     Spare,
 }
 
+#[derive(Default)]
+struct Shared {
+    receivers: Receivers,
+    drain_until: OnceLock<Instant>,
+}
+
 /// Each reader has a queue of its own, so readers share no lock.
 fn roles<H: Handler>(
     socks: Vec<UdpSocket>,
     sockets: usize,
     reactor: bool,
-    poll: Duration,
     handler: &Arc<H>,
-    drain_until: &Arc<OnceLock<Instant>>,
+    shared: &Arc<Shared>,
 ) -> io::Result<(Vec<Role>, Vec<Arc<Fallbacks>>)> {
     let reactor = cfg!(unix) && reactor;
     let readers = if reactor { sockets } else { socks.len() };
@@ -66,25 +72,21 @@ fn roles<H: Handler>(
     #[cfg(unix)]
     let role = |(i, sock)| match (reactor, i < sockets) {
         (false, _) => Ok(Role::Read),
-        (true, true) => lane::Post::new(sock, poll).map(Role::Drive),
+        (true, true) => lane::Post::new(sock).map(Role::Drive),
         (true, false) => Ok(Role::Spare),
     };
     #[cfg(not(unix))]
-    let role = |(_, _): (usize, &UdpSocket)| {
-        let _ = poll;
-        io::Result::Ok(Role::Read)
-    };
+    let role = |(_, _): (usize, &UdpSocket)| io::Result::Ok(Role::Read);
     let roles = socks.iter().enumerate().map(role);
     let roles = roles.collect::<io::Result<_>>()?;
     let queues = socks
         .into_iter()
         .take(readers)
-        .map(|sock| fallbacks(sock, share, handler.clone(), drain_until))
+        .map(|sock| fallbacks(sock, share, handler.clone(), shared.clone()))
         .collect::<io::Result<_>>()?;
     Ok((roles, queues))
 }
 
-/// Asked again and again, as a new config may turn the reactor on or off.
 fn worker<H: Handler>(
     handler: Arc<H>,
     shutdown: Arc<AtomicBool>,
@@ -122,7 +124,6 @@ struct Reader<'a, H> {
 }
 
 impl<H: Handler> Reader<'_, H> {
-    /// Unix wakes on the receive timeout, Windows on a datagram from the stopping server.
     fn read(&self, leave: impl Fn() -> bool) -> bool {
         let spares = self.fallbacks.work();
         let open = spares.read_with(self.shutdown, |sock| {
@@ -164,24 +165,17 @@ struct Spares {
     /// A spare still resolving must not keep the port at the drain deadline.
     sock: RwLock<Option<UdpSocket>>,
     handler: Arc<dyn Handler>,
-    drain_until: Arc<OnceLock<Instant>>,
+    shared: Arc<Shared>,
     owed: AtomicBool,
-    /// A stop wakes them where a receive has no timeout.
-    readers: AtomicUsize,
 }
 
 impl Spares {
-    fn new(
-        sock: UdpSocket,
-        handler: Arc<dyn Handler>,
-        drain_until: Arc<OnceLock<Instant>>,
-    ) -> Self {
+    fn new(sock: UdpSocket, handler: Arc<dyn Handler>, shared: Arc<Shared>) -> Self {
         Self {
             sock: RwLock::new(Some(sock)),
             handler,
-            drain_until,
+            shared,
             owed: AtomicBool::new(false),
-            readers: AtomicUsize::new(0),
         }
     }
 
@@ -195,18 +189,12 @@ impl Spares {
 
     fn read_with(&self, shutdown: &AtomicBool, read: impl FnOnce(&UdpSocket)) -> bool {
         let sock = self.socket();
-        self.readers.fetch_add(1, Ordering::SeqCst);
-        // Only after counting itself, so a stop that counted no reader is one this sees.
+        let _receiving = self.shared.receivers.enter();
         let open = sock.as_ref().filter(|_| !shutdown.load(Ordering::SeqCst));
         if let Some(sock) = open {
             read(sock);
         }
-        self.readers.fetch_sub(1, Ordering::SeqCst);
         open.is_some()
-    }
-
-    fn readers(&self) -> usize {
-        self.readers.load(Ordering::SeqCst)
     }
 
     fn release(&self) {
@@ -219,7 +207,8 @@ impl Spares {
     }
 
     fn drained(&self) -> bool {
-        self.drain_until
+        self.shared
+            .drain_until
             .get()
             .is_some_and(|until| Instant::now() >= *until)
     }
@@ -274,10 +263,10 @@ fn fallbacks(
     sock: UdpSocket,
     share: usize,
     handler: Arc<dyn Handler>,
-    drain_until: &Arc<OnceLock<Instant>>,
+    shared: Arc<Shared>,
 ) -> io::Result<Arc<Fallbacks>> {
     let capacity = onetdns_core::udp::receive_buffer(&sock)? / share;
-    let spares = Spares::new(sock, handler, drain_until.clone());
+    let spares = Spares::new(sock, handler, shared);
     #[cfg(test)]
     if tests::WITHOUT_SPARES.get() {
         return Ok(Pool::without_extras("onetdns-udp-spare", spares, capacity));

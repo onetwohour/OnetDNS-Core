@@ -18,6 +18,10 @@ impl NsLookups {
         Self { names, done: 0 }
     }
 
+    pub(crate) fn footprint(&self) -> usize {
+        self.names.capacity() * std::mem::size_of::<Name>()
+    }
+
     pub(crate) fn next(&mut self, r: &Recursor) -> Option<(Name, RecordType)> {
         let round = self.done.checked_div(self.names.len())?;
         let rtype = r.ns_address_types().nth(round)?;
@@ -64,40 +68,38 @@ impl Recursor {
         ns_names: &[Name],
         zone: &Name,
     ) -> (Vec<SocketAddr>, Vec<Name>, Option<u32>) {
+        fn order(a: &Name, b: &Name) -> std::cmp::Ordering {
+            let (a, b) = (a.as_uncompressed_wire(), b.as_uncompressed_wire());
+            let folded = |name| <[u8]>::iter(name).map(u8::to_ascii_lowercase);
+            a.len().cmp(&b.len()).then_with(|| folded(a).cmp(folded(b)))
+        }
+        let servers = ns_names.iter().enumerate();
+        let mut servers: Vec<_> = servers.map(|(at, name)| (name, at, false)).collect();
+        servers.sort_by(|(a, ..), (b, ..)| order(a, b));
+        servers.dedup_by(|(a, ..), (b, ..)| a.eq_ignore_case(b));
         let mut out = Vec::new();
-        let mut covered = Vec::<Name>::new();
         let mut min_ttl = None;
-        for r in &resp.additionals {
-            if r.class != DnsClass::IN {
+        for r in resp.additionals.iter().filter(|r| r.class == DnsClass::IN) {
+            let ip = match &r.rdata {
+                RData::A(ip) => IpAddr::V4(*ip),
+                RData::Aaaa(ip) => IpAddr::V6(*ip),
+                _ => continue,
+            };
+            if !is_within(&r.name, zone) || !self.server_eligible(ip) {
                 continue;
             }
-            let Some(ns_name) = ns_names.iter().find(|n| n.eq_ignore_case(&r.name)) else {
-                continue;
-            };
-            if !is_within(&r.name, zone) {
-                continue;
-            }
-            let addr = match &r.rdata {
-                RData::A(ip) => Some(SocketAddr::new(IpAddr::V4(*ip), self.port)),
-                RData::Aaaa(ip) => Some(SocketAddr::new(IpAddr::V6(*ip), self.port)),
-                _ => None,
-            };
-            if let Some(addr) = addr.filter(|addr| self.server_eligible(addr.ip())) {
-                out.push(addr);
+            if let Ok(found) = servers.binary_search_by(|(name, ..)| order(name, &r.name)) {
+                servers[found].2 = true;
+                out.push(SocketAddr::new(ip, self.port));
                 min_ttl = min_optional_ttl(min_ttl, Some(r.ttl));
-                if !covered.iter().any(|name| name.eq_ignore_case(ns_name)) {
-                    covered.push(ns_name.clone());
-                }
             }
         }
         out.sort_unstable();
         out.dedup();
-        let missing = ns_names
-            .iter()
-            .filter(|name| !covered.iter().any(|covered| covered.eq_ignore_case(name)))
-            .cloned()
-            .collect();
-        (out, missing, min_ttl)
+        servers.retain(|&(.., covered)| !covered);
+        servers.sort_unstable_by_key(|&(_, at, _)| at);
+        let missing = servers.into_iter().map(|(name, ..)| name.clone());
+        (out, missing.collect(), min_ttl)
     }
 
     fn ns_address_types(&self) -> impl Iterator<Item = RecordType> {

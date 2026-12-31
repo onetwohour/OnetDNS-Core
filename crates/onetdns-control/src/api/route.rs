@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use onetdns_core::memory::Share;
 use onetdns_core::{json, MutexExt};
 
 use super::audit::{audit_actor, bearer_actor, AuditContext};
@@ -414,7 +415,10 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
         ("GET", "/metrics") => ("200 OK", "text/plain; version=0.0.4", metrics_text(st)),
         ("GET", "/v1/queries") => ok_json(recent_json(st)),
         ("GET", "/v1/querylog/search") => match crate::querylog::LogQuery::from_params(r.query) {
-            Ok((search, limit)) => ok_json(st.stats.search_json(&search, limit)),
+            Ok((search, limit)) => {
+                let room = Share::new(st.requests.clone()).room();
+                ok_json(st.stats.search_json(&search, limit, room))
+            }
             Err(error) => json_error("400 Bad Request", &error),
         },
         ("POST", "/v1/querylog/clear") => match st.stats.clear_queries() {
@@ -504,12 +508,11 @@ fn change_password(r: &Request) -> ApiResponse {
         return json_error("400 Bad Request", &error.to_string());
     }
     if let Err(refusal) = auth.check_password(&r.caller.login_source(), &name, &current) {
-        let (status, _, body) = refusal_answer(&refusal).unwrap_or((
+        let (status, body) = refusal_answer(&refusal).unwrap_or((
             "403 Forbidden",
-            None,
-            "{\"error\":\"Current password is incorrect\"}".to_string(),
+            "{\"error\":\"Current password is incorrect\"}",
         ));
-        return (status, "application/json", body);
+        return (status, "application/json", body.to_string());
     }
     let hash = match crate::password::hash_password(&next) {
         Ok(hash) => hash,

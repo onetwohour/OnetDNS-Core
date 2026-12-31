@@ -1,5 +1,9 @@
 use super::*;
 use crate::generation::handoff::wire::Writer;
+use crate::update::trial::testing::on_trial;
+use onetdns_core::test_scratch::ScratchDir;
+
+const LONG: Duration = Duration::from_secs(30);
 
 /// Lists no test, so it exits at once.
 const EXITS: [&str; 3] = ["--list", "--exact", "no test has this name"];
@@ -11,7 +15,6 @@ const WAITS: [&str; 3] = [
 
 fn worker(args: &[&str]) -> (Worker, Stream, Option<std::process::ChildStdin>) {
     let (ours, theirs) = wire::pair().unwrap();
-    ours.set_nonblocking(true).unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(args)
         .stdin(std::process::Stdio::piped())
@@ -53,7 +56,7 @@ fn supervisor() -> Supervisor {
 }
 
 fn heard(theirs: &Stream) -> Option<u8> {
-    match wire::recv(theirs, Instant::now() + Duration::from_secs(5), &|| false) {
+    match wire::recv(theirs, Instant::now() + Duration::from_secs(5), &[]) {
         Ok(frame) => Some(frame.kind),
         Err(LinkError::Gone) => None,
         Err(error) => panic!("{error}"),
@@ -143,6 +146,108 @@ fn the_start_is_reported_until_a_worker_is_ready() {
         reports, 1,
         "준비 전의 작업 프로세스를 기다리는 동안 알립니다"
     );
+}
+
+#[test]
+fn a_wait_lasts_until_the_nearest_deadline() {
+    let scratch = ScratchDir::new();
+    let trial = on_trial(&scratch);
+    let expires = trial.deadline();
+    let mut supervisor = Supervisor {
+        ready: Some(Box::new(|| {})),
+        trial: Some(trial),
+        ..supervisor()
+    };
+    assert_eq!(supervisor.due(None, None, None), Some(expires));
+    let trial = supervisor.trial.take().unwrap();
+    supervisor.unreverted = Some((trial, String::new()));
+    assert_eq!(supervisor.due(None, None, None), Some(expires));
+    let (trial, _) = supervisor.unreverted.take().unwrap();
+
+    let (worker, _theirs, _) = worker(&EXITS);
+    let mut successor = Successor {
+        worker,
+        trial: Some(trial),
+    };
+    let hello = successor.worker.started + HELLO_WAIT;
+    assert_eq!(supervisor.due(Some(&successor), None, None), Some(hello));
+    successor.worker.answered = true;
+    assert_eq!(supervisor.due(Some(&successor), None, None), Some(expires));
+
+    let mut ending = Ending {
+        deadline: Instant::now(),
+        killed: false,
+    };
+    assert_eq!(
+        supervisor.due(Some(&successor), Some(&ending), None),
+        Some(ending.deadline)
+    );
+    ending.killed = true;
+    let reported = Instant::now();
+    assert_eq!(
+        supervisor.due(Some(&successor), Some(&ending), Some(reported)),
+        Some(reported + WAIT_REPORT_INTERVAL)
+    );
+    supervisor.ready = None;
+    successor.trial = None;
+    assert_eq!(
+        supervisor.due(Some(&successor), Some(&ending), Some(reported)),
+        None
+    );
+}
+
+#[test]
+fn a_wait_ends_at_its_deadline() {
+    let (child, _theirs, _stdin) = worker(&WAITS);
+    let supervisor = supervisor();
+    let stop = supervisor.stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(LONG);
+        stop.raise();
+    });
+    let ending = Ending {
+        deadline: Instant::now() + Duration::from_millis(50),
+        killed: false,
+    };
+    let began = Instant::now();
+    supervisor.wait(&child, None, Some(&ending), None);
+    assert!(began.elapsed() < LONG);
+}
+
+#[test]
+fn a_worker_is_seen_to_end_after_its_channel_closed() {
+    let (mut child, _theirs, stdin) = worker(&WAITS);
+    child.open = false;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(stdin);
+    });
+    let began = Instant::now();
+    while child.process.try_wait().unwrap().is_none() {
+        sys::wait(&Signal::default(), &[&child], LONG);
+    }
+    assert!(began.elapsed() < LONG);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_worker_told_to_stop_may_finish() {
+    use std::io::Read;
+
+    let script = "trap 'sleep 0.2; echo finished; exit' TERM; echo started; \
+                  for i in $(seq 600); do sleep 0.05; done";
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = child.stdout.take().unwrap();
+    said.read_exact(&mut [0; "started\n".len()]).unwrap();
+    let (ours, _theirs) = wire::pair().unwrap();
+    terminate_child(&Worker::new(Process::from(child), ours), None);
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "finished\n");
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

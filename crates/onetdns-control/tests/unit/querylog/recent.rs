@@ -2,6 +2,12 @@ use super::*;
 use crate::querylog::testing::batch;
 use std::sync::atomic::Ordering;
 
+impl RecentLog {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
 fn room() -> Arc<Budget> {
     Arc::new(Budget::new(usize::MAX))
 }
@@ -32,6 +38,50 @@ fn trimming_cuts_inside_and_across_chunks() {
     assert_eq!(log.len(), 0);
     assert_eq!(log.first_id(), None);
     assert_eq!(log.next_id(), 13, "비운 뒤에도 ID는 이어져야 한다");
+}
+
+#[test]
+fn long_records_count_by_their_size_too() {
+    let mut log = RecentLog::default();
+    let long = "r".repeat(60_000);
+    for id in 1..=20 {
+        let mut bytes = Vec::new();
+        let diag = crate::querylog::EventDiag {
+            rule: &long,
+            ..Default::default()
+        };
+        record::encode(
+            &mut bytes,
+            &record::Entry {
+                ts_us: id,
+                latency_us: 0,
+                transport: onetdns_core::Transport::Do53Udp,
+                action: crate::metrics::Action::Blocked,
+                client: "192.0.2.1".parse().unwrap(),
+                qname: None,
+                qtype: None,
+                stat: false,
+                diag: &diag,
+            },
+        );
+        log.push(id, &bytes, 1);
+        log.trim(100, 0);
+    }
+    assert_eq!(ids(&log), [19, 20]);
+    log.push(21, &batch(21, 100), 100);
+    log.trim(100, 0);
+    assert_eq!(log.len(), 100, "짧은 레코드는 수로만 센다");
+}
+
+#[test]
+fn reading_backwards_gives_the_same_records() {
+    let mut log = RecentLog::default();
+    log.push(1, &batch(1, 4), 4);
+    log.push(10, &batch(10, 3), 3);
+    log.trim(5, 0);
+    let mut backwards: Vec<u64> = log.newest_first().map(|(id, _)| id).collect();
+    backwards.reverse();
+    assert_eq!(backwards, ids(&log));
 }
 
 #[test]

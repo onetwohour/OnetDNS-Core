@@ -6,7 +6,7 @@ pub(crate) mod store;
 pub(crate) mod testing;
 pub(crate) mod writer;
 
-use std::io::Write;
+use std::fmt::Write;
 
 use onetdns_core::ipnet::IpNet;
 use onetdns_core::{canonical_client_id, ClientSource, Transport};
@@ -22,7 +22,6 @@ use record::{RecordView, Tag, FLAG_NAMES};
 use store::Summary;
 
 const DEFAULT_LIMIT: usize = 100;
-const MAX_LIMIT: usize = 1_000;
 const PARAMS: [&str; 17] = [
     "limit",
     "before",
@@ -89,8 +88,8 @@ impl LogQuery {
                     limit = value
                         .parse()
                         .ok()
-                        .filter(|limit| (1..=MAX_LIMIT).contains(limit))
-                        .ok_or_else(|| format!("`limit` must be from 1 to {MAX_LIMIT}"))?;
+                        .filter(|limit| *limit > 0)
+                        .ok_or("`limit` must be 1 or more")?;
                 }
                 "before" => query.before = Some(value.parse().map_err(|_| invalid())?),
                 "since" => query.since_us = Some(ms_to_us(&value).ok_or_else(invalid)?),
@@ -161,7 +160,7 @@ impl LogQuery {
         items
     }
 
-    pub(crate) fn matches(&self, record: &RecordView<'_>, scratch: &mut Vec<u8>) -> bool {
+    pub(crate) fn matches(&self, record: &RecordView<'_>, scratch: &mut String) -> bool {
         let ts = record.ts_us();
         if self.since_us.is_some_and(|since| ts < since)
             || self.until_us.is_some_and(|until| ts >= until)
@@ -202,8 +201,9 @@ impl LogQuery {
         let Some(needle) = self.contains.as_deref() else {
             return true;
         };
-        record::name_text(record.name_wire(), scratch);
-        if contains_folded(scratch, needle)
+        scratch.clear();
+        record::write_name_text(scratch, record.name_wire());
+        if contains_folded(scratch.as_bytes(), needle)
             || contains_folded(record.text(Tag::Rule).as_bytes(), needle)
             || contains_folded(record.text(Tag::Profile).as_bytes(), needle)
         {
@@ -211,11 +211,12 @@ impl LogQuery {
         }
         scratch.clear();
         let _ = write!(scratch, "{}", record.client());
-        if contains_folded(scratch, needle) {
+        if contains_folded(scratch.as_bytes(), needle) {
             return true;
         }
-        record.answers_text(scratch);
-        contains_folded(scratch, needle)
+        scratch.clear();
+        record.write_answers(scratch);
+        contains_folded(scratch.as_bytes(), needle)
     }
 }
 

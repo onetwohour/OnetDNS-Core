@@ -61,7 +61,7 @@ enum Drawer {
     Running(JoinHandle<()>),
 }
 
-pub(crate) type Wait = Box<dyn FnOnce(&AtomicBool) -> bool + Send>;
+pub(crate) type Wait = Box<dyn FnOnce(Option<&AtomicBool>) -> bool + Send>;
 
 static DRAWER: Mutex<Option<Drawer>> = Mutex::new(None);
 static DONE: AtomicBool = AtomicBool::new(false);
@@ -116,7 +116,7 @@ pub(crate) fn start_drawing() {
         .name("console".to_string())
         .spawn(move || {
             if let Some(wait) = wait {
-                if !wait(&DONE) || !enter_late() {
+                if !wait(Some(&DONE)) || !enter_late() {
                     return;
                 }
             }

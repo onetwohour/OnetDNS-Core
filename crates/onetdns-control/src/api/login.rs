@@ -213,10 +213,9 @@ pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Respon
     let (token, role, name) = match st.auth.login(&caller.login_source(), &user, &password) {
         Ok(signed_in) => signed_in,
         Err(refusal) => {
-            let (status, retry_after, body) = refusal_answer(&refusal).unwrap_or((
+            let (status, body) = refusal_answer(&refusal).unwrap_or((
                 "401 Unauthorized",
-                None,
-                "{\"ok\":false,\"error\":\"Incorrect username or password\"}".to_string(),
+                "{\"ok\":false,\"error\":\"Incorrect username or password\"}",
             ));
             let actor = login_actor(&st.auth, &user);
             st.audit.record_actor(
@@ -227,9 +226,7 @@ pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Respon
                 &peer_s,
                 status_code(status),
             );
-            let headers =
-                retry_after.map_or_else(String::new, |secs| format!("Retry-After: {secs}\r\n"));
-            return respond(status, &headers, body);
+            return respond(status, "", body.to_string());
         }
     };
     st.audit.record_actor(
@@ -249,19 +246,16 @@ pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Respon
     respond("200 OK", &cookie, resp)
 }
 
-pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, Option<u64>, String)> {
+pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, &'static str)> {
     match refusal {
         Refusal::Wrong => None,
         Refusal::Locked => Some((
             "423 Locked",
-            None,
-            "{\"ok\":false,\"error\":\"This password is locked after too many wrong attempts. Set a new one to sign in\"}"
-                .to_string(),
+            "{\"ok\":false,\"error\":\"This password is locked after too many wrong attempts. Set a new one to sign in\"}",
         )),
         Refusal::Busy => Some((
             "503 Service Unavailable",
-            Some(1),
-            "{\"ok\":false,\"error\":\"Too many password checks. Try again shortly\"}".to_string(),
+            "{\"ok\":false,\"error\":\"Too many password checks. Try again shortly\"}",
         )),
     }
 }

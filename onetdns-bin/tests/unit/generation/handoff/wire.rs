@@ -224,7 +224,7 @@ fn a_frame_there_is_no_memory_for_is_refused_by_its_header() {
     sys::write_frame(&a, &[[RELEASED; 1].as_slice(), &[0xff; 8]].concat(), &[]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     assert!(matches!(
-        recv(&b, deadline, &|| false),
+        recv(&b, deadline, &[]),
         Err(LinkError::Unreadable)
     ));
 }
@@ -238,12 +238,9 @@ fn a_frame_sent_before_the_peer_closed_still_arrives() {
     send(&a, &sent).unwrap();
     drop(a);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let got = recv(&b, deadline, &|| false).unwrap();
+    let got = recv(&b, deadline, &[]).unwrap();
     assert_eq!((got.kind, got.fds.len()), (RELEASED, 1));
-    assert!(matches!(
-        recv(&b, deadline, &|| false),
-        Err(LinkError::Gone)
-    ));
+    assert!(matches!(recv(&b, deadline, &[]), Err(LinkError::Gone)));
 }
 
 #[test]
@@ -268,7 +265,7 @@ fn many_descriptors_arrive_with_their_frame() {
         send(&a, &second).unwrap();
     });
     let deadline = Instant::now() + Duration::from_secs(10);
-    let got = recv(&b, deadline, &|| false).unwrap();
+    let got = recv(&b, deadline, &[]).unwrap();
     assert_eq!(*got.payload, vec![7; 1000]);
     let got_ports: Vec<u16> = got
         .fds
@@ -276,7 +273,7 @@ fn many_descriptors_arrive_with_their_frame() {
         .map(|fd| UdpSocket::from(fd).local_addr().unwrap().port())
         .collect();
     assert_eq!(got_ports, ports);
-    assert_eq!(recv(&b, deadline, &|| false).unwrap().fds.len(), 1);
+    assert_eq!(recv(&b, deadline, &[]).unwrap().fds.len(), 1);
     sender.join().unwrap();
 }
 
@@ -284,14 +281,13 @@ fn many_descriptors_arrive_with_their_frame() {
 fn a_closed_peer_and_a_missing_reply_are_told_apart() {
     let (a, b) = stream_pair();
     let soon = Instant::now() + Duration::from_millis(50);
-    assert!(matches!(
-        recv(&b, soon, &|| false),
-        Err(LinkError::TimedOut)
-    ));
+    assert!(matches!(recv(&b, soon, &[]), Err(LinkError::TimedOut)));
     let later = Instant::now() + Duration::from_secs(10);
-    assert!(matches!(recv(&b, later, &|| true), Err(LinkError::Aborted)));
+    let stop = Signal::default();
+    stop.raise();
+    assert!(matches!(recv(&b, later, &[&stop]), Err(LinkError::Aborted)));
     drop(a);
-    assert!(matches!(recv(&b, later, &|| false), Err(LinkError::Gone)));
+    assert!(matches!(recv(&b, later, &[]), Err(LinkError::Gone)));
 }
 
 #[test]

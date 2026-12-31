@@ -142,9 +142,8 @@ fn stopping_many_listeners_waits_about_as_long_as_one() {
     generation.set.stop_reading();
     let stopped = stopping.elapsed();
     generation.close();
-    let poll = onetdns_runtime::UdpConfig::default().poll_interval;
     assert!(
-        stopped < poll * 3,
+        stopped < std::time::Duration::from_secs(1),
         "수신 주소 16개를 멈추는 데 하나를 멈출 때만큼만 걸려야 합니다: {stopped:?}"
     );
 }

@@ -35,35 +35,43 @@ fn an_offer_stands_until_it_is_taken() {
 
 #[test]
 fn a_wait_ends_with_the_message_the_deadline_the_abort_or_the_other_side_leaving() {
-    let never = || false;
     let (successor, predecessor) = link();
     successor
         .send(FromPredecessor::Released(Carried::default()))
         .unwrap();
     assert!(matches!(
-        predecessor.recv(Instant::now() + Duration::from_secs(5), &never),
+        predecessor.recv(Instant::now() + Duration::from_secs(5), &[]),
         Ok(FromPredecessor::Released(_))
     ));
 
     let started = Instant::now();
     assert_eq!(
         successor
-            .recv(Instant::now() + Duration::from_millis(50), &never)
+            .recv(Instant::now() + Duration::from_millis(50), &[])
             .unwrap_err(),
         LinkError::TimedOut
     );
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(
+    let stop = Signal::default();
+    let aborted = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            stop.raise();
+        });
         successor
-            .recv(Instant::now() + Duration::from_secs(5), &|| true)
-            .unwrap_err(),
-        LinkError::Aborted
+            .recv(Instant::now() + Duration::from_secs(30), &[&stop])
+            .unwrap_err()
+    });
+    assert_eq!(aborted, LinkError::Aborted);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "신호에 깨어나지 않았습니다"
     );
 
     drop(predecessor);
     assert_eq!(
         successor
-            .recv(Instant::now() + Duration::from_secs(5), &never)
+            .recv(Instant::now() + Duration::from_secs(5), &[])
             .unwrap_err(),
         LinkError::Gone
     );
@@ -83,6 +91,23 @@ use crate::testing::{wait_until, QueryLoad};
 
 const OLD_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const NEW_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+#[test]
+fn a_drain_ends_with_the_last_connection() {
+    let (successor, _predecessor) = link();
+    let limit = Duration::from_secs(30);
+    let began = Instant::now();
+    let mut open = 3;
+    let drained = || {
+        open -= 1;
+        open == 0
+    };
+    assert_eq!(
+        wait_for_drain(&successor, began + limit, &[], drained),
+        Ok(())
+    );
+    assert!(began.elapsed() < limit, "연결이 다 닫혔는데 기다렸습니다");
+}
 
 fn config(dns: SocketAddr, answer: Ipv4Addr, extra: &str) -> Config {
     Config::from_toml_str(&format!(

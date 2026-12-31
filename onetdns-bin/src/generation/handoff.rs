@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
 use onetdns_control::{PersistOpts, Recorder, Stats};
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use onetdns_core::signal;
 use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_runtime::stream::StreamListener;
@@ -195,8 +197,9 @@ impl std::fmt::Display for LinkError {
     }
 }
 
-/// How often a wait checks whether to give up.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 const LINK_POLL: Duration = Duration::from_millis(200);
+const DRAIN_POLL: Duration = Duration::from_millis(20);
 
 pub(crate) struct Link<Out, In> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -218,13 +221,9 @@ impl<Out, In> Link<Out, In> {
         self.tx.send(message).map_err(|_| LinkError::Gone)
     }
 
-    pub(crate) fn recv(
-        &self,
-        deadline: Instant,
-        abort: &dyn Fn() -> bool,
-    ) -> Result<In, LinkError> {
+    pub(crate) fn recv(&self, deadline: Instant, stop: &[&Signal]) -> Result<In, LinkError> {
         loop {
-            if abort() {
+            if signal::any_raised(stop) {
                 return Err(LinkError::Aborted);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -459,11 +458,11 @@ impl Handoff {
         link: &PredecessorLink,
         listeners_restart: RestartHook,
         cfg: &Config,
-        abort: &dyn Fn() -> bool,
+        stop: &[&Signal],
     ) -> Result<(), String> {
         let handed = link
             .send(FromSuccessor::Request)
-            .and_then(|()| link.recv(step_deadline(), abort));
+            .and_then(|()| link.recv(step_deadline(), stop));
         match handed {
             Ok(FromPredecessor::Sockets(mut pool)) => {
                 self.exclusive.jobs.control.adopt(&mut pool, cfg);
@@ -484,7 +483,7 @@ impl Handoff {
         self.listeners.drop_unclaimed();
         let released = link
             .send(FromSuccessor::Reading)
-            .and_then(|()| link.recv(step_deadline(), abort));
+            .and_then(|()| link.recv(step_deadline(), stop));
         match released {
             Ok(FromPredecessor::Released(carried)) => self.carry_in(carried, cfg),
             Err(LinkError::Gone) => self.carry_in(Carried::default(), cfg),
@@ -499,14 +498,9 @@ impl Handoff {
     }
 
     /// After a failure the exclusive part returns only once the supervisor says so.
-    pub(crate) fn hand_over(
-        &self,
-        link: &SuccessorLink,
-        cfg: &Config,
-        abort: &dyn Fn() -> bool,
-    ) -> bool {
-        let given = self.give_all(link, cfg, abort);
-        let ends = crate::supervisor::settle(matches!(given, Given::All(_)), abort);
+    pub(crate) fn hand_over(&self, link: &SuccessorLink, cfg: &Config, stop: &[&Signal]) -> bool {
+        let given = self.give_all(link, cfg, stop);
+        let ends = crate::supervisor::settle(matches!(given, Given::All(_)), stop);
         match given {
             Given::All(_) if ends => onetdns_core::info!(
                 event = "handoff.completed",
@@ -533,9 +527,9 @@ impl Handoff {
         ends
     }
 
-    fn give_all(&self, link: &SuccessorLink, cfg: &Config, abort: &dyn Fn() -> bool) -> Given {
+    fn give_all(&self, link: &SuccessorLink, cfg: &Config, stop: &[&Signal]) -> Given {
         let nothing = Given::Failed { released: false };
-        if let Err(error) = expect(link, FromSuccessor::Request, abort) {
+        if let Err(error) = expect(link, FromSuccessor::Request, stop) {
             onetdns_core::warn!(event = "handoff.not_requested", %error, "The new process did not ask for the listening sockets; this process keeps serving");
             return nothing;
         }
@@ -555,7 +549,7 @@ impl Handoff {
             self.listeners.stop_reading_quic();
         }
         let mut released = false;
-        match self.give(link, handed, cfg, abort, stopped, &mut released) {
+        match self.give(link, handed, cfg, stop, stopped, &mut released) {
             Ok(()) => Given::All(kept),
             Err(error) => {
                 onetdns_core::warn!(event = "handoff.failed", %error, "Could not hand the DNS service over to the new process; this process serves again");
@@ -570,37 +564,23 @@ impl Handoff {
         link: &SuccessorLink,
         handed: SocketPool,
         cfg: &Config,
-        abort: &dyn Fn() -> bool,
+        stop: &[&Signal],
         stopped: Option<Instant>,
         released: &mut bool,
     ) -> Result<(), String> {
         link.send(FromPredecessor::Sockets(handed))
             .map_err(|error| error.to_string())?;
-        expect(link, FromSuccessor::Reading, abort)?;
+        expect(link, FromSuccessor::Reading, stop)?;
         let stopped = stopped.unwrap_or_else(Instant::now);
         self.listeners.stop_reading();
-        self.wait_for_drain(link, stopped + onetdns_core::tcp::DRAIN_LIMIT, abort)?;
+        let until = stopped + onetdns_core::tcp::DRAIN_LIMIT;
+        wait_for_drain(link, until, stop, || self.listeners.drained())?;
         self.listeners.close_all();
         self.exclusive.release(cfg);
         *released = true;
         link.send(FromPredecessor::Released(self.carry_out()))
             .map_err(|error| error.to_string())?;
-        expect(link, FromSuccessor::Ready, abort)
-    }
-
-    /// Fails as soon as the successor ends, so this generation serves again at once.
-    fn wait_for_drain(
-        &self,
-        link: &SuccessorLink,
-        until: Instant,
-        abort: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
-        match link.recv(until, &|| abort() || self.listeners.drained()) {
-            Err(LinkError::TimedOut) => Ok(()),
-            Err(LinkError::Aborted) if !abort() => Ok(()),
-            Ok(_) => Err(OUT_OF_ORDER.to_string()),
-            Err(error) => Err(error.to_string()),
-        }
+        expect(link, FromSuccessor::Ready, stop)
     }
 
     fn carry_out(&self) -> Carried {
@@ -741,12 +721,25 @@ fn step_deadline() -> Instant {
     Instant::now() + crate::update::trial::TRIAL_DEADLINE
 }
 
-fn expect(
+/// Fails as soon as the successor ends, so this generation serves again at once.
+fn wait_for_drain(
     link: &SuccessorLink,
-    wanted: FromSuccessor,
-    abort: &dyn Fn() -> bool,
+    until: Instant,
+    stop: &[&Signal],
+    mut drained: impl FnMut() -> bool,
 ) -> Result<(), String> {
-    match link.recv(step_deadline(), abort) {
+    while Instant::now() < until && !drained() {
+        match link.recv(until.min(Instant::now() + DRAIN_POLL), stop) {
+            Err(LinkError::TimedOut) => {}
+            Ok(_) => return Err(OUT_OF_ORDER.to_string()),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn expect(link: &SuccessorLink, wanted: FromSuccessor, stop: &[&Signal]) -> Result<(), String> {
+    match link.recv(step_deadline(), stop) {
         Ok(got) if got == wanted => Ok(()),
         Ok(_) => Err(OUT_OF_ORDER.to_string()),
         Err(error) => Err(error.to_string()),

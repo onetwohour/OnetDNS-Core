@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::admission;
 use crate::memory::{queue_room, Holder};
 
-/// 4 KiB in this process, and the 3 KiB Linux keeps for a watched UDP socket.
-pub const EXCHANGE_BYTES: usize = 7 << 10;
+pub const EXCHANGE_HEAP: usize = 4 << 10;
+/// With the 3 KiB Linux keeps for a watched UDP socket.
+pub const EXCHANGE_BYTES: usize = EXCHANGE_HEAP + (3 << 10);
 
 static EXCHANGES: Pool = Pool::new(|| {
     let connections = admission::client_bytes();

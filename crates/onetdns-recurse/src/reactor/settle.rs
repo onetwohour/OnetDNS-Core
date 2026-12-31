@@ -9,7 +9,7 @@ use super::{
     QUERY_KEY_MAX,
 };
 use crate::alias::{alias_hop, AliasHop};
-use crate::keys::FetchedKeys;
+use crate::keys::{records_bytes, FetchedKeys};
 use crate::resolve::{NameServers, Resolved};
 use crate::response::{sanitize_terminal_response, Terminal};
 use crate::trace::rtrace;
@@ -27,16 +27,18 @@ impl Root {
 
 impl Reactor<'_> {
     pub(super) fn settle(&mut self, r: &Recursor, idx: usize, end: SessionEnd, now: Instant) {
-        let Some(slot) = self.slots[idx].as_deref_mut() else {
-            return;
-        };
         let result = match end {
             SessionEnd::NeedAddress(wait) => {
-                slot.wait = Some(Wait::Address(wait));
-                return self.find_address(r, idx, now);
+                if self.begin_wait(idx, Wait::Address(wait)) {
+                    return self.find_address(r, idx, now);
+                }
+                Err(RecurseError::Busy)
             }
             SessionEnd::Done(reply) => Ok(reply),
             SessionEnd::Failed(error) => Err(error),
+        };
+        let Some(slot) = self.slots[idx].as_deref_mut() else {
+            return;
         };
         match (&slot.kind, result) {
             (SlotKind::Root(_), Ok(reply)) => self.answer_root(r, idx, reply, Vec::new(), now),
@@ -55,9 +57,15 @@ impl Reactor<'_> {
     }
 
     pub(super) fn release(&mut self, idx: usize) -> Option<Slot> {
-        let slot = self.slots[idx].take()?;
+        let slot = self.empty(idx)?;
         self.free.push(idx);
-        Some(*slot)
+        Some(slot)
+    }
+
+    pub(super) fn empty(&mut self, idx: usize) -> Option<Slot> {
+        let mut slot = *self.slots[idx].take()?;
+        self.memory.recount(&mut slot.counted, 0);
+        Some(slot)
     }
 
     pub(super) fn answer_root(
@@ -151,6 +159,7 @@ impl Reactor<'_> {
             return;
         };
         root.aliases += 1;
+        root.kept += records_bytes(&hop.records) + records_bytes(&proofs);
         root.answers.extend(hop.records);
         root.proofs.extend(proofs);
         let qtype = session.walk.qtype;
@@ -165,8 +174,10 @@ impl Reactor<'_> {
             root.complete(&mut reply);
             return self.deliver(r, idx, Ok(reply));
         }
-        let chain = std::mem::take(&mut session.walk.chain);
-        root.chain.get_or_insert(chain);
+        if root.chain.is_none() {
+            root.kept += session.walk.footprint();
+            root.chain = Some(std::mem::take(&mut session.walk.chain));
+        }
         let budget = session.budget.clone();
         *session = Session::new(r, hop.target, qtype, session.validate, None, budget);
         self.run(r, idx, Call::Ask, now);

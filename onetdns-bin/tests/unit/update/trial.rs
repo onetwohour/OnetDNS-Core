@@ -1,34 +1,6 @@
 use super::*;
-use crate::update::testing::install_in;
 use onetdns_core::test_scratch::ScratchDir;
-
-const NEW: &[u8] = b"new executable";
-const OLD: &[u8] = b"old executable";
-
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).into()
-}
-
-fn installed_in(scratch: &std::path::Path) -> &'static Install {
-    Box::leak(Box::new(install_in(scratch)))
-}
-
-fn swapped(scratch: &std::path::Path, state: State) -> &'static Install {
-    let install = installed_in(scratch);
-    std::fs::write(install.path(), NEW).expect("설치 경로");
-    std::fs::write(install.previous(), OLD).expect(".previous");
-    let record = Record {
-        state,
-        from: VERSION.to_string(),
-        to: VERSION.to_string(),
-        from_sha256: sha256(OLD),
-        to_sha256: sha256(NEW),
-        reason: (state == State::Reverted).then(|| "earlier".to_string()),
-    };
-    std::fs::write(install.record_path(), record.encode()).expect("기록");
-    install
-}
+use testing::{installed_in, sha256, start, swapped, NEW, OLD};
 
 fn stored(install: &Install) -> Option<Record> {
     install
@@ -39,10 +11,6 @@ fn stored(install: &Install) -> Option<Record> {
 
 fn stored_state(install: &Install) -> Option<State> {
     stored(install).map(|record| record.state)
-}
-
-fn start(install: &'static Install) -> Startup {
-    process(install, &mut || panic!("잠금을 기다릴 일이 없습니다"))
 }
 
 #[test]

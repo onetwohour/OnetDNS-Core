@@ -1,14 +1,7 @@
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::time::Duration;
 
 use onetdns_core::listen;
-
-/// Shorter wakes up for nothing and burns CPU.
-const MIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
-
-/// Longer makes shutdown and reload visibly slow.
-const MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Zero derives the count from the available parallelism.
 pub fn worker_count(requested: usize) -> usize {
@@ -16,10 +9,6 @@ pub fn worker_count(requested: usize) -> usize {
         return requested;
     }
     std::thread::available_parallelism().map_or(1, |n| n.get())
-}
-
-pub fn poll_interval(requested: Duration) -> Duration {
-    requested.clamp(MIN_POLL_INTERVAL, MAX_POLL_INTERVAL)
 }
 
 /// Under containers or taskset the allowed CPUs are a sparse subset.
@@ -182,7 +171,7 @@ pub(crate) fn recv_from_now(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(u
 
 #[cfg(windows)]
 pub(crate) fn recv_from_now(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    if !onetdns_core::poll::readable(socket, Duration::ZERO)? {
+    if !onetdns_core::poll::readable(socket, std::time::Duration::ZERO)? {
         return Err(io::ErrorKind::WouldBlock.into());
     }
     socket.recv_from(buf)

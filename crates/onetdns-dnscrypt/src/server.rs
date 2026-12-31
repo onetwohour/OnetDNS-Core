@@ -2,10 +2,10 @@ use std::convert::Infallible;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::signal::{wait_any, Signal};
-use onetdns_core::udp::{shared_read_timeout, wake_readers, DRAIN_LIMIT};
+use onetdns_core::udp::{Receivers, DRAIN_LIMIT};
 use onetdns_core::workers::{Pool, Refused, Work};
 use onetdns_core::Counter;
 use zeroize::Zeroizing;
@@ -184,8 +184,6 @@ struct Socket {
     _closed: Sender<Infallible>,
 }
 
-const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
-
 pub fn serve<H: Handler + Send + Sync + 'static>(
     provider: Provider,
     socket: UdpSocket,
@@ -195,11 +193,8 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
     shutdown: &Signal,
     ready: impl FnOnce(),
 ) -> std::io::Result<()> {
-    let timeout = shared_read_timeout(SHUTDOWN_POLL);
-    if let Err(error) = socket.set_read_timeout(timeout) {
-        onetdns_core::error!(event = "dnscrypt.read_timeout_failed", %error, "Could not set a receive timeout; the DNSCrypt workers will not exit on reload and will keep the port bound");
-    }
-    let addr = socket.local_addr();
+    let addr = socket.local_addr()?;
+    let receivers = Receivers::default();
     let share = onetdns_core::udp::receive_buffer(&socket)? / workers.max(1);
     let (closed, all_closed) = std::sync::mpsc::channel();
     let socket = Arc::new(Socket {
@@ -217,34 +212,26 @@ pub fn serve<H: Handler + Send + Sync + 'static>(
         })
         .collect();
     let served = std::thread::scope(|scope| {
-        let mut readers = Vec::new();
-        for (index, spares) in spares.iter().enumerate() {
+        for (started, spares) in spares.iter().enumerate() {
             let spawned = std::thread::Builder::new()
-                .name(format!("dnscrypt-worker-{index}"))
+                .name(format!("dnscrypt-worker-{started}"))
                 .spawn_scoped(scope, || {
+                    let _receiving = receivers.enter();
                     read_and_answer(spares, &provider, relay.as_ref(), shutdown)
                 });
             match spawned {
-                Ok(reader) => readers.push(reader),
-                Err(error) if readers.is_empty() => return Err(error),
+                Ok(_) => {}
+                Err(error) if started == 0 => return Err(error),
                 Err(error) => {
-                    onetdns_core::error!(event = "dnscrypt.worker_spawn_failed", started = readers.len(), wanted = workers, %error, "Could not start every DNSCrypt worker; answering with fewer");
+                    onetdns_core::error!(event = "dnscrypt.worker_spawn_failed", started, wanted = workers, %error, "Could not start every DNSCrypt worker; answering with fewer");
                     break;
                 }
             }
         }
         ready();
-        if timeout.is_none() {
-            wait_any(&[shutdown]);
-            let running = || {
-                readers
-                    .iter()
-                    .filter(|reader| !reader.is_finished())
-                    .count()
-            };
-            if addr.and_then(|addr| wake_readers(addr, running)).is_err() {
-                onetdns_core::error!(event = "dnscrypt.wake_failed", "Could not wake the DNSCrypt workers; shutdown waits until each receives its next query");
-            }
+        wait_any(&[shutdown]);
+        if let Err(error) = receivers.wake_all(addr, Instant::now() + DRAIN_LIMIT) {
+            onetdns_core::error!(event = "dnscrypt.wake_failed", %error, "Could not wake the DNSCrypt workers; shutdown waits until each receives its next query");
         }
         Ok(())
     });
@@ -282,12 +269,7 @@ fn read_and_answer<H: Handler + Send + Sync + 'static>(
     while !shutdown.is_raised() {
         let (n, src) = match socket.udp.recv_from(&mut buf) {
             Ok(x) => x,
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 onetdns_core::debug!(event = "dnscrypt.recv_failed", error = %e, "Failed to receive DNSCrypt packet");
                 continue;

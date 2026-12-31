@@ -84,6 +84,10 @@ pub struct Ds {
 }
 
 impl Ds {
+    pub fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>() + onetdns_proto::heap_block(self.digest.capacity())
+    }
+
     pub fn parse(raw: &[u8]) -> Option<Ds> {
         let mut r = Reader::new(raw);
         let key_tag = r.u16().ok()?;

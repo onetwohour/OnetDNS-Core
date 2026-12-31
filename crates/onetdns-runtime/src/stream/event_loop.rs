@@ -207,16 +207,20 @@ impl<'a> Loop<'a> {
     }
 
     fn patience(&self, engine: &mut Engine<'a>) -> Option<Duration> {
-        if !self.shaking.is_empty() || (!self.waiting.is_empty() && engine.lane.has_room()) {
+        let waits = !self.waiting.is_empty();
+        if !self.shaking.is_empty() || (waits && engine.lane.has_room()) {
             return Some(Duration::ZERO);
         }
+        let now = Instant::now();
         let times = [
             self.timers.next_due(),
             engine.lane.next_wake(),
             self.accept_at,
+            // Another thread may free the room, which wakes nobody here.
+            waits.then(|| now + ACCEPT_RETRY),
         ];
         let next = times.into_iter().flatten().min()?;
-        Some(next.saturating_duration_since(Instant::now()))
+        Some(next.saturating_duration_since(now))
     }
 
     /// Clears the wake first, so that of an event that comes later stays.

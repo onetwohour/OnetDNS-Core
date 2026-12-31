@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::OnceLock;
+use std::time::Duration;
 
 use onetdns_proto::Message;
 
@@ -8,8 +8,8 @@ use crate::testing::{
     config, echo, id, loopback_client, query_wire, response_to, seen, server, wait_until, Finish,
     Script, LOOPBACK,
 };
-use crate::udp::{fallbacks, fallbacks_dropped};
-use crate::{UdpConfig, UdpServer};
+use crate::udp::{fallbacks, fallbacks_dropped, Shared};
+use crate::UdpServer;
 
 fn answered(client: &UdpSocket) -> Option<u16> {
     let mut wire = [0u8; 512];
@@ -24,9 +24,12 @@ fn driven(
     test: impl FnOnce(&mut Driver<'_, Script>, &UdpSocket),
 ) {
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let mut post = Post::new(&sock, Duration::from_millis(100)).unwrap();
-    let drain_until = Arc::new(OnceLock::from(drain_until));
-    let fallbacks = fallbacks(sock, 1, script.clone(), &drain_until).unwrap();
+    let mut post = Post::new(&sock).unwrap();
+    let shared = Shared {
+        drain_until: drain_until.into(),
+        ..Shared::default()
+    };
+    let fallbacks = fallbacks(sock, 1, script.clone(), Arc::new(shared)).unwrap();
     let reader = Reader {
         handler: script.as_ref(),
         shutdown: &AtomicBool::new(true),
@@ -92,12 +95,8 @@ fn a_ready_socket_and_room_for_a_waiting_query_end_the_wait() {
         room: AtomicUsize::new(1),
         ..Script::new(Finish::Never)
     });
-    let config = UdpConfig {
-        poll_interval: Duration::from_secs(1),
-        ..config(1, true)
-    };
     let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let server = UdpServer::serve(vec![socket], &script, &config).unwrap();
+    let server = UdpServer::serve(vec![socket], &script, &config(1, true)).unwrap();
     let client = loopback_client();
     let addr = server.addr();
     for (id, seen_by) in [(3, &script.taken), (4, &script.full)] {
@@ -166,10 +165,7 @@ fn a_full_lane_answers_the_rest_and_then_takes_the_newest_first() {
         Some(4),
         "레인이 가득 찬 동안 바로 답할 수 있는 질의가 기다렸습니다"
     );
-    let rounds = script.rounds();
-    std::thread::sleep(Duration::from_millis(500));
-    let rounds = script.rounds() - rounds;
-    assert!(rounds < 50, "자리를 기다리는 동안 {rounds}번 헛돌았습니다");
+    script.assert_only_retries();
 
     script.room.store(usize::MAX, Ordering::SeqCst);
     let answers: Vec<_> = (0..3).map(|_| answered(&client)).collect();
@@ -289,8 +285,31 @@ fn every_worker_reads_again_once_the_reactor_is_off() {
     script.active.store(false, Ordering::SeqCst);
     wait_until(
         "리액터를 껐는데 소켓을 읽지 않는 워커가 있습니다",
-        || readers() == 3,
+        || {
+            server.wake();
+            readers() == 3
+        },
     );
+    drop(server);
+}
+
+#[test]
+fn an_idle_lane_runs_only_when_it_is_woken() {
+    let script = Arc::new(Script::new(Finish::Answer));
+    let (server, client, addr) = server(script.clone(), 1, true);
+    client
+        .send_to(&query_wire(1, "miss.example"), addr)
+        .unwrap();
+    assert_eq!(answered(&client), Some(1));
+    std::thread::sleep(Duration::from_millis(100));
+
+    let rounds = script.rounds();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(script.rounds(), rounds, "할 일이 없는데 깨어났습니다");
+    wait_until("깨웠는데 레인이 돌지 않았습니다", || {
+        server.wake();
+        script.rounds() > rounds
+    });
     drop(server);
 }
 

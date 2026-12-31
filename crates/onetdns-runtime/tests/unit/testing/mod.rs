@@ -33,7 +33,6 @@ pub(crate) fn config(workers: usize, reactor: bool) -> UdpConfig {
     UdpConfig {
         workers,
         pin_cores: false,
-        poll_interval: Duration::from_millis(100),
         reactor,
     }
 }

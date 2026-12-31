@@ -176,7 +176,7 @@ fn a_slow_query_leaves_the_socket_answering() {
 fn a_held_query_is_answered_by_a_started_spare() {
     let handler = Arc::new(SlowFallback::default());
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let fallbacks = fallbacks(sock, 1, handler.clone(), &Arc::default()).unwrap();
+    let fallbacks = fallbacks(sock, 1, handler.clone(), Arc::default()).unwrap();
     let client = loopback_client();
     let src = client.local_addr().unwrap();
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
@@ -259,10 +259,15 @@ fn fallbacks_beyond_the_receive_buffer_are_dropped() {
 fn a_held_query_is_dropped_once_the_drain_limit_passes() {
     let sock = onetdns_core::udp::bind(LOOPBACK).unwrap();
     let handler = Arc::new(SlowFallback::default());
-    let spares = |until: &Arc<OnceLock<Instant>>| {
-        Spares::new(sock.try_clone().unwrap(), handler.clone(), until.clone())
+    let spares = |shared: &Arc<Shared>| {
+        Spares::new(sock.try_clone().unwrap(), handler.clone(), shared.clone())
     };
-    let at = |until: Instant| Arc::new(OnceLock::from(until));
+    let at = |until: Instant| {
+        Arc::new(Shared {
+            drain_until: until.into(),
+            ..Shared::default()
+        })
+    };
     let client = loopback_client();
     let src = client.local_addr().unwrap();
     let held = |id, name| Held {
@@ -291,8 +296,8 @@ fn a_held_query_is_dropped_once_the_drain_limit_passes() {
         "유예가 지나 버린 질의를 세지 않았습니다"
     );
 
-    let until = Arc::new(OnceLock::new());
-    let crossing = spares(&until);
+    let shared = Arc::<Shared>::default();
+    let crossing = spares(&shared);
     let dropped = fallbacks_dropped();
     std::thread::scope(|scope| {
         let query = held(3, "slow.example");
@@ -302,7 +307,7 @@ fn a_held_query_is_dropped_once_the_drain_limit_passes() {
             assert!(Instant::now() < deadline, "spare 가 질의를 받지 않았습니다");
             std::thread::sleep(Duration::from_millis(1));
         }
-        until.set(Instant::now()).unwrap();
+        shared.drain_until.set(Instant::now()).unwrap();
         handler.open();
         thread.join().unwrap();
     });

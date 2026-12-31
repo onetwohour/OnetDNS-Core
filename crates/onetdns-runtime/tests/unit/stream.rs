@@ -631,6 +631,20 @@ mod lane {
     use super::*;
 
     #[test]
+    fn an_idle_loop_runs_only_when_it_is_woken() {
+        let script = Arc::new(Script::new(Finish::Answer));
+        let streams = start(script.clone(), 1);
+        std::thread::sleep(Duration::from_millis(100));
+        let rounds = script.rounds();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(script.rounds(), rounds, "할 일이 없는데 깨어났습니다");
+        streams.wake();
+        wait_until("깨웠는데 루프가 돌지 않았습니다", || {
+            script.rounds() > rounds
+        });
+    }
+
+    #[test]
     fn a_full_lane_lets_the_waiting_connections_in_by_turns() {
         for room in [1, 2] {
             let script = Arc::new(Script::new(Finish::Answer));
@@ -648,10 +662,7 @@ mod lane {
             other.ask(5..=6, "miss.example");
             full(2);
 
-            let rounds = script.rounds();
-            std::thread::sleep(Duration::from_millis(200));
-            let rounds = script.rounds() - rounds;
-            assert!(rounds < 5, "자리를 기다리는 동안 {rounds}번 헛돌았습니다");
+            script.assert_only_retries();
 
             script.room.store(room, Ordering::SeqCst);
             assert!(
@@ -683,7 +694,6 @@ mod lane {
             !seen(&script.full).is_empty()
         });
         script.room.store(QUERIES.into(), Ordering::SeqCst);
-        assert!(Client::of(&listener).asked(99));
         wait_until("자리가 남았는데 질의가 기다립니다", || {
             seen(&script.taken).len() == QUERIES.into()
         });

@@ -17,6 +17,7 @@ use crate::resolve::MAX_NS_DEPTH;
 use crate::testing::{a_answer, base, referral, spawn_authority, spawn_server, SignedZones, AMPLE};
 
 mod failover;
+mod kept;
 
 const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
 
@@ -123,6 +124,7 @@ fn assert_idle(reactor: &Reactor) {
     assert_eq!(live(reactor), 0, "끝난 해석의 슬롯이 남았습니다");
     assert!(reactor.inflight.is_empty() && reactor.key_fetches.is_empty());
     assert_eq!(reactor.extra, 0, "닫은 소켓을 아직 셉니다");
+    assert_eq!(reactor.memory.bytes, 0, "놓은 메모리를 아직 셉니다");
 }
 
 #[test]
@@ -277,11 +279,9 @@ fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
     }
 }
 
-#[test]
-fn a_validated_answer_is_found_within_any_share_of_sockets() {
-    const PORT: u16 = 5457;
+fn spawn_signed(root: &str, test: &str, port: u16) -> (SocketAddr, onetdns_dnssec::Ds) {
     let zones = SignedZones::new(
-        "127.0.0.221",
+        test,
         SignAlgorithm::default(),
         &[
             alias("alias.test", "host.test"),
@@ -291,10 +291,15 @@ fn a_validated_answer_is_found_within_any_share_of_sockets() {
     );
     let anchor = zones.anchor.clone();
     let zones = Arc::new(zones);
-    let test = zones.clone();
-    spawn_authority("127.0.0.221", PORT, move |req| test.test_answer(req));
-    let root = spawn_authority("127.0.0.220", PORT, move |req| zones.root_answer(req));
+    let answers = zones.clone();
+    spawn_authority(test, port, move |req| answers.test_answer(req));
+    let root = spawn_authority(root, port, move |req| zones.root_answer(req));
+    (root, anchor)
+}
 
+#[test]
+fn a_validated_answer_is_found_within_any_share_of_sockets() {
+    let (root, anchor) = spawn_signed("127.0.0.220", "127.0.0.221", 5457);
     for share in 1..=4 {
         let recursor =
             recursor(vec![root], Duration::from_secs(5)).with_trust_anchors(vec![anchor.clone()]);

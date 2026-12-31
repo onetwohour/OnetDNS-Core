@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
+mod receivers;
+
+pub use receivers::{Receivers, Receiving};
+
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 /// On Windows std lets ICMP errors fail later receives and gives ports in sequence.
@@ -100,68 +104,6 @@ pub fn allow_fragmentation(socket: &UdpSocket) {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = socket;
-}
-
-/// A Windows receive that times out drops the datagram arriving then.
-pub fn shared_read_timeout(poll: Duration) -> Option<Duration> {
-    if cfg!(windows) {
-        None
-    } else {
-        Some(poll)
-    }
-}
-
-/// One byte, which no listener answers.
-pub fn wake_readers(addr: SocketAddr, running: impl Fn() -> usize) -> io::Result<()> {
-    let wake = Wake::new(addr)?;
-    loop {
-        let running = running();
-        if running == 0 {
-            return Ok(());
-        }
-        wake.send(running);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-pub fn ring_readers(addr: SocketAddr, readers: usize) -> io::Result<()> {
-    if readers > 0 {
-        Wake::new(addr)?.send(readers);
-    }
-    Ok(())
-}
-
-struct Wake {
-    sender: UdpSocket,
-    target: SocketAddr,
-}
-
-impl Wake {
-    fn new(addr: SocketAddr) -> io::Result<Self> {
-        let target = if addr.ip().is_unspecified() {
-            match addr {
-                SocketAddr::V4(v4) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port())),
-                SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
-            }
-        } else {
-            addr
-        };
-        let local: SocketAddr = if target.is_ipv4() {
-            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
-        } else {
-            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-        };
-        Ok(Wake {
-            sender: bind(local)?,
-            target,
-        })
-    }
-
-    fn send(&self, readers: usize) {
-        for _ in 0..readers {
-            let _ = self.sender.send_to(&[0], self.target);
-        }
-    }
 }
 
 #[cfg(windows)]

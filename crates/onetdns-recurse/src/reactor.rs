@@ -1,5 +1,6 @@
 mod budget;
 mod children;
+mod memory;
 mod session;
 mod settle;
 
@@ -18,6 +19,7 @@ use crate::validate::SecurityStatus;
 use crate::walk::ZoneStep;
 use crate::{RecurseError, Recursor};
 use budget::{Budgets, QueryBudget};
+use memory::Memory;
 use session::{AddressWait, Place, Session, SessionEnd};
 
 pub type Token = u64;
@@ -44,6 +46,7 @@ struct Root {
     status: SecurityStatus,
     chain: Option<Vec<ZoneStep>>,
     ahead: Option<usize>,
+    kept: usize,
 }
 
 enum SlotKind {
@@ -70,6 +73,7 @@ struct KeyWait {
     reply: Message,
     fetched: Vec<Rc<FetchedKeys>>,
     fetch: usize,
+    kept: usize,
 }
 
 struct Slot {
@@ -77,6 +81,22 @@ struct Slot {
     kind: SlotKind,
     wait: Option<Wait>,
     depth: usize,
+    counted: usize,
+}
+
+impl Slot {
+    fn footprint(&self) -> usize {
+        let kind = match &self.kind {
+            SlotKind::Root(root) => root.kept,
+            SlotKind::NsAddr { .. } | SlotKind::Dnskey { .. } => 0,
+        };
+        let wait = match &self.wait {
+            Some(Wait::Address(wait)) => wait.kept,
+            Some(Wait::Keys(wait)) => wait.kept,
+            None => 0,
+        };
+        std::mem::size_of::<Self>() + self.session.footprint() + kind + wait
+    }
 }
 
 enum Call {
@@ -96,6 +116,7 @@ pub struct Reactor<'a> {
     key_fetches: HashMap<Vec<u8>, usize>,
     /// Those past the one each root counts for, whoever holds it.
     extra: usize,
+    memory: Memory,
     budgets: Budgets,
     ended: Vec<(usize, SessionEnd)>,
     pub done: Vec<Completion>,
@@ -112,6 +133,7 @@ impl<'a> Reactor<'a> {
             inflight: HashMap::new(),
             key_fetches: HashMap::new(),
             extra: 0,
+            memory: Memory::default(),
             budgets: Budgets::default(),
             ended: Vec::new(),
             done: Vec::new(),
@@ -161,12 +183,14 @@ impl<'a> Reactor<'a> {
             status: SecurityStatus::Secure,
             chain: None,
             ahead: None,
+            kept: 0,
         };
         let idx = self.fill(Slot {
             session: Session::new(r, qname, qtype, validate, None, budget),
             kind: SlotKind::Root(root),
             wait: None,
             depth: 0,
+            counted: 0,
         });
         self.inflight.insert(key.to_vec(), idx);
         self.run(r, idx, Call::Ask, now);
@@ -220,15 +244,16 @@ impl<'a> Reactor<'a> {
     fn run(&mut self, r: &Recursor, idx: usize, call: Call, now: Instant) {
         self.udp.fit(self.in_use());
         let crowded = !self.has_capacity();
-        let Some(Slot { session, .. }) = self.slots[idx].as_deref_mut() else {
+        let Some(slot) = self.slots[idx].as_deref_mut() else {
             return;
         };
+        let session = &mut slot.session;
         let place = &mut Place {
             udp: &mut self.udp,
             tag: idx as u32,
             crowded,
         };
-        let held = session.sockets().saturating_sub(1);
+        let sockets = session.sockets().saturating_sub(1);
         let end = match call {
             Call::Ask => session.ask(r, place, now),
             Call::Ready(socket) => session.on_ready(r, place, socket, now),
@@ -239,11 +264,16 @@ impl<'a> Reactor<'a> {
             Some(SessionEnd::Failed(error)) => session.start_over(r, place, error, now),
             end => end,
         };
+        let held = slot.footprint();
+        self.memory.recount(&mut slot.counted, held);
+        let fits = self.memory.fits(self.inflight.len());
+        let end = end.or_else(|| (!fits).then_some(SessionEnd::Failed(RecurseError::Busy)));
+        let session = &mut slot.session;
         if end.is_some() {
             session.close(place.udp);
         }
         self.extra += session.sockets().saturating_sub(1);
-        self.extra -= held;
+        self.extra -= sockets;
         match end {
             Some(end) => self.ended.push((idx, end)),
             None => {
@@ -259,6 +289,16 @@ impl<'a> Reactor<'a> {
         while let Some((idx, end)) = self.ended.pop() {
             self.settle(r, idx, end, now);
         }
+        self.memory.shrink(self.inflight.len());
+    }
+
+    fn begin_wait(&mut self, idx: usize, wait: Wait) -> bool {
+        if let Some(slot) = self.slots[idx].as_deref_mut() {
+            slot.wait = Some(wait);
+            let held = slot.footprint();
+            self.memory.recount(&mut slot.counted, held);
+        }
+        self.memory.fits(self.inflight.len())
     }
 }
 

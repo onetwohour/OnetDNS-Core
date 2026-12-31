@@ -53,7 +53,7 @@ fn a_link_arrives_as_a_handle_in_the_receiving_process() {
     let frame = wire::recv(
         &taken,
         std::time::Instant::now() + Duration::from_secs(5),
-        &|| false,
+        &[],
     )
     .unwrap();
     assert_eq!(frame.kind, LINK);
@@ -75,7 +75,7 @@ fn a_child_runs_in_the_job_with_or_without_handles_to_inherit() {
             checked != 0 && in_job != 0,
             "잡 밖에서 돌면 이 프로세스와 함께 끝나지 않습니다"
         );
-        assert!(wait(&process).unwrap().success());
+        assert!(wait_status(&process).unwrap().success());
     }
 }
 

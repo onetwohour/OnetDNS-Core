@@ -7,11 +7,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use onetdns_core::signal::Signal;
 
 use super::channel::CHANNEL_ENV;
 use super::supervise::{Worker, WorkerCommand};
 use crate::error::{BoxResult, Context};
-use crate::generation::handoff::wire::{Frame, Reader, Stream};
+use crate::generation::handoff::wire::{self, Frame, Reader, Stream};
 use crate::generation::handoff::LinkError;
 use crate::tui::ChildConsole;
 
@@ -23,6 +26,8 @@ const ADOPT_ENV: &str = "ONETDNS_SUPERVISOR_ADOPT";
 const CONSOLE_ENV: &str = "ONETDNS_SUPERVISOR_CONSOLE";
 #[cfg(target_os = "linux")]
 const PR_SET_DUMPABLE: libc::c_int = 4;
+/// A process closes its channel as it ends, and nothing tells when it has ended.
+const EXIT_POLL: Duration = Duration::from_millis(20);
 
 pub(super) struct Process {
     pid: libc::pid_t,
@@ -66,6 +71,10 @@ impl Process {
         }
     }
 
+    pub(super) fn await_exit(&self, time: Duration) {
+        std::thread::sleep(time.min(EXIT_POLL));
+    }
+
     pub(super) fn stop(&self) {
         self.signal(libc::SIGTERM);
     }
@@ -84,6 +93,17 @@ impl Process {
             }
         }
     }
+}
+
+pub(super) fn wait(stop: &Signal, workers: &[&Worker], time: Duration) {
+    let open = workers.iter().filter(|worker| worker.open);
+    let open: Vec<&Stream> = open.map(|worker| &worker.channel).collect();
+    let time = if open.len() < workers.len() {
+        time.min(EXIT_POLL)
+    } else {
+        time
+    };
+    wire::wait(&[stop], &open, time);
 }
 
 #[cfg(target_os = "linux")]
@@ -151,11 +171,7 @@ pub(super) fn adopted() -> BoxResult<Option<(Process, Stream)>> {
     if pid <= 0 {
         return Err(invalid());
     }
-    let channel = adopt(fd)?;
-    channel
-        .set_nonblocking(true)
-        .with_context(|| "Could not use the channel to the DNS service process")?;
-    Ok(Some((Process { pid }, channel)))
+    Ok(Some((Process { pid }, adopt(fd)?)))
 }
 
 pub(super) fn handed_down_console() -> Option<ChildConsole> {
@@ -444,7 +460,7 @@ pub(super) fn watch_supervisor(channel: &Stream) -> BoxResult<()> {
     std::thread::Builder::new()
         .name("supervisor-watch".to_string())
         .spawn(move || {
-            if closed(&std::sync::atomic::AtomicBool::new(false)) {
+            if closed(None) {
                 onetdns_core::error!(
                     event = "supervisor.lost",
                     "The supervisor ended without stopping the DNS service process; shutting down"
@@ -467,9 +483,10 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
             events: libc::POLLRDHUP,
             revents: 0,
         };
-        while !done.load(Ordering::Acquire) {
+        let limit = if done.is_some() { 200 } else { -1 };
+        while !done.is_some_and(|done| done.load(Ordering::Acquire)) {
             // SAFETY: one pollfd, as the count says.
-            match unsafe { libc::poll(&raw mut watched, 1, 200) } {
+            match unsafe { libc::poll(&raw mut watched, 1, limit) } {
                 0 => {}
                 -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
                 _ => return true,
@@ -519,13 +536,13 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     Ok(Box::new(move |done| {
         // Closing the watched descriptor would drop the filter.
         let _link = link;
-        let wait = libc::timespec {
+        let limit = done.map(|_| libc::timespec {
             tv_sec: 0,
             tv_nsec: 200_000_000,
-        };
+        });
         // SAFETY: All-zero bits are a valid kevent.
         let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-        while !done.load(Ordering::Acquire) {
+        while !done.is_some_and(|done| done.load(Ordering::Acquire)) {
             // SAFETY: No changes and one event, as the counts say.
             match unsafe {
                 libc::kevent(
@@ -534,7 +551,7 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
                     0,
                     &raw mut event,
                     1,
-                    &raw const wait,
+                    limit.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                 )
             } {
                 1 if event.flags & libc::EV_EOF != 0 => return true,

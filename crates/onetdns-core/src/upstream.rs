@@ -11,7 +11,7 @@ use crate::admission;
 use crate::places::{Place, Places};
 
 pub(crate) use room::bytes;
-pub use room::{Pool, Room, EXCHANGE_BYTES};
+pub use room::{Pool, Room, EXCHANGE_BYTES, EXCHANGE_HEAP};
 pub use sockets::{Udp, UdpSockets};
 
 static OPEN: Places = Places::new();

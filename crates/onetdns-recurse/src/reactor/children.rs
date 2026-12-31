@@ -33,6 +33,7 @@ impl Slot {
                     ttl: u32::MAX,
                 },
                 wait: None,
+                counted: 0,
             });
         }
         None
@@ -140,6 +141,7 @@ impl Reactor<'_> {
             },
             wait: None,
             depth: 0,
+            counted: 0,
         };
         let fetch = self.fill(fetch);
         self.key_fetches.insert(key, fetch);
@@ -177,20 +179,31 @@ impl Reactor<'_> {
         }
         if let Some(slot) = self.slots[idx].as_deref_mut() {
             self.timers.arm(idx, slot.session.budget.deadline);
-            slot.wait = Some(Wait::Keys(KeyWait {
-                reply,
-                fetched,
-                fetch,
-            }));
+        }
+        let keys = fetched.iter().map(|keys| keys.footprint());
+        let wait = KeyWait {
+            kept: reply.footprint() + keys.sum::<usize>(),
+            reply,
+            fetched,
+            fetch,
+        };
+        if !self.begin_wait(idx, Wait::Keys(wait)) {
+            self.leave_keys(idx);
+            let end = SessionEnd::Failed(RecurseError::Busy);
+            self.ended.push((idx, end));
         }
     }
 
     pub(super) fn end_key_wait(&mut self, r: &Recursor, idx: usize, now: Instant) {
-        let Some(slot) = self.slots[idx].as_deref_mut() else {
-            return;
-        };
+        if let Some(wait) = self.leave_keys(idx) {
+            self.answer_root(r, idx, wait.reply, wait.fetched, now);
+        }
+    }
+
+    fn leave_keys(&mut self, idx: usize) -> Option<KeyWait> {
+        let slot = self.slots[idx].as_deref_mut()?;
         let Some(Wait::Keys(wait)) = slot.wait.take() else {
-            return;
+            return None;
         };
         if let Some(Slot {
             kind: SlotKind::Dnskey { waiting, .. },
@@ -200,7 +213,7 @@ impl Reactor<'_> {
             *waiting -= 1;
             self.extra += usize::from(*waiting == 0);
         }
-        self.answer_root(r, idx, wait.reply, wait.fetched, now);
+        Some(wait)
     }
 
     pub(super) fn end_key_fetch(
@@ -219,7 +232,7 @@ impl Reactor<'_> {
                     waiting,
                 },
             ..
-        }) = self.slots[idx].take().map(|slot| *slot)
+        }) = self.empty(idx)
         else {
             return;
         };

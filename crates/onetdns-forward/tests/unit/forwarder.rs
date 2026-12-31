@@ -607,7 +607,6 @@ fn e2e_runtime_plus_forwarder() {
     });
     let cfg = UdpConfig {
         pin_cores: false,
-        poll_interval: Duration::from_millis(100),
         ..Default::default()
     };
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();

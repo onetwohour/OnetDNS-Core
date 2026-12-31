@@ -55,7 +55,6 @@ fn bad_search_parameters_are_refused() {
         "nope=1",
         "nope=",
         "limit=0",
-        "limit=1001",
         "action=maybe",
         "client=300.1.1.1",
         "q=a&q=b",

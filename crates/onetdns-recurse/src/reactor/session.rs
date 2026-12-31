@@ -10,7 +10,7 @@ use onetdns_proto::{Message, Name, RecordType};
 
 use super::budget::QueryBudget;
 use crate::exchange::{make_query, Over, Rung, MAX_EXCHANGES_PER_QUERY};
-use crate::keys::keyed_steps;
+use crate::keys::{keyed_steps, DsEvidence};
 use crate::nameservers::NsLookups;
 use crate::response::response_usable_for_iteration;
 use crate::trace::rtrace;
@@ -86,6 +86,7 @@ pub(super) struct AddressWait {
     pub(super) found: Vec<SocketAddr>,
     ttl: Option<u32>,
     after: After,
+    pub(super) kept: usize,
 }
 
 enum After {
@@ -95,7 +96,12 @@ enum After {
 
 impl AddressWait {
     fn new(lookups: NsLookups, after: After) -> Self {
+        let pending = match &after {
+            After::Descend(pending) => pending.footprint(),
+            After::AskAgain(_) => 0,
+        };
         Self {
+            kept: lookups.footprint() + pending,
             lookups,
             found: Vec::new(),
             ttl: None,
@@ -136,6 +142,7 @@ pub(super) struct Session {
     attempts: Vec<Attempt>,
     ask_next_at: Option<Instant>,
     unusable: Option<Message>,
+    kept: usize,
     pub(super) answered_by: Option<SocketAddr>,
     udp: [Option<Udp>; 2],
 }
@@ -170,6 +177,7 @@ impl Session {
             attempts: Vec::new(),
             ask_next_at: None,
             unusable: None,
+            kept: 0,
             answered_by: None,
             udp: [None, None],
         }
@@ -188,6 +196,7 @@ impl Session {
             return Some(SessionEnd::Failed(RecurseError::NoResponse));
         }
         self.unusable = None;
+        self.kept = self.ds_of.as_ref().map_or(0, |cut| cut.footprint());
         let (servers, zone) = (self.walk.servers(), self.walk.zone());
         if let Err(error) = r.rungs(servers, zone, now, &mut self.left) {
             return Some(self.exhausted(r, error, now));
@@ -511,7 +520,10 @@ impl Session {
         }
         if !response_usable_for_iteration(&reply, &answered.sent, zone) {
             r.infra_protocol_error(ip, zone);
-            self.unusable = Some(reply);
+            if self.unusable.is_none() {
+                self.kept += reply.footprint();
+                self.unusable = Some(reply);
+            }
             self.ask_next_at = Some(now);
             return self.go_on_asking(r, place, now);
         }
@@ -574,11 +586,13 @@ impl Session {
         reply: Message,
         now: Instant,
     ) -> Option<SessionEnd> {
+        self.unusable = None;
+        self.kept = 0;
         let outcome = match self.ds_of.take() {
             Some(mut cut) => {
                 let mut evidence = reply.answers;
                 evidence.extend(reply.authorities);
-                cut.ds_evidence = Some(evidence);
+                cut.ds = DsEvidence::of(&evidence, &cut.zone);
                 r.descend(&mut self.walk, *cut)
             }
             None => r.advance(&mut self.walk, reply, &self.plan),
@@ -624,6 +638,7 @@ impl Session {
             found,
             ttl,
             after,
+            ..
         } = wait;
         match after {
             After::Descend(mut pending) => {
@@ -669,6 +684,11 @@ impl Session {
             .find(|(_, step)| r.lacks_keys(step) && !under_way(&step.zone))?;
         *keys_seen = at + 1;
         Some(WalkStart::at(step))
+    }
+
+    pub(super) fn footprint(&self) -> usize {
+        let rungs = self.left.capacity() * std::mem::size_of::<Rung>();
+        self.walk.footprint() + self.kept + rungs
     }
 
     pub(super) fn next_wake(&self) -> Option<Instant> {

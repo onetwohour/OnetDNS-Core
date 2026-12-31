@@ -91,9 +91,9 @@ impl QueryEvent {
             stage: record.text(Tag::Stage).to_string(),
             detail: record.text(Tag::Detail).to_string(),
             answers: {
-                let mut text = Vec::new();
-                record.answers_text(&mut text);
-                String::from_utf8(text).unwrap_or_default()
+                let mut text = String::new();
+                record.write_answers(&mut text);
+                text
             },
             upstream: record.upstream().to_string(),
             rule: record.text(Tag::Rule).to_string(),

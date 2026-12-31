@@ -8,6 +8,7 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::Transport;
 use onetdns_proto::{Name, RecordType};
 use std::str::FromStr;
+use std::time::Instant;
 
 const T0: u64 = 1_700_000_000_000_000;
 const DAY_US: u64 = 86_400_000_000;
@@ -31,9 +32,13 @@ impl Dir {
 }
 
 fn unlimited() -> Limits {
-    Limits {
+    let limits = Limits {
         max_bytes: 1 << 30,
         retention_us: 0,
+    };
+    Limits {
+        retention_us: limits.segments() * DAY_US,
+        ..limits
     }
 }
 
@@ -85,16 +90,13 @@ fn append(store: &mut Store, count: u64) {
 }
 
 fn find(store: &Store, query: &LogQuery) -> Vec<u64> {
-    let mut hits = Hits::default();
-    let scan = search(
-        &store.catalog.load(),
-        query,
-        usize::MAX,
-        u64::MAX,
-        &mut hits,
-    );
+    let mut found = Vec::new();
+    let scan = search(&store.catalog.load(), query, None, |id, _| {
+        found.push(id);
+        true
+    });
     assert_eq!(scan.unreadable, 0, "읽지 못한 블록이 있다");
-    hits.iter().map(|(id, _)| id).collect()
+    found
 }
 
 fn newest_first(range: std::ops::Range<u64>) -> Vec<u64> {
@@ -296,19 +298,26 @@ fn filters_match_and_unmatched_blocks_are_not_read() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, RECORDS);
-    let total = store.catalog.load().segments[0].data_len;
-
     let query = LogQuery {
         client: Some(IpNet::from_str("10.0.0.5/32").unwrap()),
         ..Default::default()
     };
-    let mut hits = Hits::default();
-    let scan = search(&store.catalog.load(), &query, 100, u64::MAX, &mut hits);
-    assert_eq!(hits.iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![5]);
+    assert_eq!(find(&store, &query), vec![5]);
+    let missing = LogQuery {
+        client: Some(IpNet::from_str("10.255.0.5/32").unwrap()),
+        ..Default::default()
+    };
+    let catalog = store.catalog.load();
+    let segment = &catalog.segments[0];
+    let intact = fs::read(&segment.data).unwrap();
+    fs::write(&segment.data, vec![0; intact.len()]).unwrap();
+    let scan = search(&catalog, &missing, None, |_, _| true);
+    fs::write(&segment.data, &intact).unwrap();
+    let blocks = segment.sealed.len();
     assert!(
-        scan.bytes_read < total / 2,
-        "bloom 이 블록을 건너뛰지 못했다: {} / {total}",
-        scan.bytes_read
+        (scan.unreadable as usize) < blocks / 2,
+        "bloom 이 블록을 건너뛰지 못했다: {} / {blocks}",
+        scan.unreadable
     );
 
     let domain = |name: &str| LogQuery {
@@ -360,14 +369,17 @@ fn pages_follow_the_cursor_without_gaps_or_repeats() {
     let mut store = open(&dir, unlimited());
     append(&mut store, 4000);
     let catalog = store.catalog.load();
-    for (limit, budget) in [(37, u64::MAX), (1000, 1), (usize::MAX, 70_000)] {
+    for (limit, until) in [(37, None), (usize::MAX, Some(Instant::now()))] {
         let mut query = LogQuery::default();
         let mut seen = Vec::new();
         let mut calls = 0;
         loop {
-            let mut hits = Hits::default();
-            let scan = search(&catalog, &query, limit, budget, &mut hits);
-            seen.extend(hits.iter().map(|(id, _)| id));
+            let mut left = limit;
+            let scan = search(&catalog, &query, until, |id, _| {
+                seen.push(id);
+                left -= 1;
+                left > 0
+            });
             calls += 1;
             match scan.next_before {
                 Some(before) => query.before = Some(before),
@@ -378,11 +390,11 @@ fn pages_follow_the_cursor_without_gaps_or_repeats() {
         assert_eq!(
             seen,
             newest_first(0..4000),
-            "limit {limit}, budget {budget}"
+            "limit {limit}, until {until:?}"
         );
         assert!(
             calls > 1,
-            "한 번에 다 읽었다: limit {limit}, budget {budget}"
+            "한 번에 다 읽었다: limit {limit}, until {until:?}"
         );
     }
 }
@@ -483,13 +495,13 @@ fn records_past_retention_are_deleted() {
     };
     let mut store = open(&dir, limits);
     append_at(&mut store, 100, T0);
-    append_at(&mut store, 100, T0 + 2 * DAY_US);
+    append_at(&mut store, 100, T0 + DAY_US / 64);
     assert_eq!(
         dir.files(".qlog").len(),
         2,
-        "하루가 지나도 세그먼트를 닫지 않았다"
+        "보존 기간의 64분의 1이 지나도 세그먼트를 닫지 않았다"
     );
-    store.tick(T0 + 2 * DAY_US).unwrap();
+    store.tick(T0 + DAY_US + DAY_US / 128).unwrap();
     assert_eq!(find(&store, &LogQuery::default()), newest_first(100..200));
     assert_eq!(dir.files(".qlog").len(), 1);
 

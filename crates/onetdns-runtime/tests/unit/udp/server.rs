@@ -9,6 +9,12 @@ use super::*;
 use crate::testing::{config, loopback_client, query_wire, server, wait_until, EchoA};
 use crate::RequestCtx;
 
+impl UdpServer {
+    pub(crate) fn readers(&self) -> usize {
+        self.shared.receivers.count()
+    }
+}
+
 struct WaitsForTheClientInEndRound {
     client_got_response: Mutex<mpsc::Receiver<()>>,
     first_round: Mutex<Option<bool>>,

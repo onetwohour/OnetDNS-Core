@@ -1,12 +1,16 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{
-    AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
-    RawSocket,
+    AsRawHandle, AsRawSocket, BorrowedHandle, FromRawHandle, FromRawSocket, OwnedHandle,
+    OwnedSocket, RawHandle, RawSocket,
 };
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::poll::{self, AsSocket};
+use onetdns_core::signal::{any_raised, Signal};
 
 use super::SocketType;
 use crate::generation::handoff::LinkError;
@@ -50,6 +54,8 @@ mod win32 {
     pub const SO_TYPE: i32 = 0x1008;
     pub const SOCK_STREAM: i32 = 1;
     pub const SOCK_DGRAM: i32 = 2;
+    pub const FD_READ: i32 = 0x01;
+    pub const WAIT_FAILED: u32 = u32::MAX;
 
     #[repr(C)]
     pub struct OVERLAPPED {
@@ -114,6 +120,12 @@ mod win32 {
             milliseconds: u32,
             alertable: i32,
         ) -> i32;
+        pub fn WaitForMultipleObjects(
+            count: u32,
+            handles: *const *mut c_void,
+            wait_all: i32,
+            milliseconds: u32,
+        ) -> u32;
         pub fn CancelIoEx(file: *mut c_void, overlapped: *mut OVERLAPPED) -> i32;
         pub fn PeekNamedPipe(
             pipe: *mut c_void,
@@ -143,6 +155,11 @@ mod win32 {
             value: *mut i8,
             length: *mut i32,
         ) -> i32;
+        pub fn WSAEventSelect(
+            socket: std::os::windows::io::RawSocket,
+            event: *mut c_void,
+            network_events: i32,
+        ) -> i32;
         pub fn WSAGetLastError() -> i32;
     }
 }
@@ -150,9 +167,7 @@ mod win32 {
 pub(crate) struct Pipe {
     handle: OwnedHandle,
     peer: AtomicU32,
-    read_timeout: AtomicU64,
     write_timeout: AtomicU64,
-    nonblocking: AtomicBool,
 }
 
 impl AsRawHandle for Pipe {
@@ -166,9 +181,7 @@ impl Pipe {
         Self {
             handle,
             peer: AtomicU32::new(0),
-            read_timeout: AtomicU64::new(NO_TIMEOUT),
             write_timeout: AtomicU64::new(NO_TIMEOUT),
-            nonblocking: AtomicBool::new(false),
         }
     }
 
@@ -176,11 +189,6 @@ impl Pipe {
         let clone = Self::from_handle(self.handle.try_clone()?);
         clone.set_peer(self.peer.load(Ordering::Relaxed));
         Ok(clone)
-    }
-
-    pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.nonblocking.store(nonblocking, Ordering::Relaxed);
-        Ok(())
     }
 
     pub(crate) fn peer_closed(&self) -> bool {
@@ -211,31 +219,21 @@ impl Pipe {
         self.peer.store(process_id, Ordering::Relaxed);
     }
 
-    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.read_timeout.store(millis(timeout), Ordering::Relaxed);
-        Ok(())
-    }
-
     pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.write_timeout.store(millis(timeout), Ordering::Relaxed);
         Ok(())
     }
 
     pub(crate) fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.nonblocking.load(Ordering::Relaxed) {
-            match self.available() {
-                Ok(0) => return Err(io::ErrorKind::WouldBlock.into()),
-                Ok(_) => {}
-                Err(error) if error.raw_os_error() == Some(win32::ERROR_BROKEN_PIPE) => {
-                    return Ok(0)
-                }
-                Err(error) => return Err(error),
-            }
+        match self.available() {
+            Ok(0) => return Err(io::ErrorKind::WouldBlock.into()),
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(win32::ERROR_BROKEN_PIPE) => return Ok(0),
+            Err(error) => return Err(error),
         }
         let length = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        let timeout = self.read_timeout.load(Ordering::Relaxed);
         // SAFETY: `buf` outlives the operation: overlapped_io returns only once it has ended.
-        let read = self.overlapped_io(timeout, |overlapped| unsafe {
+        let read = self.overlapped_io(NO_TIMEOUT, |overlapped| unsafe {
             win32::ReadFile(
                 self.raw(),
                 buf.as_mut_ptr(),
@@ -281,20 +279,8 @@ impl Pipe {
         timeout: u64,
         start: impl FnOnce(*mut win32::OVERLAPPED) -> i32,
     ) -> io::Result<usize> {
-        // SAFETY: Creates an unnamed manual-reset event; the result is checked before use.
-        let event = unsafe { win32::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-        if event.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: A new handle that nothing else owns.
-        let event = unsafe { OwnedHandle::from_raw_handle(event.cast()) };
-        let mut overlapped = win32::OVERLAPPED {
-            Internal: 0,
-            InternalHigh: 0,
-            Offset: 0,
-            OffsetHigh: 0,
-            hEvent: event.as_raw_handle().cast(),
-        };
+        let event = event()?;
+        let mut overlapped = overlapped(&event);
         if start(&raw mut overlapped) == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(win32::ERROR_IO_PENDING) {
@@ -334,6 +320,146 @@ impl Pipe {
             }
         }
         Err(io::ErrorKind::TimedOut.into())
+    }
+}
+
+fn event() -> io::Result<OwnedHandle> {
+    // SAFETY: Creates an unnamed manual-reset event; the result is checked before use.
+    let event = unsafe { win32::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: A new handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.cast()) })
+}
+
+fn overlapped(event: &OwnedHandle) -> win32::OVERLAPPED {
+    win32::OVERLAPPED {
+        Internal: 0,
+        InternalHigh: 0,
+        Offset: 0,
+        OffsetHigh: 0,
+        hEvent: event.as_raw_handle().cast(),
+    }
+}
+
+/// A pending read of no bytes, which ends once the pipe has some or its other end closes.
+struct Arrival<'p> {
+    pipe: &'p Pipe,
+    event: OwnedHandle,
+    overlapped: Box<win32::OVERLAPPED>,
+}
+
+impl<'p> Arrival<'p> {
+    fn watch(pipe: &'p Pipe) -> io::Result<Option<Self>> {
+        let event = event()?;
+        let mut overlapped = Box::new(overlapped(&event));
+        // SAFETY: Writes no bytes, and the drop keeps `overlapped` until a pending read has ended.
+        let ended = unsafe {
+            win32::ReadFile(
+                pipe.raw(),
+                std::ptr::dangling_mut(),
+                0,
+                std::ptr::null_mut(),
+                &raw mut *overlapped,
+            )
+        } != 0;
+        let pending = io::Error::last_os_error().raw_os_error() == Some(win32::ERROR_IO_PENDING);
+        // Windows never ends one that failed at once, so none is made for it to wait on.
+        Ok((!ended && pending).then(|| Self {
+            pipe,
+            event,
+            overlapped,
+        }))
+    }
+}
+
+impl Drop for Arrival<'_> {
+    fn drop(&mut self) {
+        let mut transferred = 0u32;
+        // SAFETY: Cancels this read alone and waits until it lets go of `overlapped`.
+        unsafe {
+            win32::CancelIoEx(self.pipe.raw(), &raw mut *self.overlapped);
+            win32::GetOverlappedResult(
+                self.pipe.raw(),
+                &raw mut *self.overlapped,
+                &raw mut transferred,
+                1,
+            );
+        }
+    }
+}
+
+struct Selected(RawSocket);
+
+impl Selected {
+    fn new(socket: &dyn AsSocket, event: &OwnedHandle) -> io::Result<Self> {
+        let socket = poll::handle(socket);
+        // SAFETY: The caller keeps both open until this is dropped.
+        match unsafe { win32::WSAEventSelect(socket, event.as_raw_handle().cast(), win32::FD_READ) }
+        {
+            0 => Ok(Self(socket)),
+            // SAFETY: Reads this thread's last Winsock error.
+            _ => Err(io::Error::from_raw_os_error(unsafe {
+                win32::WSAGetLastError()
+            })),
+        }
+    }
+}
+
+impl Drop for Selected {
+    fn drop(&mut self) {
+        // SAFETY: Ends the association made above.
+        unsafe { win32::WSAEventSelect(self.0, std::ptr::null_mut(), 0) };
+    }
+}
+
+pub(crate) fn wait(signals: &[&Signal], streams: &[&Stream], time: Duration) {
+    wait_for(signals, streams, &[], time);
+}
+
+/// Windows ties a signal to one such wait at a time.
+pub(crate) fn wait_for(
+    signals: &[&Signal],
+    streams: &[&Stream],
+    handles: &[BorrowedHandle<'_>],
+    time: Duration,
+) {
+    if wait_once(signals, streams, handles, time).is_err() {
+        std::thread::sleep(time.min(ACCEPT_RETRY));
+    }
+}
+
+fn wait_once(
+    signals: &[&Signal],
+    streams: &[&Stream],
+    handles: &[BorrowedHandle<'_>],
+    time: Duration,
+) -> io::Result<()> {
+    let raised = event()?;
+    let selected = signals
+        .iter()
+        .map(|signal| Selected::new(signal.socket()?, &raised));
+    let _selected = selected.collect::<io::Result<Vec<_>>>()?;
+    let arrivals = streams.iter().map(|pipe| Arrival::watch(pipe));
+    let Some(arrivals) = arrivals.collect::<io::Result<Option<Vec<_>>>>()? else {
+        return Ok(());
+    };
+    if any_raised(signals) {
+        return Ok(());
+    }
+    let events = arrivals.iter().map(|arrival| arrival.event.as_raw_handle());
+    let handles = handles.iter().map(AsRawHandle::as_raw_handle);
+    let every: Vec<*mut c_void> = std::iter::once(raised.as_raw_handle())
+        .chain(events)
+        .chain(handles)
+        .map(RawHandle::cast)
+        .collect();
+    let time = u32::try_from(time.as_nanos().div_ceil(1_000_000)).unwrap_or(win32::INFINITE);
+    // SAFETY: The count is that of `every`, whose handles stay open for the whole call.
+    match unsafe { win32::WaitForMultipleObjects(every.len() as u32, every.as_ptr(), 0, time) } {
+        win32::WAIT_FAILED => Err(io::Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 
@@ -393,10 +519,6 @@ pub(crate) fn pair() -> io::Result<(Pipe, Pipe)> {
     // SAFETY: A new handle that nothing else owns.
     let client = unsafe { OwnedHandle::from_raw_handle(client.cast()) };
     Ok((Pipe::from_handle(server), Pipe::from_handle(client)))
-}
-
-pub(super) fn set_read_timeout(stream: &Stream, timeout: Duration) -> io::Result<()> {
-    stream.set_read_timeout(Some(timeout))
 }
 
 pub(super) fn write_frame(stream: &Stream, bytes: &[u8], passed: &[Passed]) -> io::Result<()> {

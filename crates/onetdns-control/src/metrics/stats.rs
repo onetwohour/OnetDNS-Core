@@ -1,8 +1,7 @@
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
 
@@ -19,12 +18,13 @@ use super::top::{TopCounters, TopLists};
 use super::totals::{Metrics, Totals};
 use crate::persist::{SavedStats, UnreadStats};
 use crate::querylog::recent::RecentLog;
-use crate::querylog::store::{search, Hits, Scan, Store};
+use crate::querylog::record::RecordView;
+use crate::querylog::store::{search, Store};
 use crate::querylog::writer::{self, DiskLog};
 use crate::querylog::LogQuery;
 
-/// Most one search reads from disk; past it, the page ends early with a cursor.
-const SEARCH_BUDGET: u64 = 32 << 20;
+/// About as long as a person waits undistracted; a page not full by then ends with a cursor.
+const SEARCH_TIME: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct Stats {
@@ -142,79 +142,60 @@ impl Stats {
         let cutoff = self.cutoff_us();
         let copied = {
             let recent = self.recent.lock_recover();
-            let newest = recent.iter_from(recent.len().saturating_sub(limit));
+            let newest = recent.newest_first().take(limit);
             CopiedRecords::of(newest.filter(|(_, record)| record.ts_us() >= cutoff))
         };
-        let mut events: Vec<QueryEvent> = copied.events().collect();
-        events.reverse();
-        events
+        copied.events().collect()
     }
 
-    pub(crate) fn search_json(&self, query: &LogQuery, limit: usize) -> String {
+    pub(crate) fn search_json(&self, query: &LogQuery, limit: usize, room: usize) -> String {
         // Segments are deleted whole, so the directory can still hold records past retention.
         let query = &LogQuery {
             since_us: query.since_us.max(Some(self.cutoff_us())),
             ..query.clone()
         };
-        let mut hits = Hits::default();
-        let disk = self.disk.lock_recover().clone();
-        let (scan, stored_bytes) = match disk {
-            Some(disk) => {
-                let catalog = disk.catalog();
-                let scan = search(&catalog, query, limit, SEARCH_BUDGET, &mut hits);
-                (scan, catalog.bytes())
-            }
-            None => (self.search_recent(query, limit, &mut hits), 0),
-        };
         let mut out = String::from("{\"queries\":[");
-        for (index, (id, record)) in hits.iter().enumerate() {
-            if index > 0 {
+        let mut left = limit;
+        let mut take = |id: u64, record: &RecordView<'_>| {
+            if left < limit {
                 out.push(',');
             }
-            out.push_str(&QueryEvent::from_record(id, &record).to_json());
-        }
+            out.push_str(&QueryEvent::from_record(id, record).to_json());
+            left -= 1;
+            // A string doubles as it grows, so past half it could outgrow the room.
+            left > 0 && out.len() < room / 2
+        };
+        let disk = self.disk.lock_recover().clone();
+        let (next_before, unreadable, stored_bytes) = match disk {
+            Some(disk) => {
+                let catalog = disk.catalog();
+                let until = Instant::now() + SEARCH_TIME;
+                let scan = search(&catalog, query, Some(until), take);
+                (scan.next_before, scan.unreadable, catalog.bytes())
+            }
+            None => {
+                let matching = self.recent_matching(query, limit);
+                let full = matching.iter().find(|(id, record)| !take(*id, record));
+                (full.map(|(id, _)| id), 0, 0)
+            }
+        };
+        let next_before = next_before.map_or_else(|| "null".to_string(), |id| id.to_string());
         out.push_str(&format!(
-            "],\"next_before\":{},\"unreadable_blocks\":{},\"stored_bytes\":{}}}",
-            scan.next_before
-                .map_or_else(|| "null".to_string(), |id| id.to_string()),
-            scan.unreadable,
-            stored_bytes,
+            "],\"next_before\":{next_before},\"unreadable_blocks\":{unreadable},\"stored_bytes\":{stored_bytes}}}"
         ));
         out
     }
 
-    fn search_recent(&self, query: &LogQuery, limit: usize, hits: &mut Hits) -> Scan {
+    fn recent_matching(&self, query: &LogQuery, limit: usize) -> CopiedRecords {
         let before = query.before.unwrap_or(u64::MAX);
-        let limit = limit.max(1);
-        let mut kept: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
-        let mut older = false;
-        let mut text = Vec::new();
-        {
-            let recent = self.recent.lock_recover();
-            for (id, record) in recent.iter() {
-                if id >= before {
-                    break;
-                }
-                if !query.matches(&record, &mut text) {
-                    continue;
-                }
-                let mut bytes = Vec::new();
-                if kept.len() == limit {
-                    older = true;
-                    bytes = kept.pop_front().map(|(_, bytes)| bytes).unwrap_or_default();
-                    bytes.clear();
-                }
-                bytes.extend_from_slice(record.bytes());
-                kept.push_back((id, bytes));
-            }
-        }
-        for (id, bytes) in kept.iter().rev() {
-            hits.push(*id, bytes);
-        }
-        Scan {
-            next_before: kept.front().filter(|_| older).map(|(id, _)| *id),
-            ..Scan::default()
-        }
+        let mut text = String::new();
+        let recent = self.recent.lock_recover();
+        let older = recent.newest_first().skip_while(|(id, _)| *id >= before);
+        CopiedRecords::of(
+            older
+                .filter(|(_, record)| query.matches(record, &mut text))
+                .take(limit),
+        )
     }
 
     pub fn persist_opts(&self) -> PersistOpts {

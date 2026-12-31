@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use super::retention_cutoff_us;
+use super::subscription::CopiedRecords;
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::RecordView;
-use crate::querylog::store::{search, Catalog, Hits, Limits, Store};
+use crate::querylog::store::{search, Catalog, Limits, Store};
 use crate::querylog::LogQuery;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,9 +49,12 @@ pub(super) fn initial_log(store: &Store, log_cap: usize, retention_ms: u64) -> R
 }
 
 fn newest(catalog: &Catalog, log_cap: usize, retention_ms: u64) -> RecentLog {
-    let mut hits = Hits::default();
-    search(catalog, &LogQuery::default(), log_cap, u64::MAX, &mut hits);
-    let mut newest: Vec<(u64, RecordView<'_>)> = hits.iter().collect();
+    let mut copied = CopiedRecords::default();
+    search(catalog, &LogQuery::default(), None, |id, record| {
+        copied.push(id, record);
+        copied.len() < log_cap
+    });
+    let mut newest: Vec<(u64, RecordView<'_>)> = copied.iter().collect();
     newest.reverse();
     let mut recent = RecentLog::default();
     for (id, record) in newest {
@@ -76,10 +80,12 @@ pub(super) fn continues(recent: &RecentLog, catalog: &Catalog, base: u64) -> boo
         before: Some(id.saturating_add(1)),
         ..LogQuery::default()
     };
-    let mut hits = Hits::default();
-    search(catalog, &probe, 1, u64::MAX, &mut hits);
-    let found = hits.iter().next();
-    found.is_some_and(|(stored, record)| stored == id && record.bytes() == ours.bytes())
+    let mut same = false;
+    search(catalog, &probe, None, |stored, record| {
+        same = stored == id && record.bytes() == ours.bytes();
+        false
+    });
+    same
 }
 
 #[cfg(test)]

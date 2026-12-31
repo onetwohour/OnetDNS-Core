@@ -3,7 +3,7 @@
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -11,8 +11,10 @@ use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use onetdns_core::signal::Signal;
+
 use super::channel::CHANNEL_ENV;
-use super::supervise::WorkerCommand;
+use super::supervise::{Worker, WorkerCommand};
 use crate::error::{BoxResult, Context};
 use crate::generation::handoff::wire::{self, Frame, Reader, Stream, Writer};
 use crate::generation::handoff::LinkError;
@@ -267,7 +269,11 @@ impl Process {
     }
 
     pub(super) fn wait(&self) -> io::Result<ExitStatus> {
-        wait(&self.handle)
+        wait_status(&self.handle)
+    }
+
+    pub(super) fn await_exit(&self, time: Duration) {
+        wire::wait_for(&[], &[], &[self.handle.as_handle()], time);
     }
 
     pub(super) fn stop(&self) {
@@ -289,7 +295,17 @@ impl Process {
     }
 }
 
-fn wait(process: &OwnedHandle) -> io::Result<ExitStatus> {
+pub(super) fn wait(stop: &Signal, workers: &[&Worker], time: Duration) {
+    let open = workers.iter().filter(|worker| worker.open);
+    let open: Vec<&Stream> = open.map(|worker| &worker.channel).collect();
+    let processes = workers
+        .iter()
+        .map(|worker| worker.process.handle.as_handle());
+    let processes: Vec<_> = processes.collect();
+    wire::wait_for(&[stop], &open, &processes, time);
+}
+
+fn wait_status(process: &OwnedHandle) -> io::Result<ExitStatus> {
     loop {
         if let Some(status) = wait_for(process, win32::INFINITE)? {
             return Ok(status);
@@ -797,7 +813,7 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
         .try_clone()
         .with_context(|| "Could not watch the link to the running version")?;
     Ok(Box::new(move |done| {
-        while !done.load(Ordering::Acquire) {
+        while !done.is_some_and(|done| done.load(Ordering::Acquire)) {
             if link.peer_closed() {
                 return true;
             }
@@ -831,7 +847,7 @@ pub(super) fn supersede() -> String {
         &standard_handles(),
         &[],
     );
-    match started.and_then(|(process, _)| wait(&process)) {
+    match started.and_then(|(process, _)| wait_status(&process)) {
         Ok(status) => {
             if let Some(console) = &console {
                 console.child_exited(status);

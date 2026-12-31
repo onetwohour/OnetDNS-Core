@@ -98,7 +98,7 @@ impl Halt {
             Self::Overloaded => Response::new(
                 "503 Service Unavailable",
                 "text/plain",
-                "Retry-After: 1\r\n",
+                "",
                 b"Management request buffer limit reached".as_slice(),
             ),
         }
@@ -652,6 +652,14 @@ fn charset(ctype: &str) -> &'static str {
     }
 }
 
+fn retry_after(status: &str) -> &'static str {
+    if status.starts_with("503") {
+        "Retry-After: 1\r\n"
+    } else {
+        ""
+    }
+}
+
 pub(super) struct Response {
     head: Vec<u8>,
     body: Cow<'static, [u8]>,
@@ -676,6 +684,7 @@ impl Response {
             charset(ctype),
             "\r\n",
             control_security_headers(),
+            retry_after(status),
             extra,
             "Content-Length: ",
         ];

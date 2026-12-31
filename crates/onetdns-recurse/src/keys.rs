@@ -15,17 +15,105 @@ pub(crate) struct FetchedKeys {
     pub(crate) keys: Option<KeySet>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct DsEvidence {
+    pub(crate) records: Vec<Record>,
+    pub(crate) rrsigs: Vec<onetdns_dnssec::Rrsig>,
+    pub(crate) nsec: Vec<Record>,
+    pub(crate) nsec3: Vec<Record>,
+    pub(crate) denial_rrsigs: Vec<Record>,
+    pub(crate) parsed: Vec<onetdns_dnssec::Ds>,
+}
+
+impl DsEvidence {
+    pub(crate) fn of(records: &[Record], child_zone: &Name) -> Self {
+        let mut found = Self::default();
+        let mut nsec_owners = HashSet::new();
+        let mut nsec3_owners = HashSet::new();
+        for r in records {
+            if r.class != DnsClass::IN {
+                continue;
+            }
+            if r.rtype == RecordType::DS && r.name.eq_ignore_case(child_zone) {
+                found.records.push(r.clone());
+                found.parsed.extend(onetdns_dnssec::Ds::from_record(r));
+            } else if r.rtype == RecordType::NSEC {
+                nsec_owners.insert(r.name.canonical_key());
+                found.nsec.push(r.clone());
+            } else if r.rtype == RecordType::NSEC3 {
+                nsec3_owners.insert(r.name.canonical_key());
+                found.nsec3.push(r.clone());
+            }
+        }
+        let mut ds_rrsig_ttl = None;
+        for record in records {
+            if record.class != DnsClass::IN || record.rtype != RecordType::RRSIG {
+                continue;
+            }
+            let Some(signature) = onetdns_dnssec::Rrsig::from_record(record) else {
+                continue;
+            };
+            let owners = match RecordType(signature.type_covered) {
+                RecordType::DS if record.name.eq_ignore_case(child_zone) => {
+                    ds_rrsig_ttl = min_optional_ttl(ds_rrsig_ttl, Some(record.ttl));
+                    found.rrsigs.push(signature);
+                    continue;
+                }
+                RecordType::NSEC => &nsec_owners,
+                RecordType::NSEC3 => &nsec3_owners,
+                _ => continue,
+            };
+            if owners.contains(&record.name.canonical_key()) {
+                found.denial_rrsigs.push(record.clone());
+            }
+        }
+        if let Some(ttl) = ds_rrsig_ttl {
+            for record in &mut found.records {
+                record.ttl = record.ttl.min(ttl);
+            }
+        }
+        found
+    }
+
+    pub(crate) fn is_supported(&self) -> bool {
+        self.parsed.iter().any(onetdns_dnssec::ds_is_supported)
+    }
+
+    pub(crate) fn footprint(&self) -> usize {
+        let signatures = self.rrsigs.iter().map(onetdns_dnssec::Rrsig::footprint);
+        let parsed = self.parsed.iter().map(onetdns_dnssec::Ds::footprint);
+        let records = [&self.records, &self.nsec, &self.nsec3, &self.denial_rrsigs];
+        let records = records.into_iter().map(records_bytes);
+        records.chain(signatures).chain(parsed).sum()
+    }
+}
+
+pub(crate) fn records_bytes(records: &Vec<Record>) -> usize {
+    let spare = records.capacity() - records.len();
+    let used = records.iter().map(Record::footprint);
+    spare * std::mem::size_of::<Record>() + used.sum::<usize>()
+}
+
+impl FetchedKeys {
+    pub(crate) fn footprint(&self) -> usize {
+        let keys = self.keys.iter();
+        std::mem::size_of::<Self>() + keys.map(key_set_bytes).sum::<usize>()
+    }
+}
+
+fn key_set_bytes((records, signatures): &KeySet) -> usize {
+    let signatures = signatures.iter().map(onetdns_dnssec::Rrsig::footprint);
+    records_bytes(records) + signatures.sum::<usize>()
+}
+
 pub(crate) struct DnskeyEntry {
-    records: Vec<Record>,
-    signatures: Vec<onetdns_dnssec::Rrsig>,
+    keys: KeySet,
     pub(crate) lifetime: TtlLifetime,
 }
 
 impl DnskeyEntry {
     fn footprint(&self) -> usize {
-        let records = self.records.iter().map(Record::footprint);
-        let signatures = self.signatures.iter().map(onetdns_dnssec::Rrsig::footprint);
-        std::mem::size_of::<Self>() + records.sum::<usize>() + signatures.sum::<usize>()
+        std::mem::size_of::<Self>() + key_set_bytes(&self.keys)
     }
 }
 
@@ -97,7 +185,7 @@ pub(crate) fn keyed_steps(chain: &[ZoneStep]) -> impl Iterator<Item = &ZoneStep>
     chain
         .iter()
         .enumerate()
-        .take_while(|(i, step)| *i == 0 || step.has_supported_ds())
+        .take_while(|(i, step)| *i == 0 || step.ds.is_supported())
         .map(|(_, step)| step)
 }
 
@@ -119,7 +207,7 @@ impl Recursor {
             let ttl = onetdns_dnssec::cache_lifetime(&resp.answers, now_secs(), |owner, rtype| {
                 rtype == RecordType::DNSKEY && owner.eq_ignore_case(zone)
             });
-            self.dnskey_store(key, keys.clone(), sigs.clone(), ttl.unwrap_or(0));
+            self.dnskey_store(key, (keys.clone(), sigs.clone()), ttl.unwrap_or(0));
         }
         (keys, sigs)
     }
@@ -135,11 +223,11 @@ impl Recursor {
                     .lifetime
                     .remaining_secs(now)
                     .expect("A live TTL must have time remaining");
-                let mut records = entry.records.clone();
-                for record in &mut records {
+                let mut keys = entry.keys.clone();
+                for record in &mut keys.0 {
                     record.ttl = record.ttl.min(remaining);
                 }
-                Some((records, entry.signatures.clone()))
+                Some(keys)
             }
             Some(_) => {
                 cache.pop(key);
@@ -149,20 +237,13 @@ impl Recursor {
         }
     }
 
-    pub(crate) fn dnskey_store(
-        &self,
-        key: Vec<u8>,
-        records: Vec<Record>,
-        signatures: Vec<onetdns_dnssec::Rrsig>,
-        ttl_secs: u32,
-    ) {
+    pub(crate) fn dnskey_store(&self, key: Vec<u8>, keys: KeySet, ttl_secs: u32) {
         let ttl = ttl_secs.min(self.recursive_cache_ttl_max);
         if ttl == 0 {
             return;
         }
         let entry = DnskeyEntry {
-            records,
-            signatures,
+            keys,
             lifetime: TtlLifetime::new(ttl),
         };
         let bytes = key.len() + entry.footprint();
@@ -320,74 +401,6 @@ impl Recursor {
             onetdns_dnssec::ChainStatus::Bogus => Err(NoTrust::Bogus(ede_code::DNSSEC_BOGUS)),
         }
     }
-}
-
-pub(crate) fn extract_ds(
-    records: &[Record],
-    child_zone: &Name,
-) -> (
-    Vec<Record>,
-    Vec<onetdns_dnssec::Rrsig>,
-    Vec<Record>,
-    Vec<Record>,
-    Vec<Record>,
-    Vec<onetdns_dnssec::Ds>,
-) {
-    let mut recs = Vec::new();
-    let mut ds = Vec::new();
-    let mut nsec = Vec::new();
-    let mut nsec3 = Vec::new();
-    let mut denial_sigs = Vec::new();
-    let mut ds_rrsig_ttl = None;
-    let mut nsec_owners = HashSet::new();
-    let mut nsec3_owners = HashSet::new();
-    for r in records {
-        if r.class != DnsClass::IN {
-            continue;
-        }
-        if r.rtype == RecordType::DS && r.name.eq_ignore_case(child_zone) {
-            recs.push(r.clone());
-            if let Some(d) = onetdns_dnssec::Ds::from_record(r) {
-                ds.push(d);
-            }
-        } else if r.rtype == RecordType::NSEC {
-            nsec_owners.insert(r.name.canonical_key());
-            nsec.push(r.clone());
-        } else if r.rtype == RecordType::NSEC3 {
-            nsec3_owners.insert(r.name.canonical_key());
-            nsec3.push(r.clone());
-        }
-    }
-
-    let mut sigs = Vec::new();
-    for record in records {
-        if record.class != DnsClass::IN || record.rtype != RecordType::RRSIG {
-            continue;
-        }
-        let Some(signature) = onetdns_dnssec::Rrsig::from_record(record) else {
-            continue;
-        };
-        match RecordType(signature.type_covered) {
-            RecordType::DS if record.name.eq_ignore_case(child_zone) => {
-                ds_rrsig_ttl = min_optional_ttl(ds_rrsig_ttl, Some(record.ttl));
-                sigs.push(signature);
-            }
-            RecordType::NSEC if nsec_owners.contains(&record.name.canonical_key()) => {
-                denial_sigs.push(record.clone());
-            }
-            RecordType::NSEC3 if nsec3_owners.contains(&record.name.canonical_key()) => {
-                denial_sigs.push(record.clone());
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(ttl) = ds_rrsig_ttl {
-        for record in &mut recs {
-            record.ttl = record.ttl.min(ttl);
-        }
-    }
-    (recs, sigs, nsec, nsec3, denial_sigs, ds)
 }
 
 #[cfg(test)]

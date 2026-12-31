@@ -183,6 +183,12 @@ impl Streams {
         Ok(streams)
     }
 
+    pub fn wake(&self) {
+        for inbox in self.0.inboxes.iter() {
+            inbox.waker.wake();
+        }
+    }
+
     /// With fewer sockets than loops, those that read one deal its connections out.
     pub fn listen(
         &self,

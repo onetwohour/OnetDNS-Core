@@ -72,7 +72,7 @@ const SPEC: &str = r##"{
       { "name": "since", "in": "query", "description": "Unix time in milliseconds, inclusive", "schema": { "type": "integer" } },
       { "name": "until", "in": "query", "description": "Unix time in milliseconds, exclusive", "schema": { "type": "integer" } },
       { "name": "before", "in": "query", "description": "Only IDs below this: next_before from the previous page", "schema": { "type": "integer" } },
-      { "name": "limit", "in": "query", "description": "From 1 to 1000; 100 when not given", "schema": { "type": "integer" } }
+      { "name": "limit", "in": "query", "description": "1 or more; 100 when not given. A page also ends after about a second of reading, and before the memory for answers runs out", "schema": { "type": "integer" } }
     ], "responses": { "200": { "description": "{queries,next_before,unreadable_blocks,stored_bytes}" }, "400": { "description": "{error}" } } } },
     "/v1/querylog/clear": { "post": { "tags": ["Statistics and logs"], "summary": "Delete every logged query, the ones on disk too", "responses": { "200": { "description": "{cleared,before}; the deleted queries were all numbered below before" } } } },
     "/v1/config/validate": { "post": { "tags": ["Configuration"], "summary": "Check whether a TOML fragment is valid when merged into the current config. The actual config is not changed", "requestBody": { "content": { "text/plain": { "schema": { "type": "string" } } } }, "responses": { "200": { "description": "{valid:true}" }, "400": { "description": "{valid:false,error}" } } } },

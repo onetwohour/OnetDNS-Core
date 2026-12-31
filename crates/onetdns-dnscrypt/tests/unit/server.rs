@@ -3,6 +3,7 @@ use crate::testing::Answering;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[test]
 fn a_response_never_outgrows_the_query_that_asked_for_it() {
@@ -503,7 +504,7 @@ fn a_query_read_before_shutdown_is_answered_before_serve_returns() {
 
     stop.raise();
     client.send(&[0]).unwrap();
-    std::thread::sleep(SHUTDOWN_POLL * 2);
+    std::thread::sleep(Duration::from_millis(200));
     assert!(
         !serving.is_finished(),
         "읽은 질의에 답하기 전에 serve 가 돌아왔습니다"

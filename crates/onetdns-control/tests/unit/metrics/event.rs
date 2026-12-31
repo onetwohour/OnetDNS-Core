@@ -3,10 +3,17 @@ use crate::metrics::testing::push_event;
 use crate::metrics::Action;
 use crate::querylog::recent::RecentLog;
 use onetdns_core::Transport;
+use onetdns_proto::{RData, Record};
 
 impl QueryEvent {
     pub(crate) fn to_record(&self, out: &mut Vec<u8>) {
         use record::{Entry, EventDiag, Rcode};
+        let answers: Vec<Record> = self
+            .answers
+            .split(" · ")
+            .filter_map(|text| text.strip_prefix("A ")?.parse().ok())
+            .map(|ip| Record::new(Name::root(), 60, RData::A(ip)))
+            .collect();
         record::encode(
             out,
             &Entry {
@@ -29,7 +36,7 @@ impl QueryEvent {
                     reason: &self.reason,
                     stage: &self.stage,
                     detail: &self.detail,
-                    answers: crate::querylog::Answers::Text(&self.answers),
+                    answers: crate::querylog::Answers::Records(&answers),
                     upstream: &self.upstream,
                     rule: &self.rule,
                     list: &self.list,
@@ -57,7 +64,7 @@ fn an_event_survives_the_record() {
         reason: "FILTER_BLOCKED".into(),
         stage: "filter".into(),
         detail: "detail".into(),
-        answers: "A 192.0.2.1 · +3 more".into(),
+        answers: "A 192.0.2.1 · A 192.0.2.2".into(),
         upstream: "cache".into(),
         rule: "||saved.example^".into(),
         list: "ads".into(),

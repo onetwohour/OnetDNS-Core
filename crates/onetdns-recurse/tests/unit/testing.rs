@@ -1,11 +1,17 @@
+use std::alloc::System;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
+use crate::keys::DsEvidence;
 use crate::walk::ZoneStep;
 use crate::Recursor;
+
+#[global_allocator]
+static ALLOCATOR: Counting<System> = Counting(System);
 
 /// More time than a query takes on a busy machine, so only a wrong outcome uses it up.
 pub(crate) const AMPLE: Duration = Duration::from_secs(30);
@@ -35,12 +41,7 @@ pub(crate) fn bare_step(zone: &Name) -> ZoneStep {
         zone: zone.clone(),
         servers: vec![],
         ns_names: vec![],
-        ds_records: vec![],
-        ds_rrsigs: vec![],
-        ds_nsec_records: vec![],
-        ds_nsec3_records: vec![],
-        ds_denial_rrsigs: vec![],
-        ds: vec![],
+        ds: DsEvidence::default(),
         start_trust: None,
     }
 }

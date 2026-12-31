@@ -104,7 +104,7 @@ pub fn join(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn settle(handed: bool, _abort: &dyn Fn() -> bool) -> bool {
+pub fn settle(handed: bool, _stop: &[&onetdns_core::signal::Signal]) -> bool {
     handed
 }
 

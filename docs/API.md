@@ -314,7 +314,7 @@ Reads the query log directory, or the recent query log while the directory is of
 | `since` | query | integer | Unix time in milliseconds, inclusive |
 | `until` | query | integer | Unix time in milliseconds, exclusive |
 | `before` | query | integer | Only IDs below this: next_before from the previous page |
-| `limit` | query | integer | From 1 to 1000; 100 when not given |
+| `limit` | query | integer | 1 or more; 100 when not given. A page also ends after about a second of reading, and before the memory for answers runs out |
 
 | Status | Response |
 |---|---|

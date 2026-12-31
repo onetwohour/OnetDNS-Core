@@ -17,7 +17,6 @@ use crate::update::launch::UPDATE_EXIT_CODE;
 use crate::update::trial::{Startup, Trial, WAIT_REPORT_INTERVAL};
 
 const RESTARTS_ENV: &str = "ONETDNS_SUPERVISOR_RESTARTS";
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 const END_GRACE: Duration = Duration::from_secs(30);
@@ -34,7 +33,7 @@ pub(super) struct Worker {
     pub(super) process: Process,
     pub(super) channel: Stream,
     reader: FrameReader,
-    open: bool,
+    pub(super) open: bool,
     hello: Option<Hello>,
     answered: bool,
     ready: bool,
@@ -149,9 +148,6 @@ fn spawn_worker(
         args,
         env,
     })?;
-    channel
-        .set_nonblocking(true)
-        .with_context(|| "Could not create the channel to the DNS service process")?;
     Ok(Worker::new(process, channel))
 }
 
@@ -349,7 +345,8 @@ fn link(successor: &Worker, current: &Worker) -> std::io::Result<()> {
 fn terminate_child(child: &Worker, console: Option<&ChildConsole>) {
     child.process.stop();
     let deadline = Instant::now() + SHUTDOWN_GRACE;
-    while Instant::now() < deadline {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
         match child.process.try_wait() {
             Ok(Some(status)) => {
                 if let Some(console) = console {
@@ -357,7 +354,8 @@ fn terminate_child(child: &Worker, console: Option<&ChildConsole>) {
                 }
                 return;
             }
-            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) if left.is_zero() => break,
+            Ok(None) => child.process.await_exit(left),
             Err(error) => {
                 onetdns_core::warn!(event = "supervisor.child_wait_failed", pid = child.process.id(), %error, "Could not check the state of the exiting child process; killing it now");
                 break;
@@ -654,7 +652,7 @@ impl Supervisor {
                     reported = Some(Instant::now());
                     starting();
                 }
-                std::thread::sleep(POLL_INTERVAL);
+                self.wait(&child, successor.as_ref(), ending.as_ref(), reported);
                 continue;
             };
             if let Some(taking) = successor.take() {
@@ -682,6 +680,45 @@ impl Supervisor {
                 runtime: child.started.elapsed(),
             }));
         }
+    }
+
+    fn wait(
+        &self,
+        child: &Worker,
+        successor: Option<&Successor>,
+        ending: Option<&Ending>,
+        reported: Option<Instant>,
+    ) {
+        let due = self.due(successor, ending, reported);
+        let time = due.map_or(Duration::MAX, |due| {
+            due.saturating_duration_since(Instant::now())
+        });
+        let taking = successor.filter(|_| ending.is_none());
+        let workers = [Some(child), taking.map(|successor| &successor.worker)];
+        let workers: Vec<&Worker> = workers.into_iter().flatten().collect();
+        sys::wait(&self.stop, &workers, time);
+    }
+
+    fn due(
+        &self,
+        successor: Option<&Successor>,
+        ending: Option<&Ending>,
+        reported: Option<Instant>,
+    ) -> Option<Instant> {
+        let report = reported.filter(|_| self.ready.is_some());
+        let report = report.map(|at| at + WAIT_REPORT_INTERVAL);
+        let hello = successor.filter(|successor| !successor.worker.answered);
+        let hello = hello.map(|successor| successor.worker.started + HELLO_WAIT);
+        let end = ending.filter(|ending| !ending.killed);
+        let end = end.map(|ending| ending.deadline);
+        let trials = [
+            self.trial.as_ref(),
+            self.unreverted.as_ref().map(|(trial, _)| trial),
+            successor.and_then(|successor| successor.trial.as_ref()),
+        ];
+        let trials = trials.map(|trial| trial.map(Trial::deadline));
+        let due = trials.into_iter().chain([report, hello, end]);
+        due.flatten().min()
     }
 
     fn settle_ready(&mut self) {

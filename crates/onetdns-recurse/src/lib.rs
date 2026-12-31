@@ -56,7 +56,7 @@ impl std::fmt::Display for RecurseError {
             RecurseError::TooManyQueries => "Query needs too many upstream queries",
             RecurseError::TooManyAliases => "Followed too many CNAMEs and DNAMEs",
             RecurseError::NoReachableNs => "No reachable name server",
-            RecurseError::Busy => "No socket was free to ask the authoritative servers",
+            RecurseError::Busy => "Not enough sockets or memory are free for the query",
         };
         write!(f, "{s}")
     }

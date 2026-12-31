@@ -3,6 +3,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use onetdns_core::poll::AsSocket;
+use onetdns_core::signal::{wait_readable, Signal};
+
 use super::SocketType;
 use crate::generation::handoff::LinkError;
 
@@ -18,14 +21,12 @@ const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 #[cfg(not(target_os = "linux"))]
 const SEND_FLAGS: libc::c_int = 0;
 
-/// macOS refuses socket options with EINVAL once the peer has closed.
-pub(super) fn set_read_timeout(stream: &Stream, timeout: Duration) -> io::Result<()> {
-    match stream.set_read_timeout(Some(timeout)) {
-        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {
-            Ok(())
-        }
-        result => result,
-    }
+pub(crate) fn wait(signals: &[&Signal], streams: &[&Stream], time: Duration) {
+    let sockets: Vec<_> = streams
+        .iter()
+        .map(|stream| *stream as &dyn AsSocket)
+        .collect();
+    wait_readable(signals, &sockets, time);
 }
 
 pub(super) fn write_frame(stream: &Stream, bytes: &[u8], passed: &[Passed]) -> io::Result<()> {
@@ -114,9 +115,9 @@ pub(super) fn read_some(
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = space as _;
     #[cfg(target_os = "linux")]
-    let flags = libc::MSG_CMSG_CLOEXEC;
+    let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
-    let flags = 0;
+    let flags = libc::MSG_DONTWAIT;
     // SAFETY: The buffer and control data `message` points to live for the whole call.
     let received = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut message, flags) };
     let received = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;

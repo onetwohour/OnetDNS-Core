@@ -389,6 +389,7 @@ struct Slots {
     native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     cache: Arc<cache::CacheSlot>,
     query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
+    listeners: Arc<std::sync::OnceLock<std::sync::Weak<ListenerSet>>>,
     console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
 }
 
@@ -708,6 +709,7 @@ impl Generation {
             dhcp_slot: self.slots.dhcp.clone(),
             dhcp6_slot: self.slots.dhcp6.clone(),
             tls_slots: self.slots.tls.clone(),
+            listeners: self.slots.listeners.clone(),
             self_signed_tls: tls_material::self_signed_file(self.config_path.as_deref()),
             vendor_db: parts.vendor_db.clone(),
             mac_cache: parts.mac_cache.clone(),
@@ -820,6 +822,7 @@ impl Generation {
             hot_apply,
         } = control;
         let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
+        let _ = self.slots.listeners.set(Arc::downgrade(&listeners));
         let listeners_restart = self.listeners_restart(&listeners, native_handler, parts);
         let handover = handoff::Handoff {
             listeners: listeners.clone(),
@@ -841,9 +844,9 @@ impl Generation {
             None => install_restart(&self.restarts.listeners, listeners_restart, &self.cfg)
                 .map_err(std::io::Error::other)?,
             Some(link) => {
-                let stopping = || stop_requested(self.external_stop.as_deref());
+                let stop = self.external_stop.as_deref();
                 if let Err(error) =
-                    handover.take_over(link, listeners_restart, &self.cfg, &stopping)
+                    handover.take_over(link, listeners_restart, &self.cfg, stop.as_slice())
                 {
                     self.shutdown.raise();
                     listeners.close_all();
@@ -961,7 +964,6 @@ impl Running {
     }
 
     fn wait_and_stop(self, links: &handoff::Links) -> bool {
-        let stopping = || stop_requested(self.external_stop.as_deref());
         let retry = || self.handover.exclusive.retry(&self.runtime_cfg);
         let stop = self.external_stop.as_deref();
         let (reloaded, stopped) = loop {
@@ -971,7 +973,7 @@ impl Running {
                 Wake::Successor(link) => {
                     if self
                         .handover
-                        .hand_over(&link, &self.runtime_cfg.load(), &stopping)
+                        .hand_over(&link, &self.runtime_cfg.load(), stop.as_slice())
                     {
                         // The successor takes the terminal once this process lets go of the link.
                         tui::leave();

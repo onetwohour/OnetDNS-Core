@@ -646,7 +646,7 @@ fn reads_skip_logged_queries_past_the_retention() {
     let mut subscription = stats.subscribe_after(None);
     let replay = names(replayed(&mut subscription));
     assert_eq!(replay, fresh, "실시간 로그가 만료된 기록을 다시 보냅니다");
-    let found = stats.search_json(&crate::querylog::LogQuery::default(), 8);
+    let found = stats.search_json(&crate::querylog::LogQuery::default(), 8, usize::MAX);
     assert!(
         found.contains("fresh.example") && !found.contains("stale.example"),
         "검색이 만료된 기록을 보여 줍니다: {found}"

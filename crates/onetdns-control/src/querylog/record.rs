@@ -5,16 +5,19 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{ClientSource, Transport};
+use onetdns_proto::name::MAX_NAME_LEN;
 use onetdns_proto::{write_lower_labels, Name, RData, Record, RecordType};
 
 use crate::metrics::{Action, AnonymizePrefixes};
 
 pub(crate) const HEADER_LEN: usize = 40;
-/// Tagged fields that would grow a record past this are left out.
-pub(crate) const MAX_RECORD: usize = 2048;
-const MAX_TEXT: usize = 512;
+const MAX_RECORD: usize = u16::MAX as usize;
+const FIELD_HEAD: usize = 3;
 const MAX_LISTED: usize = 5;
-const MAX_ANSWERS: usize = 1024;
+/// An SRV record is the longest: three numbers and a name.
+const MAX_ANSWERS: usize = 2 + MAX_LISTED * (4 + 6 + MAX_NAME_LEN);
+pub(super) const MAX_WITHOUT_TEXT: usize =
+    HEADER_LEN + MAX_NAME_LEN + FIELD_HEAD + 2 + FIELD_HEAD + MAX_ANSWERS;
 
 const LEN: usize = 0;
 pub(super) const ACTION: usize = 2;
@@ -56,7 +59,7 @@ pub(crate) const FLAG_NAMES: [(u16, &str); 9] = [
     (flag::AUTHORITATIVE, "authoritative"),
 ];
 
-/// These numbers are stored; never reuse one.
+/// These numbers are stored; never reuse one. 10 was the answers as text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Tag {
@@ -70,14 +73,12 @@ pub(crate) enum Tag {
     List = 7,
     ClientId = 8,
     ResponseSize = 9,
-    /// In records of logs saved before answers were kept as data.
-    AnswersText = 10,
     Profile = 11,
     ProfileBy = 12,
 }
 
 impl Tag {
-    const TEXT: [Tag; 9] = [
+    const TEXT: [Tag; 8] = [
         Tag::Reason,
         Tag::Stage,
         Tag::Detail,
@@ -85,7 +86,6 @@ impl Tag {
         Tag::Rule,
         Tag::List,
         Tag::ClientId,
-        Tag::AnswersText,
         Tag::Profile,
     ];
 
@@ -180,7 +180,6 @@ pub enum Answers<'a> {
     None,
     Encoded(&'a [u8]),
     Records(&'a [Record]),
-    Text(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -247,14 +246,34 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out.extend_from_slice(name);
 
     let diag = entry.diag;
-    // Before the fields the cap cuts: a cut policy name could be another entry's.
-    put_text(out, start, Tag::ClientId, diag.client_id);
+    if diag.response_size != 0 {
+        put(
+            out,
+            start,
+            Tag::ResponseSize,
+            &diag.response_size.to_le_bytes(),
+        );
+    }
+    match diag.answers {
+        Answers::Encoded(value) if valid_answers(value) => put(out, start, Tag::Answers, value),
+        Answers::None | Answers::Encoded(_) => {}
+        Answers::Records(records) => {
+            let at = out.len();
+            out.extend_from_slice(&[Tag::Answers as u8, 0, 0]);
+            encode_answers(out, records);
+            let len = (out.len() - at - FIELD_HEAD) as u16;
+            out[at + 1..at + FIELD_HEAD].copy_from_slice(&len.to_le_bytes());
+        }
+    }
+    // Whole or not at all: a cut name could be another entry's.
+    if !diag.client_id.is_empty() {
+        put(out, start, Tag::ClientId, diag.client_id.as_bytes());
+    }
     if let Some((policy, by)) = diag.profile {
-        if 3 + policy.len() + 4 <= room(out, start) {
-            out.push(Tag::Profile as u8);
-            out.extend_from_slice(&(policy.len() as u16).to_le_bytes());
-            out.extend_from_slice(policy.as_bytes());
-            out.extend_from_slice(&[Tag::ProfileBy as u8, 1, 0, by.code()]);
+        let by = [by.code()];
+        if FIELD_HEAD + policy.len() + FIELD_HEAD + by.len() <= room(out, start) {
+            put(out, start, Tag::Profile, policy.as_bytes());
+            put(out, start, Tag::ProfileBy, &by);
         }
     }
     put_text(out, start, Tag::Reason, diag.reason);
@@ -262,33 +281,6 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     put_text(out, start, Tag::Upstream, diag.upstream);
     put_text(out, start, Tag::Rule, diag.rule);
     put_text(out, start, Tag::List, diag.list);
-    if diag.response_size != 0 && room(out, start) >= 5 {
-        out.push(Tag::ResponseSize as u8);
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&diag.response_size.to_le_bytes());
-    }
-    match diag.answers {
-        Answers::None => {}
-        Answers::Encoded(value) => {
-            if value.len() + 3 <= room(out, start) && valid_answers(value) {
-                out.push(Tag::Answers as u8);
-                out.extend_from_slice(&(value.len() as u16).to_le_bytes());
-                out.extend_from_slice(value);
-            }
-        }
-        Answers::Text(text) => put_text(out, start, Tag::AnswersText, text),
-        Answers::Records(records) => {
-            let limit = room(out, start).saturating_sub(3);
-            if limit >= 2 {
-                let at = out.len();
-                out.extend_from_slice(&[Tag::Answers as u8, 0, 0]);
-                append_answers(out, records, limit);
-                let len = (out.len() - at - 3) as u16;
-                out[at + 1..at + 3].copy_from_slice(&len.to_le_bytes());
-            }
-        }
-    }
-    // Last, since it is the longest and the first to be cut.
     put_text(out, start, Tag::Detail, diag.detail);
 
     let len = (out.len() - start) as u16;
@@ -340,10 +332,8 @@ pub(crate) fn add_response(record: &mut Vec<u8>, sent: &Delivery) {
         }
     }
     let size = u16::try_from(sent.bytes).unwrap_or(u16::MAX);
-    if size != 0 && room(record, 0) >= 5 {
-        record.push(Tag::ResponseSize as u8);
-        record.extend_from_slice(&2u16.to_le_bytes());
-        record.extend_from_slice(&size.to_le_bytes());
+    if size != 0 {
+        put(record, 0, Tag::ResponseSize, &size.to_le_bytes());
     }
     let len = record.len() as u16;
     record[LEN..LEN + 2].copy_from_slice(&len.to_le_bytes());
@@ -375,26 +365,22 @@ fn room(out: &[u8], start: usize) -> usize {
     MAX_RECORD.saturating_sub(out.len() - start)
 }
 
+fn put(out: &mut Vec<u8>, start: usize, tag: Tag, value: &[u8]) {
+    if FIELD_HEAD + value.len() <= room(out, start) {
+        out.push(tag as u8);
+        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        out.extend_from_slice(value);
+    }
+}
+
 fn put_text(out: &mut Vec<u8>, start: usize, tag: Tag, text: &str) {
-    if text.is_empty() {
-        return;
+    let text = cut(text, room(out, start).saturating_sub(FIELD_HEAD));
+    if !text.is_empty() {
+        put(out, start, tag, text.as_bytes());
     }
-    let limit = room(out, start).saturating_sub(3).min(MAX_TEXT);
-    let text = cut(text, limit);
-    if text.is_empty() {
-        return;
-    }
-    out.push(tag as u8);
-    out.extend_from_slice(&(text.len() as u16).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
 }
 
 pub fn encode_answers(out: &mut Vec<u8>, records: &[Record]) {
-    append_answers(out, records, MAX_ANSWERS);
-}
-
-fn append_answers(out: &mut Vec<u8>, records: &[Record], limit: usize) {
-    let start = out.len();
     let total = u16::try_from(records.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&total.to_le_bytes());
     for record in records.iter().take(MAX_LISTED) {
@@ -402,10 +388,6 @@ fn append_answers(out: &mut Vec<u8>, records: &[Record], limit: usize) {
         out.extend_from_slice(&record.rtype.0.to_le_bytes());
         out.extend_from_slice(&[0, 0]);
         write_answer_data(out, &record.rdata);
-        if out.len() - start > limit {
-            out.truncate(at);
-            break;
-        }
         let len = (out.len() - at - 4) as u16;
         out[at + 2..at + 4].copy_from_slice(&len.to_le_bytes());
     }
@@ -594,39 +576,20 @@ pub(crate) fn cut(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-pub struct Capped<'a> {
-    out: &'a mut Vec<u8>,
-    left: usize,
-}
-
-impl fmt::Write for Capped<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let part = cut(s, self.left);
-        self.out.extend_from_slice(part.as_bytes());
-        self.left -= part.len();
-        if part.len() < s.len() {
-            Err(fmt::Error)
-        } else {
-            Ok(())
-        }
-    }
-}
-
 pub fn write_rdata_summary<'a>(
     out: &mut impl fmt::Write,
     records: impl ExactSizeIterator<Item = (RecordType, &'a RData)>,
 ) -> fmt::Result {
-    const MAX: usize = 5;
     let total = records.len();
-    for (index, (rtype, rdata)) in records.take(MAX).enumerate() {
+    for (index, (rtype, rdata)) in records.take(MAX_LISTED).enumerate() {
         if index > 0 {
             out.write_str(" · ")?;
         }
         out.write_str(rtype.name())?;
         write_rdata_brief(out, rdata)?;
     }
-    if total > MAX {
-        write!(out, " · +{} more", total - MAX)?;
+    if total > MAX_LISTED {
+        write!(out, " · +{} more", total - MAX_LISTED)?;
     }
     Ok(())
 }
@@ -680,9 +643,8 @@ fn write_rdata_brief(out: &mut impl fmt::Write, rdata: &RData) -> fmt::Result {
     }
 }
 
-/// At most 255 bytes.
 pub(crate) fn valid_wire_name(wire: &[u8]) -> bool {
-    if wire.is_empty() || wire.len() > 255 {
+    if wire.is_empty() || wire.len() > MAX_NAME_LEN {
         return false;
     }
     let mut at = 0;
@@ -704,7 +666,7 @@ pub(crate) struct Frame<'a>(&'a [u8]);
 impl<'a> Frame<'a> {
     pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         let len = u16::from_le_bytes(bytes.get(LEN..LEN + 2)?.try_into().ok()?) as usize;
-        if !(HEADER_LEN..=MAX_RECORD).contains(&len) {
+        if len < HEADER_LEN {
             return None;
         }
         bytes.get(..len).map(Self)
@@ -856,16 +818,9 @@ impl<'a> RecordView<'a> {
         }
     }
 
-    pub(crate) fn answers_text(&self, out: &mut Vec<u8>) {
-        out.clear();
+    pub(crate) fn write_answers(&self, out: &mut String) {
         if let Some(value) = self.field(Tag::Answers) {
-            let mut sink = Capped {
-                out,
-                left: MAX_TEXT * 4,
-            };
-            let _ = write_answers_text(&mut sink, value);
-        } else if let Some(text) = self.field(Tag::AnswersText) {
-            out.extend_from_slice(text);
+            let _ = write_answers_text(out, value);
         }
     }
 
@@ -907,11 +862,9 @@ pub(crate) fn mask_client(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
     }
 }
 
-pub(crate) fn name_text(wire: &[u8], out: &mut Vec<u8>) {
-    out.clear();
+pub(crate) fn write_name_text(out: &mut String, wire: &[u8]) {
     if !wire.is_empty() {
-        let left = usize::MAX;
-        let _ = write_name(&mut Capped { out, left }, wire_labels(wire));
+        let _ = write_name(out, wire_labels(wire));
     }
 }
 
