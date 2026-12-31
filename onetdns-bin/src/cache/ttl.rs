@@ -1,4 +1,19 @@
-use onetdns_proto::{Record, RecordType};
+use onetdns_proto::{Message, Record, RecordType};
+
+/// Unrelated records would let anyone plant a nonexistence answer.
+pub(super) fn negative_soa_minimum(
+    request: &Message,
+    answers: &[Record],
+    authorities: &[Record],
+) -> Option<u32> {
+    let qclass = request.questions.first()?.qclass;
+    let terminal = onetdns_proto::alias::chain_end(request, answers)?;
+    authorities
+        .iter()
+        .filter(|record| record.class == qclass && terminal.ends_with_ignore_case(&record.name))
+        .filter_map(Record::negative_ttl)
+        .min()
+}
 
 /// Caching past signature expiry would serve expired signatures as validated.
 pub(crate) fn dnssec_ttl_cap(

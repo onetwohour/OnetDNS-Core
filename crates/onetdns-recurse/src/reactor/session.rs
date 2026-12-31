@@ -445,7 +445,7 @@ impl Session {
         let udp = open.find(|udp| handle(&***udp) == socket)?;
         // One a call, so a flood of forged datagrams cannot keep the thread from other sockets.
         let received = onetdns_core::udp::receive(udp, |bytes, from| {
-            Message::parse_udp_reply(bytes).map(|reply| (reply, from))
+            Message::parse_udp_reply(bytes, None).map(|reply| (reply, from))
         });
         let (reply, from) = received.ok().flatten()?;
         self.on_datagram(r, place, reply, from, now)

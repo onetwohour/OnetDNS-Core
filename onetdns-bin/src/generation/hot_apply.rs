@@ -906,16 +906,7 @@ impl HotApplyDeps {
         let current = state.features.load();
         let mut features = rebuilt.unwrap_or_else(|| (*current).clone());
         let rechained = chain.is_some();
-        match chain {
-            Some(chain) => {
-                let factory = cache::wire::WireEntryFactory::new(next.min_ttl, next.max_ttl);
-                features.adopt_chain(chain, factory);
-            }
-            None => {
-                features.chain = current.chain.clone();
-                features.wire = current.wire.clone();
-            }
-        }
+        features.chain = chain.map_or_else(|| current.chain.clone(), Arc::new);
         features.lanes = evaluate_lane_gates(
             next,
             &LaneFacts {

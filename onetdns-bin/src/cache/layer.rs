@@ -4,12 +4,11 @@ use std::sync::Arc;
 use onetdns_core::flight::{FlightLeader, FlightTable, Follower, Joined};
 use onetdns_proto::Message;
 
-use super::answer::retarget;
 use super::handle::CacheHandle;
 use super::key::{FlightKey, KeyRef, NormalizedRequestKey};
 use super::stale::StaleRules;
-use super::store::{CacheEpoch, NativeCache, Stored};
-use crate::native::{Cx, ResolveFailure, ResolveOutcome};
+use super::store::{CacheEpoch, NativeCache, Stored, TtlBounds};
+use crate::native::{retarget, Cx, ResolveFailure, ResolveOutcome};
 use crate::resolver::layers::Found;
 
 pub struct CacheLayer {
@@ -30,7 +29,14 @@ impl CacheLayer {
         CacheLayer {
             cache: CacheHandle {
                 cache: Arc::new(NativeCache::new(
-                    capacity, shards, min_ttl, max_ttl, neg_min, neg_max,
+                    capacity,
+                    shards,
+                    TtlBounds {
+                        min: min_ttl,
+                        max: max_ttl,
+                        neg_min,
+                        neg_max,
+                    },
                 )),
                 positive: true,
             },
@@ -48,10 +54,19 @@ impl CacheLayer {
         prefetch_pct: Option<u32>,
         stale: Option<StaleRules>,
     ) -> Self {
-        let cache = Arc::get_mut(&mut self.cache.cache).expect("no handle is out yet");
+        let cache = self.unshared();
         cache.prefetch_pct = prefetch_pct;
         cache.stale = stale;
         self
+    }
+
+    pub(crate) fn with_minimal_responses(mut self, enabled: bool) -> Self {
+        self.unshared().minimal = enabled;
+        self
+    }
+
+    fn unshared(&mut self) -> &mut NativeCache {
+        Arc::get_mut(&mut self.cache.cache).expect("no handle is out yet")
     }
 
     /// Stores no answers: this layer's short cap would lower their TTLs.
@@ -179,14 +194,11 @@ impl CacheLayer {
 
     pub(crate) fn finish(&self, lead: Lead<'_>, req: &Message, found: Found) -> ResolveOutcome {
         let Lead { epoch, leader } = lead;
-        let Found {
-            mut outcome,
-            shared,
-        } = found;
+        let Found { outcome, shared } = found;
         let key = leader.key().borrowed();
-        self.cache.settle(epoch, key, req, &mut outcome, shared);
+        let outcome = self.cache.settle(epoch, key, req, outcome, shared);
         leader.finish(&outcome);
-        outcome.map_answer(|response| retarget(response, req))
+        outcome
     }
 }
 

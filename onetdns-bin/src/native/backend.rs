@@ -8,6 +8,7 @@ use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, Record as ApRecord, RecordType as ApRt, ResponseCode};
 use onetdns_recurse::{Recursor, Resolved};
 
+use crate::cache::Ticket;
 use crate::native::net::{Arrival, Cx};
 use crate::native::observe::AnsweredBy;
 use crate::native::response::answer_ips;
@@ -33,6 +34,7 @@ impl ResolveFailure {
 #[derive(Clone)]
 pub enum ResolveOutcome {
     Response(Message),
+    Kept(Message, Ticket),
     /// Only the response policy, which knows the client, may hand it out.
     NsRule(Message, FilterVerdict),
     /// Past its time, so nothing may store it again.
@@ -43,15 +45,26 @@ pub enum ResolveOutcome {
 impl ResolveOutcome {
     pub(crate) fn into_answer(self) -> Result<(Message, Option<FilterVerdict>), ResolveFailure> {
         match self {
-            Self::Response(answer) | Self::Stale(answer) => Ok((answer, None)),
+            Self::Response(answer) | Self::Kept(answer, _) | Self::Stale(answer) => {
+                Ok((answer, None))
+            }
             Self::NsRule(answer, rule) => Ok((answer, Some(rule))),
             Self::Failure(failure) => Err(failure),
         }
     }
 
+    pub(crate) fn ticket(&self) -> Option<Ticket> {
+        match self {
+            Self::Kept(_, ticket) => Some(*ticket),
+            _ => None,
+        }
+    }
+
     pub(crate) fn answer_mut(&mut self) -> Option<(&mut Message, Option<&FilterVerdict>)> {
         match self {
-            Self::Response(answer) | Self::Stale(answer) => Some((answer, None)),
+            Self::Response(answer) | Self::Kept(answer, _) | Self::Stale(answer) => {
+                Some((answer, None))
+            }
             Self::NsRule(answer, rule) => Some((answer, Some(rule))),
             Self::Failure(_) => None,
         }
@@ -64,7 +77,7 @@ impl ResolveOutcome {
                 let rcode = answer.header.rcode;
                 rcode == ResponseCode::NoError.0 || rcode == ResponseCode::NXDomain.0
             }
-            Self::NsRule(..) => true,
+            Self::Kept(..) | Self::NsRule(..) => true,
             Self::Stale(_) | Self::Failure(_) => false,
         }
     }
@@ -79,7 +92,7 @@ impl ResolveOutcome {
     /// Without a name server rule to apply, its answer must not go out.
     pub(crate) fn into_response(self) -> Option<Message> {
         match self {
-            Self::Response(answer) | Self::Stale(answer) => Some(answer),
+            Self::Response(answer) | Self::Kept(answer, _) | Self::Stale(answer) => Some(answer),
             Self::NsRule(..) | Self::Failure(_) => None,
         }
     }

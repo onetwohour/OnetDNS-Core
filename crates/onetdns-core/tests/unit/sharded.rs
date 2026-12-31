@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn bytes_hash_alike_owned_and_borrowed_and_apart_otherwise() {
+    let hasher = RandomState::new();
+    let hash = |key: &[u8]| Hashed::by_bytes(&hasher, key).hash_value();
+    let owned = Hashed::by_bytes(&hasher, b"key".to_vec());
+    assert_eq!(owned.hash_value(), hash(b"key"));
+    assert_eq!(owned.borrowed::<[u8]>().hash_value(), hash(b"key"));
+    for other in [&b""[..], b"ke", b"key\0", b"kez"] {
+        assert_ne!(hash(other), hash(b"key"), "{other:?}");
+    }
+}
+
+#[test]
 fn a_hashed_key_finds_its_shard_and_slot_with_its_one_hash() {
     let table: Sharded<HashedMap<String, u32>> = Sharded::new(1024, |_| HashedMap::default());
     let key = table.hashed("a".to_string());

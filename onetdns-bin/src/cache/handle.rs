@@ -1,16 +1,14 @@
-use std::hash::Hash;
+use std::borrow::Borrow;
 use std::sync::{Arc, Mutex};
 
-use onetdns_core::{Hashed, MutexExt, Uptime};
-use onetdns_proto::{Message, Record};
+use onetdns_core::{FilterVerdict, Hashed, MutexExt, Uptime};
+use onetdns_proto::{Message, Writer};
 
-use super::entry::{Entry, LocalWireMarker};
 use super::key::{KeyRef, NormalizedRequestKey};
-use super::marks::Marks;
 use super::store::{CacheEpoch, NativeCache};
-use super::table::Found;
-use super::wire::{keepable, WireEntry, WireEntryFactory};
-use crate::native::ResolveOutcome;
+use super::table::{Found, Ticket};
+use super::wire::{count_additional, push_opt, ScannedEdns, ScannedQuery, EMPTY_OPT_LEN};
+use crate::native::{retarget, ResolveOutcome};
 
 #[derive(Clone)]
 pub struct CacheHandle {
@@ -50,43 +48,28 @@ impl CacheSlot {
 
 /// Holds a read of the cache: a store on the same thread meanwhile deadlocks.
 pub(crate) struct WireHit<'a> {
-    wire: Found<'a, WireEntry>,
-    elapsed_secs: u32,
+    entry: Found<'a>,
+    age: u32,
 }
 
 impl WireHit<'_> {
-    pub(crate) fn entry(&self) -> &WireEntry {
-        &self.wire
+    pub(crate) fn wire_len(&self, edns: Option<&ScannedEdns>) -> usize {
+        let opt = edns.map_or(0, |_| EMPTY_OPT_LEN + self.entry.ede().len());
+        self.entry.wire().len() + opt
     }
 
-    /// 0 for an answer whose TTLs never age.
-    pub(crate) fn elapsed_secs(&self) -> u32 {
-        self.elapsed_secs
-    }
-}
-
-/// Taken before resolution starts, so an answer from before a change is not kept.
-#[derive(Clone, Copy)]
-pub(crate) struct WireStamp {
-    epoch: CacheEpoch,
-    filter_tag: u64,
-    slot: Hashed<()>,
-}
-
-pub(crate) struct WirePromotionCandidate {
-    entry: Entry,
-    age_secs: u32,
-    lifetime_secs: u32,
-    fixed_local_ttl: bool,
-}
-
-impl WirePromotionCandidate {
-    pub(crate) fn lifetime_secs(&self) -> u32 {
-        self.lifetime_secs
-    }
-
-    pub(crate) fn has_fixed_local_ttl(&self) -> bool {
-        self.fixed_local_ttl
+    pub(crate) fn write(
+        &self,
+        query: &ScannedQuery<'_>,
+        recursion_available: bool,
+        udp_payload: u16,
+        out: &mut Writer,
+    ) {
+        self.entry.copy_to(query.id, query.qname, self.age, out);
+        out.buf[3] |= u8::from(recursion_available) << 7;
+        if let Some(edns) = &query.edns {
+            push_opt(&mut out.buf, udp_payload, edns.dnssec_ok, self.entry.ede());
+        }
     }
 }
 
@@ -100,94 +83,60 @@ impl CacheHandle {
         self.cache.epoch()
     }
 
-    pub(crate) fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
+    pub(crate) fn hashed<K: Borrow<[u8]>>(&self, key: K) -> Hashed<K> {
         self.cache.hashed(key)
     }
 
-    /// Entries of another filter generation are not used, or new blocks would come late.
+    /// One vouched for under another filter is not used, or new blocks would come late.
     pub(crate) fn wire_get(
         &self,
         key: KeyRef<'_>,
         filter_tag: u64,
         now: Uptime,
     ) -> Option<WireHit<'_>> {
-        let mut elapsed_secs = 0;
-        let wire = self.cache.find(key)?.filter_map(|slot| {
-            let wire = match &slot.entry {
-                Entry::Wire(wire) => {
-                    elapsed_secs = wire.elapsed_secs(now);
-                    let ends = wire.lifetime_secs().min(slot.marks.due());
-                    (elapsed_secs < ends).then_some(wire)?
-                }
-                Entry::LocalWire(wire) => wire,
-                _ => return None,
-            };
-            wire.matches_filter(filter_tag).then_some(wire)
-        })?;
-        Some(WireHit { wire, elapsed_secs })
-    }
-
-    /// Not one with a name server rule: a wire hit skips the policy that applies it.
-    pub(super) fn wire_candidate(
-        &self,
-        key: KeyRef<'_>,
-        now: Uptime,
-    ) -> Option<WirePromotionCandidate> {
-        let entry = self.cache.find(key)?.entry.clone();
-        let age_secs = entry.elapsed_secs(now);
-        if matches!(entry, Entry::NsRule(_) | Entry::Failure { .. })
-            || entry.is_expired_at(age_secs)
-        {
+        let entry = self.cache.find(key)?;
+        if !entry.is_vouched(filter_tag) {
             return None;
         }
-        Some(WirePromotionCandidate {
-            fixed_local_ttl: matches!(&entry, Entry::LocalWire(_) | Entry::LocalWireMarker(_)),
-            age_secs,
-            lifetime_secs: entry.lifetime_secs() - age_secs,
-            entry,
-        })
+        let age = entry.age(now);
+        let ends = entry.lifetime_secs().min(entry.marks().due());
+        (age < ends).then_some(WireHit { entry, age })
     }
 
-    /// An unchanged candidate alone does not prove `wire` belongs to this epoch.
-    pub(super) fn promote_wire(
+    pub(crate) fn write_kept(
         &self,
-        epoch: CacheEpoch,
-        key: KeyRef<'_>,
-        candidate: &WirePromotionCandidate,
-        wire: WireEntry,
+        ticket: Ticket,
+        reply: &Message,
+        room: usize,
+        filter_tag: Option<u64>,
+        out: &mut Writer,
     ) -> bool {
-        self.cache.write(key, |writer| {
-            let current = writer
-                .get()
-                .filter(|slot| slot.entry.same_allocation(&candidate.entry));
-            let Some(current) = current.filter(|_| self.cache.is_current(epoch)) else {
-                return false;
-            };
-            if candidate.fixed_local_ttl {
-                writer.put(Entry::LocalWire(wire), Marks::default());
-            } else {
-                let marks = current
-                    .marks
-                    .at_age(candidate.age_secs, wire.lifetime_secs());
-                writer.put(Entry::Wire(wire), marks);
-            }
-            true
-        })
+        let Some(entry) = self.cache.find_again(ticket) else {
+            return false;
+        };
+        let id = reply.header.id.to_be_bytes();
+        let name = reply.questions[0].name.as_uncompressed_wire();
+        entry.copy_to(id, name, ticket.age, out);
+        out.buf[2..4].copy_from_slice(&reply.header.flags().to_be_bytes());
+        if let Some(opt) = reply.opt() {
+            opt.encode(out);
+            count_additional(&mut out.buf);
+        }
+        if let Some(tag) = filter_tag {
+            entry.vouch(tag);
+        }
+        !out.is_failed() && out.buf.len() <= room
     }
 
-    pub(crate) fn ensure_local_wire_candidate(&self, request: &Message) {
-        let Some(key) = NormalizedRequestKey::from_request(request) else {
-            return;
-        };
-        self.cache.write(self.hashed(key.as_slice()), |writer| {
-            let local = writer.get().is_some_and(|slot| {
-                matches!(slot.entry, Entry::LocalWire(_) | Entry::LocalWireMarker(_))
-            });
-            if !local {
-                let marker = Entry::LocalWireMarker(Arc::new(LocalWireMarker));
-                writer.put(marker, Marks::default());
-            }
-        });
+    pub(crate) fn keep_local(&self, request: &Message, mut answer: Message) -> ResolveOutcome {
+        retarget(&mut answer, request);
+        let ticket = NormalizedRequestKey::from_request(request)
+            .filter(|_| self.positive)
+            .and_then(|key| self.cache.keep_local(self.hashed(key.as_slice()), &answer));
+        match ticket {
+            Some(ticket) => ResolveOutcome::Kept(answer, ticket),
+            None => ResolveOutcome::Response(answer),
+        }
     }
 
     pub(super) fn settle(
@@ -195,63 +144,33 @@ impl CacheHandle {
         epoch: CacheEpoch,
         key: KeyRef<'_>,
         request: &Message,
-        outcome: &mut ResolveOutcome,
+        outcome: ResolveOutcome,
         minimums_applied: bool,
-    ) {
+    ) -> ResolveOutcome {
         let cache = &self.cache;
+        let outcome = outcome.map_answer(|response| retarget(response, request));
         if !outcome.is_renewed() {
-            cache.fail(epoch, key, outcome);
-            if let Some(stale) = cache.stale(key, request) {
-                *outcome = ResolveOutcome::Stale(stale);
+            cache.fail(epoch, key, &outcome);
+            let stale = cache.stale(key, request);
+            return stale.map_or(outcome, ResolveOutcome::Stale);
+        }
+        if !self.positive {
+            cache.forget_failure(key);
+            return outcome;
+        }
+        let store = |response: &mut Message, rule: Option<&FilterVerdict>| {
+            cache.store(epoch, key, request, response, rule, minimums_applied)
+        };
+        match outcome {
+            ResolveOutcome::Response(mut response) => match store(&mut response, None) {
+                Some(ticket) => ResolveOutcome::Kept(response, ticket),
+                None => ResolveOutcome::Response(response),
+            },
+            ResolveOutcome::NsRule(mut response, rule) => {
+                store(&mut response, Some(&rule));
+                ResolveOutcome::NsRule(response, rule)
             }
-        } else if let Some((response, rule)) = outcome.answer_mut() {
-            if self.positive {
-                cache.store(epoch, key, request, response, rule, minimums_applied);
-            } else {
-                cache.forget_failure(key);
-            }
-        }
-    }
-
-    pub(crate) fn wire_stamp(&self, key: KeyRef<'_>, filter_tag: u64) -> WireStamp {
-        WireStamp {
-            epoch: self.epoch(),
-            filter_tag,
-            slot: key.map(|_| ()),
-        }
-    }
-
-    pub(crate) fn store_wire(
-        &self,
-        factory: &WireEntryFactory,
-        stamp: WireStamp,
-        request: &Message,
-        wire: &[u8],
-        logged: Option<&[Record]>,
-    ) {
-        if !keepable(wire) {
-            return;
-        }
-        let Some(key) = NormalizedRequestKey::from_request(request) else {
-            return;
-        };
-        let now = Uptime::now();
-        let key = stamp.slot.map(|()| key.as_slice());
-        let Some(candidate) = self.wire_candidate(key, now) else {
-            return;
-        };
-        let mut log_answers = Vec::new();
-        if let Some(answers) = logged {
-            onetdns_control::querylog::encode_answers(&mut log_answers, answers);
-        }
-        let entry = if candidate.has_fixed_local_ttl() {
-            factory.prepare_fixed(wire, stamp.filter_tag, &log_answers, now)
-        } else {
-            let lifetime = candidate.lifetime_secs();
-            factory.prepare(wire, stamp.filter_tag, &log_answers, now, lifetime)
-        };
-        if let Some(entry) = entry {
-            self.promote_wire(stamp.epoch, key, &candidate, entry);
+            other => other,
         }
     }
 }

@@ -11,7 +11,7 @@ const CLIENT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(12
 /// A doubling buffer grows on at most log2(RUN) + 1 queries, so the fewest is the cost.
 const RUN: usize = 64;
 
-const FORWARDED_MISS: usize = 14;
+const FORWARDED_MISS: usize = 10;
 
 struct Sent(usize);
 
@@ -24,7 +24,7 @@ impl LaneSink for Sent {
 #[test]
 fn each_answer_path_allocates_as_often_as_pinned() {
     let open = handler("");
-    let structured = handler("min_ttl = 1\n");
+    let structured = handler("block_aaaa = true\n");
     let counts = [
         ("wire hit", fewest(open.server(), &same("hit.test"))),
         ("wire block", fewest(open.server(), &same("blocked.test"))),
@@ -40,14 +40,14 @@ fn each_answer_path_allocates_as_often_as_pinned() {
     );
     assert!(
         !on_wire(structured.server(), "hit.test"),
-        "min_ttl 이 wire 레인을 닫아야 구조화 적중을 잽니다"
+        "block_aaaa 가 wire 레인을 닫아야 구조화 적중을 잽니다"
     );
     assert_eq!(
         counts,
         [
             ("wire hit", 0),
             ("wire block", 0),
-            ("forward miss", 19),
+            ("forward miss", 10),
             ("structured hit", 4),
         ],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
@@ -65,7 +65,7 @@ fn a_miss_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 17), ("forwarding", FORWARDED_MISS as u64)],
+        [("recursion", 14), ("forwarding", FORWARDED_MISS as u64)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }

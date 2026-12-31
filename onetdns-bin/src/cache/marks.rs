@@ -24,15 +24,6 @@ impl Marks {
         Self(AtomicU32::new(due.min(DUE_AGE_SECS) | stale_ok))
     }
 
-    pub(super) fn at_age(&self, age: u32, lifetime: u32) -> Self {
-        let marks = self.0.load(Ordering::Relaxed);
-        let mut due = (marks & DUE_AGE_SECS).saturating_sub(age);
-        if marks & FAILURES == 0 {
-            due = due.min(lifetime);
-        }
-        Self(AtomicU32::new(marks & (STALE_OK | FAILURES) | due))
-    }
-
     pub(super) fn due(&self) -> u32 {
         self.0.load(Ordering::Relaxed) & DUE_AGE_SECS
     }

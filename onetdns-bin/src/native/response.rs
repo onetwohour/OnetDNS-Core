@@ -13,7 +13,7 @@ use onetdns_proto::{
     RecordType as ApRt, ResponseCode,
 };
 
-use crate::cache::wire::ScannedQuery;
+use crate::cache::wire::{opt_head, ScannedQuery};
 use crate::native::query::{base_edns, for_resolver, QueryScope, Stage};
 use crate::native::{Cx, EdnsBuffer, NativeFeatures, NativeServer};
 
@@ -60,7 +60,7 @@ impl NativeServer {
     pub(super) async fn rewrite_resp(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &QueryScope<'_>,
+        scope: &QueryScope<'_, '_>,
         target: &RewriteTarget,
     ) -> Stage<Message> {
         let (request, qtype) = (scope.request, scope.qtype);
@@ -119,7 +119,7 @@ impl NativeServer {
     async fn resolve_alias(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &QueryScope<'_>,
+        scope: &QueryScope<'_, '_>,
         end: ApName,
         mut answers: Vec<ApRecord>,
     ) -> Stage<Message> {
@@ -171,13 +171,20 @@ fn is_denial_proof(record: &ApRecord) -> bool {
                 if raw.len() >= 2 && proves(ApRt(u16::from_be_bytes([raw[0], raw[1]]))))
 }
 
-/// Not on a signed response: the MAC covers it all, so its signer sets RA first.
-pub(crate) fn postprocess(f: &NativeFeatures, msg: &mut Message, request: &Message) {
-    if let Err(error) = extend(f, msg, request) {
+pub(crate) fn minimize(response: &mut Message) {
+    response.authorities.retain(is_denial_proof);
+    response.additionals.retain(|r| r.rtype == ApRt::OPT);
+}
+
+/// False if it became SERVFAIL. Not on a signed response, as the MAC covers RA too.
+pub(crate) fn postprocess(f: &NativeFeatures, msg: &mut Message, request: &Message) -> bool {
+    let extended = extend(f, msg, request);
+    if let Err(error) = &extended {
         onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
             "EDNS post-processing of the response failed; replacing it with SERVFAIL");
         *msg = error_resp(request, ResponseCode::ServFail);
     }
+    extended.is_ok()
 }
 
 fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<(), ProtoError> {
@@ -190,13 +197,11 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
     }
     msg.header.recursion_available = f.recursion_available(msg.header.opcode);
     // An alias ending in no data or a referral leaves the SOA or NS the client needs.
-    if f.minimal_responses
+    if f.chain.minimal_responses
         && msg.header.rcode == ResponseCode::NoError.0
         && onetdns_proto::alias::answers_question(request, &msg.answers)
     {
-        msg.authorities.retain(is_denial_proof);
-        msg.additionals
-            .retain(|r| r.rtype == onetdns_proto::RecordType::OPT);
+        minimize(msg);
     }
 
     // RFC 7871: the option goes back exactly when the query had one.
@@ -414,7 +419,7 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
         || octets[..4] == [0x20, 0x01, 0x00, 0x02]
 }
 
-pub(crate) fn normalize_recursive_response(response: &mut Message, request: &Message) {
+pub(crate) fn retarget(response: &mut Message, request: &Message) {
     response.header.id = request.header.id;
     response.header.response = true;
     response.header.opcode = request.header.opcode;
@@ -695,11 +700,8 @@ pub(crate) fn write_block_wire(
         }
     }
     if let Some(edns) = &query.edns {
-        buf.push(0);
-        buf.extend_from_slice(&ApRt::OPT.0.to_be_bytes());
-        buf.extend_from_slice(&edns_buffer.0.to_be_bytes());
-        buf.extend_from_slice(&[0, 0, if edns.dnssec_ok { 0x80 } else { 0 }, 0]);
-        buf.extend_from_slice(&(4 + 2 + EDE_TEXT.len() as u16).to_be_bytes());
+        let options_len = 4 + 2 + EDE_TEXT.len();
+        buf.extend_from_slice(&opt_head(edns_buffer.0, edns.dnssec_ok, options_len));
         buf.extend_from_slice(&onetdns_proto::EDE_OPTION.to_be_bytes());
         buf.extend_from_slice(&(2 + EDE_TEXT.len() as u16).to_be_bytes());
         buf.extend_from_slice(&onetdns_proto::ede_code::BLOCKED.to_be_bytes());

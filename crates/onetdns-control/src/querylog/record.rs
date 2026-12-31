@@ -6,7 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{ClientSource, Transport};
 use onetdns_proto::name::MAX_NAME_LEN;
-use onetdns_proto::{write_lower_labels, Name, RData, Record, RecordType};
+use onetdns_proto::walk::{record_at, skip_questions, WireRecord};
+use onetdns_proto::{write_lower_labels, Name, RData, Reader, Record, RecordType};
 
 use crate::metrics::{Action, AnonymizePrefixes};
 
@@ -178,7 +179,7 @@ pub fn rcode_name(code: u16) -> Cow<'static, str> {
 pub enum Answers<'a> {
     #[default]
     None,
-    Encoded(&'a [u8]),
+    Wire(&'a [u8]),
     Records(&'a [Record]),
 }
 
@@ -254,17 +255,7 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
             &diag.response_size.to_le_bytes(),
         );
     }
-    match diag.answers {
-        Answers::Encoded(value) if valid_answers(value) => put(out, start, Tag::Answers, value),
-        Answers::None | Answers::Encoded(_) => {}
-        Answers::Records(records) => {
-            let at = out.len();
-            out.extend_from_slice(&[Tag::Answers as u8, 0, 0]);
-            encode_answers(out, records);
-            let len = (out.len() - at - FIELD_HEAD) as u16;
-            out[at + 1..at + FIELD_HEAD].copy_from_slice(&len.to_le_bytes());
-        }
-    }
+    write_answers(out, diag.answers);
     // Whole or not at all: a cut name could be another entry's.
     if !diag.client_id.is_empty() {
         put(out, start, Tag::ClientId, diag.client_id.as_bytes());
@@ -380,17 +371,85 @@ fn put_text(out: &mut Vec<u8>, start: usize, tag: Tag, text: &str) {
     }
 }
 
-pub fn encode_answers(out: &mut Vec<u8>, records: &[Record]) {
+fn write_answers(out: &mut Vec<u8>, answers: Answers) {
+    let at = out.len();
+    out.extend_from_slice(&[Tag::Answers as u8, 0, 0]);
+    let written = match answers {
+        Answers::None => None,
+        Answers::Wire(wire) => list_wire(out, wire),
+        Answers::Records(records) => {
+            list_records(out, records);
+            Some(())
+        }
+    };
+    if written.is_none() {
+        return out.truncate(at);
+    }
+    let len = (out.len() - at - FIELD_HEAD) as u16;
+    out[at + 1..at + FIELD_HEAD].copy_from_slice(&len.to_le_bytes());
+}
+
+fn list_records(out: &mut Vec<u8>, records: &[Record]) {
     let total = u16::try_from(records.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&total.to_le_bytes());
     for record in records.iter().take(MAX_LISTED) {
-        let at = out.len();
-        out.extend_from_slice(&record.rtype.0.to_le_bytes());
-        out.extend_from_slice(&[0, 0]);
-        write_answer_data(out, &record.rdata);
-        let len = (out.len() - at - 4) as u16;
-        out[at + 2..at + 4].copy_from_slice(&len.to_le_bytes());
+        list(out, record.rtype, |out| {
+            write_answer_data(out, &record.rdata);
+        });
     }
+}
+
+fn list_wire(out: &mut Vec<u8>, wire: &[u8]) -> Option<()> {
+    let total = u16::from_be_bytes([*wire.get(6)?, *wire.get(7)?]);
+    out.extend_from_slice(&total.to_le_bytes());
+    let mut pos = skip_questions(wire)?;
+    for _ in 0..usize::from(total).min(MAX_LISTED) {
+        let record = record_at(wire, pos)?;
+        pos = record.end;
+        list(out, record.rtype, |out| {
+            copy_answer_data(out, wire, &record)
+        })?;
+    }
+    Some(())
+}
+
+fn list<T>(out: &mut Vec<u8>, rtype: RecordType, write: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    let at = out.len();
+    out.extend_from_slice(&rtype.0.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    let written = write(out);
+    let len = (out.len() - at - 4) as u16;
+    out[at + 2..at + 4].copy_from_slice(&len.to_le_bytes());
+    written
+}
+
+fn copy_answer_data(out: &mut Vec<u8>, wire: &[u8], record: &WireRecord) -> Option<()> {
+    let name_at = match record.rtype {
+        RecordType::A | RecordType::AAAA => {
+            out.extend_from_slice(record.rdata);
+            return Some(());
+        }
+        RecordType::TXT => {
+            if let Some((&len, text)) = record.rdata.split_first() {
+                out.extend_from_slice(text.get(..usize::from(len))?);
+            }
+            return Some(());
+        }
+        RecordType::CNAME
+        | RecordType::NS
+        | RecordType::PTR
+        | RecordType::DNAME
+        | RecordType::SOA => 0,
+        RecordType::MX => 2,
+        RecordType::SRV => 6,
+        _ => return Some(()),
+    };
+    out.extend_from_slice(record.rdata.get(..name_at)?);
+    let mut name = Reader::new(wire);
+    name.pos = record.end - record.rdata.len() + name_at;
+    let mut space = [0; MAX_NAME_LEN];
+    out.extend_from_slice(Name::read(&mut name, &mut space).ok()?);
+    Some(())
 }
 
 /// Raw, so the worker formats nothing.

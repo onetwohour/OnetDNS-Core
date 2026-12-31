@@ -480,10 +480,22 @@ impl Name {
     }
 
     pub fn parse(r: &mut Reader) -> Result<Self, ProtoError> {
+        let mut space = [0; MAX_NAME_LEN];
+        let wire = Self::read(r, &mut space)?;
+        if wire.len() == 1 {
+            return Ok(Self::root());
+        }
+        Ok(Self { wire: wire.into() })
+    }
+
+    /// Without compression: in the message itself, or in `space` for a name that points.
+    pub fn read<'a, 'm: 'a>(
+        r: &mut Reader<'m>,
+        space: &'a mut [u8; MAX_NAME_LEN],
+    ) -> Result<&'a [u8], ProtoError> {
         let buf = r.buf;
         let mut pos = r.pos;
         let mut run = r.pos;
-        let mut before = [0u8; MAX_NAME_LEN];
         let mut before_len = 0usize;
         let mut end = None;
         let mut jumps = 0usize;
@@ -521,7 +533,7 @@ impl Name {
                         return Err(ProtoError::Name("Invalid compression pointer".into()));
                     }
                     let labels = &buf[run..pos];
-                    before[before_len..before_len + labels.len()].copy_from_slice(labels);
+                    space[before_len..before_len + labels.len()].copy_from_slice(labels);
                     before_len += labels.len();
                     end.get_or_insert(pos + 2);
                     (pos, run) = (to, to);
@@ -530,18 +542,13 @@ impl Name {
             }
         }
         r.pos = end.unwrap_or(pos + 1);
-        if total == 1 {
-            return Ok(Self::root());
-        }
         let last = &buf[run..=pos];
         if before_len == 0 {
-            return Ok(Self { wire: last.into() });
+            return Ok(last);
         }
         let whole = before_len + last.len();
-        before[before_len..whole].copy_from_slice(last);
-        Ok(Self {
-            wire: before[..whole].into(),
-        })
+        space[before_len..whole].copy_from_slice(last);
+        Ok(&space[..whole])
     }
 
     pub(crate) fn parse_uncompressed(r: &mut Reader) -> Result<Self, ProtoError> {

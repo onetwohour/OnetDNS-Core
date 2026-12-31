@@ -265,7 +265,7 @@ fn dnstap_logs_the_response_as_it_went_out() {
 #[test]
 fn a_cache_lookup_is_counted_once_whether_it_hits_or_not() {
     let (recorder, stats) = querylog_recorder();
-    let (chain, _) = fixed_answer_cache();
+    let chain = fixed_answer_cache();
     let server = server_over("", chain).with_recorder(Some(recorder));
     for name in ["looked.example", "LOOKED.example"] {
         server.handle(&q(name), &ctx()).unwrap();

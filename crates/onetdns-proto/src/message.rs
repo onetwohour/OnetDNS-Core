@@ -43,7 +43,7 @@ pub struct Header {
 }
 
 impl Header {
-    fn flags(&self) -> u16 {
+    pub fn flags(&self) -> u16 {
         let mut f = 0u16;
         if self.response {
             f |= 0x8000;
@@ -103,8 +103,20 @@ pub struct Message {
     pub additionals: Vec<Record>,
 }
 
+#[derive(Clone, Copy)]
+enum OptAs {
+    Held,
+    Offering(u16),
+    Omitted,
+}
+
 impl Message {
     pub fn parse(buf: &[u8]) -> Result<Message, ProtoError> {
+        Self::parse_about(buf, None)
+    }
+
+    /// A question spelled like `asked` shares its allocation.
+    pub fn parse_about(buf: &[u8], asked: Option<&Name>) -> Result<Message, ProtoError> {
         if buf.len() > MAX_DNS_WIRE_LEN {
             return Err(ProtoError::Message(
                 "DNS message exceeds the 65,535-byte wire limit".into(),
@@ -136,7 +148,10 @@ impl Message {
         let mut question_at = 0;
         for _ in 0..qd {
             question_at = r.pos;
-            let name = Name::parse(&mut r)?;
+            let name = match asked {
+                Some(asked) if r.skip(asked.as_uncompressed_wire()) => asked.clone(),
+                _ => Name::parse(&mut r)?,
+            };
             let qtype = RecordType(r.u16()?);
             let qclass = DnsClass(r.u16()?);
             questions.push(Question {
@@ -204,8 +219,8 @@ impl Message {
     }
 
     /// Some ISP proxies cut replies at 512 bytes without setting TC.
-    pub fn parse_udp_reply(buf: &[u8]) -> Option<Message> {
-        match Message::parse(buf) {
+    pub fn parse_udp_reply(buf: &[u8], asked: Option<&Name>) -> Option<Message> {
+        match Message::parse_about(buf, asked) {
             Ok(message) => Some(message),
             Err(ProtoError::Eof) => Message::cut_reply(buf),
             Err(_) => None,
@@ -245,33 +260,34 @@ impl Message {
 
     pub fn try_encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut w = Writer::new();
-        self.encode_checked_into(&mut w, None)?;
+        self.encode_checked_into(&mut w, OptAs::Held)?;
         w.finish()
     }
 
     pub fn try_encode_into(&self, w: &mut Writer) -> Result<(), ProtoError> {
-        self.encode_with_udp_size(w, None)
+        self.encode_into(w, OptAs::Held)
     }
 
     pub fn try_encode_query_into(&self, w: &mut Writer, udp_size: u16) -> Result<(), ProtoError> {
-        self.encode_with_udp_size(w, Some(udp_size))
+        self.encode_into(w, OptAs::Offering(udp_size))
     }
 
-    fn encode_with_udp_size(
-        &self,
-        w: &mut Writer,
-        udp_size: Option<u16>,
-    ) -> Result<(), ProtoError> {
+    /// An OPT belongs to one hop, so an answer kept for others leaves it out.
+    pub fn try_encode_without_opt_into(&self, w: &mut Writer) -> Result<(), ProtoError> {
+        self.encode_into(w, OptAs::Omitted)
+    }
+
+    fn encode_into(&self, w: &mut Writer, opt: OptAs) -> Result<(), ProtoError> {
         if !w.buf.is_empty() || !w.names.is_empty() || w.is_failed() {
             return Err(ProtoError::Message(
                 "Encoding a DNS message in place needs an empty output buffer".into(),
             ));
         }
-        self.encode_checked_into(w, udp_size)
+        self.encode_checked_into(w, opt)
     }
 
     #[expect(clippy::too_many_lines)]
-    fn encode_checked_into(&self, w: &mut Writer, udp_size: Option<u16>) -> Result<(), ProtoError> {
+    fn encode_checked_into(&self, w: &mut Writer, opt_as: OptAs) -> Result<(), ProtoError> {
         if self.header.opcode > 0x0f {
             return Err(ProtoError::Message(
                 "DNS opcode does not fit in 4 bits".into(),
@@ -333,12 +349,10 @@ impl Message {
             }
             Edns::validate_record(opt)?;
         }
-        let needs_synthetic_opt = self.header.rcode > 0x0f && opt_count == 0;
-        let ar_len = self
-            .additionals
-            .len()
-            .checked_add(usize::from(needs_synthetic_opt))
-            .ok_or_else(|| ProtoError::Message("Additional count overflowed".into()))?;
+        let omitted = matches!(opt_as, OptAs::Omitted);
+        let needs_synthetic_opt = self.header.rcode > 0x0f && opt_count == 0 && !omitted;
+        let left = if omitted { opt_count } else { 0 };
+        let ar_len = self.additionals.len() - left + usize::from(needs_synthetic_opt);
         let ar = u16::try_from(ar_len)
             .map_err(|_| ProtoError::Message("More than 65,535 DNS additional records".into()))?;
 
@@ -364,9 +378,14 @@ impl Message {
         }
         for record in &self.additionals {
             if record.rtype == RecordType::OPT {
+                let udp_size = match opt_as {
+                    OptAs::Held => record.class.0,
+                    OptAs::Offering(udp_size) => udp_size,
+                    OptAs::Omitted => continue,
+                };
                 let ttl = (record.ttl & 0x00ff_ffff)
                     | (u32::from(((self.header.rcode >> 4) & 0xff) as u8) << 24);
-                record.encode_as(w, udp_size.unwrap_or(record.class.0), ttl);
+                record.encode_as(w, udp_size, ttl);
             } else {
                 record.encode(w);
             }

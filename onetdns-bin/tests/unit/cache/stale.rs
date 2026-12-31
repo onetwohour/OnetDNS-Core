@@ -4,7 +4,7 @@ use std::time::Instant;
 use onetdns_core::poll::Poller;
 use onetdns_core::upstream::Pool;
 use onetdns_core::FilterVerdict;
-use onetdns_proto::{Name, RData};
+use onetdns_proto::{ede_code, Edns, Name, RData, ResponseCode};
 use onetdns_runtime::LaneDisposition;
 
 use super::*;
@@ -90,8 +90,7 @@ fn a_stale_answer_never_claims_to_be_validated() {
     answer.header.authentic_data = true;
     answer.answers.push(signature);
     let handle = layer.handle();
-    let mut answer = ResolveOutcome::Response(answer);
-    handle.keep(handle.epoch(), &request, &mut answer);
+    handle.keep(handle.epoch(), &request, ResolveOutcome::Response(answer));
     let fresh = layer.resolve(&request).unwrap();
     assert!(fresh.header.authentic_data, "대조군이 무효입니다");
 
@@ -99,6 +98,25 @@ fn a_stale_answer_never_claims_to_be_validated() {
     let stale = layer.resolve(&request).unwrap();
     assert_eq!(addresses(&stale), [OLD]);
     assert!(!stale.header.authentic_data);
+}
+
+#[test]
+fn a_stale_answer_gives_only_its_own_reason() {
+    let layer = caching(Upstream::new(no_answer), RULES);
+    let request = query("reason.example");
+    let mut answer = address(&request, TTL, OLD);
+    let mut edns = Edns::default();
+    edns.push_ede(ede_code::OTHER, "the upstream said so");
+    answer.additionals.push(edns.try_to_record().unwrap());
+    let age = Duration::from_secs(u64::from(TTL));
+    keep(&layer, &request, answer, age);
+
+    let stale = layer.resolve(&request).unwrap();
+    let [opt] = &stale.additionals[..] else {
+        panic!("OPT 하나만 실어야 합니다: {:?}", stale.additionals);
+    };
+    let (reason, _) = Edns::from_record(opt).unwrap().ede().unwrap();
+    assert_eq!(reason, ede_code::STALE_ANSWER);
 }
 
 #[test]
@@ -150,32 +168,26 @@ fn a_stale_answer_lasts_at_least_a_second() {
 }
 
 #[test]
-fn a_record_past_its_own_window_does_not_come_back() {
-    for failures_restart_window in [false, true] {
-        let rules = StaleRules {
-            failures_restart_window,
-            ..RULES
-        };
-        let layer = caching(Upstream::new(no_answer), rules);
-        let request = query("glue.example");
-        let mut answer = address(&request, 100, OLD);
-        answer.additionals = vec![rec("ns1.glue.example", 1), rec("ns2.glue.example", 60)];
-        keep(&layer, &request, answer, Duration::from_secs(100));
+fn the_window_opens_when_the_first_record_of_an_answer_expires() {
+    let layer = caching(Upstream::new(no_answer), RULES);
+    let request = query("glue.example");
+    let mut answer = address(&request, 100, OLD);
+    answer.additionals = vec![rec("ns1.glue.example", 1), rec("ns2.glue.example", 60)];
+    keep(&layer, &request, answer, Duration::from_secs(59));
 
-        let stale = layer.resolve(&request).unwrap();
-        assert_eq!(addresses(&stale), [OLD]);
-        let glue: Vec<_> = stale
-            .additionals
-            .iter()
-            .filter(|record| record.rtype == RecordType::A)
-            .map(|record| record.name.to_ascii_lower())
-            .collect();
-        assert_eq!(
-            glue,
-            ["ns2.glue.example"],
-            "failures_restart_window={failures_restart_window}: TTL 1초와 창 60초를 모두 지난 레코드가 다시 나왔습니다"
-        );
-    }
+    let stale = layer.resolve(&request).unwrap();
+    assert_eq!(addresses(&stale), [OLD]);
+    let ttls = stale
+        .additionals
+        .iter()
+        .filter(|record| record.rtype == RecordType::A);
+    assert_eq!(ttls.map(|record| record.ttl).collect::<Vec<_>>(), [30, 30]);
+
+    layer.backdate(&request, Duration::from_secs(61));
+    assert!(
+        layer.resolve(&request).is_none(),
+        "TTL 1초와 창 60초를 모두 지난 레코드가 다시 나왔습니다"
+    );
 }
 
 #[test]
@@ -249,11 +261,11 @@ fn a_denial_or_an_answer_with_a_rule_never_goes_stale() {
         ("no data", denied(ResponseCode::NoError)),
         ("name server rule", ruled),
     ];
-    for (what, mut answer) in answers {
+    for (what, answer) in answers {
         let upstream = Upstream::new(no_answer);
         let layer = caching(upstream.clone(), RULES);
         let handle = layer.handle();
-        handle.keep(handle.epoch(), &request, &mut answer);
+        handle.keep(handle.epoch(), &request, answer);
         assert!(
             handle.stored_outcome(&request).is_some(),
             "{what}: 저장되지 않았습니다"
@@ -277,8 +289,8 @@ fn an_answer_still_good_is_not_given_as_a_stale_one() {
         Duration::ZERO,
     );
     let handle = layer.handle();
-    let mut lost = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
-    handle.keep(handle.epoch(), &request, &mut lost);
+    let lost = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
+    let lost = handle.keep(handle.epoch(), &request, lost);
     assert!(matches!(lost, ResolveOutcome::Failure(_)));
 }
 

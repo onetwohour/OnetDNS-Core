@@ -523,7 +523,7 @@ impl Ask {
     fn read_datagram(&self, sealed: Option<&dyn Sealed>, bytes: &[u8]) -> Option<Message> {
         match sealed {
             Some(sealed) => sealed.open(&self.question, bytes).ok(),
-            None => Message::parse_udp_reply(bytes)
+            None => Message::parse_udp_reply(bytes, Some(&self.question.name))
                 .filter(|answer| answers(&self.question, answer, Some(self.query.id))),
         }
     }

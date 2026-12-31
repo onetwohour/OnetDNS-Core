@@ -1272,11 +1272,12 @@ fn a_signed_transfer_over_udp_keeps_its_signature() {
     ));
     let srv = server("")
         .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
-        .with_tsig(vec![key.clone()], false)
-        .with_features(NativeFeatures {
-            minimal_responses: true,
-            ..NativeFeatures::default()
-        });
+        .with_tsig(vec![key.clone()], false);
+    update_features(&srv, |features| {
+        let mut chain = Chain::default();
+        chain.minimal_responses = true;
+        features.chain = Arc::new(chain);
+    });
     let origin = ApName::from_str("sx.test").unwrap();
     let mut request = Message::query(9, origin.clone(), ApRt(251));
     request.authorities.push(ApRecord::new(

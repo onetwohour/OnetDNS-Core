@@ -6,11 +6,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use onetdns_core::Uptime;
 use onetdns_proto::{Message, Name, RData, Record, RecordType, ResponseCode, Soa};
 
-use super::answer::reply;
 use super::handle::CacheHandle;
 use super::key::{FlightKey, NormalizedRequestKey};
 use super::layer::CacheLayer;
-use super::store::{CacheEpoch, NativeCache, Stored};
+use super::store::{CacheEpoch, NativeCache, Stored, TtlBounds};
 use crate::native::{Base, ResolveOutcome};
 use crate::resolver::testing::Resolver;
 use crate::resolver::testing::{over, Over};
@@ -64,6 +63,21 @@ pub(super) fn soa(name: &str, ttl: u32, minimum: u32) -> Record {
             minimum,
         }),
     )
+}
+
+pub(super) fn reply(
+    request: &Message,
+    rcode: u16,
+    authentic: bool,
+    [answers, authorities, additionals]: [Vec<Record>; 3],
+) -> Message {
+    let mut response = crate::native::error_resp(request, ResponseCode(rcode));
+    response.header.checking_disabled = request.header.checking_disabled;
+    response.header.authentic_data = authentic;
+    response.answers = answers;
+    response.authorities = authorities;
+    response.additionals = additionals;
+    response
 }
 
 pub(crate) const OLD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -124,8 +138,7 @@ pub(crate) fn query(name: &str) -> Message {
 
 pub(crate) fn keep(layer: &CacheLayer, request: &Message, answer: Message, age: Duration) {
     let handle = layer.handle();
-    let mut answer = ResolveOutcome::Response(answer);
-    handle.keep(handle.epoch(), request, &mut answer);
+    handle.keep(handle.epoch(), request, ResolveOutcome::Response(answer));
     layer.backdate(request, age);
 }
 
@@ -146,9 +159,19 @@ pub(crate) fn addresses(answer: &Message) -> Vec<Ipv4Addr> {
 }
 
 impl CacheHandle {
-    pub(crate) fn keep(&self, epoch: CacheEpoch, request: &Message, outcome: &mut ResolveOutcome) {
+    pub(crate) fn empty() -> Self {
+        let layer = CacheLayer::new(16, 1, 0, 86_400, 0, 60);
+        layer.handle().clone()
+    }
+
+    pub(crate) fn keep(
+        &self,
+        epoch: CacheEpoch,
+        request: &Message,
+        outcome: ResolveOutcome,
+    ) -> ResolveOutcome {
         let key = FlightKey::from_request(request).unwrap();
-        self.settle(epoch, self.hashed(key.as_slice()), request, outcome, false);
+        self.settle(epoch, self.hashed(key.as_slice()), request, outcome, false)
     }
 
     pub(crate) fn stored_outcome(&self, request: &Message) -> Option<ResolveOutcome> {
@@ -157,9 +180,8 @@ impl CacheHandle {
 
     pub(crate) fn remaining_secs(&self, request: &Message) -> Option<u32> {
         let key = NormalizedRequestKey::from_request(request)?;
-        let slot = self.cache.find(self.hashed(key.as_slice()))?;
-        let age = slot.entry.elapsed_secs(Uptime::now());
-        slot.entry.lifetime_secs().checked_sub(age)
+        let entry = self.cache.find(self.hashed(key.as_slice()))?;
+        entry.lifetime_secs().checked_sub(entry.age(Uptime::now()))
     }
 
     pub(crate) fn backdate(&self, request: &Message, age: Duration) {
@@ -172,9 +194,24 @@ impl CacheHandle {
 }
 
 impl NativeCache {
+    pub(super) fn with_ttls(
+        capacity: usize,
+        shards: usize,
+        [min, max, neg_min, neg_max]: [u32; 4],
+    ) -> Self {
+        let ttls = TtlBounds {
+            min,
+            max,
+            neg_min,
+            neg_max,
+        };
+        Self::new(capacity, shards, ttls)
+    }
+
     pub(super) fn due(&self, request: &Message) -> u32 {
         let key = NormalizedRequestKey::from_request(request).unwrap();
-        self.find(self.hashed(key.as_slice())).unwrap().marks.due()
+        let entry = self.find(self.hashed(key.as_slice())).unwrap();
+        entry.marks().due()
     }
 
     pub(super) fn get(&self, request: &Message) -> Option<Message> {

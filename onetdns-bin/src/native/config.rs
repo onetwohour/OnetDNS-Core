@@ -585,7 +585,6 @@ pub(crate) fn build_native_features(
             .unwrap_or_else(|| PRODUCT_NAME.to_string())
             .into_bytes(),
         allow_any: !cfg.deny_any,
-        minimal_responses: cfg.minimal_responses,
         padding_block: usize::from(cfg.edns_padding_block),
         tcp_keepalive_100ms: (cfg.edns_tcp_keepalive_secs > 0)
             .then(|| (cfg.edns_tcp_keepalive_secs.saturating_mul(10)).min(65535) as u16),
@@ -599,7 +598,6 @@ pub(crate) fn build_native_features(
             .flatten()
             .map(Arc::new),
         chain: Arc::default(),
-        wire: None,
         lanes: native::LaneGates::default(),
         wire_epoch: 0,
     })

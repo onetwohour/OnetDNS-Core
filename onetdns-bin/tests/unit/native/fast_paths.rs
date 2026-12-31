@@ -84,18 +84,14 @@ fn ra_and_rcode_query_bits_share_the_normal_cache() {
 #[test]
 fn wire_lane_hits_patch_id_and_respect_filter_generation() {
     let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
 
     let first_wire = Message::query(0x0101, ApName::from_str("ok.example").unwrap(), ApRt::A)
         .try_encode()
@@ -205,7 +201,7 @@ fn wire_answers_are_timed_from_the_datagram_arrival() {
             },
             onetdns_control::PersistOpts::default(),
         );
-        let (backend, cache) = fixed_answer_cache();
+        let backend = fixed_answer_cache();
         let server = NativeServer::over(
             shared_filter(SnapshotCell::from_pointee(engine)),
             Arc::new(IpAcl::allow_all()),
@@ -213,10 +209,6 @@ fn wire_answers_are_timed_from_the_datagram_arrival() {
             backend,
             60,
         )
-        .with_wire_fast_path(Some((
-            crate::cache::wire::WireEntryFactory::new(0, 86_400),
-            cache,
-        )))
         .with_recorder(Some(recorder));
         let wire = Message::query(0x0303, ApName::from_str(name).unwrap(), ApRt::A)
             .try_encode()
@@ -296,11 +288,7 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
             vec![],
             layer,
             60,
-        )
-        .with_wire_fast_path(Some((
-            crate::cache::wire::WireEntryFactory::new(0, 86_400),
-            cache.clone(),
-        )));
+        );
         let packet = Message::query(0x61, ApName::from_str("alias.example").unwrap(), ApRt::A)
             .try_encode()
             .unwrap();
@@ -334,109 +322,6 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
 }
 
 #[test]
-#[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
-fn bench_split_local_outside_cache_vs_cached_wire_hit() {
-    fn local_server(mode: u8) -> NativeServer {
-        let ttl = Arc::new(AtomicU32::new(300));
-        let addresses = Arc::new(
-            crate::resolver::layers::LocalAddressTable::new(
-                &[("router.lan".to_string(), Ipv4Addr::new(192, 168, 0, 1))],
-                &[],
-                ttl,
-            )
-            .unwrap(),
-        );
-        let empty_filter = || {
-            shared_filter(SnapshotCell::from_pointee(
-                onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-            ))
-        };
-
-        if mode < 2 {
-            let cache = over(
-                Arc::new(FixedAnswer),
-                crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
-            );
-            let handle = cache.handle().clone();
-            let wire_cache = (mode == 1).then(|| handle.clone());
-            let local = over(
-                cache,
-                crate::resolver::layers::LocalAddressLayer::new(addresses, wire_cache),
-            );
-            NativeServer::over(
-                empty_filter(),
-                Arc::new(IpAcl::allow_all()),
-                vec![],
-                local,
-                60,
-            )
-            .with_wire_fast_path(Some((
-                crate::cache::wire::WireEntryFactory::new(0, 86_400),
-                handle,
-            )))
-        } else {
-            let local = over(
-                Arc::new(FixedAnswer),
-                crate::resolver::layers::LocalAddressLayer::new(addresses, None),
-            );
-            let cache = over(
-                local,
-                crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
-            );
-            let handle = cache.handle().clone();
-            NativeServer::over(
-                empty_filter(),
-                Arc::new(IpAcl::allow_all()),
-                vec![],
-                cache,
-                60,
-            )
-            .with_wire_fast_path(Some((
-                crate::cache::wire::WireEntryFactory::new(0, 86_400),
-                handle,
-            )))
-        }
-    }
-
-    const ITERS: u32 = 1_000_000;
-    let packet = Message::query(
-        0x1234,
-        ApName::from_str("router.lan").unwrap(),
-        RecordType::A,
-    )
-    .try_encode()
-    .unwrap();
-    for (label, server) in [
-        ("outside-cache", local_server(0)),
-        ("fixed-local-wire", local_server(1)),
-        ("cached-wire", local_server(2)),
-    ] {
-        let mut output = onetdns_proto::Writer::with_limit(1232);
-        assert_eq!(
-            server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-            WireDisposition::Respond
-        );
-        let started = Instant::now();
-        for _ in 0..ITERS {
-            assert_eq!(
-                server.handle_wire(
-                    std::hint::black_box(&packet),
-                    &ctx(),
-                    &mut output,
-                    onetdns_runtime::Now::read(),
-                ),
-                WireDisposition::Respond
-            );
-            std::hint::black_box(&output.buf);
-        }
-        println!(
-            "{label}: {:.2} ns/query",
-            started.elapsed().as_nanos() as f64 / f64::from(ITERS)
-        );
-    }
-}
-
-#[test]
 #[expect(clippy::too_many_lines)]
 fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     let ttl = Arc::new(AtomicU32::new(17));
@@ -455,7 +340,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     let handle = cache.handle().clone();
     let local = over(
         cache,
-        crate::resolver::layers::LocalAddressLayer::new(addresses, Some(handle.clone())),
+        crate::resolver::layers::LocalAddressLayer::new(addresses, handle.clone()),
     );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
@@ -466,11 +351,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
         local,
         60,
     )
-    .with_ttl_sources(Arc::new(AtomicU32::new(60)), ttl.clone())
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        handle.clone(),
-    )));
+    .with_ttl_sources(Arc::new(AtomicU32::new(60)), ttl.clone());
 
     let request = Message::query(
         0x1234,
@@ -489,12 +370,11 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
         WireDisposition::Respond
     );
     assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 17);
-    let old_wire = handle.wire_entry_for(&request).expect("고정 로컬 wire");
-    handle.ensure_local_wire_candidate(&request);
-    assert!(
-        handle.wire_entry_for(&request).is_some(),
-        "만든 wire 를 지웠습니다"
-    );
+    let kept = |request| {
+        let stored = handle.stored_outcome(request);
+        stored.and_then(|stored| stored.ticket())
+    };
+    let old = kept(&request).expect("고정 로컬 답");
 
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(3_600),),
@@ -508,7 +388,8 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
 
     ttl.store(0, Ordering::Release);
     update_features(&server, |features| features.wire_epoch += 1);
-    assert!(handle.install_local_wire_for_test(&request, old_wire.clone()));
+    let late = Message::parse(&output.buf).unwrap();
+    assert_eq!(handle.keep_local(&request, late).ticket(), Some(old));
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(7_200),),
         WireDisposition::Respond
@@ -518,18 +399,15 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
         0,
         "늦게 삽입된 이전 세대 wire가 TTL 0 핫 변경을 가리면 안 됨"
     );
-    let zero_wire = handle.wire_entry_for(&request).expect("TTL 0 고정 wire");
-    assert!(!crate::cache::wire::WireEntry::ptr_eq(
-        &old_wire, &zero_wire
-    ));
+    let zero = kept(&request);
+    assert!(zero.is_some() && zero != Some(old));
 
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(86_400),),
         WireDisposition::Respond
     );
     assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 0);
-    let zero_hit = handle.wire_entry_for(&request).expect("TTL 0 wire hit");
-    assert!(crate::cache::wire::WireEntry::ptr_eq(&zero_wire, &zero_hit));
+    assert_eq!(kept(&request), zero);
 
     ttl.store(u32::MAX, Ordering::Release);
     update_features(&server, |features| features.wire_epoch += 1);
@@ -554,7 +432,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     );
     assert!(Message::parse(&output.buf).unwrap().answers.is_empty());
     assert!(
-        handle.wire_entry_for(&txt).is_some(),
+        kept(&txt).is_some(),
         "빈 로컬 NODATA도 업스트림으로 떨어뜨리지 않고 wire 재사용"
     );
 }
@@ -577,7 +455,7 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
     let handle = cache.handle().clone();
     let local = over(
         cache,
-        crate::resolver::layers::LocalAddressLayer::new(addresses, Some(handle.clone())),
+        crate::resolver::layers::LocalAddressLayer::new(addresses, handle.clone()),
     );
     let zones = vec![(
         "router.lan".to_string(),
@@ -592,11 +470,7 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
         vec![],
         over(local, stubs),
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        handle.clone(),
-    )));
+    );
 
     let request = Message::query(
         0x3456,
@@ -612,7 +486,7 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
     let response = Message::parse(&output.buf).unwrap();
     assert_eq!(response.answers[0].ttl, 300, "바깥 Stub 응답이 우선");
     assert!(
-        handle.wire_entry_for(&request).is_none(),
+        handle.stored_outcome(&request).is_none(),
         "실제 로컬 합성 계층을 지나지 않은 응답은 고정 TTL로 저장하지 않음"
     );
 }
@@ -697,18 +571,14 @@ fn wire_fast_path_answers_match_the_normal_path() {
 fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     assert!(engine.is_trivially_allow(), "빈 필터는 자명-허용");
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
 
     let miss = Message::query(0x0111, ApName::from_str("ok.example").unwrap(), ApRt::A)
         .try_encode()
@@ -749,15 +619,10 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
         vec![],
         cache_layer,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        response_cache.clone(),
-    )));
+    );
 
     let request = Message::query(0x1111, ApName::from_str("shared.example").unwrap(), ApRt::A);
     let request_wire = request.try_encode().unwrap();
-    let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(
@@ -769,24 +634,20 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
         WireDisposition::Respond
     );
 
-    let filter = server.filter.load();
-    let filter_tag = server.features.load().wire_tag(filter.as_arc());
-    let key = response_cache.hashed(scanned.key());
-    let wire_entry = response_cache
-        .wire_get(key, filter_tag, onetdns_core::Uptime::now())
-        .expect("응답 캐시의 wire 항목")
-        .entry()
-        .clone();
-    let response_entry = response_cache
-        .wire_entry_for(&request)
-        .expect("구조화 항목이 wire 표현으로 승격되어야 합니다");
-    assert!(
-        crate::cache::wire::WireEntry::ptr_eq(&wire_entry, &response_entry),
-        "UDP fast path와 일반 응답 경로가 같은 단일 할당 payload를 사용해야 합니다"
+    let sent = out.buf.clone();
+    assert_eq!(
+        server.handle_wire_local(
+            &request_wire,
+            &ctx(),
+            &mut out,
+            onetdns_runtime::Now::read()
+        ),
+        WireDisposition::Respond
     );
+    assert_eq!(out.buf, sent);
 
-    let Some(ResolveOutcome::Response(parsed)) = response_cache.stored_outcome(&request) else {
-        panic!("UDP 이외 경로는 공유 wire를 필요할 때 파싱합니다");
+    let Some(ResolveOutcome::Kept(parsed, _)) = response_cache.stored_outcome(&request) else {
+        panic!("일반 경로도 같은 항목을 읽어야 합니다");
     };
     assert_eq!(parsed.answers.len(), 1);
     assert_eq!(
@@ -811,18 +672,14 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
                 Some(true),
             ),
         ]);
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![limiter.clone()],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
 
     let miss = Message::query(0x1, ApName::from_str("ok.example").unwrap(), ApRt::A)
         .try_encode()
@@ -874,18 +731,14 @@ fn a_wire_hit_applies_the_answer_address_rules_of_the_client_it_reaches() {
         &mut parts,
     );
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
     let exempt = RequestCtx {
         src: "192.0.2.9:5555".parse().unwrap(),
         ..ctx()
@@ -939,18 +792,13 @@ fn a_wire_hit_applies_the_alias_rules_of_the_client_it_reaches() {
         Arc::new(Cloaked),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let cache = layer.handle().clone();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         layer,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
     let unfiltered = RequestCtx {
         src: "192.0.2.9:5555".parse().unwrap(),
         ..ctx()
@@ -1064,7 +912,7 @@ fn wire_fast_path_stops_answering_a_cached_name_that_gets_noresponse() {
 
 #[test]
 fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -1073,11 +921,7 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
     let send = |name: &str, qtype: ApRt| {
         let packet = Message::query(9, ApName::from_str(name).unwrap(), qtype)
             .try_encode()
@@ -1146,7 +990,7 @@ fn wire_lane_block_answers_match_the_normal_path() {
             },
             onetdns_control::PersistOpts::default(),
         );
-        let (backend, cache) = fixed_answer_cache();
+        let backend = fixed_answer_cache();
         let engine = onetdns_filter::build_from_str("||blocked.example^", "", block);
         let server = NativeServer::over(
             shared_filter(SnapshotCell::from_pointee(engine)),
@@ -1155,10 +999,6 @@ fn wire_lane_block_answers_match_the_normal_path() {
             backend,
             60,
         )
-        .with_wire_fast_path(Some((
-            crate::cache::wire::WireEntryFactory::new(0, 86_400),
-            cache,
-        )))
         .with_recorder(Some(recorder));
         let mut logged = 0;
         for qtype in [ApRt::A, ApRt::AAAA, ApRt::TXT] {
@@ -1233,7 +1073,7 @@ fn wire_lane_block_answers_match_the_normal_path() {
 
 #[test]
 fn the_local_wire_path_answers_what_needs_no_upstream() {
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
@@ -1241,11 +1081,7 @@ fn the_local_wire_path_answers_what_needs_no_upstream() {
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
     let query = |name: &str| {
         Message::query(0x4242, ApName::from_str(name).unwrap(), ApRt::A)
             .try_encode()
@@ -1299,7 +1135,7 @@ fn an_engine_built_in_freed_memory_gets_its_own_wire_tag() {
 }
 
 fn cached_wire_server(beside_zone: bool) -> NativeServer {
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -1308,11 +1144,7 @@ fn cached_wire_server(beside_zone: bool) -> NativeServer {
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
     if !beside_zone {
         return server;
     }

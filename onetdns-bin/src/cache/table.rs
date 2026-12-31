@@ -1,15 +1,15 @@
+use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
-use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use onetdns_core::{BoundedMap, Hashed, MutexExt, Prehashed, Readers, Reading};
+use onetdns_core::order::{Digest, Order, Place, Places};
+use onetdns_core::{Hashed, MutexExt, Readers, Reading};
 
-use super::entry::Entry;
-use super::key::{CacheKey, KeyRef};
-use super::marks::Marks;
+use super::entry::{Entry, EntryRef, Head};
+use super::key::KeyRef;
 
 pub(super) struct Table {
     shards: Box<[Shard]>,
@@ -24,48 +24,44 @@ struct Shard {
 }
 
 struct State {
-    order: BoundedMap<SlotRef, (), Prehashed>,
+    order: Order<EntryRef>,
+    next_id: u32,
     retired: Retired,
-    /// A tenth of the budget, the most one entry may weigh.
     retired_cap: usize,
 }
 
-/// Linear probing, at most half full. A read racing a removal may miss a present key.
-struct Cells(Box<[AtomicPtr<Slot>]>);
+struct Cells(Box<[AtomicPtr<Head>]>);
 
-pub(super) struct Slot {
-    key: CacheKey,
-    pub(super) entry: Entry,
-    digest: u32,
-    pub(super) marks: Marks,
-}
-
-/// Owns nothing: a slot that leaves the order is retired, not dropped.
-struct SlotRef(NonNull<Slot>);
+struct Links;
 
 #[derive(Default)]
 struct Retired {
-    slots: Vec<NonNull<Slot>>,
+    first: Option<EntryRef>,
+    queues: [Option<EntryRef>; 2],
+    count: usize,
     cells: Vec<NonNull<Cells>>,
     bytes: usize,
 }
 
-pub(super) struct Found<'r, T: ?Sized> {
-    value: &'r T,
+pub(super) struct Found<'r> {
+    entry: &'r Entry,
     _reading: Reading<'r>,
 }
 
-pub(super) struct Writer<'a> {
-    cells: &'a AtomicPtr<Cells>,
-    state: &'a mut State,
-    key: KeyRef<'a>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ticket {
+    hash: u64,
+    id: u32,
+    pub(super) age: u32,
 }
 
-// SAFETY: only reads the slot, which other threads read and any may free, as the bound asks.
-unsafe impl Send for SlotRef where Slot: Send + Sync {}
+struct Writer<'a> {
+    cells: &'a AtomicPtr<Cells>,
+    state: &'a mut State,
+}
 
-// SAFETY: as for `SlotRef`; a `Cells` holds only atomics.
-unsafe impl Send for Retired where Slot: Send + Sync {}
+// SAFETY: as for `EntryRef`; a `Cells` holds only atomics.
+unsafe impl Send for Retired where EntryRef: Send {}
 
 impl Table {
     pub(super) fn new(capacity: usize, shards: usize, allowance: usize) -> Self {
@@ -92,39 +88,48 @@ impl Table {
         }
     }
 
-    /// Any other hash only makes the key miss.
-    pub(super) fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
-        Hashed::by(&self.hasher, key)
+    pub(super) fn hashed<K: Borrow<[u8]>>(&self, key: K) -> Hashed<K> {
+        Hashed::by_bytes(&self.hasher, key)
     }
 
-    fn shard(&self, key: KeyRef<'_>) -> &Shard {
-        &self.shards[(key.hash_value() >> 32) as usize & self.mask]
+    fn shard(&self, hash: u64) -> &Shard {
+        &self.shards[(hash >> 32) as usize & self.mask]
     }
 
-    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Slot>> {
-        let shard = self.shard(key);
+    fn seek(&self, hash: u64, is_it: impl Fn(&Entry) -> bool) -> Option<Found<'_>> {
+        let shard = self.shard(hash);
         let reading = self.readers.enter();
-        // SAFETY: `reading` keeps this slot allocated until the `Found` drops.
-        let slot = unsafe { (*shard.cells.load(Ordering::Acquire)).find(key) }?;
-        slot.marks.mark_used();
+        // SAFETY: `reading` keeps the cells and this entry allocated until the `Found` drops.
+        let entry = unsafe {
+            let cells = &*shard.cells.load(Ordering::Acquire);
+            cells.find(hash as Digest, is_it)?.get()
+        };
         Some(Found {
-            value: slot,
+            entry,
             _reading: reading,
         })
     }
 
+    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_>> {
+        let found = self.seek(key.hash_value(), |entry| entry.is_for(key.key()))?;
+        found.marks().mark_used();
+        Some(found)
+    }
+
+    pub(super) fn find_again(&self, ticket: Ticket) -> Option<Found<'_>> {
+        self.seek(ticket.hash, |entry| entry.id() == ticket.id)
+    }
+
     /// Freeing waits for every read, so this thread must hold no `Found`.
-    pub(super) fn write<R>(&self, key: KeyRef<'_>, write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
-        let shard = self.shard(key);
+    fn write<R>(&self, hash: u64, write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
+        let shard = self.shard(hash);
         let (result, retired) = {
             let mut state = shard.state.lock_recover();
             let result = write(&mut Writer {
                 cells: &shard.cells,
                 state: &mut state,
-                key,
             });
-            // A wait locks every reader slot, so it frees at least as many retired slots.
-            let due = state.retired.slots.len() >= self.readers.slots()
+            let due = state.retired.count >= self.readers.slots()
                 || state.retired.bytes >= state.retired_cap;
             (result, due.then(|| std::mem::take(&mut state.retired)))
         };
@@ -136,26 +141,50 @@ impl Table {
         result
     }
 
+    pub(super) fn put(
+        &self,
+        key: KeyRef<'_>,
+        make: impl FnOnce(Option<&Entry>) -> Option<Box<Entry>>,
+    ) -> Option<Ticket> {
+        self.write(key.hash_value(), |shard| {
+            let old = shard.find(key);
+            // SAFETY: this writer holds the lock, so the entry is not retired meanwhile.
+            let entry = make(old.map(|old| unsafe { old.get() }))?;
+            Some(Ticket {
+                hash: key.hash_value(),
+                id: shard.put(old, entry)?,
+                age: 0,
+            })
+        })
+    }
+
+    pub(super) fn remove_if(&self, key: KeyRef<'_>, remove: impl FnOnce(&Entry) -> bool) {
+        self.write(key.hash_value(), |shard| {
+            // SAFETY: as in `put`.
+            let gone = shard.find(key).filter(|at| remove(unsafe { at.get() }));
+            if let Some(gone) = gone {
+                shard.state.order.remove(&mut Links, gone);
+                shard.retire(gone);
+            }
+        });
+    }
+
     pub(super) fn clear(&self) -> usize {
-        let mut retired = Retired::default();
+        let mut gone = Vec::with_capacity(self.shards.len());
         let mut removed = 0;
         for shard in &*self.shards {
             let mut state = shard.state.lock_recover();
             let old = shard
                 .cells
                 .swap(Box::into_raw(Cells::new(Cells::MIN)), Ordering::Release);
-            retired.push_cells(old);
-            let slots: Vec<_> = state.order.iter().map(|(slot, ())| slot.0).collect();
-            state.order.clear();
-            removed += slots.len();
-            for slot in slots {
-                retired.push_slot(SlotRef(slot));
-            }
-            retired.append(std::mem::take(&mut state.retired));
+            removed += state.order.len();
+            gone.push(state.empty(old));
         }
         self.readers.wait();
-        // SAFETY: all of it was unlinked under its shard's lock before the wait began.
-        unsafe { retired.free() };
+        for retired in gone {
+            // SAFETY: all of it was unlinked under its shard's lock before the wait began.
+            unsafe { retired.free() };
+        }
         removed
     }
 }
@@ -165,7 +194,8 @@ impl Shard {
         Self {
             cells: AtomicPtr::new(Box::into_raw(Cells::new(Cells::MIN))),
             state: Mutex::new(State {
-                order: BoundedMap::weighted(cap, budget, Prehashed::default()),
+                order: Order::weighted(cap, budget),
+                next_id: 0,
                 retired: Retired::default(),
                 retired_cap: budget / 10,
             }),
@@ -176,14 +206,30 @@ impl Shard {
 impl Drop for Shard {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let mut retired = std::mem::take(&mut state.retired);
-        retired
-            .slots
-            .extend(state.order.iter().map(|(slot, ())| slot.0));
-        state.order.clear();
-        retired.push_cells(*self.cells.get_mut());
+        let retired = state.empty(*self.cells.get_mut());
         // SAFETY: dropping takes the shard exclusively, so no read is in progress.
         unsafe { retired.free() };
+    }
+}
+
+impl State {
+    fn empty(&mut self, cells: *mut Cells) -> Retired {
+        let mut retired = std::mem::take(&mut self.retired);
+        retired.queues = self.order.clear();
+        retired.push_cells(cells);
+        retired
+    }
+}
+
+impl Places<EntryRef> for Links {
+    fn place(&mut self, at: EntryRef) -> &mut Place<EntryRef> {
+        // SAFETY: only entries of a shard whose lock is held are linked, and they are live.
+        unsafe { at.place() }
+    }
+
+    fn digest(&self, at: EntryRef) -> Digest {
+        // SAFETY: as in `place`.
+        unsafe { at.get() }.digest()
     }
 }
 
@@ -200,95 +246,73 @@ impl Cells {
         self.0.len() - 1
     }
 
-    /// # Safety
-    ///
-    /// Every slot the table holds must stay allocated while the result is used: the caller holds a
-    /// read of the readers this table's writers wait for, or the shard's lock.
-    unsafe fn find(&self, key: KeyRef<'_>) -> Option<&Slot> {
+    /// Safety: The caller holds a read that this table's writers wait for, or the shard's lock.
+    unsafe fn find(&self, digest: Digest, is_it: impl Fn(&Entry) -> bool) -> Option<EntryRef> {
         let mask = self.mask();
-        let digest = digest(key);
         let mut index = digest as usize & mask;
         // Bounds only a read that writers keep shifting ahead of.
         for _ in 0..self.0.len() {
+            let at = EntryRef::from_ptr(self.0[index].load(Ordering::Acquire))?;
             // SAFETY: as the caller promises.
-            let slot = unsafe { self.0[index].load(Ordering::Acquire).as_ref() }?;
-            if slot.digest == digest && slot.key.as_slice() == *key.key() {
-                return Some(slot);
+            let entry = unsafe { at.get() };
+            if entry.digest() == digest && is_it(entry) {
+                return Some(at);
             }
             index = (index + 1) & mask;
         }
         None
     }
 
-    /// # Safety
-    ///
-    /// The caller holds the shard's lock, so every slot the table holds is allocated.
-    unsafe fn position(&self, slot: NonNull<Slot>) -> Option<usize> {
+    /// Safety: The caller holds the shard's lock, so every entry the table holds is allocated.
+    unsafe fn position(&self, entry: EntryRef) -> Option<usize> {
         let mask = self.mask();
         // SAFETY: as the caller promises.
-        let mut index = unsafe { slot.as_ref() }.digest as usize & mask;
+        let mut index = unsafe { entry.get() }.digest() as usize & mask;
         loop {
             let held = self.0[index].load(Ordering::Relaxed);
             if held.is_null() {
                 return None;
             }
-            if held == slot.as_ptr() {
+            if held == entry.as_ptr() {
                 return Some(index);
             }
             index = (index + 1) & mask;
         }
     }
 
-    /// # Safety
-    ///
-    /// As for `position`, and the table has an empty cell.
-    unsafe fn insert(&self, slot: NonNull<Slot>) {
+    /// Safety: As for `position`, and the table has an empty cell.
+    unsafe fn insert(&self, entry: EntryRef) {
         let mask = self.mask();
         // SAFETY: as the caller promises.
-        let mut index = unsafe { slot.as_ref() }.digest as usize & mask;
+        let mut index = unsafe { entry.get() }.digest() as usize & mask;
         while !self.0[index].load(Ordering::Relaxed).is_null() {
             index = (index + 1) & mask;
         }
-        self.0[index].store(slot.as_ptr(), Ordering::Release);
+        self.0[index].store(entry.as_ptr(), Ordering::Release);
     }
 
-    /// Puts `new` in the cell holding `old`; false if no cell holds it.
-    ///
-    /// # Safety
-    ///
-    /// As for `position`.
-    unsafe fn replace(&self, old: NonNull<Slot>, new: NonNull<Slot>) -> bool {
+    /// Safety: As for `position`.
+    unsafe fn replace(&self, old: EntryRef, new: EntryRef) {
         // SAFETY: as the caller promises.
-        let Some(at) = (unsafe { self.position(old) }) else {
-            return false;
-        };
-        self.0[at].store(new.as_ptr(), Ordering::Release);
-        true
+        if let Some(at) = unsafe { self.position(old) } {
+            self.0[at].store(new.as_ptr(), Ordering::Release);
+        }
     }
 
-    /// Empties the cell holding `slot`, moving the rest of its run back so no read stops short of
-    /// them.
-    ///
-    /// # Safety
-    ///
-    /// As for `position`.
-    unsafe fn unlink(&self, slot: NonNull<Slot>) {
+    /// Safety: As for `position`.
+    unsafe fn unlink(&self, entry: EntryRef) {
         // SAFETY: as the caller promises.
-        let Some(mut hole) = (unsafe { self.position(slot) }) else {
+        let Some(mut hole) = (unsafe { self.position(entry) }) else {
             return;
         };
         let mask = self.mask();
         let mut next = (hole + 1) & mask;
-        loop {
-            let held = self.0[next].load(Ordering::Relaxed);
-            let Some(candidate) = NonNull::new(held) else {
-                break;
-            };
+        while let Some(held) = EntryRef::from_ptr(self.0[next].load(Ordering::Relaxed)) {
             // SAFETY: as the caller promises.
-            let home = unsafe { candidate.as_ref() }.digest as usize & mask;
+            let home = unsafe { held.get() }.digest() as usize & mask;
             // It may fill the hole when the hole lies between its home and its cell.
             if next.wrapping_sub(home) & mask >= next.wrapping_sub(hole) & mask {
-                self.0[hole].store(held, Ordering::Release);
+                self.0[hole].store(held.as_ptr(), Ordering::Release);
                 hole = next;
             }
             next = (next + 1) & mask;
@@ -297,68 +321,29 @@ impl Cells {
     }
 }
 
-fn digest(key: KeyRef<'_>) -> u32 {
-    key.hash_value() as u32
-}
-
-impl Slot {
-    fn bytes(&self) -> usize {
-        self.key.as_slice().len() + self.entry.footprint()
-    }
-}
-
-impl SlotRef {
-    fn new(slot: Slot) -> Self {
-        Self(NonNull::from(Box::leak(Box::new(slot))))
-    }
-
-    fn slot(&self) -> &Slot {
-        // SAFETY: a slot is freed only after it left the order, and then through `Retired`.
-        unsafe { self.0.as_ref() }
-    }
-}
-
-impl Hash for SlotRef {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(u64::from(self.slot().digest));
-    }
-}
-
-impl PartialEq for SlotRef {
-    fn eq(&self, other: &Self) -> bool {
-        self.slot().key == other.slot().key
-    }
-}
-
-impl Eq for SlotRef {}
-
 impl Retired {
-    fn push_slot(&mut self, slot: SlotRef) {
-        self.bytes += std::mem::size_of::<Slot>() + slot.slot().bytes();
-        self.slots.push(slot.0);
+    fn push(&mut self, at: EntryRef) {
+        // SAFETY: it left the order and the cells, and stays allocated until it is freed from here.
+        self.bytes += unsafe { at.get() }.footprint();
+        self.count += 1;
+        Links.place(at).next = self.first.replace(at);
     }
 
     fn push_cells(&mut self, cells: *mut Cells) {
         let cells = NonNull::new(cells).expect("A shard always has a cell table");
         // SAFETY: a table unlinked under the lock stays allocated until it is freed from here.
-        self.bytes += std::mem::size_of_val(&*unsafe { cells.as_ref() }.0);
+        self.bytes += size_of_val(&*unsafe { cells.as_ref() }.0);
         self.cells.push(cells);
     }
 
-    fn append(&mut self, mut other: Self) {
-        self.slots.append(&mut other.slots);
-        self.cells.append(&mut other.cells);
-        self.bytes += other.bytes;
-    }
-
-    /// # Safety
-    ///
-    /// No read can reach any of it: every read that began before it was unlinked has ended, or the
-    /// caller holds its shard exclusively.
+    /// Safety: Every read that began before it was unlinked has ended.
     unsafe fn free(self) {
-        for slot in self.slots {
-            // SAFETY: from `SlotRef::new`, and as the caller promises.
-            drop(unsafe { Box::from_raw(slot.as_ptr()) });
+        for mut next in self.queues.into_iter().chain([self.first]) {
+            while let Some(at) = next {
+                next = Links.place(at).next;
+                // SAFETY: as the caller promises.
+                drop(unsafe { at.into_box() });
+            }
         }
         for cells in self.cells {
             // SAFETY: from `Box::into_raw`, and as the caller promises.
@@ -367,25 +352,21 @@ impl Retired {
     }
 }
 
-impl<T: ?Sized> Deref for Found<'_, T> {
-    type Target = T;
+impl Deref for Found<'_> {
+    type Target = Entry;
 
-    fn deref(&self) -> &T {
-        self.value
+    fn deref(&self) -> &Entry {
+        self.entry
     }
 }
 
-impl<'r, T: ?Sized> Found<'r, T> {
-    /// `part` works for any lifetime, so it cannot keep what it is shown past the read.
-    pub(super) fn filter_map<U: ?Sized>(
-        self,
-        part: impl for<'x> FnOnce(&'x T) -> Option<&'x U>,
-    ) -> Option<Found<'r, U>> {
-        let Found { value, _reading } = self;
-        Some(Found {
-            value: part(value)?,
-            _reading,
-        })
+impl Found<'_> {
+    pub(super) fn ticket(&self, key: KeyRef<'_>, age: u32) -> Ticket {
+        Ticket {
+            hash: key.hash_value(),
+            id: self.id(),
+            age,
+        }
     }
 }
 
@@ -395,82 +376,62 @@ impl Writer<'_> {
         unsafe { &*self.cells.load(Ordering::Relaxed) }
     }
 
-    fn slot(&self) -> Option<&Slot> {
-        // SAFETY: a slot the table holds is live, and the lock keeps it so.
-        unsafe { self.cells().find(self.key) }
-    }
-
-    pub(super) fn get(&self) -> Option<&Slot> {
-        let slot = self.slot()?;
-        slot.marks.mark_used();
-        Some(slot)
-    }
-
-    pub(super) fn put(&mut self, entry: Entry, marks: Marks) {
-        let new = SlotRef::new(Slot {
-            key: (*self.key.key()).into(),
-            entry,
-            digest: digest(self.key),
-            marks,
-        });
-        let bytes = new.slot().bytes();
-        let fresh = new.0;
-        let (cells, key) = (self.cells, *self.key.key());
-        let State { order, retired, .. } = &mut *self.state;
-        // Once a cell holds the new slot, reads may use it, so it is retired, not freed.
-        let mut published = false;
-        let mut dropped = false;
-        order.put_weighted_with(
-            new,
-            (),
-            bytes,
-            |held, ()| held.slot().marks.take_used(),
-            |gone, ()| {
-                // SAFETY: as in `cells`.
-                let cells = unsafe { &*cells.load(Ordering::Relaxed) };
-                if gone.0 == fresh {
-                    dropped = true;
-                    if published {
-                        // SAFETY: the lock this writer holds.
-                        unsafe { cells.unlink(gone.0) };
-                    }
-                } else if gone.slot().key.as_slice() == key {
-                    // SAFETY: this writer holds the lock. The new slot takes the old one's cell.
-                    published = unsafe { cells.replace(gone.0, fresh) };
-                } else {
-                    // SAFETY: the lock this writer holds.
-                    unsafe { cells.unlink(gone.0) };
-                }
-                retired.push_slot(gone);
-            },
-        );
-        if !dropped && !published {
-            self.insert(fresh);
-        }
-    }
-
-    pub(super) fn remove_if(&mut self, remove: impl FnOnce(&Slot) -> bool) {
-        let Some(slot) = self.slot() else {
-            return;
-        };
-        if !remove(slot) {
-            return;
-        }
-        let slot = NonNull::from(slot);
+    fn find(&self, key: KeyRef<'_>) -> Option<EntryRef> {
+        let digest = key.hash_value() as Digest;
         // SAFETY: the lock this writer holds.
-        unsafe { self.cells().unlink(slot) };
-        let slot = SlotRef(slot);
-        self.state.order.pop(&slot);
-        self.state.retired.push_slot(slot);
+        unsafe { self.cells().find(digest, |entry| entry.is_for(key.key())) }
     }
 
-    fn insert(&mut self, slot: NonNull<Slot>) {
+    fn put(&mut self, old: Option<EntryRef>, mut entry: Box<Entry>) -> Option<u32> {
+        let Some(weight) = self.state.order.weigh(entry.footprint()) else {
+            if let Some(old) = old {
+                self.state.order.remove(&mut Links, old);
+                self.retire(old);
+            }
+            return None;
+        };
+        let id = self.state.next_id;
+        self.state.next_id = id.wrapping_add(1);
+        entry.set_id(id);
+        let new = EntryRef::from(entry);
+        if let Some(old) = old {
+            self.state.order.succeed(&mut Links, old, new, weight);
+            // SAFETY: the lock this writer holds.
+            unsafe { self.cells().replace(old, new) };
+            self.state.retired.push(old);
+        } else {
+            let main = self.state.order.recall(Links.digest(new));
+            while !self.state.order.has_room(weight) && self.evict() {}
+            self.state.order.push(&mut Links, new, weight, main);
+            self.insert(new);
+        }
+        while self.state.order.is_over() && self.evict() {}
+        Some(id)
+    }
+
+    fn evict(&mut self) -> bool {
+        // SAFETY: the lock this writer holds.
+        let used = |_: &Links, at: EntryRef| unsafe { at.get() }.marks().take_used();
+        let gone = self.state.order.evict(&mut Links, used);
+        if let Some(gone) = gone {
+            self.retire(gone);
+        }
+        gone.is_some()
+    }
+
+    fn retire(&mut self, gone: EntryRef) {
+        // SAFETY: the lock this writer holds.
+        unsafe { self.cells().unlink(gone) };
+        self.state.retired.push(gone);
+    }
+
+    fn insert(&mut self, entry: EntryRef) {
         let live = self.state.order.len();
         if live > self.cells().0.len() / 2 {
             let old = self.cells.load(Ordering::Relaxed);
             let grown = Cells::new((live * 2).next_power_of_two());
             for cell in &*self.cells().0 {
-                if let Some(held) = NonNull::new(cell.load(Ordering::Relaxed)) {
+                if let Some(held) = EntryRef::from_ptr(cell.load(Ordering::Relaxed)) {
                     // SAFETY: the lock this writer holds, and `grown` is at most half full.
                     unsafe { grown.insert(held) };
                 }
@@ -479,7 +440,7 @@ impl Writer<'_> {
             self.state.retired.push_cells(old);
         }
         // SAFETY: the lock this writer holds, and the table is at most half full.
-        unsafe { self.cells().insert(slot) };
+        unsafe { self.cells().insert(entry) };
     }
 }
 

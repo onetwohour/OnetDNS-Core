@@ -32,6 +32,19 @@ impl<K> Hashed<K> {
         }
     }
 
+    /// Not the hash `by` gives, as `[u8]` hashes its length too.
+    pub fn by_bytes(hasher: &RandomState, key: K) -> Self
+    where
+        K: Borrow<[u8]>,
+    {
+        let mut state = hasher.build_hasher();
+        state.write(key.borrow());
+        Self {
+            hash: state.finish(),
+            key,
+        }
+    }
+
     /// `to` keeps what the key hashes to.
     pub fn map<T>(self, to: impl FnOnce(K) -> T) -> Hashed<T> {
         Hashed {

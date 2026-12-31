@@ -609,15 +609,15 @@ fn a_failure_for_want_of_a_socket_is_not_remembered() {
     let handle = layer.handle();
     let request = Message::query(7, Name::from_str("busy.test").unwrap(), RecordType::A);
     for failure in [ResolveFailure::Busy, ResolveFailure::Full] {
-        let mut failed = ResolveOutcome::Failure(failure);
-        handle.keep(handle.epoch(), &request, &mut failed);
+        let failed = ResolveOutcome::Failure(failure);
+        handle.keep(handle.epoch(), &request, failed);
         assert!(
             !handle.remembers_failure(&request),
             "소켓이 없어 실패한 질문을 실패로 기억했습니다: {failure:?}"
         );
     }
-    let mut failed = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
-    handle.keep(handle.epoch(), &request, &mut failed);
+    let failed = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
+    handle.keep(handle.epoch(), &request, failed);
     assert!(handle.remembers_failure(&request), "대조군이 무효입니다");
 }
 

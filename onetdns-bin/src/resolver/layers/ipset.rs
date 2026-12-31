@@ -148,7 +148,10 @@ impl IpsetLayer {
 
     /// The sets serve every client, but a name server rule applies only to some.
     pub(crate) fn watch(&self, req: &Message, outcome: &ResolveOutcome) {
-        let (ResolveOutcome::Response(resp) | ResolveOutcome::Stale(resp)) = outcome else {
+        let (ResolveOutcome::Response(resp)
+        | ResolveOutcome::Kept(resp, _)
+        | ResolveOutcome::Stale(resp)) = outcome
+        else {
             return;
         };
         if req

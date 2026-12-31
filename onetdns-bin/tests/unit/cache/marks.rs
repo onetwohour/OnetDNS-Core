@@ -1,5 +1,11 @@
 use super::*;
 
+impl Marks {
+    pub(crate) fn copy(&self) -> Self {
+        Self(AtomicU32::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
 #[test]
 fn an_answer_is_claimed_once_a_second_from_its_time_on() {
     let marks = Marks::new(90, true);
@@ -55,24 +61,4 @@ fn an_age_too_long_to_write_down_leaves_the_other_marks() {
     assert!(!marks.take_used());
     marks.back_off(5);
     assert_eq!(marks.due(), 7);
-}
-
-#[test]
-fn the_same_answer_stored_anew_is_asked_for_again_when_it_would_have_been() {
-    let marks = Marks::new(90, true).at_age(30, 70);
-    assert_eq!((marks.due(), marks.stale_ok()), (60, true));
-    assert_eq!(Marks::new(90, true).at_age(30, 20).due(), 20);
-    assert_eq!(Marks::new(90, true).at_age(95, 5).due(), 0);
-
-    let failing = Marks::new(90, true);
-    failing.back_off(90);
-    failing.back_off(91);
-    let marks = failing.at_age(91, 1);
-    assert_eq!(
-        marks.due(),
-        2,
-        "이어진 실패로 미룬 때를 새 수명으로 당겼습니다"
-    );
-    marks.back_off(2);
-    assert_eq!(marks.due(), 6, "이어진 실패의 횟수를 잃었습니다");
 }

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key};
-use crate::native::negative_soa;
+use crate::cache::CacheHandle;
+use crate::native::{negative_soa, ResolveOutcome};
 
 pub struct LocalAddressTable {
     addresses: HashMap<Vec<u8>, LocalAddresses>,
@@ -73,29 +74,19 @@ impl LocalAddressTable {
     }
 }
 
-/// Marks its answers, or promotion would take another layer's for fixed ones.
 pub struct LocalAddressLayer {
     addresses: Arc<LocalAddressTable>,
-    wire_cache: Option<crate::cache::CacheHandle>,
+    cache: CacheHandle,
 }
 
 impl LocalAddressLayer {
-    pub fn new(
-        addresses: Arc<LocalAddressTable>,
-        wire_cache: Option<crate::cache::CacheHandle>,
-    ) -> Self {
-        Self {
-            addresses,
-            wire_cache,
-        }
+    pub fn new(addresses: Arc<LocalAddressTable>, cache: CacheHandle) -> Self {
+        Self { addresses, cache }
     }
 
-    pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
+    pub(crate) fn answer(&self, req: &Message) -> Option<ResolveOutcome> {
         let q = req.questions.first()?;
         let (answers, ttl) = self.addresses.local_answer(&q.name, q.qtype)?;
-        if let Some(cache) = &self.wire_cache {
-            cache.ensure_local_wire_candidate(req);
-        }
         let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
         if response.answers.is_empty() {
             response.authorities.push(negative_soa(
@@ -105,7 +96,7 @@ impl LocalAddressLayer {
                 ttl,
             ));
         }
-        Some(response)
+        Some(self.cache.keep_local(req, response))
     }
 }
 

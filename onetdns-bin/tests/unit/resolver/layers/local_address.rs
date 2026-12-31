@@ -12,7 +12,7 @@ fn any_answers_every_fixed_address() {
     .unwrap();
     let layer = over(
         Mock::new(7, 0),
-        LocalAddressLayer::new(Arc::new(table), None),
+        LocalAddressLayer::new(Arc::new(table), CacheHandle::empty()),
     );
     let answer = |qtype| layer.resolve(&query("router.lan", qtype)).unwrap();
     let any = answer(RecordType::ANY);

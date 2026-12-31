@@ -11,8 +11,7 @@ use onetdns_filter::SharedFilter;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt};
 use onetdns_security::CookieKeeper;
 
-use crate::cache::wire::WireEntryFactory;
-use crate::cache::CacheHandle;
+use crate::cache::wire::EMPTY_OPT_LEN;
 use crate::resolver::chain::Chain;
 
 mod alone;
@@ -38,7 +37,8 @@ pub(crate) use observe::{AnsweredBy, QueryLog};
 pub(crate) use query::RelayAdmission;
 use response::records_resp;
 pub(crate) use response::{
-    block_rcode, error_resp, local_only_negative_response, negative_soa, rcode_str,
+    block_rcode, error_resp, local_only_negative_response, minimize, negative_soa, rcode_str,
+    retarget,
 };
 pub use views::{NativeView, Views};
 
@@ -54,8 +54,6 @@ impl Default for EdnsBuffer {
     }
 }
 
-/// Root name 1 + type 2 + class 2 + TTL 4 + length 2.
-const EMPTY_OPT_WIRE_LEN: usize = 11;
 const OPT_NSID: u16 = 3;
 
 /// Lowercase.
@@ -80,7 +78,7 @@ pub(crate) const MAX_LARGE_QUERY_BYTES: usize = {
     header
         + question
         + ixfr_soa
-        + EMPTY_OPT_WIRE_LEN
+        + EMPTY_OPT_LEN
         + options
         + onetdns_dnssec::tsig::MAX_REQUEST_TSIG_LEN
 };
@@ -180,7 +178,6 @@ pub struct NativeFeatures {
 
     /// Accepting ANY invites amplification through large answers.
     pub allow_any: bool,
-    pub minimal_responses: bool,
     /// So the size does not reveal the content.
     pub padding_block: usize,
     pub tcp_keepalive_100ms: Option<u16>,
@@ -193,7 +190,6 @@ pub struct NativeFeatures {
     pub(crate) ipset_names: Option<Arc<crate::resolver::layers::TrackedDomains>>,
 
     pub(crate) chain: Arc<Chain>,
-    pub(crate) wire: Option<(WireEntryFactory, CacheHandle)>,
     pub(crate) lanes: LaneGates,
     /// Bumped by every setting that changes responses, so older entries do not go out.
     pub(crate) wire_epoch: u32,
@@ -223,11 +219,6 @@ impl NativeFeatures {
 
     pub(crate) fn wire_tag(&self, filter: &onetdns_filter::BlockEngine) -> u64 {
         (filter.id() << 32) | u64::from(self.wire_epoch)
-    }
-
-    pub(crate) fn adopt_chain(&mut self, chain: Chain, factory: WireEntryFactory) {
-        self.wire = chain.cache().map(|cache| (factory, cache.clone()));
-        self.chain = Arc::new(chain);
     }
 }
 

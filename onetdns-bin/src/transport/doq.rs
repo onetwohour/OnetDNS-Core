@@ -1,12 +1,12 @@
 use std::net::SocketAddr;
 
+use onetdns_proto::walk::{record_at, skip_questions};
 use onetdns_proto::{RecordType, EDNS_TCP_KEEPALIVE};
 use onetdns_quic::{doq, Connection};
 use onetdns_runtime::stream::{refusal, Ending};
 use onetdns_runtime::Transport;
 
 use super::quic::{record, Protocol, Query};
-use crate::cache::wire::{record_at, skip_questions};
 
 pub(super) struct Doq;
 

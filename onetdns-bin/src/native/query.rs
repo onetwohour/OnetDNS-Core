@@ -18,12 +18,13 @@ use onetdns_proto::{
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
+use crate::cache::{CacheHandle, Ticket};
 use crate::native::observe::{note_dropped, note_rejection, QueryLog};
 use crate::native::response::{
     answer_ips, base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text,
-    edns_error_resp, error_resp, finalize, finalize_answer, is_unproven_nodata,
-    normalize_recursive_response, rdata_in_nets, rdata_ip, records_resp, share_aaaa_ttl,
-    strip_private_records, synthesize_dns64, with_ede,
+    edns_error_resp, error_resp, finalize, finalize_answer, is_unproven_nodata, rdata_in_nets,
+    rdata_ip, records_resp, retarget, share_aaaa_ttl, strip_private_records, synthesize_dns64,
+    with_ede,
 };
 use crate::native::{
     aside, failure_diagnosis, normalized_text_name, policy_transport, Cx, EdnsBuffer,
@@ -156,13 +157,14 @@ impl NativeServer {
         RelayAdmission::Allow
     }
 
-    pub(super) async fn handle_inner(
+    /// Breaks with the replies that no cache holds.
+    pub(super) async fn handle_inner<'r>(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'r, '_>,
         ctx: &RequestCtx<'_>,
         f: &NativeFeatures,
-    ) -> Stage<Option<Message>> {
+    ) -> Stage<(Message, Option<Kept<'r>>)> {
         let policy = self.policy.load_present();
         let policy = policy.as_deref();
         if let Some(rewrite) = self.apply_request_policy(cx, scope, ctx, f, policy)? {
@@ -183,29 +185,24 @@ impl NativeServer {
             _ => resolved,
         };
         let resolved = self.pass_errors_on(cx, scope, resolved)?;
-        let stale = resolved.stale;
         let rewrite = match self.apply_response_policy(cx, scope, f, policy, resolved)? {
-            Ok(response) => {
+            Ok((response, ticket)) => {
                 cx.log.final_answer(&scope.client, scope.request, &response);
                 let edns = scope.resp_edns.take();
-                let answer = Some(finalize_answer(response, edns));
-                return if stale {
-                    ControlFlow::Break(answer)
-                } else {
-                    ControlFlow::Continue(answer)
-                };
+                let kept = ticket.and_then(|ticket| Some((scope.chain.cache()?, ticket)));
+                return ControlFlow::Continue((finalize_answer(response, edns), kept));
             }
             Err(rewrite) => rewrite,
         };
         aside(|| self.rewrite(cx, scope, rewrite)).await
     }
 
-    async fn rewrite(
+    async fn rewrite<T>(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'_, '_>,
         rewrite: Rewrite,
-    ) -> Stage<Option<Message>> {
+    ) -> Stage<T> {
         let Rewrite { target, rule, list } = &rewrite;
         let response = self.rewrite_resp(cx, scope, target).await?;
         scope.count();
@@ -223,7 +220,7 @@ impl NativeServer {
     /// Breaks without a response when the lane is full: the query then comes again.
     pub(super) fn unless_full(
         &self,
-        scope: &QueryScope<'_>,
+        scope: &QueryScope<'_, '_>,
         outcome: ResolveOutcome,
     ) -> Stage<ResolveOutcome> {
         if let ResolveOutcome::Failure(ResolveFailure::Full) = outcome {
@@ -236,7 +233,7 @@ impl NativeServer {
     fn fail(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'_, '_>,
         failure: &ResolveFailure,
     ) -> Option<Message> {
         let (reason, class, ede) = failure_diagnosis(failure);
@@ -252,14 +249,14 @@ impl NativeServer {
     }
 
     /// A query that passes has exactly one question.
-    pub(super) fn admit<'r>(
+    pub(super) fn admit<'r, 'c>(
         &'r self,
         cx: &Cx<'_, '_>,
         request: &'r Message,
         f: &'r NativeFeatures,
-        client: FilterClient<'r, 'r>,
+        client: FilterClient<'c, 'c>,
         acl: AclDecision,
-    ) -> Stage<QueryScope<'r>> {
+    ) -> Stage<QueryScope<'r, 'c>> {
         if request.questions.len() != 1 {
             // RFC 9619 forbids QDCOUNT above 1, in this response too.
             let mut response = edns_error_resp(request, ResponseCode::FormErr, f.edns_buffer);
@@ -319,7 +316,7 @@ impl NativeServer {
     fn apply_request_policy(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'_, '_>,
         ctx: &RequestCtx<'_>,
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
@@ -444,7 +441,7 @@ impl NativeServer {
     fn acquire_inflight(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'_, '_>,
         f: &NativeFeatures,
     ) -> Stage<InflightGuard<'_>> {
         if let Some(guard) = InflightGuard::take(&self.inflight, f.inflight_max) {
@@ -454,7 +451,7 @@ impl NativeServer {
         ControlFlow::Break(scope.reply(error_resp(scope.request, ResponseCode::ServFail), None))
     }
 
-    fn request_to_resolve<'r>(&self, scope: &QueryScope<'r>) -> Cow<'r, Message> {
+    fn request_to_resolve<'r>(&self, scope: &QueryScope<'r, '_>) -> Cow<'r, Message> {
         let ss = scope
             .client
             .safe_search()
@@ -468,29 +465,29 @@ impl NativeServer {
     fn take_answer<'r>(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'_, '_>,
         request: Cow<'r, Message>,
         outcome: ResolveOutcome,
     ) -> Stage<Resolved<'r>> {
         scope.count();
-        let stale = matches!(outcome, ResolveOutcome::Stale(_));
+        let ticket = outcome.ticket();
         let (mut response, nameserver) = match outcome.into_answer() {
             Ok(answer) => answer,
             Err(failure) => return ControlFlow::Break(self.fail(cx, scope, &failure)),
         };
-        normalize_recursive_response(&mut response, scope.request);
+        retarget(&mut response, scope.request);
         ControlFlow::Continue(Resolved {
             response,
             request,
             nameserver,
-            stale,
+            ticket,
         })
     }
 
     fn pass_errors_on<'r>(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'_, '_>,
         resolved: Resolved<'r>,
     ) -> Stage<Resolved<'r>> {
         let qname = scope.qname;
@@ -537,7 +534,7 @@ impl NativeServer {
     async fn add_dns64<'r>(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &QueryScope<'_>,
+        scope: &QueryScope<'_, '_>,
         f: &NativeFeatures,
         prefix: &[u8; 16],
         mut resolved: Resolved<'r>,
@@ -559,7 +556,7 @@ impl NativeServer {
         let Ok((mut a_response, rule)) = outcome.into_answer() else {
             return ControlFlow::Continue(resolved);
         };
-        normalize_recursive_response(&mut a_response, &a_request);
+        retarget(&mut a_response, &a_request);
         if a_response.header.rcode != ResponseCode::NoError.0 {
             return ControlFlow::Continue(resolved);
         }
@@ -586,6 +583,7 @@ impl NativeServer {
         resp.answers = merged;
         resp.authorities.clear();
         clear_dnssec_assertion(resp);
+        resolved.ticket = None;
         if let Some(rule) = rule {
             resolved.nameserver.get_or_insert(rule);
         }
@@ -596,11 +594,11 @@ impl NativeServer {
     fn apply_response_policy(
         &self,
         cx: &Cx<'_, '_>,
-        scope: &mut QueryScope<'_>,
+        scope: &mut QueryScope<'_, '_>,
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
         resolved: Resolved<'_>,
-    ) -> Stage<Result<Message, Rewrite>> {
+    ) -> Stage<Result<(Message, Option<Ticket>), Rewrite>> {
         let request = scope.request;
         let qname = scope.qname;
         let qtype = scope.qtype;
@@ -608,7 +606,7 @@ impl NativeServer {
             response: mut resp,
             request: resolve_req,
             nameserver,
-            ..
+            mut ticket,
         } = resolved;
 
         if f.rebind_protection {
@@ -621,6 +619,7 @@ impl NativeServer {
                 let removed = strip_private_records(&mut resp);
                 if removed {
                     clear_dnssec_assertion(&mut resp);
+                    ticket = None;
                 }
                 if resp.answers.len() != before
                     && !onetdns_proto::alias::answers_question(&resolve_req, &resp.answers)
@@ -664,6 +663,7 @@ impl NativeServer {
         if f.rrset_roundrobin && resp.answers.len() > 1 {
             let n = self.rotor.fetch_add(1, Ordering::Relaxed) % resp.answers.len();
             resp.answers.rotate_left(n);
+            ticket = None;
         }
 
         let asked = &resolve_req.questions[0].name;
@@ -672,6 +672,7 @@ impl NativeServer {
             let alias = ApRecord::new(qname.clone(), ttl, ApRData::Cname(asked.clone()));
             resp.answers.insert(0, alias);
             clear_dnssec_assertion(&mut resp);
+            ticket = None;
         }
 
         if let Some(cloaked) = Self::cname_uncloak(&scope.client, &resp.answers) {
@@ -729,17 +730,19 @@ impl NativeServer {
             }
         }
 
-        ControlFlow::Continue(Ok(resp))
+        ControlFlow::Continue(Ok((resp, ticket)))
     }
 }
 
 pub(super) type Stage<T> = ControlFlow<Option<Message>, T>;
 
-pub(super) struct QueryScope<'r> {
+pub(super) type Kept<'r> = (&'r CacheHandle, Ticket);
+
+pub(super) struct QueryScope<'r, 'c> {
     pub(super) request: &'r Message,
     edns_buffer: EdnsBuffer,
     block_ttl: u32,
-    pub(super) client: FilterClient<'r, 'r>,
+    pub(super) client: FilterClient<'c, 'c>,
     pub(super) chain: &'r Chain,
     resp_edns: Option<Edns>,
     pub(super) qname: &'r ApName,
@@ -748,7 +751,7 @@ pub(super) struct QueryScope<'r> {
     uncounted: bool,
 }
 
-impl QueryScope<'_> {
+impl QueryScope<'_, '_> {
     fn count(&mut self) {
         if std::mem::take(&mut self.uncounted) {
             NativeServer::count_fast_answer(&self.client, self.qname, self.qtype);
@@ -828,7 +831,7 @@ struct Resolved<'r> {
     response: Message,
     request: Cow<'r, Message>,
     nameserver: Option<FilterVerdict>,
-    stale: bool,
+    ticket: Option<Ticket>,
 }
 
 struct Rewrite {

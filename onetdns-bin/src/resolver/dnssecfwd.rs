@@ -236,12 +236,9 @@ impl ForwardValidateLayer {
         upstream.header.checking_disabled = true;
         set_dnssec_ok(&mut upstream);
 
-        let (response, rule) = match below(&upstream).await {
-            ResolveOutcome::Response(response) | ResolveOutcome::Stale(response) => {
-                (response, None)
-            }
-            ResolveOutcome::NsRule(response, rule) => (response, Some(rule)),
-            failure @ ResolveOutcome::Failure(_) => return failure,
+        let (response, rule) = match below(&upstream).await.into_answer() {
+            Ok(answer) => answer,
+            Err(failure) => return ResolveOutcome::Failure(failure),
         };
         match (self.validated(request, response, &below).await, rule) {
             (Ok(response), None) => ResolveOutcome::Response(response),

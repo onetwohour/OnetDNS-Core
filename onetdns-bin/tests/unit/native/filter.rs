@@ -1120,7 +1120,7 @@ fn domain_needed_blocks_dotless_forward() {
 
 #[test]
 fn each_answered_query_counts_its_rule_once() {
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let engine = onetdns_filter::build_from_str(
         "||blocked.example^\n@@||allowed.example^",
         "",
@@ -1133,11 +1133,7 @@ fn each_answered_query_counts_its_rule_once() {
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
     let hits = |rule: &str| {
         server
             .filter

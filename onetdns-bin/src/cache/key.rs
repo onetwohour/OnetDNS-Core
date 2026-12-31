@@ -1,5 +1,4 @@
 use std::borrow::Borrow;
-use std::hash::{Hash, Hasher};
 
 use onetdns_core::Hashed;
 use onetdns_proto::{Edns, Message, RData, Record, RecordType, EDNS_PADDING};
@@ -8,7 +7,9 @@ use crate::native::MAX_LARGE_QUERY_BYTES;
 
 pub(crate) const INLINE_REQUEST_KEY_CAPACITY: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) const FLAG_BITS: u8 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FlightKey {
     normalized_wire: Box<[u8]>,
 }
@@ -33,23 +34,9 @@ impl Borrow<[u8]> for FlightKey {
     }
 }
 
-impl Hash for FlightKey {
-    /// Must hash like `[u8]` for the `Borrow` lookups to find it.
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
-
 impl Borrow<[u8]> for NormalizedRequestKey {
     fn borrow(&self) -> &[u8] {
         self.as_slice()
-    }
-}
-
-impl Hash for NormalizedRequestKey {
-    /// Must hash like `[u8]`, as its owned form does.
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
     }
 }
 
@@ -113,7 +100,7 @@ impl NormalizedRequestKey {
             header.recursion_desired,
             header.authentic_data,
             header.checking_disabled,
-            opt.map(|record| record.ttl & 0x0000_8000 != 0),
+            opt.is_some_and(|record| record.ttl & 0x0000_8000 != 0),
         );
         let write = |out: &mut [u8]| {
             let mut at = 0;
@@ -144,12 +131,9 @@ impl NormalizedRequestKey {
     }
 }
 
-pub(super) fn key_flags(rd: bool, ad: bool, cd: bool, dnssec_ok: Option<bool>) -> u8 {
-    u8::from(rd)
-        | u8::from(ad) << 1
-        | u8::from(cd) << 2
-        | u8::from(dnssec_ok.is_some()) << 3
-        | u8::from(dnssec_ok == Some(true)) << 4
+/// Bit 3 stays 0: keys that older versions left in a shared Redis set it.
+pub(super) fn key_flags(rd: bool, ad: bool, cd: bool, dnssec_ok: bool) -> u8 {
+    u8::from(rd) | u8::from(ad) << 1 | u8::from(cd) << 2 | u8::from(dnssec_ok) << 4
 }
 
 fn answer_options(opt: &Record) -> impl Iterator<Item = (u16, &[u8])> {
@@ -168,7 +152,6 @@ fn answer_options_len(record: &Record) -> Option<usize> {
         .then(|| answer_options(record).map(|(_, data)| 4 + data.len()).sum())
 }
 
-pub(crate) type CacheKey = FlightKey;
 pub(crate) type KeyRef<'a> = Hashed<&'a [u8]>;
 
 #[cfg(test)]

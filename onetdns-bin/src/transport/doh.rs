@@ -9,6 +9,7 @@ use onetdns_core::token::TokenIdentity;
 use onetdns_http2::{
     AppResponse, Need, Oblivious, ObliviousMedia, Refusal, Reply, Request, Site, Web, H1, H2,
 };
+use onetdns_proto::walk::{record_at, skip_questions};
 use onetdns_proto::RecordType;
 use onetdns_runtime::stream::{refusal, Asked, Next, Promise, Queries, Received, Session};
 use onetdns_runtime::{observe, RequestCtx, Transport};
@@ -19,7 +20,6 @@ use super::oblivious::{
     denied, refused_unless_query, AnswerKey, ObliviousDoh, Opened, Route, Sealed,
 };
 use super::tls::Protocol;
-use crate::cache::wire::{record_at, skip_questions};
 use crate::native::{NativeServer, RelayAdmission};
 
 #[derive(Clone)]

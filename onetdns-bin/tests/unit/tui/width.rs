@@ -35,6 +35,7 @@ fn characters_take_the_columns_a_terminal_gives_them() {
         ('\u{FE0F}', 0),
         ('\u{1161}', 0),
         ('\u{3099}', 0),
+        ('\u{16FE4}', 0),
     ] {
         assert_eq!(char_width(ch), width, "U+{:04X}", u32::from(ch));
     }

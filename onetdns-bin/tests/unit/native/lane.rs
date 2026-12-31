@@ -18,8 +18,7 @@ use onetdns_runtime::{Transport, SERVER_UDP_MAX};
 use onetdns_security::{CookieKeeper, IpAcl};
 
 use crate::cache::testing::{address, keep, new_address, Upstream, OLD};
-use crate::cache::wire::WireEntryFactory;
-use crate::cache::{CacheHandle, CacheLayer, NormalizedRequestKey, StaleRules};
+use crate::cache::{CacheHandle, CacheLayer, StaleRules};
 use crate::native::testing::*;
 use crate::native::{Base, CookiePolicy, OPT_COOKIE, OPT_NSID};
 use crate::resolver::chain::Chain;
@@ -31,8 +30,7 @@ const SILENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5399
 fn lane_server(authority: SocketAddr, filter: BlockEngine) -> (NativeServer, CacheHandle) {
     let filter = shared_filter(SnapshotCell::from_pointee(filter));
     let (chain, cache) = recursing_from(authority, filter.clone());
-    let server = NativeServer::over(filter, Arc::new(IpAcl::allow_all()), vec![], chain, 60)
-        .with_wire_fast_path(Some((WireEntryFactory::new(0, 86_400), cache.clone())));
+    let server = NativeServer::over(filter, Arc::new(IpAcl::allow_all()), vec![], chain, 60);
     (server, cache)
 }
 
@@ -401,7 +399,8 @@ fn a_query_costs_one_token_whichever_path_answers_it() {
 
 #[test]
 fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
-    for (old, kept) in [(true, false), (false, true)] {
+    let cases = [(true, false), (true, true), (false, false), (false, true)];
+    for (old, renewed) in cases {
         let rules = StaleRules {
             window_secs: 60,
             reply_ttl: 30,
@@ -414,35 +413,29 @@ fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
         let request = q("moved.example");
         let age = Duration::from_secs(if old { 11 } else { 1 });
         keep(&layer, &request, address(&request, 10, OLD), age);
-        let wire = (WireEntryFactory::new(0, 86_400), cache.clone());
-        let server = server_over("", layer).with_wire_fast_path(Some(wire));
+        let server = server_over("", layer);
 
         let features = server.features.load();
-        let key = NormalizedRequestKey::from_request(&request).unwrap();
         let tag = features.wire_tag(&server.filter.load());
-        let stamp = cache.wire_stamp(cache.hashed(key.as_slice()), tag);
         let log = QueryLog::off();
         let reply = wait(async |net| {
             let cx = Cx { net, log: &log };
             server.answer(&cx, &features, &request, &ctx()).await
         });
-        let mut renewed = crate::native::ResolveOutcome::Response(new_address(&request).unwrap());
-        cache.keep(cache.epoch(), &request, &mut renewed);
+        if renewed {
+            let new = new_address(&request).unwrap();
+            let new = crate::native::ResolveOutcome::Response(new);
+            cache.keep(cache.epoch(), &request, new);
+        }
         let mut out = Writer::new();
         let (transport, reply) = (Transport::Do53Udp, reply.unwrap());
-        server.write_reply(
-            &features,
-            &request,
-            transport,
-            &reply,
-            Some(stamp),
-            &mut out,
-        );
+        server.write_reply(&request, transport, &reply, Some(tag), &mut out);
         assert_eq!(
             addresses(&Message::parse(&out.buf).unwrap()),
             [IpAddr::V4(OLD)]
         );
-        assert_eq!(on_wire(&server, &request), kept);
+        let kept = !old && !renewed;
+        assert_eq!(on_wire(&server, &request), kept, "{old}, {renewed}");
     }
 }
 

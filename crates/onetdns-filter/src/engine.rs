@@ -79,7 +79,7 @@ impl BlockEngine {
         let rpz_ip_nets = rpz::net_index(&parts.rpz_ip);
         let rpz_nsip_nets = rpz::net_index(&parts.rpz_nsip);
         let rpz_nsdname = NsdnameIndex::new(&parts.rpz_nsdname);
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             parts,

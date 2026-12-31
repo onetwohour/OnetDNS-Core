@@ -134,10 +134,7 @@ pub(super) fn build_native_server(
     let mut features = build_native_features(cfg, None)?;
     features.lanes = lane_gates;
 
-    features.adopt_chain(
-        chain,
-        cache::wire::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
-    );
+    features.chain = Arc::new(chain);
     *chain_restart.lock_recover() = Some(default_chain);
 
     let mut native_server = native::NativeServer::new(

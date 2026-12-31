@@ -29,6 +29,7 @@ pub struct Chain {
     pub(super) name_rate: Option<NameRateLimitLayer>,
     pub(super) local_address: Option<LocalAddressLayer>,
     pub(super) cached: Arc<Cached>,
+    pub(crate) minimal_responses: bool,
 }
 
 #[derive(Default)]
@@ -102,7 +103,7 @@ impl Chain {
             .as_ref()
             .and_then(|layer| layer.answer(req))
         {
-            return watched(ResolveOutcome::Response(answer));
+            return watched(answer);
         }
         let outcome = self.cached.resolve(cx, req).await;
         if let (Some(limit), ResolveOutcome::Failure(ResolveFailure::Full)) =

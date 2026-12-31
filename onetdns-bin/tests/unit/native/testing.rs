@@ -1,6 +1,4 @@
 use super::*;
-use crate::cache::wire::WireEntryFactory;
-use crate::cache::CacheHandle;
 use crate::native::handler::{asks_transfer, WirePacket};
 use crate::native::net::LaneNet;
 use crate::native::observe::QueryLog;
@@ -90,18 +88,9 @@ impl NativeServer {
 
     pub(crate) fn with_features(self, features: NativeFeatures) -> Self {
         update_features(&self, |now| {
-            let (chain, wire) = (now.chain.clone(), now.wire.take());
-            *now = NativeFeatures {
-                chain,
-                wire,
-                ..features
-            };
+            let chain = now.chain.clone();
+            *now = NativeFeatures { chain, ..features };
         });
-        self
-    }
-
-    pub(crate) fn with_wire_fast_path(self, wire: Option<(WireEntryFactory, CacheHandle)>) -> Self {
-        update_features(&self, |features| features.wire = wire);
         self
     }
 
@@ -165,7 +154,7 @@ impl NativeServer {
         if self.wire_local(&packet, ctx, out, now) {
             return WireDisposition::Respond;
         }
-        let Some(stamp) = packet.stamp() else {
+        let Some(missed) = packet.missed() else {
             return WireDisposition::Fallback;
         };
         let request = Message::parse(packet.bytes).unwrap();
@@ -177,7 +166,7 @@ impl NativeServer {
         });
         let reply = reply.unwrap().expect("답을 받을 클라이언트의 질의");
         let transport = ctx.transport;
-        log.sent(self.write_reply(features, &request, transport, &reply, Some(stamp), out));
+        log.sent(self.write_reply(&request, transport, &reply, Some(missed), out));
         WireDisposition::Respond
     }
 
@@ -411,7 +400,6 @@ pub(super) fn shaped_server(with_wire: bool) -> NativeServer {
         Arc::new(ShapedAnswer),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let cache = layer.handle().clone();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -421,14 +409,8 @@ pub(super) fn shaped_server(with_wire: bool) -> NativeServer {
         layer,
         60,
     );
-    if with_wire {
-        server.with_wire_fast_path(Some((
-            crate::cache::wire::WireEntryFactory::new(0, 86_400),
-            cache,
-        )))
-    } else {
-        server
-    }
+    update_features(&server, |features| features.lanes.wire = with_wire);
+    server
 }
 
 pub(super) fn big_zone_store(n: usize) -> Arc<SnapshotCell<onetdns_authority::ZoneStore>> {
@@ -622,10 +604,9 @@ impl Resolver for FixedAnswer {
     }
 }
 
-pub(super) fn fixed_answer_cache() -> (Over<crate::cache::CacheLayer>, CacheHandle) {
+pub(super) fn fixed_answer_cache() -> Over<crate::cache::CacheLayer> {
     let layer = crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400);
-    let handle = layer.handle().clone();
-    (over(Arc::new(FixedAnswer), layer), handle)
+    over(Arc::new(FixedAnswer), layer)
 }
 
 pub(super) fn querylog_recorder() -> (onetdns_control::Recorder, onetdns_control::Stats) {

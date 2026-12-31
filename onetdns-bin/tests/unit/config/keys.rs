@@ -24,7 +24,6 @@ fn lane_blockers_are_pinned() {
         blockers(Lane::Wire),
         [
             "cache_size",
-            "min_ttl",
             "cache_enabled",
             "rrset_roundrobin",
             "edns_padding_block",

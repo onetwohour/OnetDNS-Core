@@ -50,6 +50,7 @@ pub(crate) struct ChainPlan {
     serve_stale_refresh: bool,
     prefetch: bool,
     prefetch_ttl_pct: u32,
+    minimal_responses: bool,
     local_a: Vec<(String, Ipv4Addr)>,
     local_aaaa: Vec<(String, Ipv6Addr)>,
     name_ratelimit_per_sec: u32,
@@ -265,6 +266,7 @@ impl ChainPlan {
             serve_stale_refresh: cfg.serve_stale_refresh,
             prefetch: cfg.prefetch,
             prefetch_ttl_pct: cfg.prefetch_ttl_pct,
+            minimal_responses: cfg.minimal_responses,
             local_a: cfg.local_a.clone(),
             local_aaaa: cfg.local_aaaa.clone(),
             name_ratelimit_per_sec: cfg.name_ratelimit_per_sec,
@@ -407,6 +409,7 @@ fn shared_cache_context(plan: &ChainPlan, cachedb: &CacheDbPlan, base: &ChainBas
         serve_stale_refresh: _,
         prefetch: _,
         prefetch_ttl_pct: _,
+        minimal_responses: _,
         local_a: _,
         local_aaaa: _,
         name_ratelimit_per_sec: _,
@@ -1039,6 +1042,7 @@ impl ChainLayers {
                 None
             },
             cached,
+            minimal_responses: plan.minimal_responses,
         })
     }
 
@@ -1127,7 +1131,7 @@ impl ChainLayers {
         let addresses = layers::LocalAddressTable::new(&plan.local_a, &plan.local_aaaa, ttl)?;
         Ok(Some(layers::LocalAddressLayer::new(
             Arc::new(addresses),
-            Some(answers.clone()),
+            answers.clone(),
         )))
     }
 
@@ -1200,6 +1204,7 @@ fn response_cache(plan: &ChainPlan) -> cache::CacheLayer {
         plan.neg_max_ttl,
     )
     .with_positive_cache(positive)
+    .with_minimal_responses(plan.minimal_responses)
     .with_renewal(
         plan.prefetch.then_some(plan.prefetch_ttl_pct),
         stale_rules(plan),

@@ -1,20 +1,22 @@
-use std::hash::Hash;
+use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::{FilterVerdict, Hashed, Uptime};
 use onetdns_proto::alias::answers_question;
-use onetdns_proto::{Message, Record, RecordType, ResponseCode};
+use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::walk::skip_name;
+use onetdns_proto::{Edns, Message, RecordType, ResponseCode, Writer, EDE_OPTION};
 
-use super::answer::{age_records, negative_soa_minimum, reply, servfail};
-use super::entry::{Entry, NsRuleEntry, StructuredEntry};
+use super::entry::{Content, Entry, Kind, HEADER_LEN, TYPE_AND_CLASS_LEN};
 use super::key::KeyRef;
 use super::marks::Marks;
 use super::stale::StaleRules;
-use super::table::{Found, Slot, Table, Writer};
-use super::ttl::cache_dnssec_ttl_cap;
-use crate::native::ResolveOutcome;
+use super::table::{Found, Table, Ticket};
+use super::ttl::{cache_dnssec_ttl_cap, negative_soa_minimum};
+use super::wire::push_opt;
+use crate::native::{error_resp, minimize, ResolveOutcome};
 
 /// RFC 9520.
 const FAILURE_CACHE_MIN_TTL: Duration = Duration::from_secs(1);
@@ -35,14 +37,20 @@ pub(crate) const ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CacheEpoch(u64);
 
+#[derive(Clone, Copy)]
+pub(super) struct TtlBounds {
+    pub(super) min: u32,
+    pub(super) max: u32,
+    pub(super) neg_min: u32,
+    pub(super) neg_max: u32,
+}
+
 pub(super) struct NativeCache {
     table: Table,
     /// Bumped before the table is emptied; stores recheck it under the target's lock.
     epoch: AtomicU64,
-    min_ttl: u32,
-    max_ttl: u32,
-    neg_min: u32,
-    neg_max: u32,
+    ttls: TtlBounds,
+    pub(super) minimal: bool,
     pub(super) prefetch_pct: Option<u32>,
     pub(super) stale: Option<StaleRules>,
 }
@@ -53,123 +61,68 @@ pub(super) enum Stored {
     Overdue,
 }
 
+thread_local! {
+    static SCRATCH: RefCell<Writer> = RefCell::new(Writer::new());
+}
+
 impl NativeCache {
-    pub(super) fn new(
-        capacity: usize,
-        shards: usize,
-        min_ttl: u32,
-        max_ttl: u32,
-        neg_min: u32,
-        neg_max: u32,
-    ) -> Self {
+    pub(super) fn new(capacity: usize, shards: usize, ttls: TtlBounds) -> Self {
         Self {
             table: Table::new(capacity, shards, ENTRY_ALLOWANCE),
             epoch: AtomicU64::new(0),
-            min_ttl,
-            max_ttl,
-            neg_min,
-            neg_max,
+            ttls,
+            minimal: false,
             prefetch_pct: None,
             stale: None,
         }
     }
 
-    fn cap_ttls(&self, response: &mut Message, negative: bool) {
-        let section_cap = if negative { self.neg_max } else { self.max_ttl };
-        for record in &mut response.answers {
-            record.ttl = record.ttl.min(self.max_ttl);
-        }
-        let sections = response.authorities.iter_mut();
-        for record in sections.chain(&mut response.additionals) {
-            if record.rtype != RecordType::OPT {
-                record.ttl = record.ttl.min(section_cap);
-            }
-        }
-    }
-
-    pub(super) fn hashed<K: Hash>(&self, key: K) -> Hashed<K> {
+    pub(super) fn hashed<K: Borrow<[u8]>>(&self, key: K) -> Hashed<K> {
         self.table.hashed(key)
     }
 
-    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_, Slot>> {
+    pub(super) fn find(&self, key: KeyRef<'_>) -> Option<Found<'_>> {
         self.table.find(key)
     }
 
-    pub(super) fn write<R>(&self, key: KeyRef<'_>, write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
-        self.table.write(key, write)
-    }
-
-    fn remove_over(&self, key: KeyRef<'_>, now: Uptime) {
-        self.table.write(key, |shard| {
-            shard.remove_if(|slot| !self.lasts(slot, slot.entry.elapsed_secs(now)));
-        });
+    pub(super) fn find_again(&self, ticket: Ticket) -> Option<Found<'_>> {
+        self.table.find_again(ticket)
     }
 
     pub(super) fn look(&self, key: KeyRef<'_>, request: &Message) -> Option<Stored> {
         let now = Uptime::now();
-        let slot = self.table.find(key)?;
-        let age = slot.entry.elapsed_secs(now);
-        if !slot.entry.is_expired_at(age) {
-            let answer = Self::answer(&slot.entry, request, age, now)?;
-            let due = slot.marks.claim(age);
+        let entry = self.table.find(key)?;
+        let age = entry.age(now);
+        if entry.is_failure() {
+            let failed = || error_resp(request, ResponseCode::ServFail);
+            let failed = (!entry.is_expired_at(age)).then(failed)?;
+            return Some(Stored::Hit(ResolveOutcome::Response(failed)));
+        }
+        if !entry.is_expired_at(age) {
+            let answer = parse(&entry, request, age)?;
+            let answer = match entry.kind() {
+                Kind::Ruled(rule) => ResolveOutcome::NsRule(answer, rule.clone()),
+                _ => ResolveOutcome::Kept(answer, entry.ticket(key, age)),
+            };
+            let due = entry.marks().claim(age);
             return Some(if due { Stored::Due } else { Stored::Hit }(answer));
         }
-        if !self.lasts(&slot, age) {
-            drop(slot);
-            self.remove_over(key, now);
+        if !self.lasts(&entry, age) {
+            drop(entry);
+            self.remove_expired(key, now);
             return None;
         }
-        if age >= slot.marks.due() {
+        if age >= entry.marks().due() {
             return Some(Stored::Overdue);
         }
-        drop(slot);
+        drop(entry);
         let stale = self.stale(key, request)?;
         Some(Stored::Hit(ResolveOutcome::Stale(stale)))
     }
 
-    fn answer(
-        entry: &Entry,
-        request: &Message,
-        elapsed_secs: u32,
-        now: Uptime,
-    ) -> Option<ResolveOutcome> {
-        let aged = |entry: &StructuredEntry| {
-            let aged = |records: &[Record]| {
-                let mut records = records.to_vec();
-                age_records(&mut records, u64::from(elapsed_secs));
-                records
-            };
-            let sections = [
-                aged(&entry.answers),
-                aged(&entry.authorities),
-                aged(&entry.additionals),
-            ];
-            reply(request, entry.rcode, entry.authentic, sections)
-        };
-        Some(match entry {
-            Entry::Structured(entry) => ResolveOutcome::Response(aged(entry)),
-            Entry::NsRule(entry) => ResolveOutcome::NsRule(aged(&entry.answer), entry.rule.clone()),
-            Entry::Wire(wire) | Entry::LocalWire(wire) => {
-                let Message {
-                    header,
-                    answers,
-                    authorities,
-                    additionals,
-                    ..
-                } = wire.parse_aged_at(elapsed_secs)?;
-                let sections = [answers, authorities, additionals];
-                ResolveOutcome::Response(reply(
-                    request,
-                    header.rcode,
-                    header.authentic_data,
-                    sections,
-                ))
-            }
-            Entry::LocalWireMarker(_) => return None,
-            Entry::Failure { until, .. } => {
-                return (now < *until).then(|| ResolveOutcome::Response(servfail(request)));
-            }
-        })
+    fn remove_expired(&self, key: KeyRef<'_>, now: Uptime) {
+        self.table
+            .remove_if(key, |entry| !self.lasts(entry, entry.age(now)));
     }
 
     /// Take it before reading any state that decides the answer.
@@ -178,11 +131,10 @@ impl NativeCache {
     }
 
     /// Call with the target shard's lock held, or it races `clear`.
-    pub(super) fn is_current(&self, epoch: CacheEpoch) -> bool {
+    fn is_current(&self, epoch: CacheEpoch) -> bool {
         self.epoch.load(Ordering::Acquire) == epoch.0
     }
 
-    /// Caps the TTLs of the response too, or the first client would get longer ones than the rest.
     pub(super) fn store(
         &self,
         epoch: CacheEpoch,
@@ -191,7 +143,7 @@ impl NativeCache {
         response: &mut Message,
         rule: Option<&FilterVerdict>,
         minimums_applied: bool,
-    ) {
+    ) -> Option<Ticket> {
         let rcode = response.header.rcode;
         let nxdomain = rcode == ResponseCode::NXDomain.0;
         let decided = nxdomain || rcode == ResponseCode::NoError.0;
@@ -202,108 +154,123 @@ impl NativeCache {
         } else {
             None
         };
-        self.cap_ttls(response, nxdomain || denied_for.is_some());
-        let entry = if denied_for.is_some() || answered && !nxdomain {
-            self.entry(request, response, denied_for, rule, minimums_applied)
-        } else {
-            None
-        };
-        match entry {
-            Some((entry, marks)) => self.table.write(key, |slot| {
-                if self.is_current(epoch) {
-                    slot.put(entry, marks);
-                }
-            }),
-            // It still ends the answer before it.
-            None if self.table.find(key).is_some() => self.table.write(key, |slot| {
-                slot.remove_if(|_| self.is_current(epoch));
-            }),
-            None => {}
+        let positive = answered && !nxdomain;
+        if positive && self.minimal {
+            minimize(response);
         }
+        let whole = !response.header.truncated && is_of_one_class(request, response);
+        let lasting = whole && (positive || denied_for.is_some());
+        let lifetime = self.bound_ttls(response, denied_for, lasting, minimums_applied);
+        let entry = lifetime.and_then(|lifetime_secs| {
+            let renewed = rule.is_none() && !nxdomain && !response.answers.is_empty();
+            let pct = self.prefetch_pct.filter(|_| renewed).unwrap_or(100);
+            let due = (u64::from(lifetime_secs) * u64::from(pct) / 100).max(1) as u32;
+            let stale_ok = self.stale.is_some() && rule.is_none() && positive;
+            let kind = rule.map_or(Kind::Answer, Kind::Ruled);
+            draft(key, response, |wire, ede| {
+                Entry::new(Content {
+                    kind,
+                    key,
+                    wire,
+                    ede,
+                    lifetime_secs,
+                    marks: Marks::new(due, stale_ok),
+                })
+            })
+        });
+        if let Some(entry) = entry {
+            let current = |_: Option<&Entry>| self.is_current(epoch).then_some(entry);
+            return self.table.put(key, current);
+        }
+        if self.table.find(key).is_some() {
+            self.table.remove_if(key, |_| self.is_current(epoch));
+        }
+        None
     }
 
-    fn entry(
+    fn bound_ttls(
         &self,
-        request: &Message,
-        response: &Message,
+        response: &mut Message,
         denied_for: Option<u32>,
-        rule: Option<&FilterVerdict>,
+        lasting: bool,
         minimums_applied: bool,
-    ) -> Option<(Entry, Marks)> {
-        let (min_ttl, neg_min) = if minimums_applied {
-            (0, 0)
+    ) -> Option<u32> {
+        let ttls = self.ttls;
+        let signed_for = lasting.then(|| {
+            cache_dnssec_ttl_cap(
+                response.header.authentic_data,
+                &response.answers,
+                &response.authorities,
+                &response.additionals,
+            )
+        });
+        let signed_for = signed_for.flatten();
+        let (min, neg_min) = match signed_for {
+            Some(_) if !minimums_applied => (ttls.min, ttls.neg_min),
+            _ => (0, 0),
+        };
+        let negative = denied_for.is_some() || response.header.rcode == ResponseCode::NXDomain.0;
+        let most = signed_for.unwrap_or(u32::MAX);
+        let within = |ttl: u32, min: u32, max: u32| ttl.max(min).min(max).min(most);
+        let (rest_min, rest_max) = if negative {
+            (neg_min, ttls.neg_max)
         } else {
-            (self.min_ttl, self.neg_min)
+            (min, ttls.max)
         };
-        let question = request.questions.first()?;
-        let in_class = |records: &[Record]| -> Box<[Record]> {
-            let kept = records.iter().filter(|record| {
-                record.class == question.qclass && record.rtype != RecordType::OPT
-            });
-            let mut own = Vec::with_capacity(kept.clone().count());
-            own.extend(kept.cloned());
-            own.into_boxed_slice()
-        };
-        let mut answers = in_class(&response.answers);
-        let mut authorities = in_class(&response.authorities);
-        let mut additionals = in_class(&response.additionals);
-        let authentic = response.header.authentic_data;
-        let dnssec_cap = cache_dnssec_ttl_cap(authentic, &answers, &authorities, &additionals)?;
-        let negative = denied_for.is_some();
-        for record in &mut answers {
-            record.ttl = record.ttl.max(min_ttl).min(dnssec_cap);
+        let mut lifetime = denied_for.map_or(u32::MAX, |ttl| within(ttl, neg_min, ttls.neg_max));
+        for record in &mut response.answers {
+            record.ttl = within(record.ttl, min, ttls.max);
+            lifetime = lifetime.min(record.ttl);
         }
-        let negative_ttl =
-            denied_for.map(|minimum| minimum.clamp(neg_min, self.neg_max).min(dnssec_cap));
-        let ttls = answers.iter().map(|record| record.ttl);
-        let ttl = ttls.chain(negative_ttl).min()?;
-        if ttl == 0 {
-            return None;
+        let rest = response.authorities.iter_mut();
+        for record in rest.chain(&mut response.additionals) {
+            if record.rtype != RecordType::OPT {
+                record.ttl = within(record.ttl, rest_min, rest_max);
+                lifetime = lifetime.min(record.ttl);
+            }
         }
-        if negative {
-            for record in &mut authorities {
+        signed_for?;
+        if denied_for.is_some() && lifetime > 0 {
+            for record in &mut response.authorities {
                 if record.rtype == RecordType::SOA {
-                    record.ttl = ttl;
+                    record.ttl = lifetime;
                 }
             }
         }
-        for record in authorities.iter_mut().chain(&mut additionals) {
-            record.ttl = record.ttl.min(dnssec_cap);
-        }
-        let nxdomain = response.header.rcode == ResponseCode::NXDomain.0;
-        let renewed = rule.is_none() && !nxdomain && !answers.is_empty();
-        let pct = self.prefetch_pct.filter(|_| renewed).unwrap_or(100);
-        let due = (u64::from(ttl) * u64::from(pct) / 100).max(1) as u32;
-        let stale_ok = self.stale.is_some() && rule.is_none() && !negative;
-        let answer = StructuredEntry {
-            rcode: response.header.rcode,
-            answers,
-            authorities,
-            additionals,
-            authentic,
-            inserted: Uptime::now(),
-            lifetime_secs: ttl,
-        };
-        let entry = match rule {
-            Some(rule) => Entry::NsRule(Arc::new(NsRuleEntry {
-                answer,
-                rule: rule.clone(),
-            })),
-            None => Entry::Structured(Arc::new(answer)),
-        };
-        Some((entry, Marks::new(due, stale_ok)))
+        (lifetime > 0).then_some(lifetime)
+    }
+
+    pub(super) fn keep_local(&self, key: KeyRef<'_>, answer: &Message) -> Option<Ticket> {
+        let epoch = self.epoch();
+        draft(key, answer, |wire, ede| {
+            if let Some(kept) = self.table.find(key) {
+                if kept.wire() == wire {
+                    return Some(kept.ticket(key, 0));
+                }
+            }
+            let entry = Entry::new(Content {
+                kind: Kind::Local,
+                key,
+                wire,
+                ede,
+                lifetime_secs: u32::MAX,
+                marks: Marks::default(),
+            })?;
+            let current = |_: Option<&Entry>| self.is_current(epoch).then_some(entry);
+            self.table.put(key, current)
+        })
     }
 
     pub(super) fn fail(&self, epoch: CacheEpoch, key: KeyRef<'_>, outcome: &ResolveOutcome) {
         let asked =
             !matches!(outcome, ResolveOutcome::Failure(failure) if !failure.is_remembered());
-        if let Some(slot) = self.table.find(key) {
-            let age = slot.entry.elapsed_secs(Uptime::now());
-            if !slot.entry.is_failure() && self.lasts(&slot, age) {
+        if let Some(entry) = self.table.find(key) {
+            let age = entry.age(Uptime::now());
+            if !entry.is_failure() && self.lasts(&entry, age) {
                 if asked {
-                    slot.marks.back_off(age);
+                    entry.marks().back_off(age);
                 } else {
-                    slot.marks.put_off(age);
+                    entry.marks().put_off(age);
                 }
                 return;
             }
@@ -318,36 +285,38 @@ impl NativeCache {
     /// One still remembered came from the same try, so it is not a repeat.
     fn remember_failure(&self, epoch: CacheEpoch, key: KeyRef<'_>) {
         let now = Uptime::now();
-        self.table.write(key, |writer| {
+        self.table.put(key, |known| {
             let mut previous = None;
-            if let Some(slot) = writer.get() {
-                match &slot.entry {
-                    Entry::Failure { until, .. } if now < *until => return,
-                    Entry::Failure { secs, .. } => {
-                        previous = Some(Duration::from_secs(u64::from(*secs)));
-                    }
-                    entry if self.lasts(slot, entry.elapsed_secs(now)) => return,
-                    _ => {}
+            if let Some(known) = known {
+                if self.lasts(known, known.age(now)) {
+                    return None;
                 }
+                let failed = known.is_failure().then(|| known.lifetime_secs());
+                previous = failed.map(|secs| Duration::from_secs(secs.into()));
             }
-            if self.is_current(epoch) {
-                let ttl = failure_ttl(previous);
-                let failure = Entry::Failure {
-                    until: now + ttl,
-                    secs: ttl.as_secs() as u16,
-                };
-                writer.put(failure, Marks::default());
+            if !self.is_current(epoch) {
+                return None;
             }
+            let mut wire = [0; HEADER_LEN + MAX_NAME_LEN + TYPE_AND_CLASS_LEN];
+            let question = question_in(key)?;
+            let wire = &mut wire[..HEADER_LEN + question.len()];
+            wire[HEADER_LEN..].copy_from_slice(question);
+            Entry::new(Content {
+                kind: Kind::Failure,
+                key,
+                wire,
+                ede: &[],
+                lifetime_secs: failure_ttl(previous).as_secs() as u32,
+                marks: Marks::default(),
+            })
         });
     }
 
     pub(super) fn forget_failure(&self, key: KeyRef<'_>) {
         // The read ends here: a write that frees waits for it.
-        let known = self.find(key).is_some_and(|slot| slot.entry.is_failure());
+        let known = self.find(key).is_some_and(|entry| entry.is_failure());
         if known {
-            self.table.write(key, |writer| {
-                writer.remove_if(|slot| slot.entry.is_failure())
-            });
+            self.table.remove_if(key, Entry::is_failure);
         }
     }
 
@@ -356,6 +325,64 @@ impl NativeCache {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.table.clear()
     }
+}
+
+fn is_of_one_class(request: &Message, response: &Message) -> bool {
+    let class = request.questions.first().map(|question| question.qclass);
+    let mut records = [
+        &response.answers,
+        &response.authorities,
+        &response.additionals,
+    ]
+    .into_iter()
+    .flatten();
+    records.all(|record| record.rtype == RecordType::OPT || Some(record.class) == class)
+}
+
+fn question_in<'k>(key: KeyRef<'k>) -> Option<&'k [u8]> {
+    let asked = key.key().get(1..)?;
+    asked.get(..skip_name(asked, 0)? + TYPE_AND_CLASS_LEN)
+}
+
+fn draft<T>(
+    key: KeyRef<'_>,
+    answer: &Message,
+    keep: impl FnOnce(&[u8], &[u8]) -> Option<T>,
+) -> Option<T> {
+    const RECURSION_AVAILABLE: u8 = 1 << 7;
+    let question = question_in(key)?;
+    SCRATCH.with_borrow_mut(|out| {
+        out.clear();
+        answer.try_encode_without_opt_into(out).ok()?;
+        let wire = &mut out.buf;
+        wire[..2].fill(0);
+        wire[3] &= !RECURSION_AVAILABLE;
+        let asked = wire.get_mut(HEADER_LEN..HEADER_LEN + question.len())?;
+        asked[..question.len() - TYPE_AND_CLASS_LEN].make_ascii_lowercase();
+        debug_assert_eq!(asked, question);
+        let wire_len = wire.len();
+        for (code, data) in answer.opt().into_iter().flat_map(Edns::options_in) {
+            if code == EDE_OPTION {
+                wire.extend_from_slice(&code.to_be_bytes());
+                wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                wire.extend_from_slice(data);
+            }
+        }
+        let (wire, ede) = wire.split_at(wire_len);
+        keep(wire, ede)
+    })
+}
+
+pub(super) fn parse(entry: &Entry, request: &Message, age: u32) -> Option<Message> {
+    let name = &request.questions.first()?.name;
+    SCRATCH.with_borrow_mut(|out| {
+        let id = request.header.id.to_be_bytes();
+        entry.copy_to(id, name.as_uncompressed_wire(), age, out);
+        if !entry.ede().is_empty() {
+            push_opt(&mut out.buf, 0, false, entry.ede());
+        }
+        Message::parse_about(&out.buf, Some(name)).ok()
+    })
 }
 
 #[cfg(test)]

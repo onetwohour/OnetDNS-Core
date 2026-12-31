@@ -390,7 +390,7 @@ fn stored_answers_read_as_the_summary_did() {
         RData::Srv {
             priority: 1,
             weight: 2,
-            port: 443,
+            port: 8443,
             target: name("svc.example"),
         },
         RData::Txt(vec!["x".repeat(70).into_bytes()]),
@@ -407,27 +407,36 @@ fn stored_answers_read_as_the_summary_did() {
         })),
         RData::Unknown(65_280, vec![1, 2, 3]),
     ];
-    for rdata in rdatas {
-        let records = [Record::new(name("a.example"), 60, rdata.clone())];
+    let more_than_listed = vec![rdatas[0].clone(); MAX_LISTED + 2];
+    for rdatas in rdatas
+        .map(|rdata| vec![rdata])
+        .into_iter()
+        .chain([more_than_listed])
+    {
+        let record = |rdata: &RData| Record::new(name("a.example"), 60, rdata.clone());
+        let records: Vec<Record> = rdatas.iter().map(record).collect();
         let mut expected = String::new();
         write_rdata_summary(
             &mut expected,
             records.iter().map(|record| (record.rtype, &record.rdata)),
         )
         .unwrap();
-        let mut encoded = Vec::new();
-        encode_answers(&mut encoded, &records);
-        let bytes = encode_one(
-            "a.example",
-            &EventDiag {
-                answers: Answers::Encoded(&encoded),
-                ..Default::default()
-            },
-        );
-        let record = RecordView::parse(&bytes).expect("저장한 답을 읽지 못했다");
-        let mut text = String::new();
-        record.write_answers(&mut text);
-        assert_eq!(text, expected, "{rdata:?}");
+        let mut message = onetdns_proto::Message::query(1, name("a.example"), records[0].rtype);
+        message.answers = records.clone();
+        let wire = message.try_encode().unwrap();
+        for answers in [Answers::Records(&records), Answers::Wire(&wire)] {
+            let bytes = encode_one(
+                "a.example",
+                &EventDiag {
+                    answers,
+                    ..Default::default()
+                },
+            );
+            let record = RecordView::parse(&bytes).expect("저장한 답을 읽지 못했다");
+            let mut text = String::new();
+            record.write_answers(&mut text);
+            assert_eq!(text, expected, "{rdatas:?}");
+        }
     }
 }
 
@@ -439,7 +448,7 @@ fn malformed_answers_are_refused() {
         RData::Cname(Name::from_str("b.example").unwrap()),
     )];
     let mut encoded = Vec::new();
-    encode_answers(&mut encoded, &records);
+    list_records(&mut encoded, &records);
     assert!(valid_answers(&encoded));
     let mut cut = encoded.clone();
     cut.pop();

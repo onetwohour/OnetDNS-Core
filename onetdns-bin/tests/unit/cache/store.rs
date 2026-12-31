@@ -1,8 +1,8 @@
 use super::*;
-use onetdns_proto::{Name, RData};
+use onetdns_proto::{Name, RData, Record};
 
-use crate::cache::key::CacheKey;
-use crate::cache::testing::{rec, rrsig, soa};
+use crate::cache::key::FlightKey;
+use crate::cache::testing::{rec, reply, rrsig, soa};
 use crate::native::ResolveFailure;
 
 #[test]
@@ -41,14 +41,14 @@ fn each_answer_says_when_to_ask_for_it_again() {
     ];
     for (case, rcode, records, authorities, rule, due) in answers {
         for pct in [Some(90), None] {
-            let mut cache = NativeCache::new(16, 1, 0, 86_400, 0, 86_400);
+            let mut cache = NativeCache::with_ttls(16, 1, [0, 86_400, 0, 86_400]);
             cache.prefetch_pct = pct;
             let sections = [records.clone(), authorities.clone(), Vec::new()];
             let mut answer = reply(&request, rcode, false, sections);
-            let key = CacheKey::from_request(&request).unwrap();
+            let key = FlightKey::from_request(&request).unwrap();
             let key = cache.hashed(key.as_slice());
             cache.store(cache.epoch(), key, &request, &mut answer, rule, false);
-            let lifetime = cache.find(key).unwrap().entry.lifetime_secs();
+            let lifetime = cache.find(key).unwrap().lifetime_secs();
             let due = if pct.is_some() { due } else { lifetime };
             assert_eq!(cache.due(&request), due, "{case}, prefetch={pct:?}");
         }
@@ -60,52 +60,33 @@ impl NativeCache {
         self.table.len()
     }
 
-    pub(crate) fn failure(&self, request: &Message) -> Option<(Uptime, Duration)> {
-        let key = CacheKey::from_request(request).unwrap();
-        match self.find(self.hashed(key.as_slice()))?.entry {
-            Entry::Failure { until, secs } => Some((until, Duration::from_secs(secs.into()))),
-            _ => None,
-        }
+    /// How long it is remembered in all, and whether it still is.
+    pub(crate) fn failure(&self, request: &Message) -> Option<(Duration, bool)> {
+        let key = FlightKey::from_request(request).unwrap();
+        let entry = self.find(self.hashed(key.as_slice()))?;
+        let lasts = !entry.is_expired_at(entry.age(Uptime::now()));
+        let ttl = Duration::from_secs(entry.lifetime_secs().into());
+        entry.is_failure().then_some((ttl, lasts))
     }
 
     fn lose(&self, request: &Message) {
-        let key = CacheKey::from_request(request).unwrap();
-        self.remember_failure(self.epoch(), self.hashed(key.as_slice()));
+        let key = FlightKey::from_request(request).unwrap();
+        let lost = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
+        self.fail(self.epoch(), self.hashed(key.as_slice()), &lost);
     }
 
     fn end_failure(&self, request: &Message) {
-        let key = CacheKey::from_request(request).unwrap();
-        self.write(self.hashed(key.as_slice()), |writer| {
-            let Some(&Entry::Failure { secs, .. }) = writer.get().map(|slot| &slot.entry) else {
-                panic!("끝낼 실패가 없습니다");
-            };
-            let until = crate::testing::ago(Duration::from_secs(1));
-            writer.put(Entry::Failure { until, secs }, Marks::default());
-        });
+        let (ttl, _) = self.failure(request).expect("끝낼 실패가 없습니다");
+        self.backdate(request, ttl);
     }
 
     pub(crate) fn backdate(&self, request: &Message, age: Duration) {
-        let key = CacheKey::from_request(request).unwrap();
-        self.write(self.hashed(key.as_slice()), |writer| {
-            let slot = writer.get().expect("넣어 둔 답");
-            let aged = |stored: &StructuredEntry| StructuredEntry {
-                answers: stored.answers.clone(),
-                authorities: stored.authorities.clone(),
-                additionals: stored.additionals.clone(),
-                inserted: crate::testing::ago(age),
-                ..*stored
-            };
-            let entry = match &slot.entry {
-                Entry::Structured(stored) => Entry::Structured(Arc::new(aged(stored))),
-                Entry::NsRule(stored) => Entry::NsRule(Arc::new(NsRuleEntry {
-                    answer: aged(&stored.answer),
-                    rule: stored.rule.clone(),
-                })),
-                _ => panic!("직접 삽입한 응답은 구조화 항목이어야 합니다"),
-            };
-            let marks = slot.marks.at_age(0, u32::MAX);
-            writer.put(entry, marks);
-        });
+        let key = FlightKey::from_request(request).unwrap();
+        let key = self.hashed(key.as_slice());
+        let kept = self
+            .table
+            .put(key, |old| old.expect("넣어 둔 답").backdated(key, age));
+        kept.expect("같은 크기의 항목");
     }
 }
 
@@ -113,7 +94,7 @@ impl NativeCache {
 fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
     let query =
         |id: u16, name: &str| Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
-    let cache = NativeCache::new(64, 1, 0, 86400, 0, 60);
+    let cache = NativeCache::with_ttls(64, 1, [0, 86400, 0, 60]);
     let kept = query(1, "kept.weight.test");
     cache.put(&kept, 0, &[rec("kept.weight.test", 300)], &[], &[], false);
 
@@ -144,7 +125,7 @@ fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
 
 #[test]
 fn a_cache_of_one_entry_still_holds_an_answer() {
-    let cache = NativeCache::new(1, 16, 0, 86400, 0, 60);
+    let cache = NativeCache::with_ttls(1, 16, [0, 86400, 0, 60]);
     let request = Message::query(1, Name::from_str("one.weight.test").unwrap(), RecordType::A);
     cache.put(&request, 0, &[rec("one.weight.test", 300)], &[], &[], false);
     assert!(
@@ -155,7 +136,7 @@ fn a_cache_of_one_entry_still_holds_an_answer() {
 
 #[test]
 fn positive_hit_decrements_ttl() {
-    let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(1024, 16, [0, 86400, 0, 60]);
     let name = Name::from_str("example.com").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
     c.put(&request, 0, &[rec("example.com", 100)], &[], &[], false);
@@ -180,7 +161,7 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
         }
     }
 
-    let tiny = NativeCache::new(3, 16, 0, 86400, 0, 60);
+    let tiny = NativeCache::with_ttls(3, 16, [0, 86400, 0, 60]);
     assert_eq!(
         tiny.table.shard_count(),
         2,
@@ -192,7 +173,7 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
         "actual entries exceeded configured capacity"
     );
 
-    let uneven = NativeCache::new(17, 16, 0, 86400, 0, 60);
+    let uneven = NativeCache::with_ttls(17, 16, [0, 86400, 0, 60]);
     assert_eq!(uneven.table.shard_count(), 16);
     fill(&uneven, 2_000);
     assert!(
@@ -203,7 +184,7 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
 
 #[test]
 fn negative_cached() {
-    let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(1024, 16, [0, 86400, 0, 60]);
     let name = Name::from_str("nx.test").unwrap();
     let authority = vec![soa("nx.test", 60, 60)];
     let request = Message::query(1, name.clone(), RecordType::A);
@@ -223,7 +204,7 @@ fn negative_cached() {
 
 #[test]
 fn authenticated_cache_is_capped_by_rrsig_expiration() {
-    let cache = NativeCache::new(16, 1, 60, 86_400, 0, 60);
+    let cache = NativeCache::with_ttls(16, 1, [60, 86_400, 0, 60]);
     let request = Message::query(
         1,
         Name::from_str("www.example.test").unwrap(),
@@ -274,7 +255,7 @@ fn authenticated_cache_is_capped_by_rrsig_expiration() {
 
 #[test]
 fn unauthenticated_signed_cache_is_capped_by_rrsig_expiration() {
-    let cache = NativeCache::new(16, 1, 120, 86_400, 0, 60);
+    let cache = NativeCache::with_ttls(16, 1, [120, 86_400, 0, 60]);
     let request = Message::query(
         1,
         Name::from_str("www.example.test").unwrap(),
@@ -304,7 +285,7 @@ fn unauthenticated_signed_cache_is_capped_by_rrsig_expiration() {
 
 #[test]
 fn direct_rrsig_query_is_cacheable_only_when_not_authenticated() {
-    let cache = NativeCache::new(16, 1, 120, 86_400, 0, 60);
+    let cache = NativeCache::with_ttls(16, 1, [120, 86_400, 0, 60]);
     let request = Message::query(
         1,
         Name::from_str("www.example.test").unwrap(),
@@ -342,7 +323,7 @@ fn direct_rrsig_query_is_cacheable_only_when_not_authenticated() {
 
 #[test]
 fn servfail_not_cached() {
-    let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(1024, 16, [0, 86400, 0, 60]);
     let name = Name::from_str("sf.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
     c.put(&request, 2, &[rec("sf.test", 100)], &[], &[], false);
@@ -354,7 +335,7 @@ fn servfail_not_cached() {
 #[test]
 fn failures_are_remembered_for_as_many_questions_as_answers() {
     const CAPACITY: usize = 10_000;
-    let cache = NativeCache::new(CAPACITY, 1, 0, 1, 0, 1);
+    let cache = NativeCache::with_ttls(CAPACITY, 1, [0, 1, 0, 1]);
     // Half, so that no shard overflows from keys hashing unevenly.
     let requests: Vec<_> = (0..CAPACITY / 2)
         .map(|i| {
@@ -376,46 +357,48 @@ fn failures_are_remembered_for_as_many_questions_as_answers() {
 
 #[test]
 fn a_failure_reported_while_remembered_is_not_a_repeat() {
-    let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
+    let cache = NativeCache::with_ttls(64, 1, [0, 1, 0, 1]);
     let request = Message::query(9, Name::from_str("joined.test").unwrap(), RecordType::A);
     for _ in 0..7 {
         cache.lose(&request);
     }
-    let (until, ttl) = cache.failure(&request).unwrap();
-    assert_eq!(ttl, FAILURE_CACHE_MIN_TTL);
-    assert!(until <= Uptime::now() + FAILURE_CACHE_MIN_TTL);
+    assert_eq!(
+        cache.failure(&request).unwrap(),
+        (FAILURE_CACHE_MIN_TTL, true)
+    );
 }
 
 #[test]
 fn repeated_failures_increase_backoff_after_expiry() {
-    let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
+    let cache = NativeCache::with_ttls(64, 1, [0, 1, 0, 1]);
     let request = Message::query(
         9,
         Name::from_str("backoff.failure.test").unwrap(),
         RecordType::A,
     );
     cache.lose(&request);
-    assert_eq!(cache.failure(&request).unwrap().1, FAILURE_CACHE_MIN_TTL);
+    assert_eq!(cache.failure(&request).unwrap().0, FAILURE_CACHE_MIN_TTL);
     let answer = cache.get(&request).unwrap();
     assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
     cache.end_failure(&request);
     assert!(cache.get(&request).is_none());
 
     cache.lose(&request);
-    let (until, ttl) = cache.failure(&request).unwrap();
-    assert_eq!(ttl, FAILURE_CACHE_MIN_TTL * 2);
-    assert!(until > Uptime::now() + FAILURE_CACHE_MIN_TTL);
+    assert_eq!(
+        cache.failure(&request).unwrap(),
+        (FAILURE_CACHE_MIN_TTL * 2, true)
+    );
 }
 
 #[test]
 fn a_failure_takes_the_place_of_an_answer_only_once_it_expires() {
-    let cache = NativeCache::new(64, 1, 0, 60, 0, 60);
+    let cache = NativeCache::with_ttls(64, 1, [0, 60, 0, 60]);
     let name = Name::from_str("stored.test").unwrap();
     let request = Message::query(9, name.clone(), RecordType::A);
     let mut response = request.clone();
     response.header.response = true;
     response.answers.push(rec("stored.test", 60));
-    let key = CacheKey::from_request(&request).unwrap();
+    let key = FlightKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
     cache.store(cache.epoch(), key, &request, &mut response, None, false);
     cache.lose(&request);
@@ -429,25 +412,20 @@ fn a_failure_takes_the_place_of_an_answer_only_once_it_expires() {
 
 #[test]
 fn a_failure_that_keeps_coming_back_is_remembered_for_five_minutes() {
-    let cache = NativeCache::new(64, 1, 0, 1, 0, 1);
-    let request = Message::query(9, Name::from_str("dead.test").unwrap(), RecordType::A);
+    let mut ttl = failure_ttl(None);
     for _ in 0..u8::MAX {
-        cache.lose(&request);
-        cache.end_failure(&request);
+        ttl = failure_ttl(Some(ttl));
     }
-    cache.lose(&request);
-    let (expiry, _) = cache.failure(&request).unwrap();
-    assert!(
-        expiry + Duration::from_secs(1) > Uptime::now() + FAILURE_CACHE_MAX_TTL,
-        "되풀이되는 실패를 RFC 9520 의 상한인 5분보다 짧게 기억합니다"
+    assert_eq!(
+        ttl, FAILURE_CACHE_MAX_TTL,
+        "되풀이되는 실패를 RFC 9520 의 상한인 5분 동안 기억해야 합니다"
     );
-    assert!(expiry <= Uptime::now() + FAILURE_CACHE_MAX_TTL);
 }
 
 #[test]
 fn failures_together_hold_no_more_than_the_answers_may() {
     const CAPACITY: usize = 64;
-    let cache = NativeCache::new(CAPACITY, 1, 0, 1, 0, 1);
+    let cache = NativeCache::with_ttls(CAPACITY, 1, [0, 1, 0, 1]);
     let request = |i: usize| {
         let mut option = 65_001u16.to_be_bytes().to_vec();
         option.extend_from_slice(&1_400u16.to_be_bytes());
@@ -474,7 +452,7 @@ fn failures_together_hold_no_more_than_the_answers_may() {
 
 #[test]
 fn min_ttl_clamp() {
-    let c = NativeCache::new(1024, 16, 60, 86400, 0, 60);
+    let c = NativeCache::with_ttls(1024, 16, [60, 86400, 0, 60]);
     let name = Name::from_str("x.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
     c.put(&request, 0, &[rec("x.test", 5)], &[], &[], false);
@@ -488,9 +466,27 @@ fn min_ttl_clamp() {
 }
 
 #[test]
+fn an_answer_from_the_shared_cache_is_not_raised_to_the_minimum_again() {
+    let c = NativeCache::with_ttls(16, 1, [60, 86400, 30, 60]);
+    let request = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
+    let key = FlightKey::from_request(&request).unwrap();
+    let key = c.hashed(key.as_slice());
+    let positive = [vec![rec("x.test", 5)], Vec::new(), Vec::new()];
+    let negative = [Vec::new(), vec![soa("test", 5, 5)], Vec::new()];
+    for (sections, minimum) in [(positive, 60), (negative, 30)] {
+        for (raised_before, lifetime) in [(true, 5), (false, minimum)] {
+            let mut response = reply(&request, 0, false, sections.clone());
+            let kept = c.store(c.epoch(), key, &request, &mut response, None, raised_before);
+            let entry = c.find_again(kept.unwrap()).unwrap();
+            assert_eq!(entry.lifetime_secs(), lifetime, "{sections:?}");
+        }
+    }
+}
+
+#[test]
 fn a_denial_lasts_no_longer_than_its_signatures() {
     for (signed_for, kept) in [(5, 1..=5), (3600, 60..=60)] {
-        let cache = NativeCache::new(16, 1, 0, 86_400, 60, 60);
+        let cache = NativeCache::with_ttls(16, 1, [0, 86_400, 60, 60]);
         let name = Name::from_str("gone.example.test").unwrap();
         let request = Message::query(1, name, RecordType::A);
         let authority = [
@@ -499,15 +495,15 @@ fn a_denial_lasts_no_longer_than_its_signatures() {
         ];
         let rcode = ResponseCode::NXDomain.0;
         cache.put(&request, rcode, &[], &authority, &[], false);
-        let key = CacheKey::from_request(&request).unwrap();
-        let slot = cache.find(cache.hashed(key.as_slice())).unwrap();
-        assert!(kept.contains(&slot.entry.lifetime_secs()), "{signed_for}");
+        let key = FlightKey::from_request(&request).unwrap();
+        let entry = cache.find(cache.hashed(key.as_slice())).unwrap();
+        assert!(kept.contains(&entry.lifetime_secs()), "{signed_for}");
     }
 }
 
 #[test]
 fn a_denial_goes_out_with_its_own_cap_and_the_opt_as_it_was() {
-    let cache = NativeCache::new(16, 1, 0, 600, 0, 60);
+    let cache = NativeCache::with_ttls(16, 1, [0, 600, 0, 60]);
     let name = Name::from_str("victim.example").unwrap();
     let request = Message::query(1, name, RecordType::A);
     let edns = onetdns_proto::Edns {
@@ -519,7 +515,7 @@ fn a_denial_goes_out_with_its_own_cap_and_the_opt_as_it_was() {
     response.header.rcode = ResponseCode::NXDomain.0;
     response.authorities.push(soa("attacker.example", 300, 300));
     response.additionals.push(opt.clone());
-    let key = CacheKey::from_request(&request).unwrap();
+    let key = FlightKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
     cache.store(cache.epoch(), key, &request, &mut response, None, false);
     assert_eq!(response.authorities[0].ttl, 60);
@@ -528,7 +524,7 @@ fn a_denial_goes_out_with_its_own_cap_and_the_opt_as_it_was() {
 
 #[test]
 fn zero_max_ttl_disables_positive_and_negative_storage() {
-    let cache = NativeCache::new(16, 1, 0, 0, 0, 0);
+    let cache = NativeCache::with_ttls(16, 1, [0, 0, 0, 0]);
     let positive = Message::query(1, Name::from_str("positive.test").unwrap(), RecordType::A);
     cache.put(
         &positive,
@@ -561,44 +557,45 @@ fn zero_max_ttl_disables_positive_and_negative_storage() {
 }
 
 #[test]
-fn cached_sections_age_independently_without_extending_glue() {
-    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
-    let name = Name::from_str("answer.ttl.test").unwrap();
-    let request = Message::query(1, name.clone(), RecordType::A);
-    let glue = rec("ns.ttl.test", 1);
+fn an_answer_lasts_as_long_as_the_first_of_its_records_to_expire() {
+    let c = NativeCache::with_ttls(16, 1, [0, 86400, 0, 60]);
+    let request = Message::query(1, Name::from_str("answer.ttl.test").unwrap(), RecordType::A);
+    let answer = rec("answer.ttl.test", 100);
+    let glue = rec("ns.ttl.test", 40);
     c.put(
         &request,
         ResponseCode::NoError.0,
-        &[rec("answer.ttl.test", 100)],
+        &[answer],
         &[],
         &[glue],
         false,
     );
 
-    c.backdate(&request, Duration::from_secs(2));
-
+    c.backdate(&request, Duration::from_secs(30));
     let Message {
         answers,
         additionals,
         ..
     } = c.get(&request).unwrap();
-    assert_eq!(answers.len(), 1);
-    assert!(answers[0].ttl <= 98);
-    assert!(additionals.is_empty(), "만료된 glue를 연장해서는 안 됨");
+    assert!((69..=70).contains(&answers[0].ttl));
+    assert!((9..=10).contains(&additionals[0].ttl));
+
+    c.backdate(&request, Duration::from_secs(40));
+    assert!(c.get(&request).is_none(), "만료된 glue를 연장했습니다");
 }
 
 #[test]
 fn a_renewal_that_could_not_be_asked_does_not_count_as_a_failure() {
-    let cache = NativeCache::new(16, 1, 0, 86_400, 0, 86_400);
+    let cache = NativeCache::with_ttls(16, 1, [0, 86_400, 0, 86_400]);
     let request = Message::query(1, Name::from_str("busy.example").unwrap(), RecordType::A);
     cache.put(&request, 0, &[rec("busy.example", 300)], &[], &[], false);
-    let key = CacheKey::from_request(&request).unwrap();
+    let key = FlightKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
     let wait = |failure| {
         cache.fail(cache.epoch(), key, &ResolveOutcome::Failure(failure));
-        let slot = cache.find(key).unwrap();
-        let age = slot.entry.elapsed_secs(Uptime::now());
-        slot.marks.due().saturating_sub(age)
+        let entry = cache.find(key).unwrap();
+        let age = entry.age(Uptime::now());
+        entry.marks().due().saturating_sub(age)
     };
     for _ in 0..3 {
         assert!(wait(ResolveFailure::Busy) <= 1);
@@ -608,18 +605,8 @@ fn a_renewal_that_could_not_be_asked_does_not_count_as_a_failure() {
 }
 
 #[test]
-fn an_answer_stored_meanwhile_is_not_removed_as_expired() {
-    let cache = NativeCache::new(16, 1, 0, 86_400, 0, 86_400);
-    let request = Message::query(1, Name::from_str("new.example").unwrap(), RecordType::A);
-    cache.put(&request, 0, &[rec("new.example", 300)], &[], &[], false);
-    let key = CacheKey::from_request(&request).unwrap();
-    cache.remove_over(cache.hashed(key.as_slice()), Uptime::now());
-    assert!(cache.get(&request).is_some());
-}
-
-#[test]
 fn an_expired_answer_is_removed_instead_of_served() {
-    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(16, 1, [0, 86400, 0, 60]);
     let request = Message::query(
         1,
         Name::from_str("expired.ttl.test").unwrap(),
@@ -637,11 +624,17 @@ fn an_expired_answer_is_removed_instead_of_served() {
 
     assert!(c.get(&request).is_none(), "수명이 다한 응답을 내보냈습니다");
     assert_eq!(c.len(), 0, "수명이 다한 항목이 남았습니다");
+
+    let fresh = [rec("expired.ttl.test", 300)];
+    c.put(&request, ResponseCode::NoError.0, &fresh, &[], &[], false);
+    let key = FlightKey::from_request(&request).unwrap();
+    c.remove_expired(c.hashed(key.as_slice()), Uptime::now());
+    assert_eq!(c.len(), 1, "그사이 새로 담긴 답을 지웠습니다");
 }
 
 #[test]
 fn max_ttl_caps_every_cached_response_section() {
-    let cache = NativeCache::new(16, 1, 0, 5, 0, 5);
+    let cache = NativeCache::with_ttls(16, 1, [0, 5, 0, 5]);
     let name = Name::from_str("answer.ttl.test").unwrap();
     let request = Message::query(1, name, RecordType::A);
     cache.put(
@@ -666,7 +659,7 @@ fn max_ttl_caps_every_cached_response_section() {
 
 #[test]
 fn qtype_separated() {
-    let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(1024, 16, [0, 86400, 0, 60]);
     let name = Name::from_str("a.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
     c.put(&request, 0, &[rec("a.test", 100)], &[], &[], false);
@@ -682,7 +675,7 @@ fn qtype_separated() {
 
 #[test]
 fn negative_ttl_clamped_to_neg_min() {
-    let c = NativeCache::new(1024, 16, 0, 86400, 30, 3600);
+    let c = NativeCache::with_ttls(1024, 16, [0, 86400, 30, 3600]);
     let name = Name::from_str("nx2.test").unwrap();
     let authority = vec![soa("nx2.test", 5, 5)];
     let request = Message::query(1, name.clone(), RecordType::A);
@@ -697,7 +690,7 @@ fn negative_ttl_clamped_to_neg_min() {
 
 #[test]
 fn cname_only_partial_answer_is_not_cached_as_address() {
-    let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(1024, 16, [0, 86400, 0, 60]);
     let name = Name::from_str("alias.test").unwrap();
     let cname = Record::new(
         name.clone(),
@@ -713,7 +706,7 @@ fn cname_only_partial_answer_is_not_cached_as_address() {
 
 #[test]
 fn unrelated_rrset_cannot_make_lame_response_cacheable() {
-    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(16, 1, [0, 86400, 0, 60]);
     let request = Message::query(1, Name::from_str("victim.example").unwrap(), RecordType::A);
     c.put(
         &request,
@@ -728,7 +721,7 @@ fn unrelated_rrset_cannot_make_lame_response_cacheable() {
 
 #[test]
 fn mismatched_class_cannot_complete_or_pollute_cache_entry() {
-    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(16, 1, [0, 86400, 0, 60]);
     let request = Message::query(1, Name::from_str("victim.example").unwrap(), RecordType::A);
     let mut wrong_class = rec("victim.example", 300);
     wrong_class.class = onetdns_proto::DnsClass(3);
@@ -745,28 +738,17 @@ fn mismatched_class_cannot_complete_or_pollute_cache_entry() {
     c.put(
         &request,
         ResponseCode::NoError.0,
-        &[rec("victim.example", 300), wrong_class.clone()],
-        &[wrong_class.clone()],
-        &[wrong_class],
+        &[rec("victim.example", 300), wrong_class],
+        &[],
+        &[],
         false,
     );
-    let Message {
-        answers,
-        authorities,
-        additionals,
-        ..
-    } = c.get(&request).unwrap();
-    assert_eq!(answers.len(), 1);
-    assert!(answers
-        .iter()
-        .chain(&authorities)
-        .chain(&additionals)
-        .all(|record| record.class == onetdns_proto::DnsClass::IN));
+    assert!(c.get(&request).is_none());
 }
 
 #[test]
 fn unrelated_soa_cannot_prove_negative_answer() {
-    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(16, 1, [0, 86400, 0, 60]);
     let request = Message::query(1, Name::from_str("victim.example").unwrap(), RecordType::A);
     c.put(
         &request,
@@ -781,7 +763,7 @@ fn unrelated_soa_cannot_prove_negative_answer() {
 
 #[test]
 fn nxdomain_with_terminal_positive_rrset_is_not_cached() {
-    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(16, 1, [0, 86400, 0, 60]);
     let request = Message::query(1, Name::from_str("victim.example").unwrap(), RecordType::A);
     c.put(
         &request,
@@ -796,7 +778,7 @@ fn nxdomain_with_terminal_positive_rrset_is_not_cached() {
 
 #[test]
 fn cname_terminal_rrset_remains_cacheable() {
-    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(16, 1, [0, 86400, 0, 60]);
     let request = Message::query(1, Name::from_str("alias.example").unwrap(), RecordType::A);
     let cname = Record::new(
         Name::from_str("alias.example").unwrap(),
@@ -816,7 +798,7 @@ fn cname_terminal_rrset_remains_cacheable() {
 
 #[test]
 fn conflicting_alias_rrsets_are_never_cached() {
-    let cache = NativeCache::new(16, 1, 0, 86_400, 0, 60);
+    let cache = NativeCache::with_ttls(16, 1, [0, 86_400, 0, 60]);
     let owner = Name::from_str("alias.example").unwrap();
     let request = Message::query(1, owner.clone(), RecordType::A);
     let cname = Record::new(
@@ -852,7 +834,7 @@ fn conflicting_alias_rrsets_are_never_cached() {
 
 #[test]
 fn unproven_empty_noerror_is_not_cached() {
-    let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
+    let c = NativeCache::with_ttls(1024, 16, [0, 86400, 0, 60]);
     let name = Name::from_str("lame.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
     c.put(&request, ResponseCode::NoError.0, &[], &[], &[], false);

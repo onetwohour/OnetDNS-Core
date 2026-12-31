@@ -24,7 +24,7 @@ pub(crate) fn udp_exchange(
     // Opening a socket counts too, as it can take long.
     let deadline = deadline_after(timeout);
     let resp = udp_roundtrip(upstream, wire, deadline, patience, |bytes| {
-        let resp = Message::parse_udp_reply(bytes)?;
+        let resp = Message::parse_udp_reply(bytes, None)?;
         validate_response(request, &resp, Some(wire_id)).ok()?;
         Some(resp)
     })?;

@@ -1,11 +1,14 @@
 use super::*;
 use crate::native::testing::{
-    big_zone_store, ctx, negative_soa_ttl, q, server, server_over, shared_filter, WireDisposition,
+    big_zone_store, ctx, fixed_answer_cache, negative_soa_ttl, q, server, server_over,
+    shared_filter, update_features, TestLane, WireDisposition,
 };
+use crate::resolver::chain::Chain;
 use crate::resolver::testing::over;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use onetdns_core::poll::Poller;
 use onetdns_core::{BlockResponse, SnapshotCell};
 use onetdns_dnssec::tsig;
 use onetdns_proto::{
@@ -17,6 +20,90 @@ use onetdns_security::IpAcl;
 
 use crate::native::{NativeFeatures, NativeServer};
 use crate::resolver::testing::Resolver;
+
+/// Each is asked twice, as the second comes from the cache.
+#[test]
+fn an_answer_the_server_changed_goes_out_as_changed() {
+    struct TwoAddresses;
+    impl Resolver for TwoAddresses {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            let mut answer = base_response(request);
+            let asked = &request.questions[0];
+            for address in [[10, 0, 0, 1], [9, 9, 9, 9]] {
+                let rdata = ApRData::A(address.into());
+                if asked.qtype == RecordType::A {
+                    let record = ApRecord::new(asked.name.clone(), 300, rdata);
+                    answer.answers.push(record);
+                }
+            }
+            let soa = negative_soa(asked.name.clone(), ApName::root(), ApName::root(), 300);
+            answer.authorities.push(soa);
+            Some(answer)
+        }
+    }
+
+    type Change = fn(&mut NativeFeatures);
+    let changes: [(&str, Change, RecordType, [&[&str]; 2]); 3] = [
+        (
+            "사설 주소 제거",
+            |features| features.rebind_protection = true,
+            RecordType::A,
+            [&["9.9.9.9"], &["9.9.9.9"]],
+        ),
+        (
+            "순서 돌리기",
+            |features| features.rrset_roundrobin = true,
+            RecordType::A,
+            [&["10.0.0.1", "9.9.9.9"], &["9.9.9.9", "10.0.0.1"]],
+        ),
+        (
+            "DNS64",
+            |features| {
+                features.dns64_prefix =
+                    Some([0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            },
+            RecordType::AAAA,
+            [&["64:ff9b::a00:1", "64:ff9b::909:909"]; 2],
+        ),
+    ];
+    for (name, change, qtype, expected) in changes {
+        let cache = crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400);
+        let server = server_over("", over(Arc::new(TwoAddresses), cache));
+        update_features(&server, |features| {
+            features.lanes.wire = true;
+            change(features);
+        });
+        let poller = Poller::new().unwrap();
+        let mut lane = TestLane::new(&server, &poller);
+        let mut request = q("changed.example");
+        request.questions[0].qtype = qtype;
+        for expected in expected {
+            lane.submit(&request);
+            lane.finish();
+            let sent = lane.out.sent.remove(0);
+            let sent: Vec<_> = answer_ips(&sent.answers).collect();
+            let expected: Vec<IpAddr> = expected.iter().map(|ip| ip.parse().unwrap()).collect();
+            assert_eq!(sent, expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_became_servfail_goes_out_empty() {
+    let server = server_over("", fixed_answer_cache());
+    update_features(&server, |features| features.padding_block = 1 << 17);
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let mut edns = Edns::default();
+    edns.options.push((onetdns_proto::EDNS_PADDING, Vec::new()));
+    let mut request = q("padded.example");
+    request.additionals.push(edns.try_to_record().unwrap());
+    lane.submit(&request);
+    lane.finish();
+    let sent = lane.out.sent.remove(0);
+    assert_eq!(sent.header.rcode, ResponseCode::ServFail.0);
+    assert!(sent.answers.is_empty(), "캐시에 담긴 답을 냈습니다");
+}
 
 #[test]
 fn a_tsig_of_the_upstream_reaches_no_client() {
@@ -501,12 +588,20 @@ fn axfr_multi_envelope_tsig_chain_verifies() {
     }
 }
 
+fn minimal_responses() -> NativeFeatures {
+    let mut chain = Chain::default();
+    chain.minimal_responses = true;
+    NativeFeatures {
+        chain: Arc::new(chain),
+        ..NativeFeatures::default()
+    }
+}
+
 #[test]
 fn postprocess_minimal_responses_and_padding() {
     let mut f = NativeFeatures {
-        minimal_responses: true,
         padding_block: 128,
-        ..NativeFeatures::default()
+        ..minimal_responses()
     };
 
     let mut msg = Message::query(9, ApName::from_str("x.test").unwrap(), RecordType::A);
@@ -545,7 +640,7 @@ fn postprocess_minimal_responses_and_padding() {
     msg2.additionals
         .push(Edns::default().try_to_record().unwrap());
     let plain = Message::query(9, ApName::from_str("x.test").unwrap(), RecordType::A);
-    f.minimal_responses = false;
+    f.chain = Arc::default();
     let before = msg2.try_encode().unwrap().len();
     postprocess(&f, &mut msg2, &plain);
     assert_eq!(
@@ -557,10 +652,7 @@ fn postprocess_minimal_responses_and_padding() {
 
 #[test]
 fn minimal_responses_keep_what_the_answer_needs() {
-    let f = NativeFeatures {
-        minimal_responses: true,
-        ..NativeFeatures::default()
-    };
+    let f = minimal_responses();
     let name = |text: &str| ApName::from_str(text).unwrap();
     let request = Message::query(9, name("x.test"), ApRt::A);
     let response = |answer: ApRData, authorities: Vec<ApRData>| {
@@ -662,18 +754,13 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         Arc::new(CloakedAnswer),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let cache = layer.handle().clone();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         layer,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
 
     let packet = Message::query(
         0x21,
@@ -732,7 +819,6 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         Arc::new(CloakedAnswer),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let plain_cache = plain_layer.handle().clone();
     let plain = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
@@ -743,11 +829,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         vec![],
         plain_layer,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        plain_cache,
-    )));
+    );
     let mut out3 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         plain.handle_wire(&packet, &ctx(), &mut out3, onetdns_runtime::Now::read()),

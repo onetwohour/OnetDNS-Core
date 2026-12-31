@@ -5,7 +5,7 @@ pub mod client;
 mod counter;
 pub mod flight;
 pub mod fs;
-#[cfg(feature = "fuzz")]
+#[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 mod hex;
 pub mod ipnet;
@@ -18,6 +18,7 @@ pub mod log;
 pub mod mac;
 pub mod memory;
 pub mod ml_dsa;
+pub mod order;
 pub mod origin;
 pub mod pace;
 pub mod places;

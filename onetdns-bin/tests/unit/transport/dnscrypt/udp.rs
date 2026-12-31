@@ -11,7 +11,6 @@ use onetdns_runtime::{Now, RequestCtx};
 use onetdns_security::IpAcl;
 
 use super::*;
-use crate::cache::wire::WireEntryFactory;
 use crate::native::testing::WireDisposition;
 use crate::native::{Base, NativeServer};
 use crate::resolver::testing::over;
@@ -194,8 +193,7 @@ fn caching(upstream: SocketAddr) -> Arc<NativeServer> {
         Base::from(forwarder),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let cache = layer.handle().clone();
-    let server = NativeServer::over(
+    Arc::new(NativeServer::over(
         Arc::new(onetdns_filter::SharedFilter::from_pointee(
             onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
         )),
@@ -203,9 +201,7 @@ fn caching(upstream: SocketAddr) -> Arc<NativeServer> {
         vec![],
         layer,
         60,
-    );
-    let factory = WireEntryFactory::new(0, 86_400);
-    Arc::new(server.with_wire_fast_path(Some((factory, cache))))
+    ))
 }
 
 #[test]

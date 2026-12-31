@@ -1,5 +1,4 @@
 use super::*;
-use crate::cache::wire::WireEntryFactory;
 use crate::cache::CacheLayer;
 use crate::resolver::chain::Backend;
 use crate::resolver::testing::over;
@@ -211,26 +210,6 @@ fn one_query_decides_access_once() {
 }
 
 #[test]
-fn a_new_chain_comes_with_its_own_cache() {
-    let chain = || {
-        over(
-            Arc::new(FixedAnswer),
-            CacheLayer::new(16, 1, 0, 300, 0, 300),
-        )
-    };
-    let server = server_over("", chain());
-    let started = server.features.load();
-    update_features(&server, |features| {
-        features.adopt_chain(chain().into(), WireEntryFactory::new(0, 300));
-    });
-    let adopted = server.features.load();
-    assert!(!Arc::ptr_eq(&started.chain, &adopted.chain));
-    let (_, wire) = adopted.wire.as_ref().unwrap();
-    assert!(wire.ptr_eq(adopted.chain.cache().unwrap()));
-    assert!(!wire.ptr_eq(started.chain.cache().unwrap()));
-}
-
-#[test]
 fn a_new_chain_applies_the_new_ttl_policy() {
     let server = server_over("", Chain::default());
     let request = Message::query(1, ApName::from_str("ttl-swap.example").unwrap(), ApRt::A);
@@ -241,7 +220,7 @@ fn a_new_chain_applies_the_new_ttl_policy() {
         let chain = over(Arc::new(FixedAnswer), layer).into();
         update_features(&server, |features| {
             features.wire_epoch += 1;
-            features.adopt_chain(chain, WireEntryFactory::new(0, longest));
+            features.chain = Arc::new(chain);
         });
         for _ in 0..2 {
             output.clear();

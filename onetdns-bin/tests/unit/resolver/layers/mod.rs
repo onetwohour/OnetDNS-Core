@@ -63,7 +63,10 @@ fn stub_and_split_routing_preserve_raw_name_octets() {
         )
         .unwrap(),
     );
-    let split = over(split, LocalAddressLayer::new(addresses, None));
+    let split = over(
+        split,
+        LocalAddressLayer::new(addresses, crate::cache::CacheHandle::empty()),
+    );
     assert!(matches!(
         split.resolve(&request(valid)).unwrap().answers[0].rdata,
         RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 1)

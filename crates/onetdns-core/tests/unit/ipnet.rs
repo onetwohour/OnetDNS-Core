@@ -15,7 +15,24 @@ fn net_index_picks_what_a_scan_for_the_longest_network_picks() {
     .iter()
     .map(|net| net.parse().unwrap())
     .collect();
-    let index = NetIndex::new(&nets);
+    let agrees = |nets: &[IpNet], address: &str| {
+        let index = NetIndex::new(nets);
+        let address: IpAddr = address.parse().unwrap();
+        let scanned = nets
+            .iter()
+            .enumerate()
+            .filter(|(_, net)| net.contains(&address))
+            .max_by_key(|(_, net)| net.prefix_len())
+            .map(|(position, net)| (net.prefix_len(), position));
+        assert_eq!(index.longest(&address), scanned, "{address}");
+        assert_eq!(index.contains(&address), scanned.is_some(), "{address}");
+    };
+    let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = nets.iter().partition(|net| net.network.is_ipv4());
+    let narrow: Vec<IpNet> = nets.iter().filter(|net| net.prefix > 0).copied().collect();
+    let sixteens: Vec<IpNet> = (0..=255)
+        .rev()
+        .map(|low| IpNet::new([10, low, 0, 0].into(), 16).unwrap())
+        .collect();
     for address in [
         "10.1.2.3",
         "10.1.2.4",
@@ -26,20 +43,12 @@ fn net_index_picks_what_a_scan_for_the_longest_network_picks() {
         "2001:db9::1",
         "::ffff:10.1.2.3",
     ] {
-        let address: IpAddr = address.parse().unwrap();
-        let scanned = nets
-            .iter()
-            .enumerate()
-            .filter(|(_, net)| net.contains(&address))
-            .max_by_key(|(_, net)| net.prefix_len())
-            .map(|(position, net)| (net.prefix_len(), position));
-        assert_eq!(index.longest(&address), scanned, "{address}");
+        for nets in [&nets, &v4, &v6, &narrow, &sixteens, &Vec::new()] {
+            agrees(nets, address);
+        }
     }
-    assert_eq!(index.longest(&"10.1.7.7".parse().unwrap()), Some((16, 4)));
-    assert_eq!(
-        NetIndex::new(&[]).longest(&"10.0.0.1".parse().unwrap()),
-        None
-    );
+    let later = NetIndex::new(&nets).longest(&"10.1.7.7".parse().unwrap());
+    assert_eq!(later, Some((16, 4)));
 }
 
 #[test]

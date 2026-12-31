@@ -1,54 +1,9 @@
 use super::*;
+use crate::cache::testing::{address, query, OLD};
+use crate::cache::{CacheHandle, CacheLayer};
 use crate::native::ResolveOutcome;
-use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType};
-use std::time::Duration;
-
-#[test]
-fn wire_entry_fixed_overhead_stays_small() {
-    assert_eq!(
-        std::mem::size_of::<WireEntry>(),
-        std::mem::size_of::<usize>(),
-        "WireEntry owner는 캐시 맵의 값을 넓히지 않는 thin pointer여야 합니다"
-    );
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(
-        std::mem::size_of::<WireAllocation>(),
-        32,
-        "wire 단일 할당 header가 커졌습니다"
-    );
-    assert_eq!(
-        wire_allocation_layout(62).unwrap().size(),
-        std::mem::size_of::<WireAllocation>() + 62
-    );
-}
-
-#[test]
-fn entry_age_keeps_ttl_boundaries_and_fails_closed() {
-    let request = Message::query(7, Name::from_str("age.example").unwrap(), RecordType::A);
-    let inserted = Uptime::now();
-    let entry = WireEntryFactory::new(0, 86_400)
-        .prepare(&response_wire(&request, 300), 1, &[], inserted, u32::MAX)
-        .unwrap();
-    assert_eq!(
-        entry.elapsed_secs(inserted + Duration::from_nanos(4_999_999_999)),
-        4,
-        "TTL 경계 직전에는 아직 다음 초로 넘어가면 안 됩니다"
-    );
-    assert_eq!(
-        entry.elapsed_secs(inserted + Duration::from_secs(5)),
-        5,
-        "정확한 TTL 경계에서는 만료 초에 도달해야 합니다"
-    );
-    assert_eq!(
-        entry.elapsed_secs(inserted.checked_sub(Duration::from_nanos(1)).unwrap()),
-        0,
-        "저장한 때보다 이른 시각을 넘겨도 수명을 늘리지 않습니다"
-    );
-    assert!(
-        entry.elapsed_secs(inserted + Duration::MAX) >= entry.lifetime_secs(),
-        "시계 범위를 넘긴 시각에서는 캐시를 만료해야 합니다"
-    );
-}
+use onetdns_core::Uptime;
+use onetdns_proto::{Edns, Message, Name, Writer};
 
 fn query_wire(name: &str, qtype: RecordType, edns: bool) -> Vec<u8> {
     let mut message = Message::query(0x1234, Name::from_str(name).unwrap(), qtype);
@@ -65,18 +20,6 @@ fn query_wire(name: &str, qtype: RecordType, edns: bool) -> Vec<u8> {
     message.try_encode().unwrap()
 }
 
-fn response_wire(request: &Message, ttl: u32) -> Vec<u8> {
-    let mut response = request.clone();
-    response.header.response = true;
-    response.header.recursion_available = true;
-    response.answers.push(Record::new(
-        request.questions[0].name.clone(),
-        ttl,
-        RData::A(std::net::Ipv4Addr::new(192, 0, 2, 7)),
-    ));
-    response.try_encode().unwrap()
-}
-
 #[test]
 fn scan_accepts_plain_and_edns_queries() {
     let plain = query_wire("host.example", RecordType::A, false);
@@ -86,11 +29,41 @@ fn scan_accepts_plain_and_edns_queries() {
 
     let edns = query_wire("host.example", RecordType::A, true);
     let scanned_edns = scan_query(&edns).expect("EDNS 질의 스캔");
-    assert_ne!(
+    assert_eq!(
         scanned.key(),
         scanned_edns.key(),
-        "EDNS 유무는 키를 구분한다"
+        "OPT는 내보낼 때 붙이므로 EDNS 유무는 키를 나누지 않습니다"
     );
+}
+
+#[test]
+fn an_opt_is_written_as_the_encoder_writes_it() {
+    let request = query("opt.example");
+    let reasons: [&[(u16, Vec<u8>)]; 2] = [&[], &[(15, vec![0, 3, b'x']), (15, vec![0, 7])]];
+    for (glues, options) in reasons.into_iter().enumerate() {
+        for dnssec_ok in [false, true] {
+            let edns = Edns {
+                udp_payload: 1232,
+                dnssec_ok,
+                options: options.to_vec(),
+                ..Default::default()
+            };
+            let mut answer = address(&request, 300, OLD);
+            let glue = answer.answers[0].clone();
+            answer.additionals.extend(vec![glue; glues]);
+            let mut wire = answer.try_encode().unwrap();
+            answer.additionals.push(edns.try_to_record().unwrap());
+            let encoded: Vec<u8> = options
+                .iter()
+                .flat_map(|(code, data)| {
+                    let len = (data.len() as u16).to_be_bytes();
+                    [&code.to_be_bytes()[..], &len, data].concat()
+                })
+                .collect();
+            push_opt(&mut wire, 1232, dnssec_ok, &encoded);
+            assert_eq!(wire, answer.try_encode().unwrap());
+        }
+    }
 }
 
 #[test]
@@ -108,7 +81,11 @@ fn scan_inline_key_boundary_falls_back_without_rejecting_dns() {
     for edns in [false, true] {
         let edge = query_wire(&"a".repeat(57), RecordType::A, edns);
         let scanned = scan_query(&edge).expect("64바이트 키");
-        assert_eq!(scanned.key().len(), INLINE_KEY_CAPACITY, "EDNS {edns}");
+        assert_eq!(
+            scanned.key().len(),
+            INLINE_REQUEST_KEY_CAPACITY,
+            "EDNS {edns}"
+        );
 
         let long = query_wire(&"a".repeat(58), RecordType::A, edns);
         assert!(Message::parse(&long).is_ok(), "정상 DNS 질의, EDNS {edns}");
@@ -141,310 +118,57 @@ fn scan_rejects_semantic_edns_and_multi_question() {
     assert!(scan_query(&any).is_none(), "ANY는 슬로우패스");
 }
 
-#[test]
-fn scan_rejects_ra_and_extended_rcode() {
-    let mut message = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-    message
-        .additionals
-        .push(Edns::default().try_to_record().unwrap());
-    let packet = message.try_encode().unwrap();
-    assert!(
-        scan_query(&packet).is_some(),
-        "대조군이 무효입니다: 평범한 EDNS 질의"
-    );
-
-    let mut with_ra = packet.clone();
-    with_ra[3] |= 0x80;
-    assert!(scan_query(&with_ra).is_none(), "RA 를 켠 질의를 받았습니다");
-
-    // OPT is last; its TTL's first byte is the upper 8 bits of RCODE.
-    let ttl = packet.len() - (4 + 2);
-    assert_eq!(
-        &packet[ttl - 4..ttl - 2],
-        &[0, 41],
-        "대조군이 무효입니다: OPT 위치"
-    );
-    let mut with_extended_rcode = packet;
-    with_extended_rcode[ttl] = 1;
-    assert!(
-        scan_query(&with_extended_rcode).is_none(),
-        "확장 RCODE 가 0 이 아닌 질의를 받았습니다"
-    );
-}
-
-#[test]
-fn store_and_emit_patch_id_case_and_ttl() {
-    let request = Message::query(7, Name::from_str("host.example").unwrap(), RecordType::A);
-    let request_wire = request.try_encode().unwrap();
-    let scanned = scan_query(&request_wire).unwrap();
-    let wire = response_wire(&request, 300);
-
-    let t0 = Uptime::now();
-    let entry = WireEntryFactory::new(0, 86_400)
-        .prepare(&wire, 1, b"answers", t0, u32::MAX)
-        .expect("저장 가능한 wire 응답");
-    assert_eq!(entry.log_answers(), b"answers");
-
-    let request2 = Message::query(9, Name::from_str("HOST.EXAMPLE").unwrap(), RecordType::A);
-    let request2_wire = request2.try_encode().unwrap();
-    let scanned2 = scan_query(&request2_wire).unwrap();
-    assert_eq!(scanned.key(), scanned2.key());
-
-    let mut out = Writer::with_limit(1232);
-    entry.emit_at_age(
-        &scanned2,
-        entry.elapsed_secs(t0 + Duration::from_secs(10)),
-        &mut out,
-    );
-    let parsed = Message::parse(&out.buf).expect("패치된 응답 파싱");
-    assert_eq!(parsed.header.id, 9);
-    assert_eq!(parsed.answers.len(), 1);
-    assert_eq!(parsed.answers[0].ttl, 290, "TTL은 경과 시간만큼 감소");
-    assert_eq!(
-        parsed.questions[0].name.to_ascii_lower(),
-        "host.example",
-        "응답 질의 이름은 요청 케이스 구간을 그대로 반영"
-    );
-
-    assert_eq!(&out.buf[12..12 + scanned2.qname.len()], scanned2.qname);
-}
-
-#[test]
-fn wire_entry_clone_drop_keeps_single_allocation_alive_across_threads() {
-    let request = Message::query(7, Name::from_str("clone.example").unwrap(), RecordType::A);
-    let wire = response_wire(&request, 300);
-    let entry = WireEntryFactory::new(0, 86_400)
-        .prepare(&wire, 7, b"answers", Uptime::now(), u32::MAX)
-        .unwrap();
-    let survivor = entry.clone();
-    assert!(WireEntry::ptr_eq(&entry, &survivor));
-    drop(entry);
-    assert_eq!(survivor.log_answers(), b"answers");
-
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            let owner = survivor.clone();
-            scope.spawn(move || {
-                for _ in 0..10_000 {
-                    let clone = owner.clone();
-                    assert!(WireEntry::ptr_eq(&owner, &clone));
-                    assert!(clone.matches_filter(7));
-                }
-            });
-        }
-    });
-    assert_eq!(survivor.log_answers(), b"answers");
-}
-
-#[test]
-fn zero_max_ttl_disables_wire_storage() {
-    let request = Message::query(7, Name::from_str("host.example").unwrap(), RecordType::A);
-    let wire = response_wire(&request, 300);
-    let now = Uptime::now();
-
-    assert!(
-        WireEntryFactory::new(0, 0)
-            .prepare(&wire, 0, &[], now, u32::MAX)
-            .is_none(),
-        "max_ttl=0이면 wire 캐시를 사용하지 않아야 함"
-    );
-}
-
-#[test]
-fn wire_entry_caps_ttl_visible_to_clients() {
-    let request = Message::query(7, Name::from_str("host.example").unwrap(), RecordType::A);
-    let request_wire = request.try_encode().unwrap();
-    let scanned = scan_query(&request_wire).unwrap();
-    let wire = response_wire(&request, 300);
-    let now = Uptime::now();
-    let entry = WireEntryFactory::new(0, 5)
-        .prepare(&wire, 0, &[], now, u32::MAX)
-        .expect("wire 항목 생성");
-    let mut output = Writer::with_limit(1232);
-
-    entry.emit_at_age(&scanned, entry.elapsed_secs(now), &mut output);
-
-    let response = Message::parse(&output.buf).unwrap();
-    assert_eq!(response.answers[0].ttl, 5);
-}
-
-#[test]
-fn the_opt_of_an_answer_does_not_age() {
-    let mut request = Message::query(7, Name::from_str("host.example").unwrap(), RecordType::A);
-    let edns = Edns {
-        dnssec_ok: true,
-        ..Default::default()
-    };
-    request.additionals.push(edns.try_to_record().unwrap());
-    let request_wire = request.try_encode().unwrap();
-    let entry = WireEntryFactory::new(0, 300)
-        .prepare(
-            &response_wire(&request, 300),
-            0,
-            &[],
-            Uptime::now(),
-            u32::MAX,
-        )
-        .unwrap();
-    let mut output = Writer::new();
-    entry.emit_at_age(&scan_query(&request_wire).unwrap(), 10, &mut output);
-
-    let response = Message::parse(&output.buf).unwrap();
-    assert_eq!(response.answers[0].ttl, 290);
-    assert_eq!(response.opt().unwrap().ttl, request.opt().unwrap().ttl);
-}
-
-#[test]
-fn structured_cache_lifetime_caps_shared_wire_entry() {
-    let request = Message::query(7, Name::from_str("signed.example").unwrap(), RecordType::A);
-    let request_wire = request.try_encode().unwrap();
-    let scanned = scan_query(&request_wire).unwrap();
-    let wire = response_wire(&request, 300);
-    let now = Uptime::now();
-    let entry = WireEntryFactory::new(0, 86_400)
-        .prepare(&wire, 0, &[], now, 5)
-        .expect("구조화 캐시 수명으로 제한된 wire 항목");
-
-    let mut out = Writer::with_limit(1232);
-    entry.emit_at_age(&scanned, entry.elapsed_secs(now), &mut out);
-    assert_eq!(Message::parse(&out.buf).unwrap().answers[0].ttl, 5);
-    entry.emit_at_age(
-        &scanned,
-        entry.elapsed_secs(now + Duration::from_secs(4)),
-        &mut out,
-    );
-    assert_eq!(Message::parse(&out.buf).unwrap().answers[0].ttl, 1);
-
-    assert!(
-        entry.elapsed_secs(now + Duration::from_secs(5)) >= entry.lifetime_secs(),
-        "wire TTL이 길어도 DNSSEC 등을 반영한 구조화 캐시 수명을 넘으면 안 됩니다"
-    );
-}
-
-#[test]
-fn expiry_and_filter_generation_invalidate() {
-    let request = Message::query(3, Name::from_str("ttl.example").unwrap(), RecordType::A);
-    let wire = response_wire(&request, 5);
-
-    let t0 = Uptime::now();
-    let entry = WireEntryFactory::new(0, 86_400)
-        .prepare(&wire, 1, &[], t0, u32::MAX)
-        .unwrap();
-    assert!(entry.matches_filter(1));
-    assert!(
-        entry.elapsed_secs(t0 + Duration::from_secs(5)) >= entry.lifetime_secs(),
-        "최소 TTL 경과 후 만료"
-    );
-}
-
-#[test]
-fn truncated_or_negative_responses_are_not_stored() {
-    let request = Message::query(4, Name::from_str("neg.example").unwrap(), RecordType::A);
-
-    let mut negative = request.clone();
-    negative.header.response = true;
-    negative.header.rcode = 3;
-    let factory = WireEntryFactory::new(0, 86_400);
-    let t0 = Uptime::now();
-    assert!(
-        factory
-            .prepare(&negative.try_encode().unwrap(), 1, &[], t0, u32::MAX,)
-            .is_none(),
-        "NXDOMAIN은 저장 안 함"
-    );
-
-    let mut truncated = response_wire(&request, 300);
-    truncated[2] |= 0x02;
-    assert!(
-        factory.prepare(&truncated, 1, &[], t0, u32::MAX).is_none(),
-        "TC 응답은 저장 안 함"
-    );
-
-    let zero_ttl = response_wire(&request, 0);
-    assert!(
-        factory.prepare(&zero_ttl, 1, &[], t0, u32::MAX).is_none(),
-        "TTL 0은 저장 안 함"
-    );
+fn cached(request: &Message, vouched: bool) -> CacheHandle {
+    let layer = CacheLayer::new(1024, 8, 0, 3600, 0, 3600);
+    let cache = layer.handle().clone();
+    let answer = ResolveOutcome::Response(address(request, 300, OLD));
+    let kept = cache.keep(cache.epoch(), request, answer);
+    if vouched {
+        cache.vouch(&kept, 1);
+    }
+    cache
 }
 
 #[test]
 #[ignore = "마이크로벤치: cargo test -p onetdns --release -- --ignored --nocapture"]
 fn bench_wire_fast_path_hit() {
+    use std::hint::black_box;
     use std::time::Instant;
 
-    let request = Message::query(
-        0x1234,
-        Name::from_str("www.example.com").unwrap(),
-        RecordType::A,
-    );
+    let request = query("www.example.com");
     let request_wire = request.try_encode().unwrap();
-    let scanned = scan_query(&request_wire).unwrap();
-    let response = response_wire(&request, 300);
+    let cache = cached(&request, true);
     let now = Uptime::now();
-    let cache_layer = crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600);
-    let cache = cache_layer.handle().clone();
-    let mut stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
-    cache.keep(cache.epoch(), &request, &mut stored);
-    let candidate = cache
-        .wire_candidate(cache.hashed(scanned.key()), now)
-        .unwrap();
-    let entry = WireEntryFactory::new(0, 3600)
-        .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
-        .unwrap();
-    assert!(cache.promote_wire(
-        cache.epoch(),
-        cache.hashed(scanned.key()),
-        &candidate,
-        entry
-    ));
-
-    use std::hint::black_box;
     let mut out = Writer::with_limit(1232);
-    let warmup = 100_000u128;
-    for _ in 0..warmup {
-        let s = scan_query(&request_wire).unwrap();
-        if let Some(hit) = cache.wire_get(cache.hashed(s.key()), 1, now) {
-            hit.entry().emit_at_age(&s, hit.elapsed_secs(), &mut out);
+    let hit = |out: &mut Writer| {
+        let scanned = scan_query(black_box(&request_wire)).unwrap();
+        let hit = cache.wire_get(cache.hashed(scanned.key()), 1, now).unwrap();
+        hit.write(&scanned, true, 1232, out);
+        black_box(&out.buf);
+    };
+    let iters = 3_000_000u32;
+    let per_run = |run: &mut dyn FnMut()| {
+        let started = Instant::now();
+        for _ in 0..iters {
+            run();
         }
-    }
-
-    let iters = 3_000_000u128;
-    let mut sink = 0u64;
-
-    let t = Instant::now();
-    for _ in 0..iters {
-        let s = scan_query(black_box(&request_wire)).unwrap();
-        if let Some(hit) = cache.wire_get(cache.hashed(s.key()), 1, now) {
-            hit.entry().emit_at_age(&s, hit.elapsed_secs(), &mut out);
-            sink = sink.wrapping_add(out.buf.len() as u64);
-        }
-    }
-    let full = t.elapsed().as_nanos() as f64 / iters as f64;
-
-    let t = Instant::now();
-    for _ in 0..iters {
-        let s = scan_query(black_box(&request_wire)).unwrap();
-        sink = sink.wrapping_add(black_box(s.key().len()) as u64);
-    }
-    let scan = t.elapsed().as_nanos() as f64 / iters as f64;
-
-    let t = Instant::now();
-    for _ in 0..iters {
-        let s = scan_query(black_box(&request_wire)).unwrap();
-        let hit = cache.wire_get(cache.hashed(s.key()), 1, now).unwrap();
-        sink = sink.wrapping_add(black_box(hit.entry().log_answers().len()) as u64);
-    }
-    let scan_get = t.elapsed().as_nanos() as f64 / iters as f64;
-
-    let t = Instant::now();
-    for _ in 0..iters {
-        let read = black_box(onetdns_runtime::Now::read());
-        sink = sink.wrapping_add(read.uptime.saturating_duration_since(now).as_nanos() as u64);
-    }
-    let clock = t.elapsed().as_nanos() as f64 / iters as f64;
-
+        started.elapsed().as_nanos() as f64 / f64::from(iters)
+    };
+    per_run(&mut || hit(&mut out));
+    let full = per_run(&mut || hit(&mut out));
+    let scan = per_run(&mut || {
+        black_box(scan_query(black_box(&request_wire)).unwrap().key().len());
+    });
+    let scan_get = per_run(&mut || {
+        let scanned = scan_query(black_box(&request_wire)).unwrap();
+        let hit = cache.wire_get(cache.hashed(scanned.key()), 1, now).unwrap();
+        black_box(hit.wire_len(None));
+    });
+    let clock = per_run(&mut || {
+        black_box(onetdns_runtime::Now::read());
+    });
     println!(
-        "wire hit: full={full:.1}ns scan={scan:.1}ns get={:.1}ns emit={:.1}ns clock={clock:.1}ns ({:.1} Mops/s) sink={sink}",
+        "wire hit: full={full:.1}ns scan={scan:.1}ns get={:.1}ns emit={:.1}ns clock={clock:.1}ns ({:.1} Mops/s)",
         scan_get - scan,
         full - scan_get,
         1000.0 / full,
@@ -458,41 +182,14 @@ fn bench_hits_on_one_name_from_many_threads() {
     use std::sync::Barrier;
     use std::time::Instant;
 
-    const ITERS: u32 = 1_000_000;
-    let request = Message::query(
-        0x1234,
-        Name::from_str("www.example.com").unwrap(),
-        RecordType::A,
-    );
-    let request_wire = request.try_encode().unwrap();
-    let scanned = scan_query(&request_wire).unwrap();
-    let response = response_wire(&request, 300);
-    let stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
-    let now = Uptime::now();
-    let layer = || crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600);
-    let (wire_layer, structured_layer) = (layer(), layer());
-    let (wire, structured) = (
-        wire_layer.handle().clone(),
-        structured_layer.handle().clone(),
-    );
-    for cache in [&wire, &structured] {
-        cache.keep(cache.epoch(), &request, &mut stored.clone());
-    }
-    let candidate = wire
-        .wire_candidate(wire.hashed(scanned.key()), now)
-        .unwrap();
-    let entry = WireEntryFactory::new(0, 3600)
-        .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
-        .unwrap();
-    assert!(wire.promote_wire(wire.epoch(), wire.hashed(scanned.key()), &candidate, entry));
-
-    let run = |label: &str, hit: &(dyn Fn(&mut Writer) + Sync)| {
+    fn run<H: FnMut(&mut Writer)>(label: &str, client: impl Fn() -> H + Sync) {
+        const ITERS: u32 = 1_000_000;
         for threads in [1, 2, 4, 8, 16] {
             let barrier = Barrier::new(threads + 1);
             let started = std::thread::scope(|scope| {
                 for _ in 0..threads {
-                    let barrier = &barrier;
-                    scope.spawn(move || {
+                    scope.spawn(|| {
+                        let mut hit = client();
                         let mut out = Writer::with_limit(1232);
                         barrier.wait();
                         for _ in 0..ITERS {
@@ -509,39 +206,44 @@ fn bench_hits_on_one_name_from_many_threads() {
                 threads as f64 * 1000.0 / per_thread
             );
         }
-    };
-    run("wire hit", &|out| {
-        let s = scan_query(black_box(&request_wire)).unwrap();
-        let hit = wire.wire_get(wire.hashed(s.key()), 1, now).unwrap();
-        hit.entry().emit_at_age(&s, hit.elapsed_secs(), out);
-        black_box(&out.buf);
+    }
+
+    let request = query("www.example.com");
+    let request_wire = request.try_encode().unwrap();
+    let (wire, structured) = (cached(&request, true), cached(&request, false));
+    let now = Uptime::now();
+    run("wire hit", || {
+        |out: &mut Writer| {
+            let scanned = scan_query(black_box(&request_wire)).unwrap();
+            let hit = wire.wire_get(wire.hashed(scanned.key()), 1, now).unwrap();
+            hit.write(&scanned, true, 1232, out);
+            black_box(&out.buf);
+        }
     });
-    run("structured hit", &|_| {
-        black_box(structured.stored_outcome(black_box(&request)).unwrap());
+    run("structured hit", || {
+        let (request, structured) = (Message::parse(&request_wire).unwrap(), &structured);
+        move |_: &mut Writer| {
+            black_box(structured.stored_outcome(black_box(&request)).unwrap());
+        }
     });
 }
 
 #[test]
-fn scan_and_store_never_panic_on_malformed_bytes() {
+fn scan_never_panics_on_malformed_bytes() {
     use onetdns_core::fuzz::{havoc, Rng};
 
     let query_seed = query_wire("host.example", RecordType::A, true);
-    let response_seed = {
-        let req = Message::query(1, Name::from_str("host.example").unwrap(), RecordType::A);
-        response_wire(&req, 300)
-    };
-    let factory = WireEntryFactory::new(0, 3600);
-    let now = Uptime::now();
+    let request = query("host.example");
+    let response_seed = address(&request, 300, OLD).try_encode().unwrap();
     let mut rng = Rng::new(0x0BAD_F00D_1234_5678);
     for i in 0..20_000u32 {
-        let b = match i % 3 {
+        let packet = match i % 3 {
             0 => rng.rand_bytes(64),
             1 => havoc(&mut rng, &query_seed),
             _ => havoc(&mut rng, &response_seed),
         };
-        if let Some(q) = scan_query(&b) {
-            let _ = q.key();
+        if let Some(scanned) = scan_query(&packet) {
+            let _ = scanned.key();
         }
-        let _ = factory.prepare(&b, 1, &[], now, u32::MAX);
     }
 }

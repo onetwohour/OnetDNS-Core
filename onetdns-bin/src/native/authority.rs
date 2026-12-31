@@ -19,14 +19,13 @@ use onetdns_proto::{
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
+use crate::cache::wire::EMPTY_OPT_LEN;
 use crate::native::handler::WirePacket;
 use crate::native::observe::{
     scanned_query_flags, wire_rcode, wire_response_flags, wire_size, QueryLog,
 };
 use crate::native::response::{edns_error_resp, error_resp, finalize, with_ede};
-use crate::native::{
-    records_resp, Cx, NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN,
-};
+use crate::native::{records_resp, Cx, NativeFeatures, NativeServer, DDR_OWNER_WIRE};
 use crate::resolver::layers::authority_message;
 
 const NOTIFY: u8 = 4;
@@ -82,7 +81,7 @@ impl NativeServer {
                 if edns.dnssec_ok
                     || edns.has_options
                     || usize::from(edns.udp_payload) < onetdns_runtime::SERVER_UDP_MAX
-                    || packet.bytes.len() != bare_len + EMPTY_OPT_WIRE_LEN
+                    || packet.bytes.len() != bare_len + EMPTY_OPT_LEN
                 {
                     return false;
                 }

@@ -3,7 +3,7 @@ use onetdns_runtime::Now;
 
 fn counted_server(block_list: &str, limiter: &Arc<CountingLimiter>) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
@@ -11,10 +11,6 @@ fn counted_server(block_list: &str, limiter: &Arc<CountingLimiter>) -> NativeSer
         backend,
         60,
     )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )))
 }
 
 fn local_within(

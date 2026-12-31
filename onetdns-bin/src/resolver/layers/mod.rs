@@ -62,7 +62,7 @@ fn suffix_starts(wire: &[u8]) -> impl Iterator<Item = usize> + '_ {
 }
 
 fn retarget_message(mut response: Message, request: &Message) -> Message {
-    crate::cache::retarget(&mut response, request);
+    crate::native::retarget(&mut response, request);
     response
 }
 

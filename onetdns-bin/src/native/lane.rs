@@ -11,7 +11,6 @@ use onetdns_core::Snapshot;
 use onetdns_proto::{Message, RecordType, Writer};
 use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag};
 
-use crate::cache::WireStamp;
 use crate::native::handler::{asks_transfer, is_signed, WirePacket};
 use crate::native::net::{aside, Cx, LaneNet};
 use crate::native::observe::{tap, QueryLog};
@@ -43,7 +42,7 @@ struct LaneQuery {
     raw: Option<Box<[u8]>>,
     request: Message,
     features: Snapshot<NativeFeatures>,
-    stamp: Option<WireStamp>,
+    missed: Option<u64>,
 }
 
 pub(super) fn open<'a>(server: &'a NativeServer, net: Rc<LaneNet<'a>>) -> impl Lane + 'a {
@@ -88,7 +87,7 @@ fn serve<'a>(
         };
         let mut out = net.out.borrow_mut();
         let transport = ctx.transport;
-        let wire = server.write_reply(features, request, transport, &reply, query.stamp, &mut out);
+        let wire = server.write_reply(request, transport, &reply, query.missed, &mut out);
         log.sent(wire);
         tap(features, &ctx, query.received, wire);
     }
@@ -301,7 +300,7 @@ impl LaneQuery {
             raw: whole.then(|| bytes.into()),
             request,
             features: features.clone(),
-            stamp: packet.stamp(),
+            missed: packet.missed(),
         }
     }
 

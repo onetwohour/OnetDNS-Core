@@ -138,7 +138,7 @@ fn hot_apply_publishes_the_fast_path_snapshot_last() {
     let publish = method(HOT_APPLY_RS, "publish_native");
     let store = publish.find("features.store(").unwrap();
     for write in [
-        "features.adopt_chain(",
+        "features.chain = ",
         "forward_slot.replace(",
         "state.local_ttl.store(",
         "state.policy.store(",

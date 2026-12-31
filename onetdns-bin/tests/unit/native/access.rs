@@ -124,7 +124,7 @@ fn acl_drop_answers_nothing_even_to_allowed_clients() {
 
 #[test]
 fn acl_drop_withholds_cached_wire_answers() {
-    let (backend, cache) = fixed_answer_cache();
+    let backend = fixed_answer_cache();
     let mut server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
@@ -135,11 +135,7 @@ fn acl_drop_withholds_cached_wire_answers() {
         vec![],
         backend,
         60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
+    );
     let request = Message::query(0x0101, ApName::from_str("ok.example").unwrap(), ApRt::A);
     let packet = request.try_encode().unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);

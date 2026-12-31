@@ -45,15 +45,30 @@ mod udp_reply {
 
     #[test]
     fn whole_reply_is_parsed_as_is() {
-        let m = Message::parse_udp_reply(&reply_wire()).unwrap();
+        let m = Message::parse_udp_reply(&reply_wire(), None).unwrap();
         assert!(!m.header.truncated);
         assert_eq!(m.answers.len(), 4);
     }
 
     #[test]
+    fn a_reply_shares_the_name_it_was_asked_only_if_it_echoes_it() {
+        let read = |asked: &str| {
+            let asked = Name::from_str(asked).unwrap();
+            let reply = Message::parse_udp_reply(&reply_wire(), Some(&asked)).unwrap();
+            assert_eq!(reply.questions[0].name.to_ascii_lower(), "cut.example");
+            assert_eq!(reply.answers.len(), 4);
+            reply.questions[0].name.shares(&asked) && reply.answers[3].name.shares(&asked)
+        };
+        assert!(read("cut.example"));
+        for other in ["CUT.example", "cut", "cut.example.test", "."] {
+            assert!(!read(other), "{other}");
+        }
+    }
+
+    #[test]
     fn reply_cut_mid_record_reads_as_truncated() {
         let wire = reply_wire();
-        let m = Message::parse_udp_reply(&wire[..wire.len() - 3]).unwrap();
+        let m = Message::parse_udp_reply(&wire[..wire.len() - 3], None).unwrap();
         assert!(m.header.truncated);
         assert_eq!(m.header.id, 7);
         assert_eq!(m.questions.len(), 1);
@@ -63,15 +78,15 @@ mod udp_reply {
     #[test]
     fn only_a_cut_reply_with_a_whole_question_counts() {
         let wire = reply_wire();
-        assert!(Message::parse_udp_reply(&wire[..14]).is_none());
+        assert!(Message::parse_udp_reply(&wire[..14], None).is_none());
 
         let mut query = wire.clone();
         query[2] &= 0x7f;
-        assert!(Message::parse_udp_reply(&query[..wire.len() - 3]).is_none());
+        assert!(Message::parse_udp_reply(&query[..wire.len() - 3], None).is_none());
 
         let mut trailing = wire.clone();
         trailing.push(0);
-        assert!(Message::parse_udp_reply(&trailing).is_none());
+        assert!(Message::parse_udp_reply(&trailing, None).is_none());
     }
 
     #[test]
@@ -380,6 +395,22 @@ mod hardening {
         message.try_encode_into(&mut writer).unwrap();
         assert_eq!(writer.buf.as_ptr(), allocation);
         assert!(message.try_encode_into(&mut writer).is_err());
+    }
+
+    #[test]
+    fn an_answer_for_others_leaves_its_opt_out() {
+        let mut message = Message::query(9, Name::from_str("a.example").unwrap(), RecordType::A);
+        message
+            .additionals
+            .push(Edns::default().try_to_record().unwrap());
+        message.header.rcode = ResponseCode::BadCookie.0;
+        let mut writer = Writer::new();
+        message.try_encode_without_opt_into(&mut writer).unwrap();
+        message
+            .additionals
+            .retain(|record| record.rtype != RecordType::OPT);
+        message.header.rcode &= 0xf;
+        assert_eq!(writer.buf, message.try_encode().unwrap());
     }
 
     #[test]

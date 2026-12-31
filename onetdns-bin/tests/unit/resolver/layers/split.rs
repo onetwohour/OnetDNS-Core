@@ -41,7 +41,8 @@ fn split_local_and_routing() {
         )
         .unwrap(),
     );
-    let split = over(cached, LocalAddressLayer::new(addresses, None));
+    let cache = cached.handle().clone();
+    let split = over(cached, LocalAddressLayer::new(addresses, cache));
 
     let r0 = split.resolve(&query("router.lan", RecordType::A)).unwrap();
     match &r0.answers[0].rdata {

@@ -102,7 +102,7 @@ impl Server {
             &wire,
             deadline_after(INITIAL_RTO).min(deadline),
             INITIAL_RTO,
-            |bytes| Message::parse_udp_reply(bytes).and_then(valid),
+            |bytes| Message::parse_udp_reply(bytes, None).and_then(valid),
         );
         let response = match over_udp {
             Ok(response) if !response.header.truncated => response,

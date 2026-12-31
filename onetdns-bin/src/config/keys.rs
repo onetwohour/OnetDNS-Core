@@ -345,7 +345,7 @@ static KEYS: &[KeySpec] = &[
         Shared,
         wire(|c, _| c.cache_size == 0),
     ),
-    key!(min_ttl, Hot(Chain), Shared, wire(|c, _| c.min_ttl != 0)),
+    key!(min_ttl, Hot(Chain), Shared, Lanes::OPEN),
     key!(max_ttl, Hot(Chain), Shared, Lanes::OPEN),
     key!(neg_min_ttl, Hot(Chain), Shared, Lanes::OPEN),
     key!(neg_max_ttl, Hot(Chain), Shared, Lanes::OPEN),
@@ -391,7 +391,7 @@ static KEYS: &[KeySpec] = &[
     ),
     key!(edns_tcp_keepalive_secs, Hot(Native), Shared, Lanes::OPEN),
     key!(deny_any, Hot(Native), Shared, Lanes::OPEN),
-    key!(minimal_responses, Hot(Native), Shared, Lanes::OPEN),
+    key!(minimal_responses, Hot(Chain), Shared, Lanes::OPEN),
     key!(
         ecs_mode,
         Hot(Chain),

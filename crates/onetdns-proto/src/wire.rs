@@ -52,6 +52,12 @@ impl<'a> Reader<'a> {
     pub fn remaining(&self) -> usize {
         self.limit.saturating_sub(self.pos)
     }
+
+    pub(crate) fn skip(&mut self, next: &[u8]) -> bool {
+        let found = self.buf[self.pos..self.limit].starts_with(next);
+        self.pos += if found { next.len() } else { 0 };
+        found
+    }
 }
 
 /// Stays failed after its first error; callers must check `error()` or `finish()`.

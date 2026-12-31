@@ -5,6 +5,7 @@ pub mod message;
 pub mod name;
 pub mod rdata;
 pub mod suffix_map;
+pub mod walk;
 pub mod wire;
 
 pub use message::{
