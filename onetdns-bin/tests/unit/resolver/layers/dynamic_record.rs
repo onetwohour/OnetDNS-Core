@@ -1,5 +1,4 @@
 use super::*;
-use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
@@ -8,7 +7,7 @@ use std::time::{Duration, Instant};
 use onetdns_proto::{Message, Name, RecordType};
 
 fn layer(
-    inner: Arc<dyn Resolver>,
+    inner: Arc<impl Resolver>,
     records: &[onetdns_config::DynamicRecord],
 ) -> Result<Over<DynamicRecordLayer>, String> {
     let layer = DynamicRecordLayer::new(records, &HealthChecks::default())?;

@@ -2,9 +2,10 @@ mod cache;
 mod envelope;
 
 use super::*;
-use crate::native::backend::Resolver;
 use crate::native::ResolveOutcome;
-use crate::resolver::testing::{over, Over};
+use crate::resolver::chain::Chain;
+use crate::resolver::testing::Resolver;
+use crate::resolver::testing::{over, wait, Over};
 use onetdns_core::MutexExt;
 use onetdns_proto::{RData, Soa};
 use std::sync::Mutex;
@@ -74,7 +75,7 @@ fn strict_policy() -> ForwardValidationPolicy {
     }
 }
 
-fn layer_without_anchors(inner: Arc<dyn Resolver>) -> Over<ForwardValidateLayer> {
+fn layer_without_anchors(inner: impl Into<Chain>) -> Over<ForwardValidateLayer> {
     over(
         inner,
         ForwardValidateLayer::new(

@@ -1,5 +1,4 @@
 use super::*;
-use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};

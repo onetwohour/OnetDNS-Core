@@ -48,13 +48,13 @@ fn a_host_that_keeps_failing_is_asked_less_often() {
     );
 }
 
-fn over(resolver: impl native::backend::Resolver + 'static) -> HostLookup {
-    HostLookup::through(Backend::One(native::Base::Blocking(Arc::new(resolver))))
+fn over(resolver: impl crate::resolver::testing::Resolver) -> HostLookup {
+    HostLookup::through(Backend::One(Arc::new(resolver).into()))
 }
 
 struct ShortAlias;
 
-impl native::backend::Resolver for ShortAlias {
+impl crate::resolver::testing::Resolver for ShortAlias {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
         let question = request.questions.first()?;
         let target = onetdns_proto::Name::from_str("target.example").unwrap();
@@ -90,7 +90,7 @@ struct SlowAaaa;
 
 const AAAA_DELAY: Duration = Duration::from_secs(3);
 
-impl native::backend::Resolver for SlowAaaa {
+impl crate::resolver::testing::Resolver for SlowAaaa {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
         let question = request.questions.first()?;
         let mut response = request.clone();

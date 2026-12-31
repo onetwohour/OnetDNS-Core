@@ -1,6 +1,6 @@
 use super::*;
-use crate::native::backend::Resolver;
 use crate::resolver::testing::over;
+use crate::resolver::testing::Resolver;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
@@ -15,7 +15,7 @@ use onetdns_runtime::LaneDisposition;
 
 use crate::cache::key::FlightKey;
 use crate::cache::testing::*;
-use crate::native::testing::{server_over, TestLane};
+use crate::native::testing::{ruled, server_over, TestLane};
 use crate::native::{Alone, LaneNet, NativeServer, QueryLog, MAX_LARGE_QUERY_BYTES};
 use crate::resolver::chain::Chain;
 
@@ -104,7 +104,7 @@ fn a_renewal_that_failed_is_tried_again_ever_later() {
 
 #[test]
 fn a_new_answer_not_worth_keeping_still_ends_the_old_one() {
-    let passing = |request: &Message| ResolveOutcome::Response(address(request, 0, NEW));
+    let passing = |request: &Message| Some(address(request, 0, NEW));
     let upstream = Upstream::new(passing);
     let request = query("passing.example");
     let (server, cache) = prefetching(upstream.clone(), &request);
@@ -418,33 +418,17 @@ fn concurrent_identical_client_queries_share_one_resolution() {
     }
 }
 
-struct SlowRuled {
-    calls: Arc<AtomicUsize>,
-}
-
-impl Resolver for SlowRuled {
-    fn resolve(&self, _request: &Message) -> Option<Message> {
-        None
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        let slow = SlowAnswer {
-            calls: self.calls.clone(),
-        };
-        ResolveOutcome::NsRule(slow.resolve(request).unwrap(), FilterVerdict::Drop)
-    }
-}
-
 #[test]
 fn followers_and_cache_hits_get_the_nameserver_rule_with_the_answer() {
     let calls = Arc::new(AtomicUsize::new(0));
+    let slow = SlowAnswer {
+        calls: calls.clone(),
+    };
     let layer = Arc::new(over(
-        Arc::new(SlowRuled {
-            calls: calls.clone(),
-        }),
+        ruled(move |request| slow.resolve(request).unwrap()),
         CacheLayer::new(128, 1, 0, 86_400, 0, 60),
     ));
-    let query = |id| Message::query(id, Name::from_str("ruled.example").unwrap(), RecordType::A);
+    let query = |id| Message::query(id, Name::from_str("ruled").unwrap(), RecordType::A);
     let start = Arc::new(Barrier::new(3));
     let workers: Vec<_> = [0x2001, 0x2002]
         .into_iter()
@@ -468,7 +452,7 @@ fn followers_and_cache_hits_get_the_nameserver_rule_with_the_answer() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     for (id, outcome) in &outcomes {
         assert!(
-            matches!(outcome, ResolveOutcome::NsRule(answer, FilterVerdict::Drop)
+            matches!(outcome, ResolveOutcome::NsRule(answer, FilterVerdict::Block(_))
                 if answer.header.id == *id && answer.answers.len() == 1),
             "질의 {id:#x} 는 자기 ID의 답과 규칙을 함께 받아야 합니다"
         );
@@ -511,7 +495,7 @@ fn a_cache_hit_answers_the_request_that_hit_it() {
 }
 
 #[test]
-fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
+fn oversized_or_malformed_cache_keys_bypass_cache() {
     let calls = Arc::new(AtomicUsize::new(0));
     let layer = over(
         Arc::new(SlowAnswer {
@@ -555,8 +539,9 @@ fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
     let mut malformed = Message::query(3, Name::from_str("bad.example").unwrap(), RecordType::A);
     malformed.header.rcode = 0x1000;
     assert!(FlightKey::from_request(&malformed).is_none());
-    assert!(layer.resolve(&malformed).is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(layer.resolve(&malformed).is_none());
+    assert_eq!((layer.cache.cache.len(), layer.flights.in_flight()), (1, 0));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -597,7 +582,7 @@ fn transient_failure_cache_returns_servfail_instead_of_silence() {
     assert!(
         matches!(
             layer.resolve_outcome(&request),
-            ResolveOutcome::Failure(ResolveFailure::Permanent(None))
+            ResolveOutcome::Failure(ResolveFailure::TransportExhausted)
         ),
         "실패 종류가 상위로 전달돼야 한다"
     );
@@ -620,34 +605,20 @@ fn transient_failure_cache_returns_servfail_instead_of_silence() {
 
 #[test]
 fn a_failure_for_want_of_a_socket_is_not_remembered() {
-    struct NoSocket(Arc<AtomicUsize>);
-    impl Resolver for NoSocket {
-        fn resolve(&self, _request: &Message) -> Option<Message> {
-            None
-        }
-        fn resolve_outcome(&self, _request: &Message) -> ResolveOutcome {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            ResolveOutcome::Failure(ResolveFailure::Busy)
-        }
-    }
-    let calls = Arc::new(AtomicUsize::new(0));
-    let layer = over(
-        Arc::new(NoSocket(calls.clone())),
-        CacheLayer::new(128, 1, 0, 86400, 0, 60).with_positive_cache(false),
-    );
+    let layer = CacheLayer::new(128, 1, 0, 86400, 0, 60);
+    let handle = layer.handle();
     let request = Message::query(7, Name::from_str("busy.test").unwrap(), RecordType::A);
-
-    for _ in 0..2 {
-        assert!(matches!(
-            layer.resolve_outcome(&request),
-            ResolveOutcome::Failure(ResolveFailure::Busy)
-        ));
+    for failure in [ResolveFailure::Busy, ResolveFailure::Full] {
+        let mut failed = ResolveOutcome::Failure(failure);
+        handle.keep(handle.epoch(), &request, &mut failed);
+        assert!(
+            !handle.remembers_failure(&request),
+            "소켓이 없어 실패한 질문을 실패로 기억했습니다: {failure:?}"
+        );
     }
-    assert_eq!(
-        calls.load(Ordering::Relaxed),
-        2,
-        "소켓이 없어 실패한 질문을 실패로 기억했습니다"
-    );
+    let mut failed = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
+    handle.keep(handle.epoch(), &request, &mut failed);
+    assert!(handle.remembers_failure(&request), "대조군이 무효입니다");
 }
 
 #[test]

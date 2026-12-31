@@ -1,5 +1,4 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::classify::RespClass;
@@ -146,6 +145,35 @@ impl UpstreamStat {
         }
     }
 
+    pub(crate) fn seed(&self, report: &UpstreamStatReport) {
+        if report.queries > 0 && self.carry(report.ewma_ms, |held| held == Origin::Unmeasured) {
+            saturating_add(&self.ok, report.ok);
+            saturating_add(&self.fail, report.fail);
+        }
+    }
+
+    pub(crate) fn add(&self, report: &UpstreamStatReport) {
+        if report.queries > 0 {
+            self.carry(report.ewma_ms, |held| held != Origin::Timed);
+        }
+        saturating_add(&self.ok, report.ok);
+        saturating_add(&self.fail, report.fail);
+    }
+
+    pub(crate) fn report(&self, label: String, key: String) -> UpstreamStatReport {
+        let ok = self.ok.load(Ordering::Relaxed);
+        let fail = self.fail.load(Ordering::Relaxed);
+        UpstreamStatReport {
+            label,
+            key,
+            // The sum, so the counts always add up.
+            queries: ok.saturating_add(fail),
+            ok,
+            fail,
+            ewma_ms: f64::from(self.latency().ms),
+        }
+    }
+
     /// RFC 6298: a query sent again only lengthens the wait for the next answer.
     pub(crate) fn patience(&self) -> Duration {
         match self.latency().slowest_us {
@@ -205,65 +233,6 @@ pub struct UpstreamStatReport {
     pub ok: u64,
     pub fail: u64,
     pub ewma_ms: f64,
-}
-
-#[derive(Clone)]
-pub struct ForwardStats {
-    pub(crate) labels: Vec<String>,
-    pub(crate) keys: Vec<String>,
-    pub(crate) stats: Arc<[Arc<UpstreamStat>]>,
-}
-
-impl ForwardStats {
-    fn reported<'a>(
-        &'a self,
-        reports: &'a [UpstreamStatReport],
-    ) -> impl Iterator<Item = (&'a UpstreamStat, &'a UpstreamStatReport)> {
-        self.keys
-            .iter()
-            .zip(self.stats.iter())
-            .filter_map(|(key, stat)| Some((&**stat, reports.iter().find(|r| &r.key == key)?)))
-    }
-
-    pub fn seed(&self, reports: &[UpstreamStatReport]) {
-        for (stat, r) in self.reported(reports) {
-            if r.queries > 0 && stat.carry(r.ewma_ms, |held| held == Origin::Unmeasured) {
-                saturating_add(&stat.ok, r.ok);
-                saturating_add(&stat.fail, r.fail);
-            }
-        }
-    }
-
-    pub fn add(&self, reports: &[UpstreamStatReport]) {
-        for (stat, r) in self.reported(reports) {
-            if r.queries > 0 {
-                stat.carry(r.ewma_ms, |held| held != Origin::Timed);
-            }
-            saturating_add(&stat.ok, r.ok);
-            saturating_add(&stat.fail, r.fail);
-        }
-    }
-
-    pub fn snapshot(&self) -> Vec<UpstreamStatReport> {
-        self.labels
-            .iter()
-            .zip(&self.keys)
-            .zip(self.stats.iter())
-            .map(|((label, key), stat)| {
-                let ok = stat.ok.load(Ordering::Relaxed);
-                let fail = stat.fail.load(Ordering::Relaxed);
-                UpstreamStatReport {
-                    label: label.clone(),
-                    key: key.clone(),
-                    // The sum, so the counts always add up.
-                    queries: ok.saturating_add(fail),
-                    ok,
-                    fail,
-                    ewma_ms: f64::from(stat.latency().ms),
-                }
-            })
-            .collect()
-    }
 }
 
 #[cfg(test)]

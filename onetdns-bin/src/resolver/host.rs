@@ -75,7 +75,7 @@ fn revocation_dns_servers(cfg: &Config) -> Vec<IpAddr> {
 
 fn configured_backend(cfg: &Config) -> Result<Backend, String> {
     let forward = || {
-        let (forwarder, _stats) = super::upstream::build_forward_backend(cfg, None)?;
+        let forwarder = super::upstream::build_forward_backend(cfg, None)?;
         Ok::<_, String>(native::ForwardSlot::new(forwarder))
     };
     Ok(match cfg.backend {

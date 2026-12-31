@@ -1,6 +1,8 @@
 use std::net::Shutdown;
 
 use super::*;
+use crate::connect::trial_query_source;
+use crate::deadline::MIN_PATIENCE;
 use crate::testing::read_framed;
 
 fn tokens(done: &[Completion]) -> Vec<Token> {
@@ -58,6 +60,26 @@ fn queries_share_a_tcp_connection_once_one_has_answered_twice() {
         assert_eq!(tokens(&done), tokens_of_round.collect::<Vec<_>>());
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_query_from_another_source_address_opens_its_own_connection() {
+    let upstream = dot_upstream(Ipv4Addr::new(10, 0, 3, 11), Script::Each);
+    let server = Upstream::dot(upstream.addr, "dns.test");
+    let forwarder = encrypted_forwarder(server, &upstream.trust, Duration::from_secs(5));
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let mut ask = |token| {
+        ask_together(&mut reactor, &forwarder, token..token + 1);
+        let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+        assert_eq!(tokens(&done), [token]);
+        upstream.accepts.load(Ordering::SeqCst)
+    };
+    assert_eq!([ask(0), ask(1)], [1, 1]);
+    let moved = trial_query_source(Some(Ipv4Addr::LOCALHOST), None);
+    assert_eq!([ask(2), ask(3)], [2, 2]);
+    drop(moved);
+    assert_eq!(ask(4), 3, "옮긴 주소에서 연 연결을 다시 씁니다");
 }
 
 #[test]
@@ -563,21 +585,28 @@ fn a_connection_silent_since_a_query_that_timed_out_is_given_up() {
 
 #[test]
 fn the_time_lost_on_a_dead_connection_is_not_the_servers() {
-    let (addr, accepted) = tcp_upstream(|asked, query| {
-        if asked.connection == 0 && asked.earlier == 2 {
-            TcpReply::Silence
-        } else {
-            TcpReply::Answer(answer_for(query, Ipv4Addr::LOCALHOST))
+    for another_is_open in [false, true] {
+        let (addr, accepted) = tcp_upstream(|asked, query| {
+            if asked.connection == 0 && asked.earlier == 2 {
+                TcpReply::Silence
+            } else {
+                TcpReply::Answer(answer_for(query, Ipv4Addr::LOCALHOST))
+            }
+        });
+        let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
+        let poller = Poller::new().unwrap();
+        let mut reactor = measured(&poller, &forwarder);
+        let patience = forwarder.stat(0).patience();
+        ask_together(&mut reactor, &forwarder, 2..3);
+        if another_is_open {
+            assert!(run(&poller, &mut reactor, 1, 3 * MIN_PATIENCE).is_empty());
+            ask_together(&mut reactor, &forwarder, 3..4);
+            let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+            assert_eq!(tokens(&done), [3]);
         }
-    });
-    let trust = Arc::new(TrustStore::empty());
-    let forwarder = encrypted_forwarder(Upstream::tcp(addr), &trust, Duration::from_secs(5));
-    let poller = Poller::new().unwrap();
-    let mut reactor = measured(&poller, &forwarder);
-    ask_together(&mut reactor, &forwarder, 2..3);
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
-    assert_eq!(tokens(&done), [2]);
-    assert_eq!(accepted.load(Ordering::SeqCst), 2);
-    let patience = forwarder.stat(0).patience();
-    assert!(patience < Duration::from_secs(1), "{patience:?}");
+        let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+        assert_eq!(tokens(&done), [2]);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(forwarder.stat(0).patience(), patience);
+    }
 }

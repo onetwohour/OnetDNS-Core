@@ -1,16 +1,16 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::Instant;
 
 use onetdns_http2::bhttp::{Control, Message as Bhttp};
-use onetdns_http2::ObliviousMedia;
-use onetdns_proto::Message;
+use onetdns_http2::server::OHTTP_GATEWAY_PATH;
 use onetdns_tls::hpke::{self, HpkeError, PrivateKey, SenderContext, N_ENC, N_K, N_N, N_PK, N_T};
 use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
 
-use crate::odoh::{self, KeySource, TargetKeys};
-use crate::{validate_response, ForwardError};
+use crate::sealed::{Fetched, Sealing};
+use crate::trust::TlsCacheScope;
+use crate::{doh, ForwardError};
 
 const REQUEST_LABEL: &[u8] = b"message/bhttp request";
 const RESPONSE_LABEL: &[u8] = b"message/bhttp response";
@@ -241,85 +241,89 @@ fn response_key(
     Ok((key, aead_nonce))
 }
 
-/// RFC 9458 lets a gateway answer a stale key with any 4xx.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn exchange(
-    relay: SocketAddr,
-    server_name: &str,
-    path: &str,
-    (target_host, target_path): (&str, &str),
-    gateway: (&str, SocketAddr),
-    wire: &[u8],
-    request: &Message,
-    timeout: Duration,
-    trust: &Arc<TrustStore>,
-) -> Result<Message, ForwardError> {
-    let deadline = crate::deadline::deadline_after(timeout);
-    if wire.len() < 2 {
-        return Err(ForwardError::BadResponse);
+pub(crate) struct Gateway {
+    pub(crate) addr: SocketAddr,
+    pub(crate) name: String,
+    pub(crate) host: String,
+    pub(crate) path: String,
+}
+
+impl Sealing for Gateway {
+    type Key = KeyConfig;
+    type Pending = PendingRequest;
+
+    const PROTOCOL: &'static str = "ohttp";
+    const SENDS_ID: bool = false;
+
+    fn server(&self) -> (SocketAddr, &str) {
+        (self.addr, &self.name)
     }
-    let mut query = wire.to_vec();
-    query[..2].fill(0);
-    let TargetKeys::Ohttp(config) =
-        odoh::target_keys(KeySource::Ohttp, gateway, (timeout, deadline), trust)?
-    else {
-        return Err(ForwardError::BadResponse);
-    };
-    let doh = Bhttp {
-        control: Control::Request {
-            method: b"POST".to_vec(),
-            scheme: b"https".to_vec(),
-            authority: target_host.as_bytes().to_vec(),
-            path: target_path.as_bytes().to_vec(),
-        },
-        fields: [
-            (&b"content-type"[..], &b"application/dns-message"[..]),
-            (b"accept", b"application/dns-message"),
-        ]
-        .into_iter()
-        .collect(),
-        content: query,
+
+    fn fetch(
+        &self,
+        trust: &Arc<TrustStore>,
+        scope: TlsCacheScope,
+        deadline: Instant,
+    ) -> Result<Fetched<KeyConfig>, ForwardError> {
+        let keys = doh::key_configs(self.server(), OHTTP_GATEWAY_PATH, trust, scope, deadline)?;
+        KeyConfig::from_keys(&keys)
+            .map(Fetched::daily)
+            .ok_or_else(|| {
+                ForwardError::Io(
+                    "The gateway publishes no key config with a supported cipher suite".into(),
+                )
+            })
     }
-    .encode(REQUEST_PADDING_BLOCK);
-    let (message, pending) = config
-        .encapsulate(&doh)
-        .map_err(|_| ForwardError::BadResponse)?;
-    match odoh::post(
-        relay,
-        server_name,
-        path,
-        &message,
-        ObliviousMedia::Ohttp,
-        deadline,
-        trust,
-    )? {
-        Ok(body) => {
-            let plaintext = pending
-                .open_response(&body)
-                .map_err(|_| ForwardError::BadResponse)?;
-            let response =
-                Bhttp::decode_each(&plaintext, |_, _| {}).map_err(|_| ForwardError::BadResponse)?;
-            match response.control {
-                Control::Response(200) => {}
-                Control::Response(status) => {
-                    return Err(ForwardError::Io(format!(
-                        "OHTTP gateway answered DoH status {status}"
-                    )))
-                }
-                Control::Request { .. } => return Err(ForwardError::BadResponse),
-            }
-            let answer =
-                Message::parse(&response.content).map_err(|_| ForwardError::BadResponse)?;
-            validate_response(request, &answer, Some(0))?;
-            Ok(answer)
+
+    fn seal(
+        &self,
+        config: &KeyConfig,
+        query: &[u8],
+        _: bool,
+    ) -> Result<(Vec<u8>, PendingRequest), ForwardError> {
+        let request = Bhttp {
+            control: Control::Request {
+                method: b"POST".to_vec(),
+                scheme: b"https".to_vec(),
+                authority: self.host.as_bytes().to_vec(),
+                path: self.path.as_bytes().to_vec(),
+            },
+            fields: [
+                (&b"content-type"[..], &b"application/dns-message"[..]),
+                (b"accept", b"application/dns-message"),
+            ]
+            .into_iter()
+            .collect(),
+            content: query.to_vec(),
+        };
+        config
+            .encapsulate(&request.encode(REQUEST_PADDING_BLOCK))
+            .map_err(|_| ForwardError::BadResponse)
+    }
+
+    fn open(
+        &self,
+        _: &KeyConfig,
+        pending: &PendingRequest,
+        answer: &[u8],
+    ) -> Result<Vec<u8>, ForwardError> {
+        let response = pending
+            .open_response(answer)
+            .ok()
+            .and_then(|plaintext| Bhttp::decode_each(&plaintext, |_, _| {}).ok())
+            .ok_or(ForwardError::BadResponse)?;
+        match response.control {
+            Control::Response(200) => Ok(response.content),
+            Control::Response(status) => Err(ForwardError::Io(format!(
+                "The OHTTP gateway answered DoH status {status}"
+            ))),
+            Control::Request { .. } => Err(ForwardError::BadResponse),
         }
-        Err(status @ 400..=499) => {
-            odoh::refetch_later(KeySource::Ohttp, gateway, trust);
-            Err(ForwardError::Io(format!(
-                "OHTTP status {status}; the gateway's keys are fetched again in the background in case they changed"
-            )))
-        }
-        Err(status) => Err(ForwardError::Io(format!("OHTTP status {status}"))),
+    }
+
+    /// RFC 9458 lets a gateway answer a stale key with any of these.
+    fn shows_another_key(status: u16) -> bool {
+        (400..=499).contains(&status)
     }
 }
 

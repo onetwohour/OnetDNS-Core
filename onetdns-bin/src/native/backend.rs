@@ -8,7 +8,7 @@ use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, Record as ApRecord, RecordType as ApRt, ResponseCode};
 use onetdns_recurse::{Recursor, Resolved};
 
-use crate::native::net::{aside, Arrival, Cx};
+use crate::native::net::{Arrival, Cx};
 use crate::native::observe::AnsweredBy;
 use crate::native::response::answer_ips;
 
@@ -85,55 +85,15 @@ impl ResolveOutcome {
     }
 }
 
-pub trait Resolver: Send + Sync {
-    fn resolve(&self, request: &Message) -> Option<Message>;
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        match self.resolve(request) {
-            Some(response) => ResolveOutcome::Response(response),
-            None => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
-        }
-    }
-
-    fn resolve_from(&self, request: &Message) -> (ResolveOutcome, Option<AnsweredBy>) {
-        (self.resolve_outcome(request), None)
-    }
-}
-
-impl Resolver for Forwarder {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        self.resolve_outcome(request).into_response()
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        Resolver::resolve_from(self, request).0
-    }
-
-    fn resolve_from(&self, request: &Message) -> (ResolveOutcome, Option<AnsweredBy>) {
-        match Forwarder::resolve_from(self, request) {
-            Ok((answer, upstream)) => (
-                ResolveOutcome::Response(forwarded_answer(request, answer)),
-                Some(AnsweredBy::upstream(self.label(upstream))),
-            ),
-            Err(error) => (ResolveOutcome::Failure(forward_failure(&error)), None),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub enum Base {
     Forward(Arc<Forwarder>),
     Recurse(Arc<Recursion>),
-    Blocking(Arc<dyn Resolver>),
 }
 
 impl From<Arc<Forwarder>> for Base {
     fn from(forwarder: Arc<Forwarder>) -> Self {
-        if forwarder.reactor_can_ask() {
-            Base::Forward(forwarder)
-        } else {
-            Base::Blocking(forwarder)
-        }
+        Base::Forward(forwarder)
     }
 }
 
@@ -147,7 +107,7 @@ impl Base {
     pub(crate) fn exchanges(&self) -> usize {
         match self {
             Base::Forward(forwarder) => forwarder.batch(),
-            Base::Recurse(_) | Base::Blocking(_) => 1,
+            Base::Recurse(_) => 1,
         }
     }
 
@@ -155,7 +115,6 @@ impl Base {
         match self {
             Base::Forward(forwarder) => forwarder.timeout(),
             Base::Recurse(recursion) => recursion.recursor.timeout(),
-            Base::Blocking(_) => Duration::ZERO,
         }
     }
 
@@ -166,13 +125,6 @@ impl Base {
         }
         if !cx.net.admit(Some(self)) {
             return failed(ResolveFailure::Full);
-        }
-        if let Base::Blocking(resolver) = self {
-            let (outcome, server) = aside(|| cx.net.block(resolver, request)).await;
-            if let Some(server) = server {
-                cx.log.answered_by(|| server);
-            }
-            return outcome;
         }
         match (self, cx.net.ask(self, request).await) {
             (Base::Forward(forwarder), Arrival::Forwarded(Ok((answer, upstream)))) => {
@@ -215,6 +167,13 @@ impl ForwardSlot {
 
     pub(crate) fn load(&self) -> Snapshot<Option<Base>> {
         self.inner.load()
+    }
+
+    pub(crate) fn forwarder(&self) -> Option<Arc<Forwarder>> {
+        match Option::as_ref(&self.load()) {
+            Some(Base::Forward(forwarder)) => Some(forwarder.clone()),
+            Some(Base::Recurse(_)) | None => None,
+        }
     }
 
     pub fn replace(&self, forwarder: Arc<Forwarder>) {

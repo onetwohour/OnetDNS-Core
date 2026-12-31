@@ -15,8 +15,8 @@ use onetdns_proto::{
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 use onetdns_security::IpAcl;
 
-use crate::native::backend::Resolver;
 use crate::native::{NativeFeatures, NativeServer};
+use crate::resolver::testing::Resolver;
 
 #[test]
 fn a_tsig_of_the_upstream_reaches_no_client() {
@@ -667,7 +667,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(layer),
+        layer,
         60,
     )
     .with_wire_fast_path(Some((
@@ -741,7 +741,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
         ))),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(plain_layer),
+        plain_layer,
         60,
     )
     .with_wire_fast_path(Some((

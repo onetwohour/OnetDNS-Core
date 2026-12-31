@@ -1,11 +1,12 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use onetdns_config::Config;
 use onetdns_core::signal::Signal;
 
 use super::ControlListeners;
 use crate::config::RestartHook;
+use crate::native::ForwardSlot;
 use crate::threads::JobGroup;
 use crate::zones::signing::spawn_resign_timer;
 use crate::zones::ZoneState;
@@ -17,7 +18,7 @@ pub(super) fn singletons_restart(
     runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     filters: filters::runtime::FilterState,
     zones: ZoneState,
-    forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
+    forward: ForwardSlot,
     stats_path: Option<PathBuf>,
     acme_renewal: tls_material::AcmeRenewal,
 ) -> RestartHook {
@@ -38,7 +39,7 @@ pub(super) fn singletons_restart(
         if let Some(path) = &stats_path {
             let thread = upstream::stats::spawn_flush(
                 path.clone(),
-                forward_stats.clone(),
+                forward.clone(),
                 runtime_cfg.clone(),
                 stop,
             )

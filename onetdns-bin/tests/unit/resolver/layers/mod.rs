@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, RecordType, ResponseCode};
 
-use crate::native::backend::Resolver;
 use crate::resolver::layers::ipset::IpsetLayer;
 use crate::resolver::layers::local_address::{LocalAddressLayer, LocalAddressTable};
 use crate::resolver::layers::split::{Route, SplitRoutes};

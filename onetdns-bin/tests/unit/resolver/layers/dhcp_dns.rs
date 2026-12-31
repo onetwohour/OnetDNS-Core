@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, RecordType};
 
-use crate::native::backend::Resolver;
 use onetdns_edge::dhcp::{ClientIdentity, DhcpConfig, LeasePool};
 
 fn pool() -> LeasePool {
@@ -48,7 +47,7 @@ fn dhcp_dns_forward_reverse_and_delegate() {
     let inner = Mock::new(9, 0);
     let local_ttl = Arc::new(AtomicU32::new(17));
     let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
+        inner.clone(),
         DhcpDnsLayer::new(pool.names(), "lan", local_ttl.clone()),
     );
 
@@ -161,7 +160,7 @@ fn a_name_that_is_not_one_label_has_no_records() {
     assert!(pool.commit(&identity, mac, ip, Some("my.host".to_string())));
     let inner = Mock::new(9, 0);
     let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
+        inner.clone(),
         DhcpDnsLayer::new(pool.names(), "lan", Arc::new(AtomicU32::new(17))),
     );
 

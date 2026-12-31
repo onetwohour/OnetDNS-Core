@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 
 use super::GenerationJobs;
 use crate::config::{install_restart, RestartHook, StagedRestart};
+use crate::resolver::upstream::stats::{
+    load_upstream_stats, observed_since, parse_upstream_stats, upstream_stats_json,
+};
 use crate::transport::{ListenerSet, TicketKeys, TlsSlots};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -446,7 +449,7 @@ pub(crate) struct Handoff {
     pub(crate) audit: onetdns_control::AuditLog,
     pub(crate) jobs: Arc<crate::control_api::JobRegistry>,
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
+    pub(crate) forward_slot: crate::native::ForwardSlot,
     pub(crate) upstream_seed: Vec<onetdns_forward::UpstreamStatReport>,
     pub(crate) upstream_stats_path: Option<std::path::PathBuf>,
     pub(crate) config_path: Option<std::path::PathBuf>,
@@ -584,9 +587,8 @@ impl Handoff {
     }
 
     fn carry_out(&self) -> Carried {
-        let upstreams = self.forward_stats.lock_recover().as_ref().map(|forward| {
-            crate::resolver::upstream::stats::upstream_stats_json(&forward.snapshot())
-        });
+        let forwarder = self.forward_slot.forwarder();
+        let upstreams = forwarder.map(|forwarder| upstream_stats_json(&forwarder.stats()));
         let mut carried = Carried {
             stats: Some(Vec::new()),
             upstreams,
@@ -633,26 +635,21 @@ impl Handoff {
 
     /// Seeded from the saved statistics, so only what came after them is added.
     fn carry_upstreams_in(&self, handed: Option<String>) {
-        let Some(forward) = self.forward_stats.lock_recover().clone() else {
+        let Some(forwarder) = self.forward_slot.forwarder() else {
             return;
         };
         let saved = || {
-            self.upstream_stats_path
-                .as_deref()
-                .map(crate::resolver::upstream::stats::load_upstream_stats)
-                .unwrap_or_default()
+            let path = self.upstream_stats_path.as_deref();
+            path.map(load_upstream_stats).unwrap_or_default()
         };
         let reports = match handed {
-            Some(text) => crate::resolver::upstream::stats::parse_upstream_stats(&text).unwrap_or_else(|error| {
+            Some(text) => parse_upstream_stats(&text).unwrap_or_else(|error| {
                 onetdns_core::warn!(event = "handoff.upstream_stats_unreadable", %error, "Could not read the upstream DNS server statistics the previous process handed over; adding the saved ones instead");
                 saved()
             }),
             None => saved(),
         };
-        forward.add(&crate::resolver::upstream::stats::observed_since(
-            reports,
-            &self.upstream_seed,
-        ));
+        forwarder.add_stats(&observed_since(reports, &self.upstream_seed));
     }
 
     fn carry_sessions_in(&self, handed: Option<Vec<u8>>) {

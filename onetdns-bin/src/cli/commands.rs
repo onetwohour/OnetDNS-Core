@@ -304,6 +304,7 @@ pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>
     )
     .with_strategy(forward_strategy(cfg.upstream_strategy))
     .with_parallel_limit(cfg.upstream_concurrency);
+    let fwd = std::sync::Arc::new(fwd);
     let qtype = parse_qtype(qtype.as_deref())?;
     let qname = onetdns_proto::Name::from_str(&name)
         .map_err(|_| crate::anyhow!("Invalid domain name: {name}"))?;

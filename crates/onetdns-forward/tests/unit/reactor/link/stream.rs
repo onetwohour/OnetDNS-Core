@@ -9,21 +9,17 @@ use onetdns_core::poll::any_ready;
 use crate::testing::tls::{dot_upstream, Script};
 use crate::testing::{query, tls_first_read_recorder};
 use crate::trust::{clear_revocation_hook, set_revocation_hook, tls_cache_scope};
+use crate::upstream::Upstream;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
-fn dot(addr: SocketAddr) -> LinkServer<'static> {
-    LinkServer {
-        addr,
-        name: "dns.test",
-        path: "",
-        protocol: Protocol::Dot,
-    }
+fn dot(addr: SocketAddr) -> Upstream {
+    Upstream::dot(addr, "dns.test")
 }
 
 fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> StreamConn {
     let scope = tls_cache_scope(trust);
-    StreamConn::open(dot(addr), scope, trust).unwrap()
+    StreamConn::open((&dot(addr)).into(), scope, trust).unwrap()
 }
 
 fn turn(conn: &mut StreamConn) -> (bool, Vec<u64>) {
@@ -42,7 +38,7 @@ fn the_first_id_of_a_connection_is_random() {
     let ids: std::collections::HashSet<_> = (0..4)
         .map(|_| match App::of(Protocol::Tcp) {
             App::Framed { next_id, .. } => next_id,
-            App::Doh(_) => unreachable!(),
+            _ => unreachable!(),
         })
         .collect();
     assert!(ids.len() > 1);
@@ -95,6 +91,28 @@ fn a_dot_answer_arrives_once_whole_however_records_cut_it() {
 }
 
 #[test]
+fn a_dnscrypt_connection_takes_one_packet() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Upstream::dnscrypt(addr, "2.dnscrypt-cert.test", [0; 32], None);
+    let trust = Arc::new(TrustStore::empty());
+    let mut conn = StreamConn::open((&server).into(), tls_cache_scope(&trust), &trust).unwrap();
+    assert!(conn.takes_queries() && conn.has_room(1, 0));
+    let sent = conn.send(&[7], (&server).into(), |_| false).unwrap();
+    assert!(!conn.takes_queries() && !conn.has_room(1, 1));
+
+    let answer = framed(&[9]);
+    let found = answers(&mut conn.app, answer.chunks(1)).unwrap();
+    assert_eq!(found, [(sent, vec![9])]);
+
+    conn.cancel(sent);
+    assert!(
+        conn.app.output().is_empty(),
+        "아무도 기다리지 않는 질의를 보냅니다"
+    );
+}
+
+#[test]
 fn a_dot_answer_too_short_for_an_id_ends_the_connection() {
     let wire = framed(&[7]);
     let found = answers(&mut App::of(Protocol::Dot), [&wire[..]]);
@@ -116,9 +134,10 @@ fn a_dot_connection_with_every_id_in_flight_takes_no_more_queries() {
 #[test]
 fn a_query_given_up_while_the_connection_is_made_never_reaches_the_server() {
     let upstream = dot_upstream(Ipv4Addr::new(10, 0, 2, 4), Script::Each);
+    let server = dot(upstream.addr);
     let mut conn = connect(upstream.addr, &upstream.trust);
     let wire = query("asked.test").try_encode().unwrap();
-    let mut send = || conn.send(&wire, dot(upstream.addr), |_| false).unwrap();
+    let mut send = || conn.send(&wire, (&server).into(), |_| false).unwrap();
     let (given_up, asked) = (send(), send());
     conn.cancel(given_up);
     let answered = std::iter::from_fn(|| Some(turn(&mut conn).1));

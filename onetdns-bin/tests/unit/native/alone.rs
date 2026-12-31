@@ -40,5 +40,7 @@ fn a_query_that_panics_is_the_only_one_lost() {
 
     let lost = alone(&blocking, async |_| -> u8 { panic!("lost") });
     assert!(lost.is_err());
+    let lost = async |net: &LaneNet<'_>| net.offload(|| -> u8 { panic!("lost") }).await;
+    assert_eq!(alone(&blocking, lost).unwrap(), None);
     assert_eq!(alone(&blocking, async |_| 7).unwrap(), 7);
 }

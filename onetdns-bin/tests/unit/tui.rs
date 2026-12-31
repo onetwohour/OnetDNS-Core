@@ -35,7 +35,7 @@ fn the_console_shows_serving_only_once_queries_are_answered() {
             cfg: Arc::new(SnapshotCell::from_pointee(Config::default())),
             ready: ready.clone(),
             listeners: Arc::default(),
-            upstreams: Arc::default(),
+            forward: crate::native::ForwardSlot::default(),
         }))),
         started: Instant::now(),
         rate: Rate::default(),

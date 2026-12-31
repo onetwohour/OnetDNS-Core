@@ -3,19 +3,20 @@ use crate::native::{Alone, NativeServer};
 use std::net::SocketAddr;
 use std::sync::mpsc;
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_core::upstream::Pool as Rooms;
-use onetdns_forward::{Strategy, Upstream};
+use onetdns_forward::Strategy;
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use onetdns_recurse::Recursor;
 use onetdns_runtime::{LaneDisposition, RequestCtx, Transport};
 
 use crate::resolver::layers::FallbackLayer;
 
-use crate::cache::testing::{about_to_expire, address, new_address, Upstream as Answering, NEW};
+use crate::cache::testing::{about_to_expire, address, Upstream as Answering, NEW};
 use crate::cache::CacheLayer;
 use crate::native::testing::*;
 use crate::resolver::chain::Chain;
-use crate::resolver::testing::over;
+use crate::resolver::testing::{over, Resolver};
 
 static NONE_LEFT: Rooms = Rooms::new(|| 0);
 
@@ -49,32 +50,6 @@ fn dns64_over(chain: impl Into<Chain>) -> NativeServer {
         features.dns64_prefix = Some([0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     });
     server
-}
-
-#[test]
-fn only_an_upstream_that_no_reactor_can_ask_blocks() {
-    let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
-    let quic = [
-        Upstream::doq(local(853), "dns.test"),
-        Upstream::doh3(local(443), "dns.test", "/dns-query"),
-    ];
-    let over_tcp = [
-        Upstream::udp(local(5399)),
-        Upstream::dot(local(853), "dns.test"),
-        Upstream::doh(local(443), "dns.test", "/dns-query"),
-    ];
-    let dnscrypt = [
-        Upstream::udp(local(5399)),
-        Upstream::dnscrypt(local(5443), "2.dnscrypt-cert.dns.test", [0; 32], None),
-    ];
-    for (blocks, upstreams) in [
-        (false, quic.to_vec()),
-        (false, over_tcp.to_vec()),
-        (true, dnscrypt.to_vec()),
-    ] {
-        let forwarder = Forwarder::with_upstreams(upstreams, Duration::from_secs(1));
-        assert_eq!(matches!(Base::from(forwarder), Base::Blocking(_)), blocks);
-    }
 }
 
 #[test]
@@ -349,12 +324,12 @@ fn a_query_asked_alone_gives_its_room_back() {
 
 #[test]
 fn a_query_that_waited_renews_the_answer_it_then_meets() {
-    fn say(request: &Message) -> ResolveOutcome {
+    fn say(request: &Message) -> Option<Message> {
         let mut answer = address(request, 300, NEW);
         if request.questions[0].qtype == RecordType::AAAA {
             answer.answers.clear();
         }
-        ResolveOutcome::Response(answer)
+        Some(answer)
     }
     let request = q("popular.example");
     let layer = about_to_expire(Answering::new(say), &request);
@@ -371,11 +346,11 @@ fn a_query_that_waited_renews_the_answer_it_then_meets() {
 #[test]
 fn a_renewal_that_ends_at_once_gives_its_room_back() {
     let request = q("popular.example");
-    let layer = about_to_expire(Answering::new(new_address), &request);
+    let no_upstream = Forwarder::new(vec![], Duration::from_secs(1));
+    let layer = about_to_expire(no_upstream, &request);
     let cache = layer.handle().clone();
     let due = cache.due(&request);
     let server = server_over("", layer);
-    server.blocking.close(None);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     assert_eq!(lane.submit(&request), LaneDisposition::Respond);
@@ -470,29 +445,16 @@ fn answer_of_the_waiting(lane: &mut TestLane<'_>) -> Message {
     lane.out.sent.iter().find(waiting).unwrap().clone()
 }
 
-struct Gate {
-    asked: mpsc::SyncSender<()>,
-    open: Mutex<mpsc::Receiver<()>>,
-}
-
-impl Resolver for Gate {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        self.asked.send(()).unwrap();
-        let open = self.open.lock_recover();
-        open.recv_timeout(Duration::from_secs(5)).ok()?;
-        FixedAnswer.resolve(request)
-    }
-}
-
 fn gated() -> (NativeServer, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (asked, was_asked) = mpsc::sync_channel(4);
     let (opened, open) = mpsc::sync_channel(4);
-    let gate = Gate {
-        asked,
-        open: Mutex::new(open),
-    };
+    let upstream = udp_server(([127, 0, 0, 1], 0), move |request| {
+        asked.send(()).unwrap();
+        open.recv_timeout(Duration::from_secs(5)).ok()?;
+        FixedAnswer.resolve(request)
+    });
     let layer = CacheLayer::new(64, 1, 0, 86_400, 0, 86_400);
-    let chain = over(Arc::new(gate), layer);
+    let chain = over(forwarding_to(upstream), layer);
     (server_over("", chain), was_asked, opened)
 }
 

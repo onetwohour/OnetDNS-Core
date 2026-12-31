@@ -1,11 +1,11 @@
 use super::*;
 use crate::cache::wire::WireEntryFactory;
 use crate::cache::CacheHandle;
-use crate::native::backend::Resolver;
 use crate::native::handler::{asks_transfer, WirePacket};
 use crate::native::net::LaneNet;
 use crate::native::observe::QueryLog;
 use crate::native::response::base_response;
+use crate::resolver::testing::Resolver;
 use crate::resolver::testing::{over, Over};
 use crate::testing::upstream_answering;
 use onetdns_core::test_sockets::udp_server;
@@ -411,7 +411,7 @@ pub(super) fn shaped_server(with_wire: bool) -> NativeServer {
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(layer),
+        layer,
         60,
     );
     if with_wire {
@@ -520,13 +520,28 @@ pub(super) enum Parity {
     Forward,
 }
 
-pub(super) fn recursion(recursor: Recursor, ns_rpz: Option<Arc<SharedFilter>>) -> Arc<Recursion> {
+pub(crate) fn recursion(recursor: Recursor, ns_rpz: Option<Arc<SharedFilter>>) -> Arc<Recursion> {
     Arc::new(Recursion {
         recursor,
         ns_rpz,
         block_ttl: Arc::new(AtomicU32::new(60)),
         local_ttl: Arc::new(AtomicU32::new(60)),
     })
+}
+
+pub(crate) fn ruled(answer: impl Fn(&Message) -> Message + Send + 'static) -> Base {
+    let name_server = udp_server(([127, 0, 0, 1], 0), move |request| {
+        let mut answer = answer(request);
+        answer.header.authoritative = true;
+        answer
+    });
+    let mut parts = onetdns_filter::EngineParts::default();
+    onetdns_filter::parse_rpz_text("32.1.0.0.127.rpz-nsip CNAME rpz-drop.", &mut parts);
+    let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
+    let recursor = Recursor::new(vec![name_server], Duration::from_secs(2))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let rules = shared_filter(SnapshotCell::from_pointee(engine));
+    Base::Recurse(recursion(recursor, Some(rules)))
 }
 
 pub(super) fn parity_server_with(authority: SocketAddr, parity: Parity) -> NativeServer {

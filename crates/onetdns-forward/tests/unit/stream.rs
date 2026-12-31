@@ -7,6 +7,7 @@ use onetdns_core::poll::any_ready;
 use onetdns_tls::{server_handshake, ServerConfig, TlsStream, TrustStore};
 
 use crate::connect::outgoing_bind;
+use crate::socks5::Socks5Proxy;
 use crate::testing::tls::server_config;
 use crate::testing::tls_first_read_recorder;
 
@@ -45,7 +46,12 @@ fn client_config(trust: &Arc<TrustStore>) -> ClientConfig {
 }
 
 fn connect(addr: SocketAddr, tls: Option<ClientConfig>) -> Stream {
-    Stream::connect(addr, outgoing_bind(addr), tls).unwrap()
+    Stream::connect(addr, outgoing_bind(addr), None, tls).unwrap()
+}
+
+fn through(proxy: SocketAddr) -> Stream {
+    let tunnel = Tunnel::to("dns.test", 853, &Arc::new(Socks5Proxy::new(proxy))).unwrap();
+    Stream::connect(proxy, outgoing_bind(proxy), Some(tunnel), None).unwrap()
 }
 
 fn turn(stream: &mut Stream, got: &mut Vec<u8>) -> Result<bool, ForwardError> {
@@ -271,6 +277,34 @@ fn a_server_that_breaks_the_handshake_is_told_why_it_is_given_up() {
     let said = hears.recv_timeout(LIMIT).unwrap();
     // A fatal record_overflow alert.
     assert!(said.ends_with(&[21, 3, 3, 0, 2, 2, 22]), "{said:?}");
+}
+
+#[test]
+fn the_time_a_proxy_took_counts_as_the_connections() {
+    let addr = server(None, |socket| {
+        for reply in [&[5, 0][..], &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]] {
+            assert!(socket.read(&mut [0; 64]).unwrap() > 0);
+            std::thread::sleep(SETTLES);
+            socket.write_all(reply).unwrap();
+        }
+    });
+    let mut stream = through(addr);
+    come_up(&mut stream);
+    assert!(stream.rtt() >= 2 * SETTLES);
+}
+
+#[test]
+fn a_proxy_that_ends_the_connection_is_named() {
+    let addr = server(None, |socket| {
+        assert!(socket.read(&mut [0; 64]).unwrap() > 0);
+    });
+    let mut stream = through(addr);
+    let error = loop {
+        if let Err(error) = turn(&mut stream, &mut Vec::new()).and_then(|_| stream.flush()) {
+            break error.to_string();
+        }
+    };
+    assert!(error.contains("SOCKS5"), "{error}");
 }
 
 #[test]

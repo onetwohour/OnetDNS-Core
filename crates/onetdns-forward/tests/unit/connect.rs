@@ -30,19 +30,15 @@ fn a_trial_source_stays_on_its_thread() {
 }
 
 #[test]
-fn kept_connections_go_when_the_source_moves() {
-    let mut pool: SourcedPool<u8, u8> = SourcedPool::default();
-    pool.retire_moved();
-    pool.insert(1, 1);
-    pool.retire_moved();
-    assert!(pool.contains_key(&1));
-    let trial = trial_query_source(Some(Ipv4Addr::new(127, 0, 0, 2)), None);
-    pool.retire_moved();
-    assert!(pool.is_empty(), "옛 주소에서 연 연결을 다시 씁니다");
-    pool.insert(2, 2);
-    drop(trial);
-    pool.retire_moved();
-    assert!(pool.is_empty(), "준비 중이던 주소에서 연 연결이 남았습니다");
+fn a_changed_source_reaches_a_thread_that_has_read_the_last_one() {
+    let upstream: SocketAddr = "[2001:db8::1]:853".parse().unwrap();
+    let unset = outgoing_bind(upstream);
+    std::thread::spawn(|| set_query_source(None, Some(Ipv6Addr::LOCALHOST)))
+        .join()
+        .unwrap();
+    assert_eq!(outgoing_bind(upstream), "[::1]:0".parse().unwrap());
+    set_query_source(None, None);
+    assert_eq!(outgoing_bind(upstream), unset);
 }
 
 #[test]

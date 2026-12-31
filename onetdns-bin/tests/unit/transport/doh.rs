@@ -689,7 +689,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
     );
     let forwarder =
         Forwarder::with_upstreams(vec![upstream], Duration::from_secs(5)).with_trust(trust.clone());
-    let resolved = forwarder.resolve(&query).unwrap();
+    let resolved = Arc::new(forwarder).resolve(&query).unwrap();
     assert_eq!(resolved.header.id, 0x7171);
     assert!(matches!(
         resolved.answers[0].rdata,
@@ -795,7 +795,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
     );
     let forwarder =
         Forwarder::with_upstreams(vec![upstream], Duration::from_secs(5)).with_trust(trust.clone());
-    let resolved = forwarder.resolve(&query).unwrap();
+    let resolved = Arc::new(forwarder).resolve(&query).unwrap();
     assert_eq!(resolved.header.id, 0x7171);
     assert!(matches!(
         resolved.answers[0].rdata,

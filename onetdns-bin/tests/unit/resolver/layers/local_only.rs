@@ -1,7 +1,7 @@
 use super::*;
-use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::query;
 use crate::resolver::testing::over;
+use crate::resolver::testing::Resolver;
 use onetdns_proto::{RData, Record, ResponseCode};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -43,14 +43,14 @@ fn a_local_only_flush_is_not_undone_by_an_in_flight_answer() {
     });
     let names = Arc::new(LocalOnlyNames::new(false, false, false));
     let cache = over(
-        Arc::new(over(
+        over(
             upstream.clone(),
             LocalOnlyLayer::new(names.clone(), Arc::new(AtomicU32::new(10))),
-        )),
+        ),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
     let handle = cache.handle().clone();
-    let chain: Arc<dyn Resolver> = Arc::new(cache);
+    let chain = Arc::new(cache);
     let request = query("1.0.168.192.in-addr.arpa", RecordType::PTR);
     let in_flight = {
         let chain = chain.clone();

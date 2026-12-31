@@ -12,8 +12,8 @@ mod wire_limit;
 mod zones;
 
 use super::*;
-use crate::native::backend::Resolver;
 use crate::native::response::base_response;
+use crate::resolver::testing::Resolver;
 use onetdns_core::{BlockResponse, MutexExt, RateDecision, RewriteTarget};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;

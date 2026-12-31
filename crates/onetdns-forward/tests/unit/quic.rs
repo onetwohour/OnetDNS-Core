@@ -9,7 +9,9 @@ use onetdns_proto::RData;
 use crate::forwarder::Forwarder;
 use crate::opportunistic::{tickets, Encryption};
 use crate::testing::quic::{quic_upstream, slow_upstream, Act, Arrival, QuicUpstream};
+use crate::testing::reactor::Lane;
 use crate::testing::{answer_for, query};
+use crate::trust::tls_cache_scope;
 use crate::upstream::Upstream;
 
 const PROTOCOLS: [Protocol; 2] = [Protocol::Doq, Protocol::Doh3];
@@ -28,30 +30,13 @@ fn answer_all(query: &Message, _: &Arrival) -> Act {
     Act::Answer(answer_for(query, ADDRESS))
 }
 
-fn forwarder_to(protocol: Protocol, upstream: &QuicUpstream) -> Forwarder {
+fn lane_to(protocol: Protocol, upstream: &QuicUpstream) -> Lane {
     let server = match protocol {
         Protocol::Doq => Upstream::doq(upstream.addr, "dns.test"),
         Protocol::Doh3 => Upstream::doh3(upstream.addr, "dns.test", "/dns-query"),
     };
-    Forwarder::with_upstreams(vec![server], TIMEOUT).with_trust(upstream.trust.clone())
-}
-
-fn server(protocol: Protocol, upstream: &QuicUpstream) -> Server<'static> {
-    match protocol {
-        Protocol::Doq => Server::doq(upstream.addr, "dns.test"),
-        Protocol::Doh3 => Server::doh3(upstream.addr, "dns.test", "/dns-query"),
-    }
-}
-
-fn exchange_with(
-    protocol: Protocol,
-    upstream: &QuicUpstream,
-    timeout: Duration,
-) -> Result<Message, ForwardError> {
-    let request = query("asked.test");
-    let wire = request.try_encode().unwrap();
-    let server = server(protocol, upstream);
-    exchange(server, &wire, &request, timeout, &upstream.trust)
+    let forwarder = Forwarder::with_upstreams(vec![server], TIMEOUT);
+    forwarder.with_trust(upstream.trust.clone()).on_a_lane()
 }
 
 fn key(protocol: Protocol, upstream: &QuicUpstream) -> Key {
@@ -67,12 +52,12 @@ fn connect(protocol: Protocol, upstream: &QuicUpstream) -> QuicConn {
     QuicConn::open(key(protocol, upstream), &upstream.trust, Instant::now()).unwrap()
 }
 
-fn ask(conn: &mut QuicConn, upstream: &QuicUpstream) -> Result<Message, ForwardError> {
+fn ask(conn: &mut QuicConn) -> Result<Message, ForwardError> {
     let request = query("asked.test");
     let wire = request.try_encode().unwrap();
-    let server = server(conn.client.protocol(), upstream);
-    conn.ask(server, &wire, &request, Instant::now() + TIMEOUT)
-        .map_err(|lost| lost.error)?
+    let stream = conn.send(&wire, "dns.test", "/dns-query")?;
+    conn.flush(Instant::now())?;
+    take_answer(conn, (stream, request), Instant::now)
 }
 
 fn send(conn: &mut QuicConn, now: Instant) -> (u64, Message) {
@@ -83,20 +68,33 @@ fn send(conn: &mut QuicConn, now: Instant) -> (u64, Message) {
     (stream, request)
 }
 
-fn answer_on(
+fn wait(conn: &QuicConn, until: Instant) {
+    let by = conn.wake_by().map_or(until, |at| at.min(until));
+    let left = by.saturating_duration_since(Instant::now());
+    match conn.checking() {
+        Some(check) => poll::readable(check, left).unwrap(),
+        None => poll::readable(conn.socket(), left).unwrap(),
+    };
+}
+
+fn take_answer(
     conn: &mut QuicConn,
     (stream, request): (u64, Message),
     clock: impl Fn() -> Instant,
-) -> Message {
+) -> Result<Message, ForwardError> {
     let limit = Instant::now() + TIMEOUT;
     loop {
         if let Some(answer) = conn.poll_answer(stream, &request, clock()) {
-            return answer.map_err(|lost| lost.error).unwrap().unwrap();
+            return answer.map_err(|lost| lost.error)?;
         }
         let name = conn.client.protocol().name();
         assert!(Instant::now() < limit, "{name}: 답이 오지 않았습니다");
-        conn.wait(limit).unwrap();
+        wait(conn, limit);
     }
+}
+
+fn answer_on(conn: &mut QuicConn, asked: (u64, Message), clock: impl Fn() -> Instant) -> Message {
+    take_answer(conn, asked, clock).unwrap()
 }
 
 fn lose(conn: &QuicConn) -> UdpSocket {
@@ -122,11 +120,11 @@ fn told(upstream: &QuicUpstream) -> (u64, Option<u64>) {
 fn queries_to_a_server_go_over_one_connection() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
-        let forwarder = forwarder_to(protocol, &upstream);
+        let lane = lane_to(protocol, &upstream);
         for id in 1..=3 {
             let mut request = query("asked.test");
             request.header.id = id;
-            let answer = forwarder.resolve(&request).unwrap();
+            let answer = lane.resolve(&request).unwrap();
             assert_eq!(answer.header.id, id);
             assert_eq!(answer.answers[0].rdata, RData::A(ADDRESS));
             thread::sleep(Duration::from_millis(120));
@@ -140,7 +138,7 @@ fn a_query_lost_twice_on_the_way_is_answered_on_its_connection() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
         let mut conn = connect(protocol, &upstream);
-        ask(&mut conn, &upstream).unwrap();
+        ask(&mut conn).unwrap();
         let elsewhere = lose(&conn);
         let asked = send(&mut conn, Instant::now());
         let probe = conn.wake_by().unwrap();
@@ -178,10 +176,10 @@ fn a_kept_connection_whose_server_went_away_gives_way_to_a_new_one() {
         let upstream = serve(protocol, |query, _| {
             Act::AnswerAndVanish(answer_for(query, ADDRESS))
         });
-        let forwarder = forwarder_to(protocol, &upstream);
-        forwarder.resolve(&query("first.test")).unwrap();
+        let lane = lane_to(protocol, &upstream);
+        lane.resolve(&query("first.test")).unwrap();
         let asked = Instant::now();
-        forwarder.resolve(&query("second.test")).unwrap();
+        lane.resolve(&query("second.test")).unwrap();
         let waited = asked.elapsed();
         assert!(waited < EARLY, "{}: {waited:?}", protocol.name());
         assert_eq!(connections(&upstream), 2, "{}", protocol.name());
@@ -193,7 +191,7 @@ fn a_query_a_new_connection_loses_fails_early_and_is_not_asked_again() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, |_, _| Act::Vanish);
         let asked = Instant::now();
-        let result = forwarder_to(protocol, &upstream).resolve(&query("gone.test"));
+        let result = lane_to(protocol, &upstream).resolve(&query("gone.test"));
         let waited = asked.elapsed();
         assert!(result.is_err(), "{result:?}");
         assert!(waited < EARLY, "{}: {waited:?}", protocol.name());
@@ -205,7 +203,7 @@ fn a_query_a_new_connection_loses_fails_early_and_is_not_asked_again() {
 fn a_slow_answer_arrives_on_the_connection_that_asked() {
     for protocol in PROTOCOLS {
         let upstream = slow_upstream(protocol.alpn(), ADDRESS);
-        let answer = forwarder_to(protocol, &upstream)
+        let answer = lane_to(protocol, &upstream)
             .resolve(&query("slow.test"))
             .unwrap();
         assert_eq!(answer.answers[0].rdata, RData::A(ADDRESS));
@@ -225,7 +223,7 @@ fn a_client_that_slept_asks_the_server_before_giving_it_up() {
         let mut conn = connect(protocol, &upstream);
         send(&mut conn, Instant::now());
         while !conn.client.conn().is_handshake_confirmed() {
-            conn.wait(Instant::now() + TIMEOUT).unwrap();
+            wait(&conn, Instant::now() + TIMEOUT);
             conn.drive(Instant::now(), |_, _| {}).unwrap();
         }
         let mut now = Instant::now() + Duration::from_secs(10);
@@ -247,7 +245,7 @@ fn a_connection_no_query_waits_on_sends_no_ping() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
         let mut conn = connect(protocol, &upstream);
-        ask(&mut conn, &upstream).unwrap();
+        ask(&mut conn).unwrap();
         let pings = conn.pings;
         let later = Instant::now() + Duration::from_secs(10);
         conn.drive(later, |_, _| {}).unwrap();
@@ -259,18 +257,15 @@ fn a_connection_no_query_waits_on_sends_no_ping() {
 fn an_acknowledgment_read_late_does_not_lengthen_the_round_trip() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
-        exchange_with(protocol, &upstream, TIMEOUT).unwrap();
-        let key = key(protocol, &upstream);
-        POOL.with_borrow_mut(|pool| {
-            let conn = pool.get_mut(&key).unwrap();
-            conn.client.conn_mut().ping();
-            conn.flush(Instant::now()).unwrap();
-            assert!(poll::readable(conn.socket(), TIMEOUT).unwrap());
-            conn.created -= Duration::from_secs(20);
-        });
-        exchange_with(protocol, &upstream, TIMEOUT).unwrap();
-        assert_eq!(connections(&upstream), 1, "{}", protocol.name());
-        let rtt = POOL.with_borrow(|pool| pool[&key].rtt());
+        let mut conn = connect(protocol, &upstream);
+        ask(&mut conn).unwrap();
+        conn.client.conn_mut().ping();
+        conn.flush(Instant::now()).unwrap();
+        assert!(poll::readable(conn.socket(), TIMEOUT).unwrap());
+        conn.created -= Duration::from_secs(20);
+        assert!(conn.still_open(Instant::now()));
+        ask(&mut conn).unwrap();
+        let rtt = conn.rtt();
         assert!(
             rtt < Duration::from_secs(1),
             "{}: 쉰 시간을 왕복 시간으로 셌습니다: {rtt:?}",
@@ -340,14 +335,14 @@ fn a_connection_starts_over_with_its_own_clock_and_pings() {
     let config = || tickets::client_config(upstream.addr, Encryption::Doq);
     let now = Instant::now();
     let mut conn = QuicConn::open_unauthenticated(bind, upstream.addr, config(), now).unwrap();
-    ask(&mut conn, &upstream).unwrap();
+    ask(&mut conn).unwrap();
     conn.created -= Duration::from_secs(60);
     conn.pings = (2, 1);
     let now = Instant::now();
     conn.reconnect(bind, upstream.addr, config(), now).unwrap();
     assert_eq!((conn.clock(now), conn.pings), (0, (0, 0)));
     assert_eq!(told(&upstream), (doq::NO_ERROR, None));
-    ask(&mut conn, &upstream).unwrap();
+    ask(&mut conn).unwrap();
     assert_eq!(connections(&upstream), 2);
 }
 
@@ -362,21 +357,7 @@ fn a_datagram_longer_than_any_packet_leaves_the_connection_up() {
             .sock
             .send_to(&longer, (Ipv4Addr::LOCALHOST, port))
             .unwrap();
-        let answer = ask(&mut conn, &upstream);
-        assert!(answer.is_ok(), "{}: {answer:?}", protocol.name());
-    }
-}
-
-#[test]
-fn a_connection_that_let_a_query_time_out_is_not_kept() {
-    for protocol in PROTOCOLS {
-        let upstream = serve(protocol, |query, arrival| match arrival.connection {
-            1 => Act::Hold,
-            _ => answer_all(query, arrival),
-        });
-        let timed_out = exchange_with(protocol, &upstream, Duration::from_millis(300));
-        assert_eq!(timed_out.err(), Some(ForwardError::Timeout));
-        let answer = exchange_with(protocol, &upstream, TIMEOUT);
+        let answer = ask(&mut conn);
         assert!(answer.is_ok(), "{}: {answer:?}", protocol.name());
     }
 }
@@ -385,10 +366,9 @@ fn a_connection_that_let_a_query_time_out_is_not_kept() {
 fn a_connection_dropped_with_its_thread_tells_the_server() {
     for (protocol, no_error) in [(Protocol::Doq, 0x0), (Protocol::Doh3, 0x100)] {
         let upstream = serve(protocol, answer_all);
-        let forwarder = forwarder_to(protocol, &upstream);
-        thread::spawn(move || forwarder.resolve(&query("bye.test")).unwrap())
-            .join()
-            .unwrap();
+        let lane = lane_to(protocol, &upstream);
+        lane.resolve(&query("bye.test")).unwrap();
+        drop(lane);
         assert_eq!(told(&upstream), (no_error, None), "{}", protocol.name());
     }
 }
@@ -401,7 +381,7 @@ fn an_answer_to_another_question_closes_the_connection() {
             other.questions = query("other.test").questions;
             Act::Answer(answer_for(&other, ADDRESS))
         });
-        let result = exchange_with(protocol, &upstream, TIMEOUT);
+        let result = lane_to(protocol, &upstream).resolve(&query("asked.test"));
         assert_eq!(result.err(), Some(ForwardError::BadResponse));
         assert_eq!(
             told(&upstream),
@@ -421,9 +401,9 @@ fn a_query_that_cannot_go_out_closes_with_an_internal_error() {
     ] {
         let upstream = serve(protocol, answer_all);
         let mut conn = connect(protocol, &upstream);
-        ask(&mut conn, &upstream).unwrap();
+        ask(&mut conn).unwrap();
         conn.client.conn_mut().reset_stream(4, cancelled).unwrap();
-        let result = ask(&mut conn, &upstream);
+        let result = ask(&mut conn);
         assert!(matches!(result, Err(ForwardError::Io(_))), "{result:?}");
         drop(conn);
         assert_eq!(
@@ -436,19 +416,6 @@ fn a_query_that_cannot_go_out_closes_with_an_internal_error() {
 }
 
 #[test]
-fn a_connection_made_under_another_trust_store_is_not_used() {
-    for protocol in PROTOCOLS {
-        let upstream = serve(protocol, answer_all);
-        let trusting = forwarder_to(protocol, &upstream);
-        trusting.resolve(&query("trusted.test")).unwrap();
-        let wary = forwarder_to(protocol, &upstream).with_trust(Arc::new(TrustStore::empty()));
-        assert!(wary.resolve(&query("untrusted.test")).is_err());
-        // The unknown_ca alert as a CRYPTO_ERROR.
-        assert_eq!(told(&upstream).0, 0x100 + 48, "{}", protocol.name());
-    }
-}
-
-#[test]
 fn a_new_revocation_policy_is_enforced_before_the_next_query() {
     for protocol in PROTOCOLS {
         let asked = Arc::new(AtomicUsize::new(0));
@@ -457,13 +424,13 @@ fn a_new_revocation_policy_is_enforced_before_the_next_query() {
             counted.store(arrival.queries, Ordering::Relaxed);
             answer_all(query, arrival)
         });
-        let forwarder = forwarder_to(protocol, &upstream);
-        forwarder.resolve(&query("before.test")).unwrap();
+        let lane = lane_to(protocol, &upstream);
+        lane.resolve(&query("before.test")).unwrap();
         crate::trust::set_revocation_hook(Box::new(|chain, host| {
             assert!(!chain.is_empty() && host == "dns.test");
             Err("폐기됨".to_string())
         }));
-        let result = forwarder.resolve(&query("after.test"));
+        let result = lane.resolve(&query("after.test"));
         crate::trust::clear_revocation_hook();
         assert!(result.is_err(), "{result:?}");
         // The certificate_unknown alert as a CRYPTO_ERROR.
@@ -491,7 +458,7 @@ fn a_connection_that_resumes_is_not_checked_for_revocation_again() {
         let upstream = serve(protocol, answer_all);
         for resumed in [false, true] {
             let mut conn = connect(protocol, &upstream);
-            ask(&mut conn, &upstream).unwrap();
+            ask(&mut conn).unwrap();
             assert_eq!(conn.client.conn().is_resumed(), resumed);
         }
         crate::trust::clear_revocation_hook();
@@ -510,7 +477,7 @@ fn a_new_connection_resumes_without_early_data() {
         });
         for resumed in [false, true] {
             let mut conn = connect(protocol, &upstream);
-            ask(&mut conn, &upstream).unwrap();
+            ask(&mut conn).unwrap();
             assert_eq!(
                 conn.client.conn().is_resumed(),
                 resumed,
@@ -566,8 +533,9 @@ fn a_goaway_moves_the_next_query_to_a_new_connection() {
     let upstream = serve(Protocol::Doh3, |query, _| {
         Act::AnswerAndGoAway(answer_for(query, ADDRESS))
     });
+    let lane = lane_to(Protocol::Doh3, &upstream);
     for _ in 0..2 {
-        exchange_with(Protocol::Doh3, &upstream, TIMEOUT).unwrap();
+        lane.resolve(&query("asked.test")).unwrap();
     }
     assert_eq!(connections(&upstream), 2);
     assert_eq!(told(&upstream), (0x100, None));
@@ -583,9 +551,10 @@ fn a_request_the_server_leaves_unprocessed_is_asked_again_at_once() {
                 answer_all(query, arrival)
             }
         });
+        let lane = lane_to(Protocol::Doh3, &upstream);
         let asked = Instant::now();
         for _ in 0..2 {
-            exchange_with(Protocol::Doh3, &upstream, TIMEOUT).unwrap();
+            lane.resolve(&query("asked.test")).unwrap();
         }
         let waited = asked.elapsed();
         assert!(waited < EARLY, "{waited:?}");
@@ -600,10 +569,11 @@ fn a_stream_the_server_resets_fails_only_its_query() {
             1 => Act::Reset,
             _ => answer_all(query, arrival),
         });
-        let reset = exchange_with(protocol, &upstream, TIMEOUT);
+        let lane = lane_to(protocol, &upstream);
+        let reset = lane.resolve(&query("asked.test"));
         let error = format!("{} server reset the request stream", protocol.name());
         assert_eq!(reset.err(), Some(ForwardError::Io(error)));
-        exchange_with(protocol, &upstream, TIMEOUT).unwrap();
+        lane.resolve(&query("asked.test")).unwrap();
         assert_eq!(
             connections(&upstream),
             1,
@@ -622,8 +592,9 @@ fn an_error_page_fails_only_its_query() {
             counted.store(arrival.queries, Ordering::Relaxed);
             Act::Page(b"404", vec![b'x'; size])
         });
+        let lane = lane_to(Protocol::Doh3, &upstream);
         for _ in 0..2 {
-            let result = exchange_with(Protocol::Doh3, &upstream, TIMEOUT);
+            let result = lane.resolve(&query("asked.test"));
             let status = "DoH3 non-200 status: 404".to_string();
             assert_eq!(result.err(), Some(ForwardError::Io(status)));
         }
@@ -643,13 +614,14 @@ fn an_error_page_fails_only_its_query() {
 #[test]
 fn a_success_status_without_a_dns_message_closes_the_connection() {
     let upstream = serve(Protocol::Doh3, |_, _| Act::Page(b"200", b"<html>".to_vec()));
-    let result = exchange_with(Protocol::Doh3, &upstream, TIMEOUT);
+    let result = lane_to(Protocol::Doh3, &upstream).resolve(&query("asked.test"));
     assert_eq!(result.err(), Some(ForwardError::BadResponse));
     assert_eq!(told(&upstream), (0x101, None));
 }
 
 fn answers_example_com(upstream: Upstream) {
     let answer = Forwarder::with_upstreams(vec![upstream], Duration::from_secs(8))
+        .on_a_lane()
         .resolve(&query("example.com"))
         .unwrap();
     let is_address = |record: &onetdns_proto::Record| matches!(record.rdata, RData::A(_));

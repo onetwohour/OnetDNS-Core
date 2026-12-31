@@ -27,6 +27,19 @@ fn validation() -> ForwardValidateLayer {
     ForwardValidateLayer::new(Arc::new(SnapshotCell::from_pointee(vec![])), policy)
 }
 
+impl Recursive {
+    pub(crate) fn resolve_with(
+        &self,
+        request: &Message,
+        ask: impl FnOnce(&Message) -> ResolveOutcome,
+    ) -> ResolveOutcome {
+        match self.denial(request) {
+            Some(denied) => ResolveOutcome::Response(denied),
+            None => self.learn(request, ask(request)),
+        }
+    }
+}
+
 #[test]
 fn a_lane_asks_from_every_layer_that_asks() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();

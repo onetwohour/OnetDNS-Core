@@ -1,13 +1,15 @@
 use super::*;
 use crate::forwarder::Forwarder;
-use crate::upstream::{Transport, Upstream};
-use onetdns_core::signal::Signal;
+use crate::sealed::{Keeper, Sealer};
+use crate::testing::reactor::Lane;
+use crate::testing::sealing::landed;
+use crate::upstream::Upstream;
+use onetdns_core::Uptime;
 use onetdns_dnscrypt::server::{open, Packet};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::Record;
 use std::net::UdpSocket;
-use std::sync::Barrier;
-use std::time::Duration;
+use std::sync::{Barrier, Mutex};
 
 const PROVIDER: &str = "2.dnscrypt-cert.test";
 
@@ -16,25 +18,26 @@ struct TestServer {
     public_key: [u8; 32],
     cert_lookups: Arc<AtomicUsize>,
     tcp_queries: Arc<AtomicUsize>,
-    refuse_certificates: Arc<AtomicBool>,
-    stop: Arc<Signal>,
+    udp_queries: Arc<Mutex<Vec<usize>>>,
+    ids: Arc<Mutex<Vec<u16>>>,
 }
 
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.stop.raise();
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum LookupsOverUdp {
+    Answered,
+    CutShort,
+    Lost,
 }
 
 struct Answers {
     answers: usize,
     lookups: Arc<AtomicUsize>,
-    refuse: Arc<AtomicBool>,
+    ids: Arc<Mutex<Vec<u16>>>,
 }
 
 impl Answers {
     fn reply(&self, provider: &Provider, packet: &mut [u8], largest: usize) -> Option<Vec<u8>> {
-        match open(provider, packet, largest, || self.allows())? {
+        match open(provider, packet, largest, || self.looked_up())? {
             Packet::Query(query, envelope) => {
                 let mut sealed = Vec::new();
                 let answer = self.resolve(query, envelope.longest_answer())?;
@@ -46,6 +49,7 @@ impl Answers {
 
     fn resolve(&self, query: &[u8], budget: usize) -> Option<Vec<u8>> {
         let mut response = Message::parse(query).ok()?;
+        self.ids.lock().unwrap().push(response.header.id);
         response.header.response = true;
         let name = response.questions[0].name.clone();
         for index in 0..self.answers {
@@ -63,22 +67,19 @@ impl Answers {
         response.try_encode().ok()
     }
 
-    fn allows(&self) -> bool {
+    fn looked_up(&self) -> bool {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        !self.refuse.load(Ordering::Relaxed)
+        true
     }
 }
 
 fn serve_datagrams(
     socket: UdpSocket,
-    stop: Arc<Signal>,
     mut take: impl FnMut(&UdpSocket, &mut [u8], SocketAddr) + Send + 'static,
 ) {
-    let moment = Some(Duration::from_millis(5));
-    socket.set_read_timeout(moment).unwrap();
     std::thread::spawn(move || {
         let mut packet = [0; relay::MAX_ANONYMIZED];
-        while !stop.is_raised() {
+        loop {
             if let Ok((len, peer)) = socket.recv_from(&mut packet) {
                 take(&socket, &mut packet[..len], peer);
             }
@@ -87,39 +88,48 @@ fn serve_datagrams(
 }
 
 fn spawn_server(answers: usize) -> TestServer {
-    let provider = Provider::generate(PROVIDER, 3_600);
+    spawn_server_with(answers, 3_600, LookupsOverUdp::Answered)
+}
+
+fn spawn_server_with(answers: usize, seconds: u32, lookups: LookupsOverUdp) -> TestServer {
+    let provider = Provider::generate(PROVIDER, seconds);
     let (tcp, udp, addr) = onetdns_core::test_sockets::tcp_udp_pair();
-    tcp.set_nonblocking(true).unwrap();
     let server = TestServer {
         addr,
         public_key: provider.provider_public_key(),
         cert_lookups: Arc::new(AtomicUsize::new(0)),
         tcp_queries: Arc::new(AtomicUsize::new(0)),
-        refuse_certificates: Arc::new(AtomicBool::new(false)),
-        stop: Arc::default(),
+        udp_queries: Arc::default(),
+        ids: Arc::default(),
     };
     let handler = Arc::new(Answers {
         answers,
         lookups: server.cert_lookups.clone(),
-        refuse: server.refuse_certificates.clone(),
+        ids: server.ids.clone(),
     });
 
-    let (udp_provider, udp_handler, stop) =
-        (provider.clone(), handler.clone(), server.stop.clone());
-    serve_datagrams(udp, stop, move |socket, packet, peer| {
+    let (udp_provider, udp_handler) = (provider.clone(), handler.clone());
+    let udp_queries = server.udp_queries.clone();
+    serve_datagrams(udp, move |socket, packet, peer| {
         let largest = packet.len();
+        if packet[..8] == udp_provider.client_magic {
+            udp_queries.lock().unwrap().push(largest);
+        } else if lookups != LookupsOverUdp::Answered {
+            let mut cut = Message::parse(packet).unwrap();
+            cut.header.response = true;
+            cut.header.truncated = true;
+            if lookups == LookupsOverUdp::CutShort {
+                socket.send_to(&cut.try_encode().unwrap(), peer).unwrap();
+            }
+            return;
+        }
         if let Some(reply) = udp_handler.reply(&udp_provider, packet, largest) {
             socket.send_to(&reply, peer).unwrap();
         }
     });
-    let (tcp_queries, stop) = (server.tcp_queries.clone(), server.stop.clone());
+    let tcp_queries = server.tcp_queries.clone();
     std::thread::spawn(move || {
-        while !stop.is_raised() {
-            let Ok((mut stream, _)) = tcp.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
+        for mut stream in tcp.incoming().map_while(Result::ok) {
             let mut len = [0u8; 2];
             stream.read_exact(&mut len).unwrap();
             let mut packet = vec![0u8; usize::from(u16::from_be_bytes(len))];
@@ -142,35 +152,54 @@ fn forwarder(upstream: Upstream) -> Forwarder {
     Forwarder::with_upstreams(vec![upstream], Duration::from_secs(10))
 }
 
-fn ask(forwarder: &Forwarder) -> Result<Message, ForwardError> {
+fn request() -> Message {
     let name = Name::from_str("dnscrypt.example").unwrap();
-    forwarder.resolve(&Message::query(0x4242, name, RecordType::A))
+    Message::query(0x4242, name, RecordType::A)
+}
+
+fn ask(lane: &Lane) -> Result<Message, ForwardError> {
+    lane.resolve(&request())
 }
 
 fn upstream(server: &TestServer) -> Upstream {
     Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, None)
 }
 
-fn state_of(upstream: &Upstream) -> Arc<State> {
-    match &upstream.transport {
-        Transport::Dnscrypt { state, .. } => state.0.clone(),
-        other => panic!("DNSCrypt 업스트림이 아닙니다: {other:?}"),
-    }
-}
-
 #[test]
 fn a_dnscrypt_upstream_answers_under_a_verified_certificate() {
     let server = spawn_server(1);
-    let forwarder = forwarder(upstream(&server));
-    let response = ask(&forwarder).expect("DNSCrypt 업스트림 응답");
+    let lane = forwarder(upstream(&server)).on_a_lane();
+    let response = ask(&lane).expect("DNSCrypt 업스트림 응답");
     assert_eq!(response.header.id, 0x4242);
     assert_eq!(response.answers.len(), 1);
-    ask(&forwarder).expect("두 번째 질의");
+    ask(&lane).expect("두 번째 질의");
     assert_eq!(
         server.cert_lookups.load(Ordering::Relaxed),
         1,
         "유효한 인증서가 있는데 다시 받았습니다"
     );
+}
+
+#[test]
+fn a_certificate_that_udp_does_not_bring_is_looked_up_over_tcp() {
+    for lookups in [LookupsOverUdp::CutShort, LookupsOverUdp::Lost] {
+        let server = spawn_server_with(1, 3_600, lookups);
+        let lane = forwarder(upstream(&server)).on_a_lane();
+        assert_eq!(ask(&lane).unwrap().answers.len(), 1);
+        assert_eq!(server.cert_lookups.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_query_carries_an_id_no_one_can_guess() {
+    let server = spawn_server(1);
+    let lane = forwarder(upstream(&server)).on_a_lane();
+    for _ in 0..3 {
+        ask(&lane).unwrap();
+    }
+    let ids = server.ids.lock().unwrap();
+    let different: std::collections::HashSet<_> = ids.iter().collect();
+    assert!(ids.len() == 3 && different.len() > 1, "{ids:?}");
 }
 
 #[test]
@@ -184,7 +213,7 @@ fn queries_with_no_certificate_wait_for_the_one_fetching_it() {
             let (forwarder, start) = (forwarder.clone(), start.clone());
             std::thread::spawn(move || {
                 start.wait();
-                ask(&forwarder)
+                forwarder.resolve(&request())
             })
         })
         .collect();
@@ -204,17 +233,27 @@ fn queries_with_no_certificate_wait_for_the_one_fetching_it() {
 #[test]
 fn a_certificate_not_signed_by_the_stamp_key_is_refused() {
     let server = spawn_server(1);
+    let genuine = forwarder(upstream(&server)).on_a_lane();
+    ask(&genuine).unwrap();
     let stranger = Provider::generate(PROVIDER, 3_600).provider_public_key();
-    let refused = ask(&forwarder(Upstream::dnscrypt(
-        server.addr,
-        PROVIDER,
-        stranger,
-        None,
-    )));
+    let stranger = Upstream::dnscrypt(server.addr, PROVIDER, stranger, None);
+    let refused = ask(&forwarder(stranger).succeeding(&genuine).on_a_lane()).unwrap_err();
     assert!(
-        refused.is_err(),
-        "스탬프 키가 서명하지 않은 인증서를 믿었습니다"
+        refused
+            .to_string()
+            .contains("No valid DNSCrypt certificate"),
+        "{refused}"
     );
+}
+
+#[test]
+fn a_replacing_forwarder_goes_on_with_the_certificate() {
+    let server = spawn_server(1);
+    let replaced = forwarder(upstream(&server)).on_a_lane();
+    ask(&replaced).unwrap();
+    let replacing = forwarder(upstream(&server)).succeeding(&replaced);
+    ask(&replacing.on_a_lane()).unwrap();
+    assert_eq!(server.cert_lookups.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -229,8 +268,7 @@ fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
         to == target
     });
     let relay = relay.unwrap();
-    let stop = server.stop.clone();
-    serve_datagrams(relay_socket, stop, move |socket, packet, peer| {
+    serve_datagrams(relay_socket, move |socket, packet, peer| {
         let forward = relay.accept(packet).expect("릴레이할 질의");
         let socket = socket.try_clone().unwrap();
         relay.send(forward, move |answer| {
@@ -239,63 +277,73 @@ fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
     });
     let relayed_upstream =
         Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, Some(relay_addr));
-    let response = ask(&forwarder(relayed_upstream)).expect("릴레이를 거친 응답");
+    let response = ask(&forwarder(relayed_upstream).on_a_lane()).expect("릴레이를 거친 응답");
     assert_eq!(response.answers.len(), 1);
-    assert!(
-        relayed.load(Ordering::Relaxed) >= 2,
+    assert_eq!(
+        relayed.load(Ordering::Relaxed),
+        2,
         "인증서 조회와 질의가 모두 릴레이를 거쳐야 합니다"
     );
 }
 
 #[test]
+fn servers_behind_one_relay_are_counted_apart() {
+    let [relay, one, other] = [1, 2, 3].map(|host| SocketAddr::from(([192, 0, 2, host], 443)));
+    let key = |server| Upstream::dnscrypt(server, PROVIDER, [0; 32], Some(relay)).key();
+    assert_ne!(key(one), key(other));
+}
+
+#[test]
 fn a_truncated_answer_is_asked_again_over_tcp_and_grows_the_udp_query() {
     let server = spawn_server(40);
-    let upstream = upstream(&server);
-    let response = ask(&forwarder(upstream.clone())).expect("TCP 로 다시 물은 응답");
-    assert_eq!(response.answers.len(), 40);
-    assert!(!response.header.truncated);
-    assert_eq!(server.tcp_queries.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        state_of(&upstream).udp_query_len(),
-        UDP_QUERY_START + UDP_QUERY_STEP
-    );
+    let lane = forwarder(upstream(&server)).on_a_lane();
+    for asked in 1..=2 {
+        let response = ask(&lane).expect("TCP 로 다시 물은 응답");
+        assert_eq!(response.answers.len(), 40);
+        assert!(!response.header.truncated);
+        assert_eq!(server.tcp_queries.load(Ordering::Relaxed), asked);
+    }
+    let sizes = [UDP_QUERY_START, UDP_QUERY_START + UDP_QUERY_STEP];
+    assert_eq!(*server.udp_queries.lock().unwrap(), sizes);
+}
+
+fn directly(server: &TestServer) -> Server {
+    Server::new(server.addr, None, PROVIDER.into(), server.public_key)
 }
 
 #[test]
-fn a_certificate_due_for_refresh_is_fetched_again_and_kept_when_that_fails() {
-    let server = spawn_server(1);
-    let upstream = upstream(&server);
-    let forwarder = forwarder(upstream.clone());
-    ask(&forwarder).unwrap();
-    let state = state_of(&upstream);
-    let due = || {
-        let active = state.active.get().unwrap().load();
-        active.refresh_at.store(0, Ordering::Relaxed);
-    };
-    due();
-    ask(&forwarder).unwrap();
-    assert_eq!(server.cert_lookups.load(Ordering::Relaxed), 2, "갱신");
-
-    due();
-    server.refuse_certificates.store(true, Ordering::Relaxed);
-    ask(&forwarder).expect("갱신에 실패해도 유효한 인증서로 답해야 합니다");
-    let after_failure = server.cert_lookups.load(Ordering::Relaxed);
-    ask(&forwarder).unwrap();
-    assert_eq!(
-        server.cert_lookups.load(Ordering::Relaxed),
-        after_failure,
-        "실패한 갱신을 질의마다 다시 시도했습니다"
-    );
+fn a_udp_query_grows_no_further_than_a_datagram_that_does_not_fragment() {
+    let server = directly(&spawn_server(1));
+    let nonce = [0; CLIENT_NONCE_LEN];
+    for len in [UDP_QUERY_MAX, UDP_QUERY_START] {
+        server.cut_short(&Pending { nonce, len });
+        assert_eq!(server.udp_query_len.load(Ordering::Relaxed), UDP_QUERY_MAX);
+    }
 }
 
 #[test]
-fn a_failed_refresh_is_tried_again_halfway_to_the_end() {
-    let now = 1_000_000;
-    assert_eq!(
-        next_refresh(now, now + 10 * CERT_REFRESH_SECS),
-        now + CERT_REFRESH_SECS
-    );
-    assert_eq!(next_refresh(now, now + 600), now + 300);
-    assert_eq!(next_refresh(now, now), now);
-    assert_eq!(next_refresh(now, now - 1), now);
+fn a_query_that_a_relay_passes_on_leaves_room_for_the_answer() {
+    let addr = SocketAddr::from(([192, 0, 2, 1], 443));
+    let relayed = Server::new(addr, Some(addr), PROVIDER.into(), [0; 32]);
+    assert_eq!(relayed.tcp_query_len(40), relay::MAX_PACKET);
+    let direct = Server::new(addr, None, PROVIDER.into(), [0; 32]);
+    let lens: std::collections::HashSet<_> = (0..200).map(|_| direct.tcp_query_len(40)).collect();
+    let smallest = QUERY_OVERHEAD + 41;
+    assert_eq!(lens, [0, 64, 128, 192].map(|extra| smallest + extra).into());
+}
+
+#[test]
+fn a_certificate_is_renewed_hourly_or_halfway_to_its_end() {
+    let trust = Arc::new(TrustStore::empty());
+    for (lasts, renewed_in) in [(600, 300), (36_000, 3_600)] {
+        let server = spawn_server_with(1, lasts, LookupsOverUdp::Answered);
+        let keeper = Keeper::new(directly(&server));
+        let fetched = keeper.clone().fetch(&trust, Duration::from_secs(10));
+        assert_eq!(landed(&fetched), Ok(()));
+        let sealed = keeper.seal(&[0; 12], true, &trust).unwrap().unwrap();
+        let renewed_in = Duration::from_secs(renewed_in);
+        let left = sealed.renew_at().saturating_duration_since(Uptime::now());
+        assert!(left <= renewed_in, "{left:?}");
+        assert!(left > renewed_in.mul_f64(0.9), "{left:?}");
+    }
 }

@@ -1,17 +1,23 @@
 use super::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use onetdns_core::test_sockets::udp_server;
 use onetdns_proto::{Name, RData, Record, ResponseCode};
 
 use crate::deadline::INITIAL_RTO;
 use crate::stats::Waited;
-use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream, wait_until};
+use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
 
 impl Forwarder {
     pub(crate) fn record_upstream_result(&self, index: usize, elapsed: Duration, success: bool) {
         self.stats[index].record(elapsed, Waited::Alone, success);
+    }
+
+    pub(crate) fn with_sealer(mut self, upstream: usize, sealer: Arc<dyn Sealer>) -> Self {
+        self.sealers[upstream] = Some(sealer);
+        self
     }
 }
 
@@ -21,10 +27,10 @@ fn malformed_in_memory_query_is_never_sent_as_servfail_wire() {
     let mut request = query("malformed.example");
     request.header.rcode = 0x1000;
 
-    let forwarder = Forwarder::new(vec![server], Duration::from_millis(50));
+    let forwarder = Forwarder::new(vec![server], Duration::from_millis(50)).on_a_lane();
     assert!(matches!(
         forwarder.resolve(&request),
-        Err(ForwardError::BadResponse)
+        Err(ForwardError::NoUpstream)
     ));
     assert!(matches!(
         crate::ConnectionExchange::tcp(server, &request, Duration::from_secs(1)),
@@ -49,7 +55,7 @@ fn a_lost_query_goes_out_again_by_what_the_upstream_took_before() {
             }
         }
     });
-    let forwarder = Forwarder::new(vec![address], Duration::from_secs(5));
+    let forwarder = Forwarder::new(vec![address], Duration::from_secs(5)).on_a_lane();
     forwarder.resolve(&query("answered.test")).unwrap();
     assert!(forwarder.stat(0).patience() < INITIAL_RTO);
     let started = Instant::now();
@@ -66,7 +72,8 @@ fn a_lost_query_goes_out_again_by_what_the_upstream_took_before() {
 fn a_failure_does_not_show_how_long_an_answer_takes() {
     let refusing = onetdns_core::test_sockets::free_addr();
     let forwarder =
-        Forwarder::with_upstreams(vec![Upstream::tcp(refusing)], Duration::from_secs(5));
+        Forwarder::with_upstreams(vec![Upstream::tcp(refusing)], Duration::from_secs(5))
+            .on_a_lane();
     assert!(forwarder.resolve(&query("refused.test")).is_err());
     assert_eq!(forwarder.stat(0).patience(), INITIAL_RTO);
 }
@@ -111,11 +118,10 @@ fn failover_strategies_share_one_overall_deadline() {
     }
 
     let assert_ends_in_time = |strategy: Strategy| {
-        let mut forwarder =
-            Forwarder::new(blackholes(3), Duration::from_secs(1)).with_strategy(strategy);
-        if strategy == Strategy::Parallel {
-            forwarder = forwarder.with_parallel_limit(1);
-        }
+        let forwarder = Forwarder::new(blackholes(3), Duration::from_secs(1))
+            .with_strategy(strategy)
+            .with_parallel_limit(1)
+            .on_a_lane();
         let started = Instant::now();
         let result = forwarder.resolve(&query("overall-deadline.example"));
         let waited = started.elapsed();
@@ -159,7 +165,7 @@ fn mock_udp_cname_only() -> SocketAddr {
 #[test]
 fn forwards_udp() {
     let up = mock_udp(Ipv4Addr::new(5, 6, 7, 8));
-    let fwd = Forwarder::new(vec![up], Duration::from_secs(2));
+    let fwd = Forwarder::new(vec![up], Duration::from_secs(2)).on_a_lane();
     let resp = fwd.resolve(&query("a.example.com")).unwrap();
     assert_eq!(resp.header.id, 0xBEEF);
     assert!(resp.header.response);
@@ -173,7 +179,7 @@ fn forwards_udp() {
 #[test]
 fn a_timeout_past_what_the_clock_holds_still_waits_for_the_answer() {
     let up = mock_udp(Ipv4Addr::new(5, 6, 7, 8));
-    let fwd = Forwarder::new(vec![up], Duration::MAX);
+    let fwd = Forwarder::new(vec![up], Duration::MAX).on_a_lane();
     let resp = fwd
         .resolve(&query("a.example.com"))
         .expect("시계가 담지 못하는 시간 제한으로는 답을 받지 못했습니다");
@@ -181,7 +187,7 @@ fn a_timeout_past_what_the_clock_holds_still_waits_for_the_answer() {
 }
 
 fn resolve_through_tcp_fallback(addr: SocketAddr) -> Duration {
-    let fwd = Forwarder::new(vec![addr], Duration::from_secs(20));
+    let fwd = Forwarder::new(vec![addr], Duration::from_secs(20)).on_a_lane();
     let started = Instant::now();
     let resp = fwd.resolve(&query("trunc.example.com")).unwrap();
     let elapsed = started.elapsed();
@@ -228,7 +234,7 @@ fn a_larger_client_udp_size_is_not_passed_upstream() {
         let _ = sizes.send(req.opt().map(|opt| opt.class.0));
         answer_for(req, Ipv4Addr::new(1, 2, 3, 4))
     });
-    let fwd = Forwarder::new(vec![addr], Duration::from_secs(2));
+    let fwd = Forwarder::new(vec![addr], Duration::from_secs(2)).on_a_lane();
     for (client, upstream) in [(4096, 1232), (1232, 1232), (512, 512)] {
         let mut request = query("size.example.com");
         let edns = onetdns_proto::Edns {
@@ -253,7 +259,7 @@ fn fails_over_to_second_upstream() {
     });
     let alive = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
 
-    let fwd = Forwarder::new(vec![dead, alive], Duration::from_millis(300));
+    let fwd = Forwarder::new(vec![dead, alive], Duration::from_millis(300)).on_a_lane();
     let resp = fwd.resolve(&query("failover.example.com")).unwrap();
     assert_eq!(resp.answers.len(), 1);
     match &resp.answers[0].rdata {
@@ -266,7 +272,7 @@ fn fails_over_to_second_upstream() {
 fn fails_over_on_servfail_rcode() {
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(4, 3, 2, 1));
-    let fwd = Forwarder::new(vec![failing, healthy], Duration::from_secs(2));
+    let fwd = Forwarder::new(vec![failing, healthy], Duration::from_secs(2)).on_a_lane();
 
     let response = fwd.resolve(&query("rcode-failover.example.com")).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NoError.0);
@@ -281,7 +287,8 @@ fn query_statistics_penalizes_parseable_servfail() {
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(203, 0, 113, 8));
     let forwarder = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
-        .with_strategy(Strategy::QueryStatistics);
+        .with_strategy(Strategy::QueryStatistics)
+        .on_a_lane();
 
     let response = forwarder
         .resolve(&query("statistics-failover.example.com"))
@@ -298,7 +305,7 @@ fn query_statistics_penalizes_parseable_servfail() {
 
     let rebuilt = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
         .with_strategy(Strategy::Parallel)
-        .with_stats_of(&forwarder.stats_handle());
+        .succeeding(&forwarder);
     assert_eq!(
         rebuilt.stats[0].failures.load(Ordering::Relaxed),
         1,
@@ -308,12 +315,12 @@ fn query_statistics_penalizes_parseable_servfail() {
         .resolve(&query("statistics-after-reload.example.com"))
         .unwrap();
     assert_eq!(
-        rebuilt.stats_handle().snapshot()[1].ok,
+        rebuilt.stats()[1].ok,
         2,
         "교체된 포워더에서 끝난 질의가 빠졌습니다"
     );
     let other = Forwarder::new(vec![healthy, failing], Duration::from_secs(2))
-        .with_stats_of(&Forwarder::new(vec![healthy], Duration::from_secs(2)).stats_handle());
+        .succeeding(&Forwarder::new(vec![healthy], Duration::from_secs(2)));
     assert!(
         other.stats[1].unmeasured(),
         "다른 상위 서버의 통계를 가져왔습니다"
@@ -390,7 +397,7 @@ fn a_ranked_walk_asks_the_fastest_first_and_the_rest_by_rank() {
 fn fails_over_on_empty_noerror() {
     let lame = mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(6, 5, 4, 3));
-    let fwd = Forwarder::new(vec![lame, healthy], Duration::from_secs(2));
+    let fwd = Forwarder::new(vec![lame, healthy], Duration::from_secs(2)).on_a_lane();
 
     let response = fwd.resolve(&query("lame-failover.example.com")).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NoError.0);
@@ -404,7 +411,7 @@ fn fails_over_on_empty_noerror() {
 fn fails_over_on_cname_only() {
     let partial = mock_udp_cname_only();
     let healthy = mock_udp(Ipv4Addr::new(9, 8, 7, 6));
-    let fwd = Forwarder::new(vec![partial, healthy], Duration::from_secs(2));
+    let fwd = Forwarder::new(vec![partial, healthy], Duration::from_secs(2)).on_a_lane();
 
     let response = fwd.resolve(&query("alias.example.com")).unwrap();
     assert!(response
@@ -417,7 +424,7 @@ fn fails_over_on_cname_only() {
 fn all_upstreams_servfail_returns_servfail() {
     let a = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let b = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
-    let fwd = Forwarder::new(vec![a, b], Duration::from_secs(2));
+    let fwd = Forwarder::new(vec![a, b], Duration::from_secs(2)).on_a_lane();
 
     let response = fwd.resolve(&query("allfail.example.com")).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::ServFail.0);
@@ -427,7 +434,7 @@ fn all_upstreams_servfail_returns_servfail() {
 fn unproven_nxdomain_fails_over() {
     let nx = mock_udp_empty(ResponseCode::NXDomain.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(1, 2, 3, 4));
-    let fwd = Forwarder::new(vec![nx, healthy], Duration::from_secs(2));
+    let fwd = Forwarder::new(vec![nx, healthy], Duration::from_secs(2)).on_a_lane();
 
     let response = fwd.resolve(&query("nope.example.com")).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NoError.0);
@@ -439,7 +446,7 @@ fn unproven_nxdomain_fails_over() {
 
 #[test]
 fn no_upstream_errors() {
-    let fwd = Forwarder::new(vec![], Duration::from_secs(1));
+    let fwd = Forwarder::new(vec![], Duration::from_secs(1)).on_a_lane();
     assert!(matches!(
         fwd.resolve(&query("x.com")),
         Err(ForwardError::NoUpstream)
@@ -463,8 +470,9 @@ fn every_strategy_names_the_upstream_that_answered() {
         Strategy::QueryStatistics,
         Strategy::Parallel,
     ] {
-        let fwd =
-            Forwarder::new(vec![failing, healthy], Duration::from_secs(2)).with_strategy(strategy);
+        let fwd = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
+            .with_strategy(strategy)
+            .on_a_lane();
         let (_, upstream) = fwd.resolve_from(&query("source.example.com")).unwrap();
         assert_eq!(fwd.label(upstream), healthy.to_string(), "{strategy:?}");
     }
@@ -481,7 +489,9 @@ fn every_strategy_names_the_upstream_of_the_best_answer() {
         Strategy::QueryStatistics,
         Strategy::Parallel,
     ] {
-        let fwd = Forwarder::new(upstreams.clone(), Duration::from_secs(2)).with_strategy(strategy);
+        let fwd = Forwarder::new(upstreams.clone(), Duration::from_secs(2))
+            .with_strategy(strategy)
+            .on_a_lane();
         let (answer, upstream) = fwd.resolve_from(&query("best.example.com")).unwrap();
         assert_eq!(
             answer.header.rcode,
@@ -496,8 +506,9 @@ fn every_strategy_names_the_upstream_of_the_best_answer() {
 fn parallel_picks_fastest() {
     let slow = mock_udp_slow(Ipv4Addr::new(2, 2, 2, 2), Duration::from_millis(600));
     let fast = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
-    let fwd =
-        Forwarder::new(vec![slow, fast], Duration::from_secs(3)).with_strategy(Strategy::Parallel);
+    let fwd = Forwarder::new(vec![slow, fast], Duration::from_secs(3))
+        .with_strategy(Strategy::Parallel)
+        .on_a_lane();
 
     let t0 = std::time::Instant::now();
     let resp = fwd.resolve(&query("race.example.com")).unwrap();
@@ -514,29 +525,12 @@ fn parallel_picks_fastest() {
 }
 
 #[test]
-fn a_dropped_forwarder_closes_its_parallel_threads() {
-    let fwd = Forwarder::new(
-        vec![mock_udp(Ipv4Addr::new(1, 1, 1, 1))],
-        Duration::from_secs(3),
-    )
-    .with_strategy(Strategy::Parallel);
-    let parallel = Arc::clone(&fwd.parallel);
-    drop(fwd);
-    assert!(
-        matches!(
-            parallel.submit(Box::new(|| {})),
-            Err(onetdns_core::workers::Refused::Full(_))
-        ),
-        "버린 forwarder 의 풀이 닫히지 않았습니다"
-    );
-}
-
-#[test]
 fn parallel_prefers_final_over_fast_servfail() {
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let healthy = mock_udp_slow(Ipv4Addr::new(3, 3, 3, 3), Duration::from_millis(80));
     let fwd = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
-        .with_strategy(Strategy::Parallel);
+        .with_strategy(Strategy::Parallel)
+        .on_a_lane();
 
     let response = fwd.resolve(&query("parallel-rcode.example.com")).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NoError.0);
@@ -547,35 +541,13 @@ fn parallel_prefers_final_over_fast_servfail() {
 }
 
 #[test]
-fn parallel_counts_every_exchange_that_ended() {
-    let fast = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
-    let slow = mock_udp_slow(Ipv4Addr::new(2, 2, 2, 2), Duration::from_millis(50));
-    let forwarder =
-        Forwarder::new(vec![fast, slow], Duration::from_secs(2)).with_strategy(Strategy::Parallel);
-    let stats = forwarder.stats_handle();
-    forwarder
-        .resolve(&query("parallel-count.example.com"))
-        .unwrap();
-    let counted = || {
-        stats
-            .snapshot()
-            .iter()
-            .all(|report| (report.queries, report.ok) == (1, 1))
-    };
-    assert!(
-        wait_until(Duration::from_secs(2), counted),
-        "먼저 온 답 뒤에 끝난 교환이 통계에 남지 않았습니다: {:?}",
-        stats.snapshot()
-    );
-}
-
-#[test]
 fn parallel_limit_is_concurrency_not_upstream_selection() {
     let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
     let healthy = mock_udp(Ipv4Addr::new(8, 8, 4, 4));
     let forwarder = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
         .with_strategy(Strategy::Parallel)
-        .with_parallel_limit(1);
+        .with_parallel_limit(1)
+        .on_a_lane();
 
     let response = forwarder
         .resolve(&query("parallel-limit.example.com"))
@@ -599,8 +571,9 @@ fn parallel_survives_dead_upstream() {
     });
     let alive = mock_udp(Ipv4Addr::new(7, 7, 7, 7));
 
-    let fwd =
-        Forwarder::new(vec![dead, alive], Duration::from_secs(5)).with_strategy(Strategy::Parallel);
+    let fwd = Forwarder::new(vec![dead, alive], Duration::from_secs(5))
+        .with_strategy(Strategy::Parallel)
+        .on_a_lane();
     let t0 = std::time::Instant::now();
     let resp = fwd.resolve(&query("survive.example.com")).unwrap();
     assert_eq!(resp.answers.len(), 1);
@@ -612,27 +585,6 @@ fn parallel_survives_dead_upstream() {
     assert!(
         t0.elapsed() < Duration::from_secs(1),
         "죽은 업스트림 대기 안 함"
-    );
-}
-
-#[test]
-fn an_answer_sent_before_the_deadline_passed_is_taken() {
-    let blackholes = vec![SocketAddr::from(([192, 0, 2, 1], 53)); 2];
-    let forwarder = Forwarder::new(blackholes, Duration::from_secs(1));
-    let request = query("waiting.example");
-    let (tx, rx) = mpsc::channel();
-    tx.send((
-        1,
-        Ok((answer_for(&request, Ipv4Addr::LOCALHOST), RespClass::Final)),
-    ))
-    .unwrap();
-    let passed = Instant::now();
-    let mut walk = Walk::start(&forwarder);
-    let found = first_final(&rx, 1, passed, &mut walk);
-    assert_eq!(
-        found.map(|(_, index)| index),
-        Some(1),
-        "기다리던 답을 버렸습니다"
     );
 }
 

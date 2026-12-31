@@ -7,10 +7,10 @@ fn native_server_passes_authority_referral_to_client() {
     let zone = onetdns_authority::parse_zone(root_text, ".").unwrap();
     let zs = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
-    let authority = Arc::new(over(
-        Arc::new(FailBackend) as Arc<dyn Resolver>,
+    let authority = over(
+        Arc::new(FailBackend),
         crate::resolver::layers::AuthorityLayer::new(store),
-    ));
+    );
     let srv = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
@@ -44,10 +44,10 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(over(
+    let authority = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    ));
+    );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -285,10 +285,10 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(over(
+    let authority = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    ));
+    );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -349,7 +349,7 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     .map(|(origin, text)| onetdns_authority::parse_zone(text, origin).unwrap())
     .collect();
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let local_only = Arc::new(over(
+    let local_only = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::LocalOnlyLayer::new(
             Arc::new(crate::resolver::layers::LocalOnlyNames::new(
@@ -357,11 +357,11 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
             )),
             Arc::new(std::sync::atomic::AtomicU32::new(60)),
         ),
-    ));
-    let authority = Arc::new(over(
+    );
+    let authority = over(
         local_only,
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    ));
+    );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -471,10 +471,10 @@ fn authoritative_external_alias_is_not_replaced_with_servfail() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(over(
+    let authority = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store),
-    ));
+    );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -535,10 +535,10 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
         store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
         direct: bool,
     ) -> NativeServer {
-        let authority = Arc::new(over(
+        let authority = over(
             Arc::new(FixedAnswer),
             crate::resolver::layers::AuthorityLayer::new(store.clone()),
-        ));
+        );
         let server = NativeServer::over(
             shared_filter(SnapshotCell::from_pointee(
                 onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -682,10 +682,10 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(over(
+    let authority = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    ));
+    );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -720,11 +720,11 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
 fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     use std::sync::atomic::AtomicUsize;
 
-    struct Counted(Arc<dyn Resolver>, Arc<AtomicUsize>);
+    struct Counted(crate::resolver::layers::AuthorityLayer, Arc<AtomicUsize>);
     impl Resolver for Counted {
         fn resolve(&self, request: &Message) -> Option<Message> {
             self.1.fetch_add(1, Ordering::SeqCst);
-            self.0.resolve(request)
+            self.0.answer(request)
         }
     }
 
@@ -743,13 +743,8 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let asked = Arc::new(AtomicUsize::new(0));
-    let chain = Counted(
-        Arc::new(over(
-            Arc::new(FixedAnswer),
-            crate::resolver::layers::AuthorityLayer::new(store.clone()),
-        )),
-        asked.clone(),
-    );
+    let layer = crate::resolver::layers::AuthorityLayer::new(store.clone());
+    let chain = Counted(layer, asked.clone());
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -992,10 +987,10 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(over(
+    let authority = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    ));
+    );
     let (recorder, stats) = onetdns_control::channel(
         256,
         256,
@@ -1336,10 +1331,10 @@ fn ra_follows_whether_the_server_offers_recursion() {
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(over(
+        over(
             Arc::new(FixedAnswer),
             crate::resolver::layers::AuthorityLayer::new(store.clone()),
-        )),
+        ),
         60,
     )
     .with_authority_wire_path(Some(store.clone()))

@@ -40,6 +40,13 @@ fn resolved_upstream_cannot_point_back_to_listener() {
 
     let mapped = vec![Upstream::udp("[::ffff:127.0.0.1]:53".parse().unwrap())];
     assert!(ensure_not_listener(&mapped, &["127.0.0.1:53".parse().unwrap()], "upstreams").is_err());
+
+    let (relay, listener) = (
+        "192.0.2.1:443".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
+    );
+    let relayed = Upstream::dnscrypt(listener, "2.dnscrypt-cert.test", [0; 32], Some(relay));
+    assert!(ensure_not_listener(&[relayed], &[listener], "upstream_urls").is_err());
     assert!(is_local_ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
     assert!(is_local_ip("::ffff:127.0.0.1".parse().unwrap()));
 }
@@ -324,11 +331,12 @@ fn a_dnscrypt_stamp_is_an_upstream_without_bootstrap() {
     let up = parse_native_upstream(&relayed, &DIRECT).unwrap();
     assert_eq!(
         up.endpoint,
-        Endpoint::Direct("94.140.14.14:5443".parse().unwrap())
+        Endpoint::Direct("192.0.2.1:5443".parse().unwrap())
     );
     assert!(matches!(
         &up.transport,
-        Transport::Dnscrypt { relay: Some(relay), .. } if *relay == "192.0.2.1:5443".parse().unwrap()
+        Transport::Dnscrypt { resolver: Some(resolver), .. }
+            if *resolver == "94.140.14.14:5443".parse().unwrap()
     ));
 }
 

@@ -5,13 +5,11 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, RecordType, ResponseCode};
 
-use crate::native::backend::Resolver;
-
-fn ddr_layer(backend: Arc<dyn Resolver>) -> Over<DdrLayer> {
+fn ddr_layer(backend: Arc<impl Resolver>) -> Over<DdrLayer> {
     ddr_layer_with_ttl(backend, Arc::new(AtomicU32::new(300)))
 }
 
-fn ddr_layer_with_ttl(backend: Arc<dyn Resolver>, local_ttl: Arc<AtomicU32>) -> Over<DdrLayer> {
+fn ddr_layer_with_ttl(backend: Arc<impl Resolver>, local_ttl: Arc<AtomicU32>) -> Over<DdrLayer> {
     let layer = DdrLayer::new(
         "dns.example.net",
         &[
@@ -64,7 +62,7 @@ fn ddr_answers_follow_local_ttl() {
 #[test]
 fn ddr_layer_answers_resolver_arpa_with_encrypted_endpoints() {
     let backend = Mock::new(9, 2);
-    let layer = ddr_layer(backend.clone() as Arc<dyn Resolver>);
+    let layer = ddr_layer(backend.clone());
     let q = Message::query(
         0x1234,
         Name::from_str("_dns.resolver.arpa").unwrap(),
@@ -113,7 +111,7 @@ fn ddr_layer_answers_resolver_arpa_with_encrypted_endpoints() {
 #[test]
 fn ddr_layer_closes_other_types_on_resolver_arpa() {
     let backend = Mock::new(9, 2);
-    let layer = ddr_layer(backend.clone() as Arc<dyn Resolver>);
+    let layer = ddr_layer(backend.clone());
     let apex = Name::from_str("resolver.arpa").unwrap();
     for qtype in [RecordType::A, RecordType::AAAA, RecordType::TXT] {
         let q = Message::query(1, Name::from_str("_DNS.Resolver.ARPA").unwrap(), qtype);
@@ -137,7 +135,7 @@ fn ddr_layer_closes_other_types_on_resolver_arpa() {
 #[test]
 fn ddr_layer_passes_other_names_through() {
     let backend = Mock::new(9, ResponseCode::NoError.0);
-    let layer = ddr_layer(backend.clone() as Arc<dyn Resolver>);
+    let layer = ddr_layer(backend.clone());
     let q = Message::query(1, Name::from_str("example.com").unwrap(), RecordType::SVCB);
     layer.resolve(&q).expect("안쪽 응답");
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);

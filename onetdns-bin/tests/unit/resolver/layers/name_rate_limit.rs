@@ -1,20 +1,14 @@
 use super::*;
 use crate::resolver::layers::testing::*;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use onetdns_proto::{Name, RecordType, ResponseCode};
-
-use crate::native::backend::Resolver;
 
 #[test]
 fn name_ratelimit_caps_cache_miss_per_name() {
     let inner = Mock::new(7, 0);
 
-    let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
-        NameRateLimitLayer::new(3, 2),
-    );
+    let layer = over(inner.clone(), NameRateLimitLayer::new(3, 2));
     let mut ok = 0;
     let mut limited = 0;
     for i in 0..10 {
@@ -42,7 +36,7 @@ fn name_ratelimit_caps_cache_miss_per_name() {
 fn name_ratelimit_includes_response_cache_hits() {
     let inner = Mock::new(7, 0);
     let cache = over(
-        inner.clone() as Arc<dyn Resolver>,
+        inner.clone(),
         crate::cache::CacheLayer::new(8, 1, 0, 3_600, 0, 3_600),
     );
     let layer = over(cache, NameRateLimitLayer::new(1, 2));

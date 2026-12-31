@@ -11,8 +11,8 @@ use super::handle::CacheHandle;
 use super::key::{FlightKey, NormalizedRequestKey};
 use super::layer::CacheLayer;
 use super::store::{CacheEpoch, NativeCache, Stored};
-use crate::native::backend::Resolver;
-use crate::native::{ResolveFailure, ResolveOutcome};
+use crate::native::{Base, ResolveOutcome};
+use crate::resolver::testing::Resolver;
 use crate::resolver::testing::{over, Over};
 
 thread_local! {
@@ -69,7 +69,7 @@ pub(super) fn soa(name: &str, ttl: u32, minimum: u32) -> Record {
 pub(crate) const OLD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 pub(crate) const NEW: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 
-pub(crate) type Say = fn(&Message) -> ResolveOutcome;
+pub(crate) type Say = fn(&Message) -> Option<Message>;
 
 pub(crate) struct Upstream {
     say: Say,
@@ -97,18 +97,14 @@ impl Upstream {
 
 impl Resolver for Upstream {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        self.resolve_outcome(request).into_response()
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(self.after);
         (self.say)(request)
     }
 }
 
-pub(crate) fn no_answer(_: &Message) -> ResolveOutcome {
-    ResolveOutcome::Failure(ResolveFailure::TransportExhausted)
+pub(crate) fn no_answer(_: &Message) -> Option<Message> {
+    None
 }
 
 pub(crate) fn address(request: &Message, ttl: u32, address: Ipv4Addr) -> Message {
@@ -118,8 +114,8 @@ pub(crate) fn address(request: &Message, ttl: u32, address: Ipv4Addr) -> Message
     reply(request, ResponseCode::NoError.0, false, sections)
 }
 
-pub(crate) fn new_address(request: &Message) -> ResolveOutcome {
-    ResolveOutcome::Response(address(request, 300, NEW))
+pub(crate) fn new_address(request: &Message) -> Option<Message> {
+    Some(address(request, 300, NEW))
 }
 
 pub(crate) fn query(name: &str) -> Message {
@@ -133,9 +129,9 @@ pub(crate) fn keep(layer: &CacheLayer, request: &Message, answer: Message, age: 
     layer.backdate(request, age);
 }
 
-pub(crate) fn about_to_expire(upstream: Arc<Upstream>, request: &Message) -> Over<CacheLayer> {
+pub(crate) fn about_to_expire(upstream: impl Into<Base>, request: &Message) -> Over<CacheLayer> {
     let cache = CacheLayer::new(1024, 1, 0, 86_400, 0, 86_400);
-    let layer = over(upstream, cache.with_renewal(Some(90), None));
+    let layer = over(upstream.into(), cache.with_renewal(Some(90), None));
     let old = address(request, 100, OLD);
     keep(&layer, request, old, Duration::from_secs(95));
     layer

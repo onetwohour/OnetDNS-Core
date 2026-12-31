@@ -171,10 +171,10 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(over(
+    let authority = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    ));
+    );
     let mut server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),

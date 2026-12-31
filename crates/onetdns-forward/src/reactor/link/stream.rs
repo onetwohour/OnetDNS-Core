@@ -9,8 +9,9 @@ use onetdns_tls::{TlsConnection, TrustStore};
 use super::{LinkServer, Protocol};
 use crate::connect::{outgoing_bind, TlsKey};
 use crate::deadline::silence_limit;
-use crate::framing::{carry, messages};
+use crate::framing::{carry, framed, messages};
 use crate::reply::Reply;
+use crate::socks5::Tunnel;
 use crate::stream::Stream;
 use crate::trust::{Clearance, TlsCacheScope};
 use crate::upstream::Endpoint;
@@ -30,8 +31,15 @@ enum App {
         next_id: u16,
         queued: Vec<u8>,
     },
-    Doh(Box<H2Connection>),
+    /// DNSCrypt servers close after answering, so a connection takes one packet.
+    Packet {
+        queued: Vec<u8>,
+        taken: bool,
+    },
+    Http(Box<H2Connection>),
 }
+
+const ONLY: u64 = 0;
 
 impl StreamConn {
     pub(super) fn open(
@@ -39,15 +47,26 @@ impl StreamConn {
         scope: TlsCacheScope,
         trust: &Arc<TrustStore>,
     ) -> Result<Self, ForwardError> {
-        let key: TlsKey = (Endpoint::Direct(server.addr), server.name.into(), scope);
-        let (cfg, clearance) = match server.protocol {
-            Protocol::Dot => (Some(dot::client_config(&key, trust)), scope.clearance()),
-            Protocol::Doh => (Some(doh::client_config(&key, trust)), scope.clearance()),
-            _ => (None, Clearance::Given),
+        let key: TlsKey = (server.endpoint.clone(), server.name.into(), scope);
+        let cfg = match server.protocol {
+            Protocol::Dot => Some(dot::client_config(&key, trust)),
+            Protocol::Doh | Protocol::Odoh | Protocol::Ohttp => {
+                Some(doh::client_config(&key, trust))
+            }
+            Protocol::Tcp | Protocol::Dnscrypt | Protocol::Quic(_) => None,
+        };
+        let clearance = match cfg {
+            Some(_) => scope.clearance(),
+            None => Clearance::Given,
+        };
+        let addr = server.endpoint.addr();
+        let tunnel = match server.endpoint {
+            Endpoint::Direct(_) => None,
+            Endpoint::Socks5 { proxy, host, port } => Some(Tunnel::to(host, *port, proxy)?),
         };
         Ok(StreamConn {
             app: App::of(server.protocol),
-            stream: Stream::connect(server.addr, outgoing_bind(server.addr), cfg)?,
+            stream: Stream::connect(addr, outgoing_bind(addr), tunnel, cfg)?,
             clearance,
             key,
             plain: Vec::new(),
@@ -67,19 +86,24 @@ impl StreamConn {
     }
 
     pub(super) fn takes_queries(&self) -> bool {
-        !matches!(&self.app, App::Doh(h2) if h2.is_going_away())
+        match &self.app {
+            App::Framed { .. } => true,
+            App::Packet { taken, .. } => !taken,
+            App::Http(h2) => !h2.is_going_away(),
+        }
     }
 
     pub(super) fn has_room(&self, len: usize, in_flight: usize) -> bool {
         match &self.app {
             App::Framed { .. } => in_flight <= usize::from(u16::MAX),
-            App::Doh(h2) => h2.can_send(len),
+            App::Packet { .. } => in_flight == 0,
+            App::Http(h2) => h2.can_send(len),
         }
     }
 
     /// An HTTP/2 server acknowledges a PING before it works on the query.
     pub(super) fn probe(&mut self) -> Duration {
-        if let App::Doh(h2) = &mut self.app {
+        if let App::Http(h2) = &mut self.app {
             h2.ping();
         }
         silence_limit(self.stream.rtt())
@@ -112,11 +136,24 @@ impl StreamConn {
                 queued.extend_from_slice(rest);
                 Ok(u64::from(id))
             }
-            App::Doh(h2) => {
-                let stream = h2.query(server.name, server.path, query).map_err(|error| {
+            App::Packet { queued, taken } => {
+                *queued = framed(query)?;
+                *taken = true;
+                Ok(ONLY)
+            }
+            App::Http(h2) => {
+                let (name, path) = (server.name, server.path);
+                let sent = match server.protocol.media() {
+                    Some(media) => h2.oblivious(name, path, query, media),
+                    None => h2.query(name, path, query),
+                };
+                let stream = sent.map_err(|error| {
+                    let protocol = server.protocol.name();
                     ForwardError::Io(match error {
-                        H2Error::Protocol => "The DoH request headers do not fit one frame".into(),
-                        _ => "The DoH connection takes no more requests".into(),
+                        H2Error::Protocol => {
+                            format!("The {protocol} request headers do not fit one frame")
+                        }
+                        _ => format!("The {protocol} connection takes no more requests"),
                     })
                 })?;
                 Ok(u64::from(stream))
@@ -131,7 +168,8 @@ impl StreamConn {
                     unqueue(queued, id);
                 }
             }
-            App::Doh(h2) => {
+            App::Packet { queued, .. } => queued.clear(),
+            App::Http(h2) => {
                 if let Ok(stream) = u32::try_from(stream) {
                     h2.cancel(stream);
                 }
@@ -183,27 +221,30 @@ impl StreamConn {
 
 impl App {
     fn of(protocol: Protocol) -> Self {
-        if protocol == Protocol::Doh {
-            App::Doh(Box::default())
-        } else {
-            App::Framed {
+        match protocol {
+            Protocol::Doh | Protocol::Odoh | Protocol::Ohttp => App::Http(Box::default()),
+            Protocol::Dnscrypt => App::Packet {
+                queued: Vec::new(),
+                taken: false,
+            },
+            Protocol::Tcp | Protocol::Dot | Protocol::Quic(_) => App::Framed {
                 next_id: next_id(),
                 queued: Vec::new(),
-            }
+            },
         }
     }
 
     fn keep_session(&self, key: &TlsKey, tls: &mut TlsConnection) {
         match self {
-            App::Framed { .. } => dot::keep_session(key, tls),
-            App::Doh(_) => doh::keep_session(key, tls),
+            App::Framed { .. } | App::Packet { .. } => dot::keep_session(key, tls),
+            App::Http(_) => doh::keep_session(key, tls),
         }
     }
 
     fn output(&mut self) -> &mut Vec<u8> {
         match self {
-            App::Framed { queued, .. } => queued,
-            App::Doh(h2) => h2.output(),
+            App::Framed { queued, .. } | App::Packet { queued, .. } => queued,
+            App::Http(h2) => h2.output(),
         }
     }
 
@@ -224,7 +265,12 @@ impl App {
                 );
                 Ok(())
             }),
-            App::Doh(h2) => h2
+            App::Packet { .. } => messages(bytes, |message| {
+                let message = message.to_vec();
+                arrived(ONLY, Reply::Dns { message, age: 0 });
+                Ok(())
+            }),
+            App::Http(h2) => h2
                 .receive_bytes(bytes, |stream, response| {
                     arrived(u64::from(stream), reply(response));
                 })

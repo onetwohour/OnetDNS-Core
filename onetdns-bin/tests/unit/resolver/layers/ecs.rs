@@ -1,5 +1,4 @@
 use super::*;
-use crate::native::backend::Resolver;
 use crate::resolver::layers::testing::*;
 use onetdns_proto::{RecordType, ResponseCode};
 

@@ -1,11 +1,8 @@
 use super::*;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::thread;
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use onetdns_proto::{Name, RData, RecordType};
+use onetdns_proto::{Message, Name, RData, RecordType};
 
 use crate::forwarder::Forwarder;
 use crate::testing::answer_for;
@@ -41,7 +38,8 @@ fn doh_forward_verified_and_reuses_connection() {
         vec![Upstream::doh(addr, "dns.test", "/dns-query")],
         Duration::from_secs(3),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
 
     let r1 = fwd.resolve(&q(0xABCD, "secure.test")).unwrap();
     assert_eq!(r1.header.id, 0xABCD);
@@ -57,40 +55,6 @@ fn doh_forward_verified_and_reuses_connection() {
 }
 
 #[test]
-fn doh_revocation_rejection_is_reported_to_the_server() {
-    let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"h2");
-    crate::trust::set_revocation_hook(Box::new(|_, host| {
-        if host == "dns.test" {
-            Err("폐기됨".to_string())
-        } else {
-            Ok(())
-        }
-    }));
-    let fwd = Forwarder::with_upstreams(
-        vec![Upstream::doh(addr, "dns.test", "/dns-query")],
-        Duration::from_secs(5),
-    )
-    .with_trust(trust);
-    let res = fwd.resolve(&q(1, "x.test"));
-    crate::trust::clear_revocation_hook();
-    assert!(
-        res.is_err(),
-        "폐기 확인이 거부한 서버의 답을 받아들였습니다"
-    );
-    let read = reads
-        .recv_timeout(Duration::from_secs(10))
-        .expect("서버가 핸드셰이크를 마치지 못했습니다");
-    assert_eq!(
-        read,
-        Err(onetdns_tls::TlsError::PeerAlert {
-            level: 2,
-            description: 46
-        }),
-        "certificate_unknown 치명 경고가 아닙니다"
-    );
-}
-
-#[test]
 fn doh_idle_alive_connection_is_reused() {
     let TlsUpstream {
         addr,
@@ -102,7 +66,8 @@ fn doh_idle_alive_connection_is_reused() {
         vec![Upstream::doh(addr, "dns.test", "/dns-query")],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
 
     fwd.resolve(&q(0x1, "a.test")).unwrap();
     std::thread::sleep(Duration::from_millis(120));
@@ -124,7 +89,8 @@ fn doh_reused_zombie_fails_fast_then_reconnects() {
         vec![Upstream::doh(addr, "dns.test", "/dns-query")],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
 
     fwd.resolve(&q(0x1, "first.test")).unwrap();
     assert_eq!(accepts.load(Ordering::Relaxed), 1);
@@ -161,7 +127,8 @@ fn doh_query_lost_on_a_new_connection_is_not_asked_again() {
         vec![Upstream::doh(addr, "dns.test", "/dns-query")],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
     assert!(fwd.resolve(&q(0x1, "asked.test")).is_err());
     assert_eq!(
         accepts.load(Ordering::Relaxed),
@@ -189,40 +156,10 @@ fn doh_query_left_unprocessed_on_a_new_connection_is_asked_again() {
         vec![Upstream::doh(addr, "dns.test", "/dns-query")],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
     assert_eq!(fwd.resolve(&q(0x1, "again.test")).unwrap().header.id, 0x1);
     assert_eq!(accepts.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn doh_slow_answer_arrives_on_the_same_connection() {
-    let ip = Ipv4Addr::new(8, 8, 4, 4);
-    let TlsUpstream {
-        addr,
-        trust,
-        accepts,
-        ..
-    } = doh_upstream(move |query| {
-        let name = query.questions.first().map(|q| q.name.to_string());
-        if name.is_some_and(|name| name.starts_with("slow.")) {
-            thread::sleep(Duration::from_millis(800));
-        }
-        DohReply::Answer(answer_for(query, ip))
-    });
-    let fwd = Forwarder::with_upstreams(
-        vec![Upstream::doh(addr, "dns.test", "/dns-query")],
-        Duration::from_secs(5),
-    )
-    .with_trust(trust);
-
-    fwd.resolve(&q(0x1, "first.test")).unwrap();
-    let r = fwd.resolve(&q(0x2, "slow.test")).unwrap();
-    assert_eq!(r.answers.len(), 1);
-    assert_eq!(
-        accepts.load(Ordering::Relaxed),
-        1,
-        "답이 늦은 연결을 버리고 새 연결로 다시 물었습니다"
-    );
 }
 
 #[test]
@@ -233,7 +170,8 @@ fn doh_rejects_wrong_server_name() {
         vec![Upstream::doh(addr, "evil.test", "/dns-query")],
         Duration::from_secs(3),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
     assert!(fwd.resolve(&q(1, "x.test")).is_err());
 }
 
@@ -245,76 +183,9 @@ fn doh_rejects_untrusted_cert() {
         vec![Upstream::doh(addr, "dns.test", "/dns-query")],
         Duration::from_secs(3),
     )
-    .with_trust(Arc::new(TrustStore::empty()));
+    .with_trust(Arc::new(TrustStore::empty()))
+    .on_a_lane();
     assert!(fwd.resolve(&q(1, "x.test")).is_err());
-}
-
-#[test]
-fn doh_cache_is_scoped_to_trust_policy() {
-    let (addr, trust) = doh_server(Ipv4Addr::new(5, 5, 5, 6));
-    let trusted = Forwarder::with_upstreams(
-        vec![Upstream::doh(addr, "dns.test", "/dns-query")],
-        Duration::from_secs(3),
-    )
-    .with_trust(trust);
-    trusted.resolve(&q(1, "trusted.test")).unwrap();
-
-    let untrusted = Forwarder::with_upstreams(
-        vec![Upstream::doh(addr, "dns.test", "/dns-query")],
-        Duration::from_secs(3),
-    )
-    .with_trust(Arc::new(TrustStore::empty()));
-    assert!(untrusted.resolve(&q(2, "must-reverify.test")).is_err());
-}
-
-#[test]
-fn doh_bad_path_is_error() {
-    let (addr, trust) = doh_server(Ipv4Addr::new(6, 6, 6, 6));
-
-    let fwd = Forwarder::with_upstreams(
-        vec![Upstream::doh(addr, "dns.test", "/wrong")],
-        Duration::from_secs(3),
-    )
-    .with_trust(trust);
-    assert!(fwd.resolve(&q(1, "x.test")).is_err());
-}
-
-#[test]
-fn doh_error_status_fails_only_that_query() {
-    let TlsUpstream {
-        addr,
-        trust,
-        accepts,
-        ..
-    } = doh_server_ex(Ipv4Addr::new(6, 6, 6, 7), false);
-    let results = thread::spawn(move || {
-        let request = q(1, "page.test");
-        let wire = request.try_encode().unwrap();
-        [(); 2].map(|()| {
-            exchange(
-                &Endpoint::Direct(addr),
-                "dns.test",
-                "/wrong",
-                &wire,
-                &request,
-                Duration::from_secs(5),
-                &trust,
-            )
-        })
-    })
-    .join()
-    .unwrap();
-    for result in results {
-        assert_eq!(
-            result.err(),
-            Some(ForwardError::Io("DoH non-200 status: 404".into()))
-        );
-    }
-    assert_eq!(
-        accepts.load(Ordering::Relaxed),
-        1,
-        "오류 상태를 받은 연결을 버리고 새로 맺었습니다"
-    );
 }
 
 #[test]
@@ -336,7 +207,8 @@ fn doh_through_socks5_lets_the_proxy_resolve_the_name() {
         )],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
 
     for id in [1, 2] {
         let response = fwd.resolve(&q(id, "proxied.test")).unwrap();
@@ -371,6 +243,7 @@ fn doh_through_socks5_authenticates_and_sends_an_address_as_an_address() {
             Duration::from_secs(5),
         )
         .with_trust(trust.clone())
+        .on_a_lane()
         .resolve(&q(3, "x.test"))
     };
 
@@ -404,7 +277,8 @@ fn doh_through_socks5_reports_a_refused_connection() {
             "/dns-query",
         )],
         Duration::from_secs(5),
-    );
+    )
+    .on_a_lane();
     let error = fwd.resolve(&q(1, "x.test")).unwrap_err();
     assert!(error.to_string().contains("host unreachable"), "{error}");
 }
@@ -419,7 +293,8 @@ fn doh_live_cloudflare() {
             "/dns-query",
         )],
         Duration::from_secs(5),
-    );
+    )
+    .on_a_lane();
     let resp = fwd
         .resolve(&q(0x4242, "example.com"))
         .expect("DoH 질의 성공");

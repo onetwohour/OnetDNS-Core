@@ -473,11 +473,10 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
         .lock_recover()
         .as_ref()
         .unwrap()
-        .upstreams
-        .lock_recover()
-        .clone()
+        .forward
+        .forwarder()
         .unwrap();
-    let reports = forward.snapshot();
+    let reports = forward.stats();
     assert_eq!(reports.len(), 1);
     assert_eq!(
         (reports[0].queries, reports[0].ok, reports[0].fail),

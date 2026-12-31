@@ -20,8 +20,8 @@ use onetdns_proto::{Message, Writer};
 use onetdns_recurse::reactor::{Reactor, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Resolved};
 
-use crate::native::backend::{Base, Recursion, ResolveFailure, ResolveOutcome, Resolver};
-use crate::native::observe::{AnsweredBy, QueryLog};
+use crate::native::backend::{Base, Recursion};
+use crate::native::observe::QueryLog;
 use crate::native::NativeFeatureSwap;
 use crate::resolver::chain::Renewal;
 
@@ -173,7 +173,7 @@ impl<'p> State<'p> {
                     .find(|running| Arc::ptr_eq(&running.recursion, recursion))
                     .is_none_or(|running| running.reactor.has_capacity())
             }
-            Some(Base::Blocking(_)) | None => true,
+            None => true,
         };
         // One at a time always fits, however long it is.
         free && (self.held == 0 || self.room.fits(self.held + more))
@@ -186,7 +186,6 @@ impl<'p> State<'p> {
         match base {
             Base::Forward(forwarder) => self.submit_forward(forwarder, request, ticket),
             Base::Recurse(recursion) => self.submit_recursion(recursion, request, ticket),
-            Base::Blocking(_) => Some(Submit::Rejected),
         }
     }
 
@@ -507,16 +506,6 @@ impl<'p> LaneNet<'p> {
             let _ = self.mail.set((Arc::new(mailbox), watch));
         }
         self.mail.get().map(|(mailbox, _)| mailbox)
-    }
-
-    pub(crate) async fn block(
-        &self,
-        resolver: &Arc<dyn Resolver>,
-        request: &Message,
-    ) -> (ResolveOutcome, Option<AnsweredBy>) {
-        let (resolver, request) = (resolver.clone(), request.clone());
-        let asked = self.offload(move || resolver.resolve_from(&request)).await;
-        asked.unwrap_or((ResolveOutcome::Failure(ResolveFailure::Busy), None))
     }
 
     pub(crate) async fn offload<T: Send + 'static>(

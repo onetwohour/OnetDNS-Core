@@ -8,7 +8,9 @@ use onetdns_core::{tcp, upstream};
 use onetdns_tls::{
     ClientConfig, RecordReader, TlsConnection, TlsError, TlsHandshake, MAX_FRAGMENT,
 };
+use zeroize::Zeroize;
 
+use crate::socks5::Tunnel;
 use crate::ForwardError;
 
 /// A server that floods its connection cannot hold the thread.
@@ -26,6 +28,12 @@ pub(crate) struct Stream {
 enum State {
     Connecting {
         since: Instant,
+        tunnel: Option<Box<Tunnel>>,
+        tls: Option<Box<ClientConfig>>,
+    },
+    Tunneling {
+        since: Instant,
+        tunnel: Box<Tunnel>,
         tls: Option<Box<ClientConfig>>,
     },
     Plain,
@@ -53,11 +61,12 @@ impl Stream {
     pub(crate) fn connect(
         server: SocketAddr,
         bind: SocketAddr,
+        tunnel: Option<Tunnel>,
         tls: Option<ClientConfig>,
     ) -> Result<Self, ForwardError> {
         let socket = upstream::start_connect(server, bind)?;
         Ok(Stream {
-            state: State::connecting(&socket, tls),
+            state: State::connecting(&socket, tunnel, tls),
             socket,
             out: Vec::new(),
             rtt: Duration::ZERO,
@@ -72,7 +81,7 @@ impl Stream {
     ) -> Result<(), ForwardError> {
         self.end();
         self.socket.reconnect(server, bind)?;
-        self.state = State::connecting(&self.socket, tls);
+        self.state = State::connecting(&self.socket, None, tls);
         self.out.clear();
         self.rtt = Duration::ZERO;
         Ok(())
@@ -83,8 +92,11 @@ impl Stream {
         if let Some(tls) = self.state.tls_mut() {
             let _ = tls.send_close_notify(&mut self.out);
         }
-        if matches!(self.state, State::Tls(_)) {
-            let _ = self.flush();
+        match self.state {
+            State::Tls(_) => drop(self.flush()),
+            // It may hold the password for the proxy.
+            State::Tunneling { .. } => self.out.zeroize(),
+            State::Connecting { .. } | State::Plain => {}
         }
     }
 
@@ -139,10 +151,16 @@ impl Stream {
 
     /// What TLS answers waits, so the handshake's end leaves in one packet with the query.
     pub(crate) fn drive(&mut self, take: Take<'_>) -> Result<bool, ForwardError> {
-        if let State::Connecting { since, tls } = &mut self.state {
+        if let State::Connecting { since, tunnel, tls } = &mut self.state {
             if tcp::connect_done(&self.socket)? {
-                self.rtt = since.elapsed();
-                self.state = State::connected(tls.take(), &mut self.out)?;
+                let (since, tls) = (*since, tls.take());
+                match tunnel.take() {
+                    None => self.connected(since, tls)?,
+                    Some(tunnel) => {
+                        tunnel.begin(&mut self.out);
+                        self.state = State::Tunneling { since, tunnel, tls };
+                    }
+                }
             }
             // A server says nothing before this side has.
             return Ok(false);
@@ -154,13 +172,23 @@ impl Stream {
         self.read(take)
     }
 
+    fn connected(
+        &mut self,
+        since: Instant,
+        tls: Option<Box<ClientConfig>>,
+    ) -> Result<(), ForwardError> {
+        self.rtt = since.elapsed();
+        self.state = State::connected(tls, &mut self.out)?;
+        Ok(())
+    }
+
     pub(crate) fn rest(&mut self) -> bool {
         if !self.out.is_empty() {
             return false;
         }
         self.out = Vec::new();
         match &mut self.state {
-            State::Connecting { .. } => false,
+            State::Connecting { .. } | State::Tunneling { .. } => false,
             State::Plain => true,
             State::Tls(tls) => tls.records.release(),
         }
@@ -194,7 +222,7 @@ impl Stream {
             let mut heard = false;
             for _ in 0..READS_PER_DRIVE {
                 let n = match self.socket.read(buffer) {
-                    Ok(0) => return Err(closed()),
+                    Ok(0) => return Err(self.state.closed()),
                     Ok(n) => n,
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -203,6 +231,12 @@ impl Stream {
                 heard = true;
                 match &mut self.state {
                     State::Tls(tls) => tls.receive(&buffer[..n], &mut self.out, take)?,
+                    State::Tunneling { since, tunnel, tls } => {
+                        if tunnel.receive(&buffer[..n], &mut self.out)? {
+                            let (since, tls) = (*since, tls.take());
+                            self.connected(since, tls)?;
+                        }
+                    }
                     _ => take(&buffer[..n])?,
                 }
                 // The socket held no more.
@@ -216,12 +250,20 @@ impl Stream {
 }
 
 impl State {
-    fn connecting(socket: &TcpStream, tls: Option<ClientConfig>) -> Self {
+    fn connecting(socket: &TcpStream, tunnel: Option<Tunnel>, tls: Option<ClientConfig>) -> Self {
         // With Nagle on, a query sent while another is unacknowledged waits for a delayed ACK.
         let _ = socket.set_nodelay(true);
         State::Connecting {
             since: Instant::now(),
+            tunnel: tunnel.map(Box::new),
             tls: tls.map(Box::new),
+        }
+    }
+
+    fn closed(&self) -> ForwardError {
+        match self {
+            State::Tunneling { tunnel, .. } => tunnel.closed(),
+            _ => closed(),
         }
     }
 

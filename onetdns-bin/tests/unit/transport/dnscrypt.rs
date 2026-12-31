@@ -148,7 +148,7 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
     let _relay_tcp = listen_tcp(relay_tcp, &handler, &relay_provider, relay(&cfg));
     let _relay_udp = listen_udp(relay_udp, &handler, &relay_provider, relay(&cfg));
 
-    let client = onetdns_forward::Forwarder::with_upstreams(
+    let client = Arc::new(onetdns_forward::Forwarder::with_upstreams(
         vec![onetdns_forward::Upstream::dnscrypt(
             server_addr,
             "2.dnscrypt-cert.onetdns",
@@ -156,7 +156,7 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
             Some(relay_addr),
         )],
         Duration::from_secs(3),
-    );
+    ));
     let query = Message::query(
         0x5151,
         onetdns_proto::Name::from_str("many.test").unwrap(),
@@ -187,7 +187,7 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
     let _tcp = listen_tcp(tcp, &handler, &provider, None);
     let _udp = listen_udp(udp, &handler, &provider, None);
 
-    let client = onetdns_forward::Forwarder::with_upstreams(
+    let client = Arc::new(onetdns_forward::Forwarder::with_upstreams(
         vec![onetdns_forward::Upstream::dnscrypt(
             addr,
             "2.dnscrypt-cert.onetdns",
@@ -195,7 +195,7 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
             None,
         )],
         Duration::from_secs(3),
-    );
+    ));
     let query = Message::query(
         0x7a7a,
         onetdns_proto::Name::from_str("many.test").unwrap(),
@@ -263,7 +263,7 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
     let clients: Vec<_> = (0..CLIENTS)
         .map(|index| {
             std::thread::spawn(move || {
-                let client = onetdns_forward::Forwarder::with_upstreams(
+                let client = Arc::new(onetdns_forward::Forwarder::with_upstreams(
                     vec![onetdns_forward::Upstream::dnscrypt(
                         addr,
                         "2.dnscrypt-cert.onetdns",
@@ -271,7 +271,7 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
                         None,
                     )],
                     Duration::from_secs(5),
-                );
+                ));
                 let query = Message::query(
                     index,
                     onetdns_proto::Name::from_str(&format!("slow{index}.test")).unwrap(),

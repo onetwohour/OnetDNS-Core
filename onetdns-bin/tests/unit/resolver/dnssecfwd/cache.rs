@@ -3,7 +3,8 @@ use crate::resolver::testing::{over, wait};
 
 impl SignedTree {
     fn verdict_at(&self, layer: &ForwardValidateLayer, response: &Message, now: u32) -> Verdict {
-        let below = async |request: &Message| self.resolve_outcome(request);
+        let below =
+            async |request: &Message| ResolveOutcome::Response(self.resolve(request).unwrap());
         let mut validation = Validation {
             layer,
             below: &below,
@@ -14,7 +15,8 @@ impl SignedTree {
     }
 
     fn chain_at(&self, layer: &ForwardValidateLayer, to: &str, now: u32) -> Option<ChainVerdict> {
-        let below = async |request: &Message| self.resolve_outcome(request);
+        let below =
+            async |request: &Message| ResolveOutcome::Response(self.resolve(request).unwrap());
         let mut validation = Validation {
             layer,
             below: &below,

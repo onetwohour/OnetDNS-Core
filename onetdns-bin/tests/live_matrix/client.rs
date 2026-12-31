@@ -108,8 +108,9 @@ pub fn forwarder_exchange(
     trust: &Arc<TrustStore>,
     request: &Message,
 ) -> Result<Message, String> {
-    Forwarder::with_upstreams(vec![upstream], ANSWER_TIMEOUT)
-        .with_trust(trust.clone())
+    let forwarder =
+        Forwarder::with_upstreams(vec![upstream], ANSWER_TIMEOUT).with_trust(trust.clone());
+    Arc::new(forwarder)
         .resolve(request)
         .map_err(|error| format!("{error:?}"))
 }

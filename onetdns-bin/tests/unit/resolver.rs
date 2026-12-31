@@ -284,7 +284,7 @@ fn external_cache_context_follows_the_resolution_context() {
 
 struct CdRecorder(Mutex<Vec<bool>>);
 
-impl native::backend::Resolver for CdRecorder {
+impl crate::resolver::testing::Resolver for CdRecorder {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
         self.0.lock_recover().push(request.header.checking_disabled);
         let mut response = request.clone();
@@ -301,7 +301,7 @@ fn recorded(
     shared: Option<&Arc<redis::RedisClient>>,
 ) -> (Chain, Arc<CdRecorder>) {
     let upstream = Arc::new(CdRecorder(Mutex::default()));
-    let backend = Backend::One(native::Base::Blocking(upstream.clone()));
+    let backend = Backend::One(upstream.clone().into());
     let chain = layers.assemble(&ChainPlan::new(cfg), backend, kind, shared);
     (chain.unwrap(), upstream)
 }

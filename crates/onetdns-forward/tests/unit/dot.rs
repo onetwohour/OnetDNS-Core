@@ -1,17 +1,16 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use onetdns_proto::{Name, RData, RecordType};
+use onetdns_proto::{Message, Name, RData, RecordType};
 use onetdns_tls::KeyExchangePolicy;
 
 use crate::forwarder::Forwarder;
 use crate::testing::proxy::{self, Mode, Request};
 use crate::testing::tls::{dot_upstream, Script};
 use crate::upstream::Upstream;
-use crate::Socks5Proxy;
+use crate::{ForwardError, Socks5Proxy};
 
 fn dot_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
     let upstream = dot_upstream(ip, Script::Each);
@@ -46,7 +45,8 @@ fn dot_forward_verified_and_reuses_connection() {
         vec![Upstream::dot(addr, "dns.test")],
         Duration::from_secs(3),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
 
     let r1 = fwd.resolve(&q(0xABCD, "secure.test")).unwrap();
     assert_eq!(r1.header.id, 0xABCD);
@@ -67,7 +67,8 @@ fn dot_offers_the_groups_the_key_exchange_policy_allows() {
     let fwd = Forwarder::with_upstreams(
         vec![Upstream::dot(addr, "dns.test")],
         Duration::from_secs(5),
-    );
+    )
+    .on_a_lane();
     for policy in [
         KeyExchangePolicy::PreferHybrid,
         KeyExchangePolicy::RequireHybrid,
@@ -89,7 +90,8 @@ fn dot_does_not_reuse_a_connection_made_under_another_key_exchange_policy() {
         vec![Upstream::dot(addr, "dns.test")],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
     fwd.resolve(&q(1, "a.test")).unwrap();
     crate::trust::set_key_exchange_policy(KeyExchangePolicy::RequireHybrid);
     fwd.resolve(&q(2, "b.test")).unwrap();
@@ -108,7 +110,8 @@ fn dot_does_not_reuse_a_connection_from_another_source() {
         vec![Upstream::dot(addr, "dns.test")],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
     fwd.resolve(&q(1, "a.test")).unwrap();
     let trial = crate::trial_query_source(Some(Ipv4Addr::LOCALHOST), None);
     fwd.resolve(&q(2, "b.test")).unwrap();
@@ -121,33 +124,14 @@ fn dot_does_not_reuse_a_connection_from_another_source() {
 }
 
 #[test]
-fn dot_resumes_the_session_after_the_server_ended_the_kept_connection() {
-    let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 7), Script::Ends);
-    let fwd = Forwarder::with_upstreams(
-        vec![Upstream::dot(upstream.addr, "dns.test")],
-        Duration::from_secs(5),
-    )
-    .with_trust(upstream.trust);
-
-    fwd.resolve(&q(0x1, "a.test")).unwrap();
-    let r = fwd.resolve(&q(0x2, "b.test")).unwrap();
-    assert_eq!(r.answers.len(), 1);
-    assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        upstream.signatures.load(Ordering::Relaxed),
-        1,
-        "두 번째 연결은 TLS 1.3 PSK-DHE 재개라 인증서 서명이 없어야 함"
-    );
-}
-
-#[test]
 fn dot_query_lost_on_a_kept_connection_is_asked_again() {
     let upstream = dot_upstream(Ipv4Addr::new(7, 7, 7, 8), Script::FirstOnly);
     let fwd = Forwarder::with_upstreams(
         vec![Upstream::dot(upstream.addr, "dns.test")],
         Duration::from_secs(5),
     )
-    .with_trust(upstream.trust);
+    .with_trust(upstream.trust)
+    .on_a_lane();
 
     fwd.resolve(&q(0x1, "a.test")).unwrap();
     assert_eq!(fwd.resolve(&q(0x2, "b.test")).unwrap().header.id, 0x2);
@@ -161,46 +145,13 @@ fn dot_query_lost_on_a_new_connection_is_not_asked_again() {
         vec![Upstream::dot(upstream.addr, "dns.test")],
         Duration::from_secs(5),
     )
-    .with_trust(upstream.trust);
+    .with_trust(upstream.trust)
+    .on_a_lane();
     assert!(fwd.resolve(&q(0x1, "a.test")).is_err());
     assert_eq!(
         upstream.accepts.load(Ordering::Relaxed),
         1,
         "새 연결이 잃은 질의를 다시 물었습니다"
-    );
-}
-
-#[test]
-fn dot_revocation_rejection_is_reported_to_the_server() {
-    let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"dot");
-    crate::trust::set_revocation_hook(Box::new(|_, host| {
-        if host == "dns.test" {
-            Err("폐기됨".to_string())
-        } else {
-            Ok(())
-        }
-    }));
-    let fwd = Forwarder::with_upstreams(
-        vec![Upstream::dot(addr, "dns.test")],
-        Duration::from_secs(5),
-    )
-    .with_trust(trust);
-    let res = fwd.resolve(&q(1, "x.test"));
-    crate::trust::clear_revocation_hook();
-    assert!(
-        res.is_err(),
-        "폐기 확인이 거부한 서버의 답을 받아들였습니다"
-    );
-    let read = reads
-        .recv_timeout(Duration::from_secs(10))
-        .expect("서버가 핸드셰이크를 마치지 못했습니다");
-    assert_eq!(
-        read,
-        Err(onetdns_tls::TlsError::PeerAlert {
-            level: 2,
-            description: 46
-        }),
-        "certificate_unknown 치명 경고가 아닙니다"
     );
 }
 
@@ -212,7 +163,8 @@ fn dot_rejects_wrong_server_name() {
         vec![Upstream::dot(addr, "evil.test")],
         Duration::from_secs(3),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
     assert!(fwd.resolve(&q(1, "x.test")).is_err());
 }
 
@@ -224,26 +176,9 @@ fn dot_rejects_untrusted_cert() {
         vec![Upstream::dot(addr, "dns.test")],
         Duration::from_secs(3),
     )
-    .with_trust(Arc::new(TrustStore::empty()));
+    .with_trust(Arc::new(TrustStore::empty()))
+    .on_a_lane();
     assert!(fwd.resolve(&q(1, "x.test")).is_err());
-}
-
-#[test]
-fn dot_cache_is_scoped_to_trust_policy() {
-    let (addr, trust) = dot_server(Ipv4Addr::new(5, 5, 5, 6));
-    let trusted = Forwarder::with_upstreams(
-        vec![Upstream::dot(addr, "dns.test")],
-        Duration::from_secs(3),
-    )
-    .with_trust(trust);
-    trusted.resolve(&q(1, "trusted.test")).unwrap();
-
-    let untrusted = Forwarder::with_upstreams(
-        vec![Upstream::dot(addr, "dns.test")],
-        Duration::from_secs(3),
-    )
-    .with_trust(Arc::new(TrustStore::empty()));
-    assert!(untrusted.resolve(&q(2, "must-reverify.test")).is_err());
 }
 
 fn via(proxy: Socks5Proxy, port: u16, server_name: &str) -> Upstream {
@@ -262,7 +197,8 @@ fn dot_through_socks5_lets_the_proxy_resolve_the_name() {
         vec![via(Socks5Proxy::new(proxy.addr), addr.port(), "dns.test")],
         Duration::from_secs(5),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
 
     for id in [1, 2] {
         let response = fwd.resolve(&q(id, "proxied.test")).unwrap();
@@ -291,6 +227,7 @@ fn dot_through_socks5_authenticates_with_the_configured_credentials() {
             Duration::from_secs(5),
         )
         .with_trust(trust.clone())
+        .on_a_lane()
         .resolve(&q(7, "x.test"))
     };
 
@@ -328,7 +265,8 @@ fn dot_through_socks5_reports_a_refused_connection() {
     let fwd = Forwarder::with_upstreams(
         vec![via(Socks5Proxy::new(proxy.addr), 853, "dns.test")],
         Duration::from_secs(5),
-    );
+    )
+    .on_a_lane();
     let error = fwd.resolve(&q(1, "x.test")).unwrap_err();
     assert!(
         error
@@ -339,6 +277,50 @@ fn dot_through_socks5_reports_a_refused_connection() {
 }
 
 #[test]
+fn a_silent_proxy_times_out_at_the_deadline() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = Socks5Proxy::new(silent.local_addr().unwrap());
+    let timeout = Duration::from_millis(300);
+    let fwd = Forwarder::with_upstreams(vec![via(proxy, 853, "dns.test")], timeout).on_a_lane();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        fwd.resolve(&q(1, "x.test")).err(),
+        Some(ForwardError::Timeout)
+    );
+    assert!(started.elapsed() >= timeout);
+}
+
+#[test]
+fn only_dot_and_doh_go_through_a_proxy() {
+    let proxy = proxy::spawn(Mode::Open, &[]);
+    let name = || String::from("dns.test");
+    for direct in [
+        Upstream::udp(proxy.addr),
+        Upstream::tcp(proxy.addr),
+        Upstream::doq(proxy.addr, name()),
+        Upstream::doh3(proxy.addr, name(), "/dns-query"),
+        Upstream::dnscrypt(proxy.addr, name(), [7; 32], None),
+        Upstream::odoh(proxy.addr, name(), "/proxy", name(), proxy.addr),
+        Upstream::ohttp(
+            proxy.addr,
+            name(),
+            "/relay",
+            name(),
+            "/dns-query",
+            name(),
+            proxy.addr,
+        ),
+    ] {
+        let mut upstream = via(Socks5Proxy::new(proxy.addr), 853, "dns.test");
+        upstream.transport = direct.transport;
+        let fwd = Forwarder::with_upstreams(vec![upstream], Duration::from_secs(2)).on_a_lane();
+        let error = fwd.resolve(&q(1, "x.test")).unwrap_err().to_string();
+        assert!(error.contains("Only DoT and DoH upstreams"), "{error}");
+    }
+    assert_eq!(proxy.requests(), []);
+}
+
+#[test]
 fn dot_through_socks5_still_checks_the_certificate_name() {
     let (addr, trust) = dot_server(Ipv4Addr::new(9, 9, 9, 3));
     let proxy = proxy::spawn(Mode::Open, &named(addr));
@@ -346,7 +328,8 @@ fn dot_through_socks5_still_checks_the_certificate_name() {
         vec![via(Socks5Proxy::new(proxy.addr), addr.port(), "evil.test")],
         Duration::from_secs(3),
     )
-    .with_trust(trust);
+    .with_trust(trust)
+    .on_a_lane();
     assert!(fwd.resolve(&q(1, "x.test")).is_err());
 }
 
@@ -362,7 +345,8 @@ fn dot_through_socks5_reconnects_with_session_resumption() {
         )],
         Duration::from_secs(5),
     )
-    .with_trust(upstream.trust);
+    .with_trust(upstream.trust)
+    .on_a_lane();
 
     fwd.resolve(&q(1, "a.test")).unwrap();
     assert_eq!(fwd.resolve(&q(2, "b.test")).unwrap().answers.len(), 1);

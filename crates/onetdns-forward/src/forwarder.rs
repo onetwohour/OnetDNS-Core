@@ -2,20 +2,19 @@ mod walk;
 
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use onetdns_core::workers::{Closures, Pool};
+use onetdns_core::poll::Poller;
 use onetdns_proto::{Message, RecordType};
 use onetdns_tls::TrustStore;
 
-use crate::classify::RespClass;
-use crate::deadline::attempt_timeout;
-use crate::stats::{ForwardStats, UpstreamStat};
+use crate::reactor::ForwardReactor;
+use crate::sealed::Sealer;
+use crate::stats::{UpstreamStat, UpstreamStatReport};
 use crate::udp::UPSTREAM_UDP_PAYLOAD;
-use crate::upstream::{exchange_one, Endpoint, Transport, Upstream};
+use crate::upstream::{Transport, Upstream};
 use crate::{next_id, with_query_wire, ForwardError};
-use walk::account;
 pub(crate) use walk::Walk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,17 +36,11 @@ pub struct Forwarder {
     strategy: Strategy,
     rr: AtomicUsize,
     parallel_limit: usize,
-    parallel: Arc<Pool<Closures>>,
     trust: Option<Arc<TrustStore>>,
-    stats: Arc<[Arc<UpstreamStat>]>,
-    reactor: bool,
-}
-
-impl Drop for Forwarder {
-    /// Rather than after `workers::IDLE`, or a replaced forwarder would keep their places.
-    fn drop(&mut self) {
-        self.parallel.close(Some(Instant::now()));
-    }
+    stats: Box<[Arc<UpstreamStat>]>,
+    sealers: Box<[Option<Arc<dyn Sealer>>]>,
+    over_udp: usize,
+    over_tcp: Box<[usize]>,
 }
 
 impl Forwarder {
@@ -56,55 +49,34 @@ impl Forwarder {
     }
 
     pub fn with_upstreams(upstreams: Vec<Upstream>, timeout: Duration) -> Self {
-        let stats = (0..upstreams.len()).map(|_| Arc::default()).collect();
+        let plain_tcp = |&index: &usize| upstreams[index].transport == Transport::Tcp;
         Self {
             labels: upstreams.iter().map(|up| up.label().into()).collect(),
-            reactor: upstreams.iter().all(|up| {
-                matches!(up.endpoint, Endpoint::Direct(_))
-                    && matches!(
-                        up.transport,
-                        Transport::Udp
-                            | Transport::Tcp
-                            | Transport::Dot { .. }
-                            | Transport::Doh { .. }
-                            | Transport::Doq { .. }
-                            | Transport::Doh3 { .. }
-                    )
-            }),
+            stats: upstreams.iter().map(|_| Arc::default()).collect(),
+            sealers: upstreams.iter().map(Upstream::sealer).collect(),
+            over_udp: upstreams.iter().filter_map(Upstream::udp_addr).count(),
+            over_tcp: (0..upstreams.len()).filter(plain_tcp).collect(),
             upstreams,
             timeout,
             strategy: Strategy::Sequential,
             rr: AtomicUsize::new(0),
             parallel_limit: 0,
-            parallel: Pool::new("onetdns-forward-parallel", Closures, 0),
             trust: None,
-            stats,
-        }
-    }
-
-    pub fn stats_handle(&self) -> ForwardStats {
-        ForwardStats {
-            labels: self.labels.iter().map(|label| label.to_string()).collect(),
-            keys: self.upstreams.iter().map(Upstream::key).collect(),
-            stats: self.stats.clone(),
         }
     }
 
     /// Queries still finishing on the replaced forwarder count toward the same stats.
-    pub fn with_stats_of(mut self, previous: &ForwardStats) -> Self {
-        self.stats = self
-            .upstreams
-            .iter()
-            .zip(self.stats.iter())
-            .map(|(upstream, fresh)| {
-                let key = upstream.key();
-                previous
-                    .keys
-                    .iter()
-                    .position(|kept| *kept == key)
-                    .map_or_else(|| fresh.clone(), |index| previous.stats[index].clone())
-            })
-            .collect();
+    pub fn succeeding(mut self, previous: &Forwarder) -> Self {
+        for (index, upstream) in self.upstreams.iter().enumerate() {
+            let same = |kept: &Upstream| kept.key() == upstream.key();
+            let Some(kept) = previous.upstreams.iter().position(same) else {
+                continue;
+            };
+            self.stats[index] = previous.stats[kept].clone();
+            if previous.upstreams[kept] == *upstream {
+                self.sealers[index] = previous.sealers[kept].clone();
+            }
+        }
         self
     }
 
@@ -131,10 +103,6 @@ impl Forwarder {
         &self.labels[upstream]
     }
 
-    pub fn reactor_can_ask(&self) -> bool {
-        self.reactor
-    }
-
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -143,15 +111,16 @@ impl Forwarder {
         &self.stats[upstream]
     }
 
+    pub(crate) fn sealer(&self, upstream: usize) -> Option<&Arc<dyn Sealer>> {
+        self.sealers[upstream].as_ref()
+    }
+
     pub(crate) fn sockets(&self) -> usize {
-        let takes_one =
-            |(upstream, stat): &(&Upstream, &Arc<UpstreamStat>)| match upstream.transport {
-                Transport::Udp => true,
-                Transport::Tcp => !stat.keeps_answering(),
-                _ => false,
-            };
-        let upstreams = self.upstreams.iter().zip(&*self.stats);
-        self.batch().min(upstreams.filter(takes_one).count())
+        let alone = self
+            .over_tcp
+            .iter()
+            .filter(|&&upstream| !self.stats[upstream].keeps_answering());
+        self.batch().min(self.over_udp + alone.count())
     }
 
     pub fn batch(&self) -> usize {
@@ -164,169 +133,44 @@ impl Forwarder {
         }
     }
 
+    fn reported<'a>(
+        &'a self,
+        reports: &'a [UpstreamStatReport],
+    ) -> impl Iterator<Item = (&'a UpstreamStat, &'a UpstreamStatReport)> {
+        let own = self.upstreams.iter().map(Upstream::key).zip(&self.stats);
+        own.filter_map(|(key, stat)| Some((&**stat, reports.iter().find(|r| r.key == key)?)))
+    }
+
+    pub fn seed_stats(&self, reports: &[UpstreamStatReport]) {
+        for (stat, report) in self.reported(reports) {
+            stat.seed(report);
+        }
+    }
+
+    pub fn add_stats(&self, reports: &[UpstreamStatReport]) {
+        for (stat, report) in self.reported(reports) {
+            stat.add(report);
+        }
+    }
+
+    pub fn stats(&self) -> Vec<UpstreamStatReport> {
+        let upstreams = self.upstreams.iter().zip(&self.labels).zip(&self.stats);
+        upstreams
+            .map(|((upstream, label), stat)| stat.report(label.to_string(), upstream.key()))
+            .collect()
+    }
+
+    /// On connections of its own, for the caller that asks one question and can wait.
+    pub fn resolve(self: &Arc<Self>, request: &Message) -> Result<Message, ForwardError> {
+        let poller = Poller::new()?;
+        let answered = ForwardReactor::new(&poller).ask(self, request);
+        answered.map(|(answer, _)| answer)
+    }
+
     /// Borrowed, so a caller per query does not write the shared count.
     pub(crate) fn trust_store(&self) -> &Arc<TrustStore> {
         self.trust.as_ref().unwrap_or_else(|| TrustStore::system())
     }
-
-    pub fn resolve(&self, request: &Message) -> Result<Message, ForwardError> {
-        self.resolve_from(request).map(|(answer, _)| answer)
-    }
-
-    pub fn resolve_from(&self, request: &Message) -> Result<(Message, usize), ForwardError> {
-        if self.upstreams.is_empty() {
-            return Err(ForwardError::NoUpstream);
-        }
-        let query = UpstreamQuery::of(request)?;
-        let walk = Walk::start(self);
-        let (mut answer, upstream) = if self.strategy == Strategy::Parallel {
-            self.resolve_parallel(request, &query, walk)
-        } else {
-            self.resolve_in_turn(request, &query, walk)
-        }?;
-        answer.header.id = request.header.id;
-        Ok((answer, upstream))
-    }
-
-    fn resolve_in_turn(
-        &self,
-        request: &Message,
-        query: &UpstreamQuery,
-        mut walk: Walk,
-    ) -> Result<(Message, usize), ForwardError> {
-        let trust = self.trust_store();
-        while let Some((positions, timeout)) = walk.take(1, 1) {
-            let upstream = walk.upstream(self, positions.start);
-            if let Some(answer) = self.ask(&mut walk, upstream, request, query, timeout, trust) {
-                return Ok((answer, upstream));
-            }
-        }
-        walk.finish()
-    }
-
-    fn ask(
-        &self,
-        walk: &mut Walk,
-        upstream: usize,
-        request: &Message,
-        query: &UpstreamQuery,
-        timeout: Duration,
-        trust: &Arc<TrustStore>,
-    ) -> Option<Message> {
-        let started = Instant::now();
-        let asked = &self.upstreams[upstream];
-        let patience = self.stats[upstream].patience();
-        let result = exchange_one(
-            asked,
-            &query.wire,
-            query.id,
-            request,
-            timeout,
-            patience,
-            trust,
-        );
-        let elapsed = started.elapsed();
-        let waited = asked.transport.waited(elapsed, patience);
-        walk.settle(self, upstream, elapsed, waited, result)
-    }
-
-    /// A fast "don't know" must not become the answer, so only a final one ends the walk.
-    fn resolve_parallel(
-        &self,
-        request: &Message,
-        query: &UpstreamQuery,
-        mut walk: Walk,
-    ) -> Result<(Message, usize), ForwardError> {
-        let batch = self.batch();
-        let trust = self.trust_store();
-        let wire_id = query.id;
-        let shared_wire: Arc<[u8]> = Arc::from(query.wire.as_slice());
-        let shared_request = Arc::new(request.clone());
-
-        while let Some((positions, timeout)) = walk.take(batch, batch) {
-            let batch_deadline = crate::deadline::deadline_after(timeout);
-            let (tx, rx) = mpsc::channel::<JobResult>();
-            let mut submitted = 0usize;
-            let mut unsent = Vec::new();
-            for position in positions {
-                let index = walk.upstream(self, position);
-                let job_upstream = self.upstreams[index].clone();
-                let job_wire = shared_wire.clone();
-                let job_request = shared_request.clone();
-                let job_trust = trust.clone();
-                let job_stats = self.stats.clone();
-                let tx = tx.clone();
-                let ran = self.parallel.submit(Box::new(move || {
-                    let remaining = batch_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return;
-                    }
-                    let started = Instant::now();
-                    let patience = job_stats[index].patience();
-                    let result = exchange_one(
-                        &job_upstream,
-                        &job_wire,
-                        wire_id,
-                        &job_request,
-                        remaining,
-                        patience,
-                        &job_trust,
-                    );
-                    let elapsed = started.elapsed();
-                    let result = account(
-                        &job_upstream,
-                        &job_stats[index],
-                        elapsed,
-                        job_upstream.transport.waited(elapsed, patience),
-                        result,
-                    );
-                    let _ = tx.send((index, result));
-                }));
-                match ran {
-                    Ok(()) => submitted += 1,
-                    Err(_) => unsent.push(index),
-                }
-            }
-            drop(tx);
-
-            for (asked, &index) in unsent.iter().enumerate() {
-                let Some(timeout) = attempt_timeout(batch_deadline, unsent.len() - asked) else {
-                    break;
-                };
-                if let Some(answer) = self.ask(&mut walk, index, request, query, timeout, trust) {
-                    return Ok((answer, index));
-                }
-            }
-            if let Some(found) = first_final(&rx, submitted, batch_deadline, &mut walk) {
-                return Ok(found);
-            }
-        }
-        walk.finish()
-    }
-}
-
-type JobResult = (usize, Result<(Message, RespClass), ForwardError>);
-
-/// One already sent counts past the deadline: refused upstreams may have used it up here.
-fn first_final(
-    rx: &mpsc::Receiver<JobResult>,
-    submitted: usize,
-    deadline: Instant,
-    walk: &mut Walk,
-) -> Option<(Message, usize)> {
-    for _ in 0..submitted {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let received = if remaining.is_zero() {
-            rx.try_recv().ok()
-        } else {
-            rx.recv_timeout(remaining).ok()
-        };
-        let (index, result) = received?;
-        if let Some(answer) = walk.choose(index, result) {
-            return Some((answer, index));
-        }
-    }
-    None
 }
 
 pub(crate) struct UpstreamQuery {

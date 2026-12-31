@@ -1,5 +1,6 @@
 use super::*;
 use crate::resolver::testing::over;
+use onetdns_core::test_sockets::udp_server;
 use onetdns_core::FilterVerdict;
 use onetdns_recurse::Recursor;
 
@@ -12,47 +13,6 @@ fn server_local_only(domain_needed: bool, bogus_priv: bool, empty_zones: bool) -
     let ttl = Arc::new(std::sync::atomic::AtomicU32::new(60));
     let layer = crate::resolver::layers::LocalOnlyLayer::new(names, ttl);
     server_over("", over(forwarding_to(mock_upstream()), layer))
-}
-
-struct StaticAnswer {
-    name: ApName,
-}
-
-impl Resolver for StaticAnswer {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        let question = request.questions.first()?;
-        if !question.name.eq_ignore_case(&self.name) {
-            return None;
-        }
-        let mut response = Message::default();
-        response.header.id = request.header.id;
-        response.header.response = true;
-        response.questions = request.questions.clone();
-        response.answers.push(ApRecord::new(
-            question.name.clone(),
-            60,
-            ApRData::A(std::net::Ipv4Addr::new(192, 168, 1, 50)),
-        ));
-        Some(response)
-    }
-}
-
-struct StaticFirst {
-    local: Arc<dyn Resolver>,
-    inner: Arc<dyn Resolver>,
-}
-
-impl Resolver for StaticFirst {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        self.resolve_outcome(request).into_response()
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        match self.local.resolve(request) {
-            Some(response) => ResolveOutcome::Response(response),
-            None => self.inner.resolve_outcome(request),
-        }
-    }
 }
 
 fn mock_private_upstream() -> SocketAddr {
@@ -153,49 +113,27 @@ fn rpz_ip_blocks_resolved_answer_unless_a_higher_trigger_matched() {
         .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(7, 7, 7, 7))));
 }
 
-struct NsRuled {
-    rule: FilterVerdict,
-    calls: std::sync::atomic::AtomicUsize,
+fn ruled_name_server(asked: Arc<AtomicUsize>) -> SocketAddr {
+    udp_server(([127, 0, 0, 1], 0), move |request| {
+        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut answer = parity_answer(request)?;
+        let name = &request.questions[0].name;
+        let under = |zone| name.ends_with_ignore_case(&ApName::from_str(zone).unwrap());
+        if under("passthru") || under("garden") {
+            answer.answers[0].rdata = ApRData::A(Ipv4Addr::new(192, 0, 2, 81));
+        }
+        Some(answer)
+    })
 }
 
-impl Resolver for NsRuled {
-    fn resolve(&self, _request: &Message) -> Option<Message> {
-        None
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut response = base_response(request);
-        let question = request.questions.first().unwrap();
-        if question.qtype == RecordType::AAAA {
-            return ResolveOutcome::Response(response);
-        }
-        let name = question.name.clone();
-        let last = if name.eq_ignore_case(&ApName::from_str("passthru.example").unwrap()) {
-            81
-        } else {
-            80
-        };
-        let garden = name.ends_with_ignore_case(&ApName::from_str("garden.example").unwrap());
-        response.answers.push(ApRecord::new(
-            name,
-            300,
-            ApRData::A(Ipv4Addr::new(192, 0, 2, last)),
-        ));
-        if garden {
-            return ResolveOutcome::Response(response);
-        }
-        ResolveOutcome::NsRule(response, self.rule.clone())
-    }
-}
-
-fn ns_ruled_server(rule: FilterVerdict) -> (NativeServer, Arc<NsRuled>) {
+fn ns_ruled_server(action: &str) -> (NativeServer, Arc<AtomicUsize>) {
     let mut parts = onetdns_filter::EngineParts::default();
     onetdns_filter::parse_rpz_text(
-        "ns.evil.example.rpz-nsdname CNAME .\n\
-         32.9.2.0.192.rpz-client-ip CNAME rpz-passthru.\n\
-         32.81.2.0.192.rpz-ip CNAME rpz-passthru.\n",
+        &format!(
+            "32.1.0.0.127.rpz-nsip CNAME {action}\n\
+             32.9.2.0.192.rpz-client-ip CNAME rpz-passthru.\n\
+             32.81.2.0.192.rpz-ip CNAME rpz-passthru.\n"
+        ),
         &mut parts,
     );
     let engine =
@@ -210,23 +148,18 @@ fn ns_ruled_server(rule: FilterVerdict) -> (NativeServer, Arc<NsRuled>) {
                 None,
             ),
         ]);
-    let backend = Arc::new(NsRuled {
-        rule,
-        calls: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let filter = shared_filter(SnapshotCell::from_pointee(engine));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let root = ruled_name_server(asked.clone());
+    let recursor = Recursor::new(vec![root], Duration::from_secs(2))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
     let layer = over(
-        backend.clone(),
+        Base::Recurse(recursion(recursor, Some(filter.clone()))),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(engine)),
-        Arc::new(IpAcl::allow_all()),
-        vec![],
-        Arc::new(layer),
-        60,
-    )
-    .with_features(recursive());
-    (server, backend)
+    let acl = Arc::new(IpAcl::allow_all());
+    let server = NativeServer::over(filter, acl, vec![], layer, 60).with_features(recursive());
+    (server, asked)
 }
 
 fn ctx_from(ip: &str) -> RequestCtx<'static> {
@@ -238,21 +171,21 @@ fn ctx_from(ip: &str) -> RequestCtx<'static> {
 
 #[test]
 fn a_nameserver_rule_applies_per_client_whoever_filled_the_cache() {
-    let (server, backend) = ns_ruled_server(FilterVerdict::Block(BlockResponse::NxDomain));
+    let (server, asked) = ns_ruled_server(".");
     let exempt = ctx_from("192.0.2.9");
     let unfiltered = ctx_from("192.0.2.10");
     let other = ctx();
     for (name, clients) in [
         (
-            "exempt-first.example",
+            "exempt-first",
             [(&exempt, true), (&other, false), (&unfiltered, true)],
         ),
         (
-            "other-first.example",
+            "other-first",
             [(&other, false), (&exempt, true), (&unfiltered, true)],
         ),
         (
-            "passthru.example",
+            "passthru",
             [(&other, true), (&exempt, true), (&unfiltered, true)],
         ),
     ] {
@@ -275,7 +208,7 @@ fn a_nameserver_rule_applies_per_client_whoever_filled_the_cache() {
         }
     }
     assert_eq!(
-        backend.calls.load(std::sync::atomic::Ordering::Relaxed),
+        asked.load(std::sync::atomic::Ordering::Relaxed),
         3,
         "이름마다 한 번만 해석해야 합니다"
     );
@@ -307,12 +240,10 @@ fn an_answer_under_a_nameserver_rule_lives_no_longer_than_what_the_rule_makes_of
 
 #[test]
 fn a_nameserver_rewrite_chases_the_garden_like_the_other_rpz_rewrites() {
-    let (server, _) = ns_ruled_server(FilterVerdict::Rewrite(RewriteTarget::Cname(
-        onetdns_core::CnameTarget::Wildcard(ApName::from_str("garden.example").unwrap()),
-    )));
+    let (server, _) = ns_ruled_server("*.garden.");
     let (recorder, stats) = querylog_recorder();
     let server = server.with_recorder(Some(recorder));
-    let garden = ApName::from_str("www.bad.test.garden.example").unwrap();
+    let garden = ApName::from_str("www.bad.test.garden").unwrap();
 
     let response = server.handle(&q("www.bad.test"), &ctx()).unwrap();
     assert!(
@@ -327,17 +258,18 @@ fn a_nameserver_rewrite_chases_the_garden_like_the_other_rpz_rewrites() {
 }
 
 #[test]
-fn a_nameserver_drop_answers_only_the_clients_it_does_not_apply_to() {
-    let (server, _) = ns_ruled_server(FilterVerdict::Drop);
+fn a_nameserver_block_keeps_the_answer_for_the_clients_it_does_not_apply_to() {
+    let (server, _) = ns_ruled_server("rpz-drop.");
     let (recorder, stats) = querylog_recorder();
     let server = server.with_recorder(Some(recorder));
 
-    assert!(server.handle(&q("dropped.example"), &ctx()).is_none());
-    let event = wait_for_event(&stats, "dropped.example.");
+    let blocked = server.handle(&q("dropped"), &ctx()).unwrap();
+    assert_eq!(blocked.header.rcode, ResponseCode::NXDomain.0);
+    let event = wait_for_event(&stats, "dropped.");
     assert_eq!((event.action, event.rule.as_str()), ("blocked", "rpz-ns"));
     assert_eq!(
         server
-            .handle(&q("dropped.example"), &ctx_from("192.0.2.9"))
+            .handle(&q("dropped"), &ctx_from("192.0.2.9"))
             .unwrap()
             .answers
             .len(),
@@ -348,11 +280,11 @@ fn a_nameserver_drop_answers_only_the_clients_it_does_not_apply_to() {
 
 #[test]
 fn dns64_keeps_the_nameserver_rule_of_the_a_answer() {
-    let (server, _) = ns_ruled_server(FilterVerdict::Block(BlockResponse::NxDomain));
+    let (server, _) = ns_ruled_server(".");
     let mut prefix = [0u8; 16];
     prefix[..4].copy_from_slice(&[0x00, 0x64, 0xff, 0x9b]);
     update_features(&server, |features| features.dns64_prefix = Some(prefix));
-    let mut query = q("v4only.example");
+    let mut query = q("v4only");
     query.questions[0].qtype = RecordType::AAAA;
 
     assert_eq!(
@@ -363,7 +295,7 @@ fn dns64_keeps_the_nameserver_rule_of_the_a_answer() {
     let exempt = server.handle(&query, &ctx_from("192.0.2.9")).unwrap();
     assert!(
         matches!(&exempt.answers[..], [aaaa]
-            if matches!(&aaaa.rdata, ApRData::Aaaa(ip) if ip.octets()[12..] == [192, 0, 2, 80])),
+            if matches!(&aaaa.rdata, ApRData::Aaaa(ip) if ip.octets()[12..] == [192, 0, 2, 1])),
         "규칙에서 빠진 클라이언트는 합성한 AAAA를 받아야 합니다: {:?}",
         exempt.answers
     );
@@ -1141,21 +1073,23 @@ fn rfc6303_ipv6_reverse_zones_are_empty_zones() {
 
 #[test]
 fn local_answers_win_over_the_local_only_cut() {
-    let local: Arc<dyn Resolver> = Arc::new(StaticAnswer {
-        name: ApName::from_str("nas.home.arpa").unwrap(),
-    });
+    let text = "@ 60 IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\n@ IN A 192.168.1.50\n";
+    let zone = onetdns_authority::parse_zone(text, "nas.home.arpa").unwrap();
+    let zones = onetdns_authority::ZoneStore::from_iter([zone]);
+    let zones = Arc::new(SnapshotCell::from_pointee(zones));
     let names = Arc::new(crate::resolver::layers::LocalOnlyNames::new(
         true, true, true,
     ));
     let ttl = Arc::new(std::sync::atomic::AtomicU32::new(60));
     let cut = crate::resolver::layers::LocalOnlyLayer::new(names, ttl);
-    let cut = Arc::new(over(forwarding_to(mock_upstream()), cut));
+    let cut = over(forwarding_to(mock_upstream()), cut);
+    let chain = over(cut, crate::resolver::layers::AuthorityLayer::new(zones));
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(StaticFirst { local, inner: cut }),
+        chain,
         60,
     );
 

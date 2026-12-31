@@ -57,6 +57,7 @@ pub fn ensure_not_listener(
             Transport::Odoh { target_addr, .. } | Transport::Ohttp { target_addr, .. } => {
                 Some(*target_addr)
             }
+            Transport::Dnscrypt { resolver, .. } => *resolver,
             _ => None,
         };
         direct.into_iter().chain(target)
@@ -415,14 +416,8 @@ pub(crate) fn build_client_upstream_routes(
 
 pub(crate) fn build_forward_backend(
     cfg: &Config,
-    previous: Option<&onetdns_forward::ForwardStats>,
-) -> Result<
-    (
-        Arc<onetdns_forward::Forwarder>,
-        onetdns_forward::ForwardStats,
-    ),
-    String,
-> {
+    previous: Option<&onetdns_forward::Forwarder>,
+) -> Result<Arc<onetdns_forward::Forwarder>, String> {
     ensure_resolution_sources_not_self(cfg)?;
     let upstreams = native_upstreams(
         &cfg.upstreams,
@@ -458,10 +453,9 @@ pub(crate) fn build_forward_backend(
     .with_strategy(forward_strategy(cfg.upstream_strategy))
     .with_parallel_limit(cfg.upstream_concurrency);
     if let Some(previous) = previous {
-        forwarder = forwarder.with_stats_of(previous);
+        forwarder = forwarder.succeeding(previous);
     }
-    let stats = forwarder.stats_handle();
-    Ok((Arc::new(forwarder), stats))
+    Ok(Arc::new(forwarder))
 }
 
 pub(crate) fn forward_strategy(s: UpstreamStrategy) -> onetdns_forward::Strategy {

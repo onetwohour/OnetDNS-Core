@@ -22,10 +22,10 @@ fn ra_and_rcode_query_bits_share_the_normal_cache() {
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let backend: Arc<dyn Resolver> = Arc::new(over(
+    let backend = over(
         Arc::new(Counting(calls.clone())),
         crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
-    ));
+    );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
@@ -294,7 +294,7 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
             ))),
             Arc::new(IpAcl::allow_all()),
             vec![],
-            Arc::new(layer),
+            layer,
             60,
         )
         .with_wire_fast_path(Some((
@@ -359,14 +359,14 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
             let handle = cache.handle().clone();
             let wire_cache = (mode == 1).then(|| handle.clone());
             let local = over(
-                Arc::new(cache),
+                cache,
                 crate::resolver::layers::LocalAddressLayer::new(addresses, wire_cache),
             );
             NativeServer::over(
                 empty_filter(),
                 Arc::new(IpAcl::allow_all()),
                 vec![],
-                Arc::new(local),
+                local,
                 60,
             )
             .with_wire_fast_path(Some((
@@ -379,7 +379,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
                 crate::resolver::layers::LocalAddressLayer::new(addresses, None),
             );
             let cache = over(
-                Arc::new(local),
+                local,
                 crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
             );
             let handle = cache.handle().clone();
@@ -387,7 +387,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
                 empty_filter(),
                 Arc::new(IpAcl::allow_all()),
                 vec![],
-                Arc::new(cache),
+                cache,
                 60,
             )
             .with_wire_fast_path(Some((
@@ -453,7 +453,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     );
     let handle = cache.handle().clone();
     let local = over(
-        Arc::new(cache),
+        cache,
         crate::resolver::layers::LocalAddressLayer::new(addresses, Some(handle.clone())),
     );
     let server = NativeServer::over(
@@ -462,7 +462,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(local),
+        local,
         60,
     )
     .with_ttl_sources(Arc::new(AtomicU32::new(60)), ttl.clone())
@@ -575,7 +575,7 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
     );
     let handle = cache.handle().clone();
     let local = over(
-        Arc::new(cache),
+        cache,
         crate::resolver::layers::LocalAddressLayer::new(addresses, Some(handle.clone())),
     );
     let zones = vec![(
@@ -746,7 +746,7 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(cache_layer),
+        cache_layer,
         60,
     )
     .with_wire_fast_path(Some((
@@ -942,7 +942,7 @@ fn a_wire_hit_applies_the_alias_rules_of_the_client_it_reaches() {
         shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        Arc::new(layer),
+        layer,
         60,
     )
     .with_wire_fast_path(Some((
@@ -984,10 +984,10 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(over(
+    let authority = over(
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    ));
+    );
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),

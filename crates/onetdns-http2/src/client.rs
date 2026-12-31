@@ -6,7 +6,7 @@ use crate::frame::frame_type;
 use crate::wire::read_frame_into;
 use crate::H2Error;
 pub use connection::{H2Connection, H2Response};
-use connection::{Payload, KEY_CONFIGS, OBLIVIOUS, OHTTP};
+use connection::{Payload, KEY_CONFIGS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObliviousMedia {
@@ -63,7 +63,6 @@ impl<S: Read + Write> H2Client<S> {
         self.response(stream, true, on_alive)
     }
 
-    /// A 401 tells an ODoH client that its key is stale.
     pub fn oblivious_probed(
         &mut self,
         authority: &str,
@@ -72,11 +71,7 @@ impl<S: Read + Write> H2Client<S> {
         media: ObliviousMedia,
         on_alive: impl FnOnce(&mut S),
     ) -> Result<Vec<u8>, H2Error> {
-        let payload = match media {
-            ObliviousMedia::Odoh => OBLIVIOUS,
-            ObliviousMedia::Ohttp => OHTTP,
-        };
-        self.request(authority, path, Some(message), payload, true, on_alive)
+        self.request(authority, path, Some(message), media.into(), true, on_alive)
             .map(|(body, _)| body)
     }
 

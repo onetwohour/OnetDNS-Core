@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::bounded_map::Prehashed;
 use crate::poll::Mailbox;
@@ -44,7 +44,6 @@ impl<K: Eq, V> Eq for InFlight<K, V> {}
 struct Flight<K, V> {
     key: Hashed<K>,
     state: Mutex<State<V>>,
-    landed: Condvar,
     /// So a flight no one follows copies no result.
     followers: AtomicUsize,
     started: Instant,
@@ -63,7 +62,6 @@ impl<K, V> Flight<K, V> {
                 result: None,
                 notify: Vec::new(),
             }),
-            landed: Condvar::new(),
             followers: AtomicUsize::new(0),
             started: Instant::now(),
         }
@@ -83,8 +81,12 @@ impl<K: Hash + Eq, V> FlightTable<K, V> {
         }
     }
 
+    pub fn hashed(&self, key: K) -> Hashed<K> {
+        self.shards.hashed(key)
+    }
+
     pub fn join(&self, key: K) -> Joined<'_, K, V> {
-        self.join_hashed(self.shards.hashed(key))
+        self.join_hashed(self.hashed(key))
     }
 
     /// A thread that leads must not block on a follower of the same key.
@@ -178,7 +180,6 @@ impl<'a, K: Eq, V> FlightLeader<'a, K, V> {
         state.result = Some(result);
         let notify = std::mem::take(&mut state.notify);
         drop(state);
-        self.flight.landed.notify_all();
         for (mailbox, ticket) in notify {
             mailbox.post(ticket);
         }
@@ -232,16 +233,6 @@ impl<K, V> Follower<K, V> {
 impl<K, V: Clone> Follower<K, V> {
     pub fn landed(&self) -> Option<V> {
         self.flight.state.lock_recover().result.clone()
-    }
-
-    pub fn wait(&self, timeout: Duration) -> Option<V> {
-        let state = self.flight.state.lock_recover();
-        let (state, _) = self
-            .flight
-            .landed
-            .wait_timeout_while(state, timeout, |state| state.result.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        state.result.clone()
     }
 }
 

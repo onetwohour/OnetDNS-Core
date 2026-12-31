@@ -117,17 +117,26 @@ fn the_client_picks_a_configuration_it_supports() {
 mod client {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use std::time::{Duration, Instant};
 
-    use onetdns_core::{MutexExt, Uptime};
-    use onetdns_http2::{bhttp, AppResponse, HttpReply, Oblivious, TestServer};
-    use onetdns_proto::{Name, RData, Record, RecordType};
+    use onetdns_core::MutexExt;
+    use onetdns_http2::{bhttp, AppResponse, HttpReply, Oblivious, ObliviousMedia, TestServer};
+    use onetdns_proto::{Message, Name, RData, Record, RecordType};
     use onetdns_tls::{server_handshake, TlsStream};
 
-    use crate::odoh::{refresh_due, Relay, Relayed, REFETCH_WITHIN};
+    use crate::forwarder::Forwarder;
+    use crate::odoh::{Relay, Relayed};
     use crate::testing::tls::server_config;
+    use crate::upstream::Upstream;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn query(id: u16) -> Message {
+        Message::query(id, Name::from_str("page.test").unwrap(), RecordType::A)
+    }
 
     struct RelayAndGateway {
         key: Mutex<GatewayKey>,
@@ -136,6 +145,7 @@ mod client {
         key_fetches: AtomicUsize,
         relayed: AtomicUsize,
         authorities: Mutex<Vec<Vec<u8>>>,
+        fails: AtomicBool,
     }
 
     impl RelayAndGateway {
@@ -168,6 +178,7 @@ mod client {
             }
             let query = bhttp::doh_query(&request, "/dns-query").unwrap();
             let request = Message::parse(&query).unwrap();
+            assert_eq!(request.header.id, 0, "an ID could tie queries together");
             let mut answer = Message::default();
             answer.header.id = request.header.id;
             answer.header.response = true;
@@ -178,7 +189,12 @@ mod client {
                 RData::A(Ipv4Addr::new(192, 0, 2, 7)),
             ));
             let body = answer.try_encode().unwrap();
-            let sealed = key.seal(&bhttp::doh_response(Ok((&body, 60))));
+            let answer = if self.fails.load(Ordering::Relaxed) {
+                Err("502")
+            } else {
+                Ok((&body[..], 60))
+            };
+            let sealed = key.seal(&bhttp::doh_response(answer));
             AppResponse::Http(HttpReply::sealed(ObliviousMedia::Ohttp, sealed))
         }
 
@@ -210,6 +226,7 @@ mod client {
             key_fetches: AtomicUsize::new(0),
             relayed: AtomicUsize::new(0),
             authorities: Mutex::new(Vec::new()),
+            fails: AtomicBool::new(false),
         });
         let shared = server.clone();
         thread::spawn(move || {
@@ -234,7 +251,7 @@ mod client {
     fn queries_go_through_the_relay_and_follow_a_key_change() {
         let (server, trust) = serve();
         let target_host = format!("dns.test:{}", server.addr.port());
-        let upstream = crate::upstream::Upstream::ohttp(
+        let upstream = Upstream::ohttp(
             server.addr,
             "dns.test",
             "/relay",
@@ -243,43 +260,49 @@ mod client {
             "dns.test",
             server.addr,
         );
-        let ask = |id: u16| {
-            let request = Message::query(id, Name::from_str("page.test").unwrap(), RecordType::A);
-            let wire = request.try_encode().unwrap();
-            crate::upstream::exchange_one(
-                &upstream,
-                &wire,
-                id,
-                &request,
-                Duration::from_secs(5),
-                Duration::from_secs(1),
-                &trust,
-            )
+        let lane = |upstream: &Upstream| {
+            let forwarder = Forwarder::with_upstreams(vec![upstream.clone()], LIMIT);
+            forwarder.with_trust(trust.clone()).on_a_lane()
         };
-
+        let using = lane(&upstream);
         for id in [1, 2] {
-            let answer = ask(id).unwrap();
-            assert_eq!(
-                answer.header.id, 0,
-                "sent with ID 0 like DoH; the caller restores it"
-            );
+            let answer = using.resolve(&query(id)).unwrap();
+            assert_eq!(answer.header.id, id);
             assert!(matches!(
                 answer.answers[0].rdata,
                 RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 7)
             ));
         }
+        let renewed_in = || {
+            using
+                .next_renewal()
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+        };
+        assert!(renewed_in() > Duration::from_secs(60 * 60));
         assert_eq!(server.key_fetches.load(Ordering::Relaxed), 1);
         assert_eq!(server.authorities.lock_recover()[0], target_host.as_bytes());
 
         *server.key.lock_recover() = GatewayKey::new(PrivateKey::generate());
-        assert!(ask(3).is_err(), "the 422 fails the query");
+        let refused = using.resolve(&query(3)).unwrap_err().to_string();
+        assert!(
+            refused.contains("422; its key may have changed"),
+            "{refused}"
+        );
+        assert!(renewed_in() <= Duration::from_secs(300));
         assert_eq!(
             server.key_fetches.load(Ordering::Relaxed),
             1,
             "a fetch right after the 422 would tie this server's address to the query"
         );
-        refresh_due(Uptime::now() + REFETCH_WITHIN, Some(server.addr));
-        ask(4).expect("the refreshed keys carry the new one");
+        let using = lane(&upstream);
+        using
+            .resolve(&query(4))
+            .expect("a key fetched anew opens the query");
         assert_eq!(server.relayed.load(Ordering::Relaxed), 4);
+
+        server.fails.store(true, Ordering::Relaxed);
+        let failed = using.resolve(&query(5)).unwrap_err().to_string();
+        assert!(failed.contains("DoH status 502"), "{failed}");
     }
 }

@@ -1,16 +1,14 @@
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::hash::Hash;
 use std::marker::PhantomData;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
-use onetdns_core::upstream;
+use onetdns_core::{upstream, MutexExt};
 use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsError};
 
-use crate::socks5;
 use crate::trust::{RevocationCheck, TlsCacheScope};
 use crate::upstream::Endpoint;
 use crate::ForwardError;
@@ -29,15 +27,19 @@ pub(crate) enum TlsFailure {
 
 type QuerySource = (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>);
 
-static QUERY_SRC: std::sync::LazyLock<onetdns_core::SnapshotCell<QuerySource>> =
-    std::sync::LazyLock::new(|| onetdns_core::SnapshotCell::from_pointee((None, None)));
+static QUERY_SRC: Mutex<QuerySource> = Mutex::new((None, None));
+static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
+    /// As of how many changes, so a query takes no lock.
+    static SEEN_SRC: Cell<(u64, QuerySource)> = const { Cell::new((0, (None, None))) };
     static TRIAL_SRC: Cell<Option<QuerySource>> = const { Cell::new(None) };
 }
 
 pub fn set_query_source(v4: Option<std::net::Ipv4Addr>, v6: Option<std::net::Ipv6Addr>) {
-    QUERY_SRC.store(Arc::new((v4, v6)));
+    let mut source = QUERY_SRC.lock_recover();
+    *source = (v4, v6);
+    CHANGES.fetch_add(1, Ordering::Release);
 }
 
 pub fn trial_query_source(
@@ -58,47 +60,17 @@ impl Drop for TrialSource {
 }
 
 fn query_source() -> QuerySource {
-    TRIAL_SRC.get().unwrap_or_else(|| *QUERY_SRC.load())
-}
-
-/// Dropped when the source address changes: kept sockets go on sending from the old one.
-pub(crate) struct SourcedPool<K, V> {
-    from: Option<QuerySource>,
-    connections: HashMap<K, V>,
-}
-
-impl<K, V> Default for SourcedPool<K, V> {
-    fn default() -> Self {
-        SourcedPool {
-            from: None,
-            connections: HashMap::new(),
-        }
+    if let Some(source) = TRIAL_SRC.get() {
+        return source;
     }
-}
-
-impl<K: Hash + Eq, V> SourcedPool<K, V> {
-    /// Once per query, or the pool could empty between storing a connection and using it.
-    pub(crate) fn retire_moved(&mut self) {
-        let now = query_source();
-        if self.from != Some(now) {
-            self.connections.clear();
-            self.from = Some(now);
-        }
+    let changes = CHANGES.load(Ordering::Acquire);
+    let (seen, source) = SEEN_SRC.get();
+    if seen == changes {
+        return source;
     }
-}
-
-impl<K, V> std::ops::Deref for SourcedPool<K, V> {
-    type Target = HashMap<K, V>;
-
-    fn deref(&self) -> &HashMap<K, V> {
-        &self.connections
-    }
-}
-
-impl<K, V> std::ops::DerefMut for SourcedPool<K, V> {
-    fn deref_mut(&mut self) -> &mut HashMap<K, V> {
-        &mut self.connections
-    }
+    let source = *QUERY_SRC.lock_recover();
+    SEEN_SRC.set((changes, source));
+    source
 }
 
 fn pick_bind(
@@ -131,16 +103,13 @@ pub(crate) fn connect_upstream(
 
 /// The revocation check runs before anything is sent. The time is TCP's, about a round trip.
 pub(crate) fn connect_tls(
-    endpoint: &Endpoint,
+    addr: SocketAddr,
     cfg: ClientConfig,
     deadline: Instant,
 ) -> Result<Connected, TlsFailure> {
     let started = Instant::now();
-    let mut tcp = match endpoint {
-        Endpoint::Direct(addr) => connect_upstream(*addr, deadline).map_err(ForwardError::from),
-        Endpoint::Socks5 { proxy, host, port } => socks5::connect(proxy, host, *port, deadline),
-    }
-    .map_err(TlsFailure::Tcp)?;
+    let mut tcp =
+        connect_upstream(addr, deadline).map_err(|error| TlsFailure::Tcp(error.into()))?;
     let rtt = started.elapsed();
     let server_name = cfg.server_name.clone();
     let mut tls = client_handshake(&mut tcp, cfg).map_err(TlsFailure::Handshake)?;

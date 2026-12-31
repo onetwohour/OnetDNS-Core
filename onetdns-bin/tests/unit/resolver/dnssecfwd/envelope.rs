@@ -140,17 +140,6 @@ fn existing_opt_keeps_its_payload_size() {
 
 #[test]
 fn an_answer_with_a_nameserver_rule_is_checked_and_stripped_like_any_other() {
-    struct Ruled(Canned);
-    impl Resolver for Ruled {
-        fn resolve(&self, _request: &Message) -> Option<Message> {
-            None
-        }
-
-        fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-            let answer = self.0.resolve(request).unwrap();
-            ResolveOutcome::NsRule(answer, onetdns_core::FilterVerdict::Drop)
-        }
-    }
     let owner = name("refused.test");
     let mut refused = Message::query(1, owner.clone(), RecordType::A);
     refused.header.response = true;
@@ -168,20 +157,29 @@ fn an_answer_with_a_nameserver_rule_is_checked_and_stripped_like_any_other() {
         ("unsigned.test".to_string(), 1),
         unsigned_answer("unsigned.test"),
     );
-    let layer = layer_without_anchors(Arc::new(Ruled(Canned {
+    let canned = Canned {
         answers,
         asked: std::sync::atomic::AtomicUsize::new(0),
-    })));
+    };
+    let anchors = Arc::new(onetdns_core::SnapshotCell::from_pointee(Vec::new()));
+    let layer = ForwardValidateLayer::new(anchors, strict_policy());
+    let checked = |request: &Message| {
+        let below = async |request: &Message| {
+            let answer = canned.resolve(request).unwrap();
+            ResolveOutcome::NsRule(answer, onetdns_core::FilterVerdict::Drop)
+        };
+        wait(async |_| layer.resolve(request, below).await)
+    };
 
     assert!(
-        matches!(layer.resolve_outcome(&Message::query(7, owner, RecordType::A)),
+        matches!(checked(&Message::query(7, owner, RecordType::A)),
             ResolveOutcome::NsRule(response, onetdns_core::FilterVerdict::Drop)
                 if response.authorities.is_empty()),
         "DO 없이 물었는데 규칙과 함께 RRSIG 가 나갔습니다"
     );
     let unsigned = Message::query(8, name("unsigned.test"), RecordType::A);
     assert!(
-        bogus(&layer.resolve_outcome(&unsigned)),
+        bogus(&checked(&unsigned)),
         "검증하지 못한 답이 규칙과 함께 올라갔습니다"
     );
 }

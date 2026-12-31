@@ -1,8 +1,6 @@
 use super::*;
 use crate::native::ResolveOutcome;
-use crate::resolver::testing::over;
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
@@ -367,16 +365,7 @@ fn bench_wire_fast_path_hit() {
     let scanned = scan_query(&request_wire).unwrap();
     let response = response_wire(&request, 300);
     let now = Uptime::now();
-    struct Noop;
-    impl crate::native::backend::Resolver for Noop {
-        fn resolve(&self, _request: &Message) -> Option<Message> {
-            None
-        }
-    }
-    let cache_layer = over(
-        Arc::new(Noop),
-        crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600),
-    );
+    let cache_layer = crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600);
     let cache = cache_layer.handle().clone();
     let mut stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
     cache.keep(cache.epoch(), &request, &mut stored);
@@ -464,18 +453,7 @@ fn bench_hits_on_one_name_from_many_threads() {
     let response = response_wire(&request, 300);
     let stored = ResolveOutcome::Response(Message::parse(&response).unwrap());
     let now = Uptime::now();
-    struct Noop;
-    impl crate::native::backend::Resolver for Noop {
-        fn resolve(&self, _request: &Message) -> Option<Message> {
-            None
-        }
-    }
-    let layer = || {
-        over(
-            Arc::new(Noop),
-            crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600),
-        )
-    };
+    let layer = || crate::cache::CacheLayer::new(1024, 8, 0, 3600, 0, 3600);
     let (wire_layer, structured_layer) = (layer(), layer());
     let (wire, structured) = (
         wire_layer.handle().clone(),

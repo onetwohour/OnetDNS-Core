@@ -64,7 +64,8 @@ pub(crate) struct Recursive {
     pub(super) recursor: Base,
 }
 
-const NO_ANSWER: ResolveOutcome = ResolveOutcome::Failure(ResolveFailure::Permanent(None));
+pub(super) const NO_ANSWER: ResolveOutcome =
+    ResolveOutcome::Failure(ResolveFailure::Permanent(None));
 
 // layer-order:begin
 impl Chain {
@@ -306,7 +307,7 @@ impl Backend {
         };
         match &recurse.recursor {
             Base::Recurse(recursion) => Some(recursion),
-            Base::Forward(_) | Base::Blocking(_) => None,
+            Base::Forward(_) => None,
         }
     }
 }

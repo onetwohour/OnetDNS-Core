@@ -2,6 +2,7 @@ use super::*;
 use crate::native::response::error_resp;
 use crate::testing::answer_for;
 use onetdns_core::test_sockets::udp_server;
+use onetdns_recurse::Recursor;
 
 const ADDRESS: ApRData = ApRData::A(Ipv4Addr::new(7, 7, 7, 7));
 
@@ -234,84 +235,57 @@ fn ede_passthrough_from_upstream() {
 
 #[test]
 fn resolver_failure_carries_diagnostic_ede() {
-    struct FailBackend(ResolveFailure);
-    impl Resolver for FailBackend {
-        fn resolve(&self, _req: &Message) -> Option<Message> {
-            None
+    use onetdns_proto::ede_code;
+
+    let recursing = |answer: fn(&Message) -> Option<Message>| {
+        let root = udp_server(([127, 0, 0, 1], 0), answer);
+        let recursor = Recursor::new(vec![root], Duration::from_millis(500))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+        Base::Recurse(recursion(recursor, None))
+    };
+    let endless = |request: &Message| {
+        let name = request.questions[0].name.clone();
+        let next = ApName::from_str(&format!("x{}", name.to_ascii_lower())).unwrap();
+        let mut response = base_response(request);
+        response.header.authoritative = true;
+        let alias = ApRecord::new(name, 60, ApRData::Cname(next));
+        response.answers.push(alias);
+        Some(response)
+    };
+    let unowned = |request: &Message| Some(error_resp(request, ResponseCode::NXDomain));
+    let no_upstream = Forwarder::new(vec![], Duration::from_secs(1));
+    let edns = onetdns_proto::Edns::default().try_to_record().unwrap();
+    for (backend, code) in [
+        (recursing(unowned), Some(ede_code::NO_REACHABLE_AUTHORITY)),
+        (recursing(|_| None), Some(ede_code::NETWORK_ERROR)),
+        (recursing(endless), Some(ede_code::OTHER)),
+        (
+            Base::from(Arc::new(FailBackend)),
+            Some(ede_code::NETWORK_ERROR),
+        ),
+        (Base::from(no_upstream), None),
+    ] {
+        let server = server_over("", backend);
+        let mut request = q("fail.");
+        request.additionals.push(edns.clone());
+        let response = server.handle(&request, &ctx()).unwrap();
+        assert_eq!(response.header.rcode, ResponseCode::ServFail.0, "{code:?}");
+        let opt = response.opt().and_then(onetdns_proto::Edns::from_record);
+        let ede = opt.and_then(|edns| edns.ede());
+        assert_eq!(ede.as_ref().map(|(code, _)| *code), code);
+        if code == Some(ede_code::OTHER) {
+            assert_eq!(ede.unwrap().1, "recursion limit exceeded");
         }
-        fn resolve_outcome(&self, _req: &Message) -> ResolveOutcome {
-            ResolveOutcome::Failure(self.0)
-        }
+
+        let response = server.handle(&q("fail."), &ctx()).unwrap();
+        assert_eq!(response.header.rcode, ResponseCode::ServFail.0, "{code:?}");
+        assert!(response.opt().is_none());
     }
-
-    let srv = |failure: ResolveFailure| {
-        NativeServer::over(
-            shared_filter(SnapshotCell::from_pointee(
-                onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-            )),
-            Arc::new(IpAcl::allow_all()),
-            vec![],
-            Arc::new(FailBackend(failure)),
-            60,
-        )
-    };
-    let ede_of = |resp: &Message| -> Option<u16> {
-        resp.opt()
-            .and_then(onetdns_proto::Edns::from_record)
-            .and_then(|e| e.ede())
-            .map(|(code, _)| code)
-    };
-
-    let s = srv(ResolveFailure::Permanent(Some(
-        onetdns_proto::ede_code::NO_REACHABLE_AUTHORITY,
-    )));
-    let mut req = q("fail.example.");
-    req.additionals
-        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
-    let resp = s.handle(&req, &ctx()).unwrap();
-    assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
     assert_eq!(
-        ede_of(&resp),
-        Some(onetdns_proto::ede_code::NO_REACHABLE_AUTHORITY)
-    );
-
-    let s = srv(ResolveFailure::Permanent(Some(
-        onetdns_proto::ede_code::DNSSEC_BOGUS,
-    )));
-    let resp = s.handle(&req, &ctx()).unwrap();
-    assert_eq!(ede_of(&resp), Some(onetdns_proto::ede_code::DNSSEC_BOGUS));
-
-    let s = srv(ResolveFailure::TransportExhausted);
-    let resp = s.handle(&req, &ctx()).unwrap();
-    assert_eq!(ede_of(&resp), Some(onetdns_proto::ede_code::NETWORK_ERROR));
-
-    let s = srv(ResolveFailure::Busy);
-    let resp = s.handle(&req, &ctx()).unwrap();
-    assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
-    assert_eq!(
-        ede_of(&resp),
+        failure_diagnosis(&ResolveFailure::Busy).2,
         None,
         "소켓이 없어 묻지 못한 것을 망 오류로 알리면 안 됩니다"
     );
-
-    let s = srv(ResolveFailure::Permanent(Some(
-        onetdns_proto::ede_code::OTHER,
-    )));
-    let resp = s.handle(&req, &ctx()).unwrap();
-    let ede = resp
-        .opt()
-        .and_then(onetdns_proto::Edns::from_record)
-        .and_then(|e| e.ede());
-    assert_eq!(ede.as_ref().map(|(code, _)| *code), Some(0));
-    assert_eq!(
-        ede.map(|(_, text)| text),
-        Some("recursion limit exceeded".to_string())
-    );
-
-    let s = srv(ResolveFailure::Permanent(None));
-    let resp = s.handle(&q("fail.example."), &ctx()).unwrap();
-    assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
-    assert!(resp.opt().is_none());
 }
 
 #[test]

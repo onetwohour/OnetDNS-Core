@@ -17,6 +17,7 @@ mod opportunistic;
 mod quic;
 pub mod reactor;
 mod reply;
+mod sealed;
 mod socks5;
 mod stats;
 mod stream;
@@ -36,7 +37,7 @@ pub use onetdns_proto::Message;
 pub use onetdns_tls::TrustStore;
 pub use opportunistic::{encrypted_servers, EncryptedRoute, Encryption, OpportunisticEncryption};
 pub use socks5::Socks5Proxy;
-pub use stats::{ForwardStats, UpstreamStatReport};
+pub use stats::UpstreamStatReport;
 pub use trust::{clear_revocation_hook, set_key_exchange_policy, set_revocation_hook};
 pub use udp::UPSTREAM_UDP_PAYLOAD;
 pub use upstream::{Endpoint, Transport, Upstream};
@@ -165,24 +166,12 @@ pub(crate) fn note_upstream_connect_failure(
     error: &impl std::fmt::Display,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    /// dot, doh, doq, doh3, dnscrypt, tcp.
-    static COUNTS: [AtomicU64; 6] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
+    const TRANSPORTS: [&str; 8] = [
+        "tcp", "dot", "doh", "doq", "doh3", "dnscrypt", "odoh", "ohttp",
     ];
-    let slot = match transport {
-        "dot" => 0,
-        "doh" => 1,
-        "doq" => 2,
-        "dnscrypt" => 4,
-        "tcp" => 5,
-        _ => 3,
-    };
-    let count = COUNTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
+    static COUNTS: [AtomicU64; TRANSPORTS.len()] = [const { AtomicU64::new(0) }; TRANSPORTS.len()];
+    let slot = TRANSPORTS.iter().position(|known| *known == transport);
+    let count = COUNTS[slot.unwrap_or(0)].fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
         onetdns_core::warn!(event = "forward.upstream_connect_failed", transport = transport, addr = %addr, server_name = server_name, count = count, %error, "Could not connect to the upstream DNS server");
     }

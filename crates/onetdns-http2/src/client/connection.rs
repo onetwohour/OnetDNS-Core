@@ -9,7 +9,7 @@ use crate::frame::{
 use crate::hpack::{encode_field, Decoder};
 use crate::server::{StackStr, MAX_DNS_MESSAGE};
 use crate::wire::{payload_len, strip_headers, strip_padding};
-use crate::{valid_trailer_field, Fields, H2Error, ResponseHead};
+use crate::{valid_trailer_field, Fields, H2Error, ObliviousMedia, ResponseHead};
 
 #[derive(Clone, Copy)]
 pub(super) struct Payload {
@@ -24,13 +24,13 @@ const DNS: Payload = Payload {
     max_body: Some(MAX_DNS_MESSAGE),
 };
 
-pub(super) const OBLIVIOUS: Payload = Payload {
+const ODOH: Payload = Payload {
     request_type: Some(crate::server::ODOH_MEDIA_TYPE),
     response_type: Some(crate::server::ODOH_MEDIA_TYPE),
     max_body: Some(crate::server::MAX_ODOH_MESSAGE),
 };
 
-pub(super) const OHTTP: Payload = Payload {
+const OHTTP: Payload = Payload {
     request_type: Some(crate::server::OHTTP_REQUEST_MEDIA_TYPE),
     response_type: Some(crate::server::OHTTP_RESPONSE_MEDIA_TYPE),
     max_body: None,
@@ -41,6 +41,15 @@ pub(super) const KEY_CONFIGS: Payload = Payload {
     response_type: None,
     max_body: None,
 };
+
+impl From<ObliviousMedia> for Payload {
+    fn from(media: ObliviousMedia) -> Self {
+        match media {
+            ObliviousMedia::Odoh => ODOH,
+            ObliviousMedia::Ohttp => OHTTP,
+        }
+    }
+}
 
 /// Never raised, so the server can have no more than this outstanding.
 const INITIAL_WINDOW: u32 = 65_535;
@@ -170,6 +179,16 @@ impl H2Connection {
             id.fill(0);
         }
         Ok(stream)
+    }
+
+    pub fn oblivious(
+        &mut self,
+        authority: &str,
+        path: &str,
+        message: &[u8],
+        media: ObliviousMedia,
+    ) -> Result<u32, H2Error> {
+        self.request(authority, path, Some(message), media.into())
     }
 
     pub(super) fn request(

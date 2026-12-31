@@ -1,11 +1,10 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{upstream, MutexExt, Uptime};
+use onetdns_core::upstream;
+use onetdns_http2::server::ODOH_CONFIGS_PATH;
 use onetdns_http2::{H2Error, ObliviousMedia};
-use onetdns_proto::Message;
 use onetdns_tls::hpke::{
     self, HpkeError, PrivateKey, SenderContext, N_ENC, N_H, N_K, N_N, N_PK, N_T,
 };
@@ -14,8 +13,9 @@ use zeroize::Zeroizing;
 
 use crate::doh::{self, ConnectError, DohConn};
 use crate::idle::{self, Idle, SharedIdle};
-use crate::upstream::Endpoint;
-use crate::{validate_response, ForwardError};
+use crate::sealed::{Fetched, Sealing};
+use crate::trust::TlsCacheScope;
+use crate::ForwardError;
 
 const VERSION: u16 = 0x0001;
 const QUERY: u8 = 0x01;
@@ -341,10 +341,65 @@ impl<'a> Reader<'a> {
     }
 }
 
-type Target = (SocketAddr, String, crate::trust::TlsCacheScope);
+pub(crate) struct Target {
+    pub(crate) addr: SocketAddr,
+    pub(crate) name: String,
+}
 
-impl Idle<Target> for DohConn {
-    fn still_open(&mut self, _: &Target) -> bool {
+impl Sealing for Target {
+    type Key = PublicConfig;
+    type Pending = PendingQuery;
+
+    const PROTOCOL: &'static str = "odoh";
+    const SENDS_ID: bool = false;
+
+    fn server(&self) -> (SocketAddr, &str) {
+        (self.addr, &self.name)
+    }
+
+    fn fetch(
+        &self,
+        trust: &Arc<TrustStore>,
+        scope: TlsCacheScope,
+        deadline: Instant,
+    ) -> Result<Fetched<PublicConfig>, ForwardError> {
+        let configs = doh::key_configs(self.server(), ODOH_CONFIGS_PATH, trust, scope, deadline)?;
+        PublicConfig::from_configs(&configs)
+            .map(Fetched::daily)
+            .map_err(|error| ForwardError::Io(error.to_string()))
+    }
+
+    fn seal(
+        &self,
+        config: &PublicConfig,
+        query: &[u8],
+        _: bool,
+    ) -> Result<(Vec<u8>, PendingQuery), ForwardError> {
+        config
+            .seal_query(query)
+            .map_err(|_| ForwardError::BadResponse)
+    }
+
+    fn open(
+        &self,
+        _: &PublicConfig,
+        pending: &PendingQuery,
+        answer: &[u8],
+    ) -> Result<Vec<u8>, ForwardError> {
+        pending
+            .open_response(answer)
+            .map_err(|_| ForwardError::BadResponse)
+    }
+
+    fn shows_another_key(status: u16) -> bool {
+        status == 401
+    }
+}
+
+type Destination = (SocketAddr, String, TlsCacheScope);
+
+impl Idle<Destination> for DohConn {
+    fn still_open(&mut self, _: &Destination) -> bool {
         match self
             .client
             .stream_mut()
@@ -359,8 +414,8 @@ impl Idle<Target> for DohConn {
 }
 
 /// RFC 9230: shared by all clients, so a target cannot group queries by connection.
-fn pool() -> &'static SharedIdle<Target, DohConn> {
-    static POOL: OnceLock<SharedIdle<Target, DohConn>> = OnceLock::new();
+fn pool() -> &'static SharedIdle<Destination, DohConn> {
+    static POOL: OnceLock<SharedIdle<Destination, DohConn>> = OnceLock::new();
     POOL.get_or_init(|| {
         upstream::on_shortage(idle::close_one);
         SharedIdle::new()
@@ -446,15 +501,8 @@ impl Relay {
             let reused = pooled.is_some();
             let mut conn = match pooled {
                 Some(conn) => conn,
-                None => doh::connect_h2(
-                    &Endpoint::Direct(addr),
-                    server_name,
-                    deadline,
-                    &self.trust,
-                    scope.key_exchange(),
-                    None,
-                )
-                .map_err(relay_connect_error)?,
+                None => doh::connect_h2((addr, server_name), deadline, &self.trust, scope)
+                    .map_err(relay_connect_error)?,
             };
             doh::arm_probe(&mut conn, deadline);
             let result =
@@ -510,141 +558,6 @@ fn relay_connect_error(error: ConnectError) -> RelayError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum KeySource {
-    Odoh,
-    Ohttp,
-}
-
-impl KeySource {
-    fn path(self) -> &'static str {
-        match self {
-            KeySource::Odoh => onetdns_http2::server::ODOH_CONFIGS_PATH,
-            KeySource::Ohttp => onetdns_http2::server::OHTTP_GATEWAY_PATH,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            KeySource::Odoh => "ODoH target",
-            KeySource::Ohttp => "OHTTP gateway",
-        }
-    }
-
-    fn protocol(self) -> &'static str {
-        match self {
-            KeySource::Odoh => "odoh",
-            KeySource::Ohttp => "ohttp",
-        }
-    }
-
-    fn parse(self, body: &[u8]) -> Option<TargetKeys> {
-        match self {
-            KeySource::Odoh => PublicConfig::from_configs(body).ok().map(TargetKeys::Odoh),
-            KeySource::Ohttp => crate::ohttp::KeyConfig::from_keys(body).map(TargetKeys::Ohttp),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) enum TargetKeys {
-    Odoh(PublicConfig),
-    Ohttp(crate::ohttp::KeyConfig),
-}
-
-/// Targets ask clients to fetch their keys once a day.
-const CONFIG_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// A fetch at once would show the target who sent the query it refused.
-pub(crate) const REFETCH_WITHIN: Duration = Duration::from_secs(300);
-
-type ConfigKey = (KeySource, String, SocketAddr, crate::trust::TlsCacheScope);
-
-struct CachedConfig {
-    keys: TargetKeys,
-    trust: Arc<TrustStore>,
-    timeout: Duration,
-    refresh_at: Uptime,
-    used_at: Uptime,
-}
-
-fn config_cache() -> &'static Mutex<HashMap<ConfigKey, CachedConfig>> {
-    static CONFIGS: OnceLock<Mutex<HashMap<ConfigKey, CachedConfig>>> = OnceLock::new();
-    CONFIGS.get_or_init(Mutex::default)
-}
-
-fn random_within(span: Duration) -> Duration {
-    let draw = u32::from_le_bytes(onetdns_core::rng::random_array());
-    span.mul_f64(f64::from(draw) / f64::from(u32::MAX))
-}
-
-fn next_refresh(now: Uptime) -> Uptime {
-    now + CONFIG_LIFETIME / 2 + random_within(CONFIG_LIFETIME / 2)
-}
-
-/// In the background, so no query times a fetch.
-fn wake_refresher() {
-    static REFRESHER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
-    let refresher = REFRESHER.get_or_init(|| {
-        let spawned = std::thread::Builder::new()
-            .name("oblivious-key-refresh".into())
-            .spawn(|| loop {
-                match refresh_due(Uptime::now(), None) {
-                    Some(due) => {
-                        std::thread::park_timeout(due.saturating_duration_since(Uptime::now()));
-                    }
-                    None => std::thread::park(),
-                }
-            });
-        match spawned {
-            Ok(refresher) => Some(refresher.thread().clone()),
-            Err(error) => {
-                onetdns_core::warn!(event = "forward.oblivious_refresh_spawn_failed", %error, "Could not start ODoH and OHTTP key refreshes; a target's new key is picked up only after a restart");
-                None
-            }
-        }
-    });
-    if let Some(refresher) = refresher {
-        refresher.unpark();
-    }
-}
-
-pub(crate) fn refresh_due(now: Uptime, target: Option<SocketAddr>) -> Option<Uptime> {
-    let mut due = Vec::new();
-    config_cache().lock_recover().retain(|key, cached| {
-        if target.is_some_and(|target| target != key.2) {
-            return true;
-        }
-        if now.saturating_duration_since(cached.used_at) > CONFIG_LIFETIME {
-            return false;
-        }
-        if cached.refresh_at <= now {
-            due.push((key.clone(), cached.trust.clone(), cached.timeout));
-        }
-        true
-    });
-    for (key, trust, timeout) in due {
-        let deadline = crate::deadline::deadline_after(timeout);
-        let fetched = fetch_keys(key.0, (&key.1, key.2), deadline, &trust);
-        let mut cache = config_cache().lock_recover();
-        let Some(cached) = cache.get_mut(&key) else {
-            continue;
-        };
-        match fetched {
-            Ok(keys) => {
-                cached.keys = keys;
-                cached.refresh_at = next_refresh(Uptime::now());
-            }
-            Err(error) => {
-                onetdns_core::debug!(event = "forward.oblivious_keys_refresh_failed", kind = key.0.name(), target = %key.1, %error, "Could not refresh a target's key config; keeping the cached one");
-                cached.refresh_at = Uptime::now() + random_within(REFETCH_WITHIN);
-            }
-        }
-    }
-    let cache = config_cache().lock_recover();
-    cache.values().map(|cached| cached.refresh_at).min()
-}
-
 /// RFC 9230's template `{?targethost,targetpath}`.
 pub fn proxy_request_path(proxy_path: &str, target_host: &str, target_path: &str) -> String {
     fn encode(value: &str) -> String {
@@ -663,189 +576,6 @@ pub fn proxy_request_path(proxy_path: &str, target_host: &str, target_path: &str
         encode(target_host),
         encode(target_path)
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn exchange(
-    proxy: SocketAddr,
-    server_name: &str,
-    path: &str,
-    target: (&str, SocketAddr),
-    wire: &[u8],
-    request: &Message,
-    timeout: Duration,
-    trust: &Arc<TrustStore>,
-) -> Result<Message, ForwardError> {
-    let deadline = crate::deadline::deadline_after(timeout);
-    if wire.len() < 2 {
-        return Err(ForwardError::BadResponse);
-    }
-    let mut query = wire.to_vec();
-    query[..2].fill(0);
-    let TargetKeys::Odoh(config) =
-        target_keys(KeySource::Odoh, target, (timeout, deadline), trust)?
-    else {
-        return Err(ForwardError::BadResponse);
-    };
-    let (message, pending) = config
-        .seal_query(&query)
-        .map_err(|_| ForwardError::BadResponse)?;
-    let reply = post(
-        proxy,
-        server_name,
-        path,
-        &message,
-        ObliviousMedia::Odoh,
-        deadline,
-        trust,
-    )?;
-    match reply {
-        Ok(body) => {
-            let plaintext = pending
-                .open_response(&body)
-                .map_err(|_| ForwardError::BadResponse)?;
-            let response = Message::parse(&plaintext).map_err(|_| ForwardError::BadResponse)?;
-            validate_response(request, &response, Some(0))?;
-            Ok(response)
-        }
-        Err(401) => {
-            refetch_later(KeySource::Odoh, target, trust);
-            Err(ForwardError::Io(
-                "The ODoH target no longer accepts its cached key; fetching the new one in the background".into(),
-            ))
-        }
-        Err(status) => Err(ForwardError::Io(format!("ODoH status {status}"))),
-    }
-}
-
-pub(crate) fn post(
-    proxy: SocketAddr,
-    server_name: &str,
-    path: &str,
-    message: &[u8],
-    media: ObliviousMedia,
-    deadline: Instant,
-    trust: &Arc<TrustStore>,
-) -> Result<Result<Vec<u8>, u16>, ForwardError> {
-    let peer = match media {
-        ObliviousMedia::Odoh => "ODoH proxy",
-        ObliviousMedia::Ohttp => "OHTTP relay",
-    };
-    doh::with_pooled(
-        &Endpoint::Direct(proxy),
-        server_name,
-        path,
-        deadline,
-        trust,
-        |conn| {
-            doh::arm_probe(conn, deadline);
-            let sent = conn
-                .client
-                .oblivious_probed(server_name, path, message, media, |stream| {
-                    stream.inner_mut().set_deadline(deadline)
-                });
-            match sent {
-                Ok(body) => Ok(Ok(Ok(body))),
-                Err(error) => doh::status_or_lost(peer, error).map(|status| status.map(Err)),
-            }
-        },
-    )?
-}
-
-pub(crate) fn target_keys(
-    source: KeySource,
-    (name, addr): (&str, SocketAddr),
-    (timeout, deadline): (Duration, Instant),
-    trust: &Arc<TrustStore>,
-) -> Result<TargetKeys, ForwardError> {
-    let key = (
-        source,
-        name.to_string(),
-        addr,
-        crate::trust::tls_cache_scope(trust),
-    );
-    if let Some(cached) = config_cache().lock_recover().get_mut(&key) {
-        cached.used_at = Uptime::now();
-        cached.timeout = timeout;
-        return Ok(cached.keys.clone());
-    }
-    let keys = fetch_keys(source, (name, addr), deadline, trust)?;
-    let now = Uptime::now();
-    config_cache().lock_recover().insert(
-        key,
-        CachedConfig {
-            keys: keys.clone(),
-            trust: trust.clone(),
-            timeout,
-            refresh_at: next_refresh(now),
-            used_at: now,
-        },
-    );
-    wake_refresher();
-    Ok(keys)
-}
-
-/// The earliest of every 401's pick would drift to the start of the window.
-pub(crate) fn refetch_later(
-    source: KeySource,
-    (name, addr): (&str, SocketAddr),
-    trust: &Arc<TrustStore>,
-) {
-    let key = (
-        source,
-        name.to_string(),
-        addr,
-        crate::trust::tls_cache_scope(trust),
-    );
-    let mut cache = config_cache().lock_recover();
-    let Some(cached) = cache.get_mut(&key) else {
-        return;
-    };
-    let now = Uptime::now();
-    if cached.refresh_at > now + REFETCH_WITHIN {
-        cached.refresh_at = now + random_within(REFETCH_WITHIN);
-        drop(cache);
-        wake_refresher();
-    }
-}
-
-fn fetch_keys(
-    source: KeySource,
-    (name, addr): (&str, SocketAddr),
-    deadline: Instant,
-    trust: &Arc<TrustStore>,
-) -> Result<TargetKeys, ForwardError> {
-    let target = source.name();
-    let key_exchange = crate::trust::key_exchange_policy();
-    let mut conn = doh::connect_h2(
-        &Endpoint::Direct(addr),
-        name,
-        deadline,
-        trust,
-        key_exchange,
-        None,
-    )
-    .map_err(|error| match error {
-        ConnectError::Tcp(error) => error,
-        ConnectError::Tls(error) => {
-            crate::note_upstream_connect_failure(source.protocol(), addr, name, &error);
-            ForwardError::Io(format!("{target} handshake: {error}"))
-        }
-        ConnectError::Revoked(error) => error,
-        ConnectError::Preface => ForwardError::Io(format!("{target} HTTP/2 preface")),
-    })?;
-    conn.client.stream_mut().inner_mut().set_deadline(deadline);
-    let body = conn
-        .client
-        .key_configs(name, source.path())
-        .map_err(|error| match error {
-            H2Error::BadStatus(status) => {
-                ForwardError::Io(format!("{target} key config status {status}"))
-            }
-            H2Error::NoRoom => ForwardError::Busy,
-            _ => ForwardError::Io(format!("Could not fetch the {target} key config")),
-        })?;
-    source.parse(&body).ok_or(ForwardError::BadResponse)
 }
 
 #[cfg(test)]

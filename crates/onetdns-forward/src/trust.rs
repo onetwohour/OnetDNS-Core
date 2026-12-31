@@ -104,10 +104,6 @@ pub fn set_key_exchange_policy(key_exchange: KeyExchangePolicy) {
     });
 }
 
-pub(crate) fn key_exchange_policy() -> KeyExchangePolicy {
-    read_policy(|policy| policy.key_exchange)
-}
-
 pub(crate) struct RevocationCheck(Option<RevocationHook>);
 
 impl RevocationCheck {

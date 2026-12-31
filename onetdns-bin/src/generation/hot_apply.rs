@@ -113,7 +113,6 @@ pub(crate) struct HotApplyDeps {
     pub(crate) rate_state: Arc<DynamicRateLimiter>,
     pub(crate) recorder: onetdns_control::Recorder,
     pub(crate) forward_slot: native::ForwardSlot,
-    pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     pub(crate) native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     pub(crate) stats: onetdns_control::Stats,
     pub(crate) edge_services: Arc<JobGroup>,
@@ -137,10 +136,7 @@ struct Prepared {
     chain: Option<Arc<resolver::DefaultChain>>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<BuiltFilter>,
-    forward: Option<(
-        Arc<onetdns_forward::Forwarder>,
-        onetdns_forward::ForwardStats,
-    )>,
+    forward: Option<Arc<onetdns_forward::Forwarder>>,
     native: PreparedNative,
     users: Option<Vec<onetdns_control::UserCred>>,
     persist: Option<onetdns_control::PersistChange>,
@@ -557,20 +553,14 @@ impl HotApplyDeps {
         previous: &Config,
         next: &Config,
         groups: &[ApplyGroup],
-    ) -> Result<
-        Option<(
-            Arc<onetdns_forward::Forwarder>,
-            onetdns_forward::ForwardStats,
-        )>,
-        String,
-    > {
+    ) -> Result<Option<Arc<onetdns_forward::Forwarder>>, String> {
         let rebuilt = backend_uses_forward(next.backend)
             && (groups.contains(&ApplyGroup::Forward) || !backend_uses_forward(previous.backend));
         if !rebuilt {
             return Ok(None);
         }
-        let previous = self.forward_stats.lock_recover().clone();
-        build_forward_backend(next, previous.as_ref()).map(Some)
+        let previous = self.forward_slot.forwarder();
+        build_forward_backend(next, previous.as_deref()).map(Some)
     }
 
     fn prepare_authority(
@@ -834,10 +824,7 @@ impl HotApplyDeps {
         &self,
         next: &Config,
         groups: &[ApplyGroup],
-        forward: Option<(
-            Arc<onetdns_forward::Forwarder>,
-            onetdns_forward::ForwardStats,
-        )>,
+        forward: Option<Arc<onetdns_forward::Forwarder>>,
     ) {
         if groups
             .iter()
@@ -846,12 +833,8 @@ impl HotApplyDeps {
             *self.blocklist_resolver_slot.lock_recover() = blocklist_host_resolver(next);
             *self.revocation_resolver_slot.lock_recover() = revocation_host_resolver(next);
         }
-        if let Some((forwarder, stats)) = forward {
+        if let Some(forwarder) = forward {
             self.forward_slot.replace(forwarder);
-            *self.forward_stats.lock_recover() = Some(stats);
-        } else if !backend_uses_forward(next.backend) {
-            // Counts of a forwarder no query reaches would pass for the listed upstreams'.
-            *self.forward_stats.lock_recover() = None;
         }
         if groups.contains(&ApplyGroup::DnssecClock) {
             onetdns_dnssec::set_accept_expired(next.dnssec_accept_expired);

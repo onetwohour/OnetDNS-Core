@@ -168,12 +168,8 @@ impl QueryHandler {
         &self.parts.zones
     }
 
-    pub(super) fn counts_upstreams(&self) -> bool {
-        self.generation.slots.forward_stats.lock_recover().is_some()
-    }
-
-    pub(super) fn upstream_stats(&self) -> Option<onetdns_forward::ForwardStats> {
-        self.generation.slots.forward_stats.lock_recover().clone()
+    pub(super) fn forward(&self) -> &crate::native::ForwardSlot {
+        &self.generation.slots.forward
     }
 
     pub(super) fn apply(

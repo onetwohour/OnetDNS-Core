@@ -382,7 +382,7 @@ struct Generation {
 #[derive(Default)]
 struct Slots {
     tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
+    forward: native::ForwardSlot,
     listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     dnscrypt_identity: DnscryptIdentitySlot,
     dhcp: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
@@ -402,7 +402,6 @@ struct Control {
 }
 
 struct Parts {
-    forward_slot: native::ForwardSlot,
     upstream_seed: Vec<onetdns_forward::UpstreamStatReport>,
     blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     blocklist_resolver: onetdns_http::HostResolver,
@@ -439,7 +438,7 @@ impl Generation {
             cfg: runtime_cfg.clone(),
             ready: readiness.clone(),
             listeners: slots.listener_reg.clone(),
-            upstreams: slots.forward_stats.clone(),
+            forward: slots.forward.clone(),
         });
         Self {
             cfg,
@@ -460,7 +459,7 @@ impl Generation {
     }
 
     fn start_parts(&mut self, shared: &ServeShared) -> BoxResult<Parts> {
-        let (forward_slot, upstream_seed) = self.start_forward()?;
+        let upstream_seed = self.start_forward()?;
         // The servers these ask change without a restart, so only the inside is swapped.
         let blocklist_resolver_slot = Arc::new(Mutex::new(blocklist_host_resolver(&self.cfg)));
         let blocklist_resolver = slot_host_resolver(&blocklist_resolver_slot);
@@ -493,7 +492,6 @@ impl Generation {
             )
             .map_err(std::io::Error::other)?;
         Ok(Parts {
-            forward_slot,
             upstream_seed,
             blocklist_resolver_slot,
             blocklist_resolver,
@@ -511,24 +509,19 @@ impl Generation {
         })
     }
 
-    fn start_forward(
-        &self,
-    ) -> BoxResult<(
-        native::ForwardSlot,
-        Vec<onetdns_forward::UpstreamStatReport>,
-    )> {
+    fn start_forward(&self) -> BoxResult<Vec<onetdns_forward::UpstreamStatReport>> {
         if !backend_uses_forward(self.cfg.backend) {
-            return Ok((native::ForwardSlot::default(), Vec::new()));
+            return Ok(Vec::new());
         }
-        let (forwarder, stats) =
+        let forwarder =
             build_forward_backend(&self.cfg, None).map_err(|error| crate::anyhow!(error))?;
         let mut upstream_seed = Vec::new();
         if let Some(path) = upstream_stats_path(self.config_path.as_deref()) {
             upstream_seed = load_upstream_stats(&path);
-            stats.seed(&upstream_seed);
+            forwarder.seed_stats(&upstream_seed);
         }
-        *self.slots.forward_stats.lock_recover() = Some(stats);
-        Ok((native::ForwardSlot::new(forwarder), upstream_seed))
+        self.slots.forward.replace(forwarder);
+        Ok(upstream_seed)
     }
 
     fn start_edge(
@@ -608,7 +601,7 @@ impl Generation {
             self.runtime_cfg.clone(),
             filters.clone(),
             zones.clone(),
-            self.slots.forward_stats.clone(),
+            self.slots.forward.clone(),
             upstream_stats_path(config_path),
             tls_material::AcmeRenewal {
                 runtime_cfg: self.runtime_cfg.clone(),
@@ -702,8 +695,7 @@ impl Generation {
             acl_state: parts.acl_state.clone(),
             rate_state: parts.rate_state.clone(),
             recorder: parts.recorder.clone(),
-            forward_slot: parts.forward_slot.clone(),
-            forward_stats: self.slots.forward_stats.clone(),
+            forward_slot: self.slots.forward.clone(),
             native_hot_state: self.slots.native_hot_state.clone(),
             stats: parts.stats.clone(),
             edge_services: self.jobs.edge.clone(),
@@ -747,7 +739,7 @@ impl Generation {
             vendor_db: parts.vendor_db.clone(),
             cache_slot: self.slots.cache.clone(),
             query_handler: self.slots.query_handler.clone(),
-            forward_stats: self.slots.forward_stats.clone(),
+            forward_slot: self.slots.forward.clone(),
             listener_reg: self.slots.listener_reg.clone(),
             tls_slot_handle: self.slots.tls.clone(),
             dnscrypt_identity: self.slots.dnscrypt_identity.clone(),
@@ -786,7 +778,7 @@ impl Generation {
         let (native_handler, native_state) = build_native_server(NativeDeps {
             cfg: &self.cfg,
             chain_restart: &self.restarts.chain,
-            forward_slot: parts.forward_slot.clone(),
+            forward_slot: self.slots.forward.clone(),
             filters: &parts.filters,
             zones: &parts.zones,
             dhcp_slot: self.slots.dhcp.clone(),
@@ -836,7 +828,7 @@ impl Generation {
             audit,
             jobs: shared.jobs.clone(),
             tls_slots: self.slots.tls.clone(),
-            forward_stats: self.slots.forward_stats.clone(),
+            forward_slot: self.slots.forward.clone(),
             upstream_seed: parts.upstream_seed.clone(),
             upstream_stats_path: upstream_stats_path(self.config_path.as_deref()),
             config_path: self.config_path.clone(),

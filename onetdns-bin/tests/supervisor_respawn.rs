@@ -722,16 +722,12 @@ impl Handoff {
         let udp = connected_udp(ports.dns);
         let dnscrypt = connected_udp(ports.dnscrypt);
         let dns = ports.dns;
-        let dot = Forwarder::with_upstreams(
-            vec![Upstream::dot(loopback(ports.dot), LOCAL_NAME)],
-            ANSWER_TIMEOUT,
-        )
-        .with_trust(self.trust.clone());
-        let doh = Forwarder::with_upstreams(
-            vec![Upstream::doh(loopback(ports.doh), LOCAL_NAME, "/dns-query")],
-            ANSWER_TIMEOUT,
-        )
-        .with_trust(self.trust.clone());
+        let asking = |upstream| {
+            let forwarder = Forwarder::with_upstreams(vec![upstream], ANSWER_TIMEOUT);
+            Arc::new(forwarder.with_trust(self.trust.clone()))
+        };
+        let dot = asking(Upstream::dot(loopback(ports.dot), LOCAL_NAME));
+        let doh = asking(Upstream::doh(loopback(ports.doh), LOCAL_NAME, "/dns-query"));
         let mut lanes = vec![
             (
                 "UDP",
@@ -954,7 +950,7 @@ fn ask_tcp(port: u16, id: u16) -> Result<(), String> {
     check_answer(id, &answer)
 }
 
-fn ask_forwarder(forwarder: &Forwarder, id: u16) -> Result<(), String> {
+fn ask_forwarder(forwarder: &Arc<Forwarder>, id: u16) -> Result<(), String> {
     let request = Message::parse(&query(id, LOCAL_NAME, TYPE_A))
         .map_err(|error| format!("질의 {id} 를 만들지 못했습니다: {error:?}"))?;
     let answer = forwarder

@@ -15,7 +15,6 @@ use crate::testing::{
     spawn_udp_tcp_upstream, AfterAnswer,
 };
 use crate::upstream::Upstream;
-use crate::Socks5Proxy;
 
 fn gathering_upstream(count: usize) -> SocketAddr {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -104,6 +103,10 @@ impl ForwardReactor<'_> {
     fn set_sockets(&mut self, sockets: usize) {
         SOCKETS.set(sockets);
         self.left = || SOCKETS.get();
+    }
+
+    pub(crate) fn next_renewal(&self) -> Option<Instant> {
+        self.sockets.keys.next_wake()
     }
 }
 
@@ -284,7 +287,7 @@ fn a_servfail_moves_on_to_the_next_upstream() {
         done.iter().map(answer).collect::<Vec<_>>(),
         [(7, Some(Ipv4Addr::new(10, 0, 0, 3)), 1)]
     );
-    let stats = forwarder.stats_handle().snapshot();
+    let stats = forwarder.stats();
     assert_eq!((stats[0].ok, stats[0].fail), (0, 1));
     assert_eq!((stats[1].ok, stats[1].fail), (1, 0));
 }
@@ -492,7 +495,7 @@ fn a_tcp_query_needs_a_socket_until_its_server_shares_one() {
 }
 
 #[test]
-fn every_upstream_failing_gives_the_best_answer_like_the_blocking_path() {
+fn every_upstream_failing_gives_the_best_answer() {
     let upstreams = [empty, servfail, empty]
         .into_iter()
         .map(|reply| Upstream::udp(scripted_upstream(Duration::ZERO, reply).0))
@@ -507,9 +510,6 @@ fn every_upstream_failing_gives_the_best_answer_like_the_blocking_path() {
         panic!("가장 나은 답과 그 답을 준 업스트림을 함께 돌려줘야 합니다");
     };
     assert_eq!(message.header.rcode, ResponseCode::ServFail.0);
-    let (blocking, upstream) = forwarder.resolve_from(&query("servfail.test")).unwrap();
-    assert_eq!(blocking.header.rcode, message.header.rcode);
-    assert_eq!(upstream, 1);
 }
 
 #[test]
@@ -638,23 +638,4 @@ fn the_parallel_strategy_asks_its_batch_at_once() {
         [(1, Some(Ipv4Addr::new(10, 0, 0, 8)), 1)]
     );
     assert!(started.elapsed() < Duration::from_millis(600));
-}
-
-#[test]
-fn a_forwarder_with_an_upstream_behind_a_proxy_is_not_taken() {
-    let proxy = Arc::new(Socks5Proxy::new(SocketAddr::from(([127, 0, 0, 1], 1080))));
-    let forwarder = forwarder(
-        vec![
-            Upstream::udp(SocketAddr::from(([127, 0, 0, 1], 53))),
-            Upstream::doh_via(proxy, "dns.test", 443, "dns.test", "/dns-query"),
-        ],
-        Strategy::Sequential,
-    );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    assert!(matches!(
-        reactor.submit(&forwarder, &query("https.test"), 1, Instant::now()),
-        Submit::Rejected
-    ));
-    assert_eq!(reactor.live(), 0);
 }

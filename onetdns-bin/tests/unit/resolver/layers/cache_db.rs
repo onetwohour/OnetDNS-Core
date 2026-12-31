@@ -12,7 +12,6 @@ use onetdns_core::upstream::Pool;
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use onetdns_runtime::LaneDisposition;
 
-use crate::native::backend::Resolver;
 use crate::native::testing::{server_over, TestLane};
 use crate::resolver::layers::answer_message;
 
@@ -33,7 +32,7 @@ fn anchors(set: Vec<Ds>) -> Arc<SnapshotCell<Vec<Ds>>> {
 }
 
 fn cachedb_layer(
-    inner: Arc<dyn Resolver>,
+    inner: Arc<impl Resolver>,
     redis: SocketAddr,
     secret: &str,
     context: &str,
@@ -557,57 +556,38 @@ fn anchor_change_during_resolution_skips_the_store() {
 
 #[test]
 fn cachedb_does_not_store_an_oversized_response() {
-    struct Oversized;
-    impl Resolver for Oversized {
-        fn resolve(&self, req: &Message) -> Option<Message> {
-            let q = req.questions.first()?;
-            Some(answer_message(
-                req.header.id,
-                q.name.clone(),
-                q.qtype,
-                vec![Record::new(
-                    q.name.clone(),
-                    300,
-                    RData::Unknown(65280, vec![0; 65_500]),
-                )],
-            ))
-        }
-    }
     let fake = FakeRedis::start(Behavior::default());
     let request = query("large.cache.example", RecordType(65280));
-    let layer = cachedb_layer(Arc::new(Oversized), fake.addr, SECRET, "ctx", Vec::new());
-    assert!(layer.resolve(&request).is_some());
-    layer.redis.wait_for_writes();
-    assert!(fake.keys().is_empty());
+    let layer = cachedb(fake.addr, SECRET, "ctx", Vec::new());
+    for (bytes, kept) in [(65_500, 0), (65_000, 1)] {
+        let name = request.questions[0].name.clone();
+        let data = RData::Unknown(65280, vec![0; bytes]);
+        let records = vec![Record::new(name.clone(), 300, data)];
+        let answer = answer_message(1, name, RecordType(65280), records);
+        let outcome = ResolveOutcome::Response(answer);
+        layer.keep(&layer.namespace(), &request, &outcome, Duration::ZERO);
+        layer.redis.wait_for_writes();
+        assert_eq!(fake.keys().len(), kept, "{bytes}");
+    }
 }
 
 #[test]
 fn cachedb_does_not_share_an_answer_with_a_nameserver_rule() {
-    struct Ruled;
-    impl Resolver for Ruled {
-        fn resolve(&self, _req: &Message) -> Option<Message> {
-            None
-        }
-
-        fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-            let q = req.questions.first().unwrap();
-            let answer = Record::new(q.name.clone(), 300, RData::A(Ipv4Addr::new(192, 0, 2, 80)));
-            ResolveOutcome::NsRule(
-                answer_message(req.header.id, q.name.clone(), q.qtype, vec![answer]),
-                onetdns_core::FilterVerdict::Drop,
-            )
-        }
-    }
     let fake = FakeRedis::start(Behavior::default());
     let request = query("ruled.cache.example", RecordType::A);
-    let layer = cachedb_layer(Arc::new(Ruled), fake.addr, SECRET, "ctx", Vec::new());
-    assert!(matches!(
-        layer.resolve_outcome(&request),
-        ResolveOutcome::NsRule(..)
-    ));
-    layer.redis.wait_for_writes();
-    assert!(
-        fake.keys().is_empty(),
+    let layer = cachedb(fake.addr, SECRET, "ctx", Vec::new());
+    let answer = || Mock::new(80, 0).resolve(&request).unwrap();
+    let rule = onetdns_core::FilterVerdict::Drop;
+    let keep = |outcome| {
+        let namespace = layer.namespace();
+        layer.keep(&namespace, &request, &outcome, Duration::from_secs(1));
+        layer.redis.wait_for_writes();
+        fake.keys().len()
+    };
+    assert_eq!(
+        keep(ResolveOutcome::NsRule(answer(), rule)),
+        0,
         "공유 캐시를 읽는 서버는 규칙을 적용하지 않으니 규칙이 붙은 답을 두면 안 됩니다"
     );
+    assert_eq!(keep(ResolveOutcome::Response(answer())), 1);
 }

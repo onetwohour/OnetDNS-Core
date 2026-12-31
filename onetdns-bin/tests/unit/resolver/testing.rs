@@ -1,11 +1,16 @@
+use std::io::{Read, Write};
 use std::marker::PhantomData;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::ops::Deref;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use onetdns_core::workers::{Closures, Pool};
+use onetdns_core::MutexExt;
+use onetdns_forward::{Forwarder, Upstream};
 use onetdns_proto::Message;
 
-use super::chain::{Backend, Cached, Chain, Recursive, Renewal};
+use super::chain::{Backend, Cached, Chain, Recursive, Renewal, NO_ANSWER};
 use super::dnssecfwd::ForwardValidateLayer;
 use super::layers::{
     AcmeChallengeLayer, AggressiveNsecLayer, AuthorityLayer, BelowNxdomainLayer, CacheDbLayer,
@@ -13,18 +18,48 @@ use super::layers::{
     LocalAddressLayer, LocalOnlyLayer, NameRateLimitLayer, SplitRoutes, StubLayer,
 };
 use crate::cache::CacheLayer;
-use crate::native::backend::Resolver;
 use crate::native::{alone, Base, Cx, ForwardSlot, LaneNet, QueryLog, ResolveOutcome};
 
-impl<R: Resolver + 'static> From<Arc<R>> for Chain {
+pub(crate) trait Resolver: Send + Sync + 'static {
+    fn resolve(&self, request: &Message) -> Option<Message>;
+}
+
+impl<R: Resolver> From<Arc<R>> for Base {
     fn from(resolver: Arc<R>) -> Self {
-        (resolver as Arc<dyn Resolver>).into()
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream = Upstream::tcp(listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for connection in listener.incoming().map_while(Result::ok) {
+                let resolver = resolver.clone();
+                std::thread::spawn(move || answer_with(&resolver, &connection));
+            }
+        });
+        Forwarder::with_upstreams(vec![upstream], Duration::from_secs(30)).into()
     }
 }
 
-impl From<Arc<dyn Resolver>> for Chain {
-    fn from(resolver: Arc<dyn Resolver>) -> Self {
-        Base::Blocking(resolver).into()
+fn answer_with<R: Resolver>(resolver: &Arc<R>, mut connection: &TcpStream) {
+    let answers = Arc::new(Mutex::new(connection.try_clone().unwrap()));
+    let mut length = [0; 2];
+    while connection.read_exact(&mut length).is_ok() {
+        let mut packet = vec![0; u16::from_be_bytes(length).into()];
+        connection.read_exact(&mut packet).unwrap();
+        let (resolver, answers) = (resolver.clone(), answers.clone());
+        std::thread::spawn(move || {
+            let request = Message::parse(&packet).unwrap();
+            let answer = resolver.resolve(&request);
+            let answer = answer.map(|answer| answer.try_encode().unwrap());
+            let unreadable = || [&packet[..2], &[0x80; 10]].concat();
+            let answer = answer.unwrap_or_else(unreadable);
+            let framed = [&(answer.len() as u16).to_be_bytes(), &answer[..]].concat();
+            let _ = answers.lock_recover().write_all(&framed);
+        });
+    }
+}
+
+impl<R: Resolver> From<Arc<R>> for Chain {
+    fn from(resolver: Arc<R>) -> Self {
+        Base::from(resolver).into()
     }
 }
 
@@ -92,22 +127,22 @@ pub(crate) fn over<L: Placed>(below: impl Into<Chain>, layer: L) -> Over<L> {
     }
 }
 
-pub(crate) fn zone_over(resolver: Arc<dyn Resolver>) -> Cached {
-    Backend::One(Base::Blocking(resolver)).into()
+pub(crate) fn zone_over(base: impl Into<Base>) -> Cached {
+    Backend::One(base.into()).into()
 }
 
 pub(crate) fn split_over(
     routes: SplitRoutes,
-    forward: Arc<dyn Resolver>,
-    recurse: Arc<dyn Resolver>,
+    forward: impl Into<Base>,
+    recurse: impl Into<Base>,
 ) -> Chain {
-    let recursor = Base::Blocking(recurse);
+    let recursor = recurse.into();
     let recurse = Recursive {
         nsec: None,
         below_nx: None,
         recursor,
     };
-    let forward = ForwardSlot::new(Base::Blocking(forward));
+    let forward = ForwardSlot::new(forward);
     let split = Backend::Split {
         routes,
         forward,
@@ -117,10 +152,53 @@ pub(crate) fn split_over(
 }
 
 impl<L> Over<L> {
+    pub(crate) fn resolve(&self, request: &Message) -> Option<Message> {
+        self.resolve_outcome(request).into_response()
+    }
+
+    pub(crate) fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
+        self.chain.resolve_outcome(request)
+    }
+
     pub(crate) fn renew(&self, request: &Message) {
         let lead = self.chain.cache_layer().lead(request);
         let renewal = Renewal::new(&self.chain.cached, request, lead);
         wait(async |net| renewal.run(net).await);
+    }
+}
+
+pub(crate) struct Recursing<L, R> {
+    layer: Over<L>,
+    recursor: Arc<R>,
+}
+
+pub(crate) fn recursing<L: Placed, R: Resolver>(recursor: Arc<R>, layer: L) -> Recursing<L, R> {
+    let layer = over(Base::from(Forwarder::new(vec![], Duration::ZERO)), layer);
+    Recursing { layer, recursor }
+}
+
+impl<L: Placed, R: Resolver> Recursing<L, R> {
+    pub(crate) fn resolve(&self, request: &Message) -> Option<Message> {
+        let found = |request: &Message| self.recursor.resolve(request);
+        let ask = |request: &Message| found(request).map_or(NO_ANSWER, ResolveOutcome::Response);
+        self.resolve_with(request, ask).into_response()
+    }
+
+    pub(crate) fn resolve_with(
+        &self,
+        request: &Message,
+        ask: impl FnOnce(&Message) -> ResolveOutcome,
+    ) -> ResolveOutcome {
+        let layers = recursion(&self.layer.chain).expect("재귀 계층");
+        layers.resolve_with(request, ask)
+    }
+}
+
+impl<L: Placed, R> Deref for Recursing<L, R> {
+    type Target = L;
+
+    fn deref(&self) -> &L {
+        &self.layer
     }
 }
 
@@ -129,16 +207,6 @@ impl<L: Placed> Deref for Over<L> {
 
     fn deref(&self) -> &L {
         L::find(&self.chain).expect("체인에 올린 계층")
-    }
-}
-
-impl<L> Resolver for Over<L> {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        self.resolve_outcome(request).into_response()
-    }
-
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        self.chain.resolve_outcome(request)
     }
 }
 

@@ -13,11 +13,12 @@ fn stats_recorded_for_all_strategies() {
         Strategy::Parallel,
         Strategy::QueryStatistics,
     ] {
-        let fwd = Forwarder::new(vec![good], Duration::from_secs(3)).with_strategy(strategy);
-        let stats = fwd.stats_handle();
+        let fwd = Forwarder::new(vec![good], Duration::from_secs(3))
+            .with_strategy(strategy)
+            .on_a_lane();
         fwd.resolve(&query("stat.test")).unwrap();
         fwd.resolve(&query("stat2.test")).unwrap();
-        let snap = stats.snapshot();
+        let snap = fwd.stats();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].queries, 2, "{strategy:?} 질의 수 기록");
         assert_eq!(snap[0].ok, 2, "{strategy:?} 성공 기록");
@@ -36,13 +37,13 @@ fn upstreams_sharing_a_label_keep_their_own_stats() {
     };
     let old = Forwarder::with_upstreams(upstreams(), Duration::from_secs(3));
     old.record_upstream_result(0, Duration::from_millis(10), true);
-    let saved = old.stats_handle().snapshot();
+    let saved = old.stats();
     assert_eq!(saved[0].label, saved[1].label);
 
     let fresh = Forwarder::with_upstreams(upstreams(), Duration::from_secs(3));
-    fresh.stats_handle().seed(&saved);
-    fresh.stats_handle().add(&saved);
-    let snap = fresh.stats_handle().snapshot();
+    fresh.seed_stats(&saved);
+    fresh.add_stats(&saved);
+    let snap = fresh.stats();
     let queries: Vec<u64> = snap.iter().map(|r| r.queries).collect();
     assert_eq!(queries, [2, 0], "다른 주소의 통계가 섞였습니다");
 }
@@ -59,9 +60,9 @@ fn a_handed_over_latency_replaces_a_saved_one() {
         ewma_ms,
     };
     let forwarder = Forwarder::new(vec![good], Duration::from_secs(3));
-    forwarder.stats_handle().seed(&[report(500.0)]);
-    forwarder.stats_handle().add(&[report(20.0)]);
-    let snap = forwarder.stats_handle().snapshot();
+    forwarder.seed_stats(&[report(500.0)]);
+    forwarder.add_stats(&[report(20.0)]);
+    let snap = forwarder.stats();
     assert_eq!(
         snap[0].ewma_ms, 20.0,
         "파일의 지연이 인계받은 지연을 가렸습니다"
@@ -73,25 +74,25 @@ fn stats_seed_carries_over_by_key_without_clobbering_live() {
     let good: SocketAddr = "127.0.0.1:53001".parse().unwrap();
     let old = Forwarder::new(vec![good], Duration::from_secs(3));
     old.record_upstream_result(0, Duration::from_millis(10), true);
-    let prev = old.stats_handle().snapshot();
+    let prev = old.stats();
     assert_eq!(prev[0].queries, 1);
 
     let fresh = Forwarder::new(vec![good], Duration::from_secs(3));
-    fresh.stats_handle().seed(&prev);
-    let snap = fresh.stats_handle().snapshot();
+    fresh.seed_stats(&prev);
+    let snap = fresh.stats();
     assert_eq!(snap[0].queries, 1, "이전 통계 승계");
     assert_eq!(snap[0].ok, 1);
 
     let other: SocketAddr = "127.0.0.1:53002".parse().unwrap();
     let unrelated = Forwarder::new(vec![other], Duration::from_secs(3));
-    unrelated.stats_handle().seed(&prev);
-    assert_eq!(unrelated.stats_handle().snapshot()[0].queries, 0);
+    unrelated.seed_stats(&prev);
+    assert_eq!(unrelated.stats()[0].queries, 0);
 
     let live = Forwarder::new(vec![good], Duration::from_secs(3));
     live.record_upstream_result(0, Duration::from_millis(20), true);
     live.record_upstream_result(0, Duration::from_millis(30), true);
-    live.stats_handle().seed(&prev);
-    assert_eq!(live.stats_handle().snapshot()[0].queries, 2, "라이브 우선");
+    live.seed_stats(&prev);
+    assert_eq!(live.stats()[0].queries, 2, "라이브 우선");
 }
 
 #[test]
@@ -100,19 +101,19 @@ fn added_counts_sum_and_the_latency_average_stays_with_own_samples() {
     let elsewhere = Forwarder::new(vec![good], Duration::from_secs(3));
     elsewhere.record_upstream_result(0, Duration::from_millis(100), true);
     elsewhere.record_upstream_result(0, Duration::from_millis(100), false);
-    let observed = elsewhere.stats_handle().snapshot();
+    let observed = elsewhere.stats();
 
     let idle = Forwarder::new(vec![good], Duration::from_secs(3));
-    idle.stats_handle().add(&observed);
-    let snap = idle.stats_handle().snapshot();
+    idle.add_stats(&observed);
+    let snap = idle.stats();
     assert_eq!((snap[0].queries, snap[0].ok, snap[0].fail), (2, 1, 1));
     assert_eq!(snap[0].ewma_ms, observed[0].ewma_ms);
 
     let live = Forwarder::new(vec![good], Duration::from_secs(3));
     live.record_upstream_result(0, Duration::from_millis(10), true);
-    let own = live.stats_handle().snapshot()[0].ewma_ms;
-    live.stats_handle().add(&observed);
-    let snap = live.stats_handle().snapshot();
+    let own = live.stats()[0].ewma_ms;
+    live.add_stats(&observed);
+    let snap = live.stats();
     assert_eq!((snap[0].queries, snap[0].ok, snap[0].fail), (3, 2, 1));
     assert_eq!(snap[0].ewma_ms, own);
 }
@@ -121,8 +122,7 @@ fn added_counts_sum_and_the_latency_average_stays_with_own_samples() {
 fn a_snapshot_never_counts_more_answers_than_queries() {
     let good: SocketAddr = "127.0.0.1:53001".parse().unwrap();
     let forwarder = Forwarder::new(vec![good], Duration::from_secs(3));
-    let stats = forwarder.stats_handle();
-    stats.seed(&[UpstreamStatReport {
+    forwarder.seed_stats(&[UpstreamStatReport {
         label: good.to_string(),
         key: good.to_string(),
         queries: 10,
@@ -130,7 +130,7 @@ fn a_snapshot_never_counts_more_answers_than_queries() {
         fail: 0,
         ewma_ms: 5.0,
     }]);
-    let snap = stats.snapshot();
+    let snap = forwarder.stats();
     assert_eq!(
         (snap[0].queries, snap[0].ok, snap[0].fail),
         (11, 11, 0),
@@ -142,10 +142,9 @@ fn a_snapshot_never_counts_more_answers_than_queries() {
 fn stats_record_failures_on_unreachable_upstream() {
     let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = blackhole.local_addr().unwrap();
-    let fwd = Forwarder::new(vec![addr], Duration::from_millis(80));
-    let stats = fwd.stats_handle();
+    let fwd = Forwarder::new(vec![addr], Duration::from_millis(80)).on_a_lane();
     assert!(fwd.resolve(&query("dead.test")).is_err());
-    let snap = stats.snapshot();
+    let snap = fwd.stats();
     assert_eq!(snap[0].queries, 1);
     assert_eq!(snap[0].fail, 1);
     assert_eq!(snap[0].ok, 0);

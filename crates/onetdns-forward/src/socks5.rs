@@ -1,12 +1,10 @@
 use std::hash::{Hash, Hasher};
-use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::Arc;
 
-use onetdns_core::{SecretBytes, SecretString};
+use onetdns_core::SecretString;
+use zeroize::Zeroize;
 
-use crate::connect::UpstreamTcp;
 use crate::ForwardError;
 
 const VERSION: u8 = 5;
@@ -76,87 +74,131 @@ pub(crate) fn host_port(host: &str, port: u16) -> String {
     }
 }
 
-/// A name goes to the proxy as it is, and this machine never looks it up.
-pub(crate) fn connect(
-    proxy: &Socks5Proxy,
-    host: &str,
-    port: u16,
-    deadline: Instant,
-) -> Result<UpstreamTcp, ForwardError> {
-    let result = open(proxy, host, port, deadline);
-    if let Err(error) = &result {
-        note_failure(proxy, host, port, error);
-    }
-    result
+pub(crate) struct Tunnel {
+    proxy: Arc<Socks5Proxy>,
+    request: Vec<u8>,
+    awaited: Awaited,
+    heard: Vec<u8>,
 }
 
-fn open(
-    proxy: &Socks5Proxy,
-    host: &str,
-    port: u16,
-    deadline: Instant,
-) -> Result<UpstreamTcp, ForwardError> {
-    let request = connect_request(host, port)
-        .ok_or_else(|| proxy.error("takes a host name of 1 to 255 bytes"))?;
-    if proxy.credentials.as_ref().is_some_and(|(user, password)| {
-        !(1..=MAX_FIELD_LEN).contains(&user.len()) || !(1..=MAX_FIELD_LEN).contains(&password.len())
-    }) {
-        return Err(proxy.error("takes a user name and a password of 1 to 255 bytes each"));
-    }
-    let mut tcp = crate::connect::connect_upstream(proxy.addr, deadline)?;
-    negotiate(&mut tcp, proxy)?;
-    tcp.write_all(&request)?;
-    read_reply(&mut tcp, proxy)?;
-    Ok(tcp)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Awaited {
+    Method,
+    Permission,
+    Connection,
 }
 
-fn negotiate<S: Read + Write>(stream: &mut S, proxy: &Socks5Proxy) -> Result<(), ForwardError> {
-    // Offering one method keeps a proxy from picking no authentication.
-    let method = match proxy.credentials {
-        Some(_) => USERNAME_PASSWORD,
-        None => NO_AUTHENTICATION,
-    };
-    stream.write_all(&[VERSION, 1, method])?;
-    let mut choice = [0u8; 2];
-    read_exact(stream, &mut choice, proxy)?;
-    if choice[0] != VERSION {
-        return Err(proxy.error("answered with something other than SOCKS5"));
-    }
-    match choice[1] {
-        chosen if chosen == method => {}
-        NO_ACCEPTABLE_METHODS if method == NO_AUTHENTICATION => {
-            return Err(proxy.error("requires a user name and password"));
+impl Tunnel {
+    /// A name goes to the proxy as it is, and this machine never looks it up.
+    pub(crate) fn to(
+        host: &str,
+        port: u16,
+        proxy: &Arc<Socks5Proxy>,
+    ) -> Result<Self, ForwardError> {
+        let request = connect_request(host, port)
+            .ok_or_else(|| proxy.error("takes a host name of 1 to 255 bytes"))?;
+        let fits = |len: usize| (1..=MAX_FIELD_LEN).contains(&len);
+        let credentials = proxy.credentials.as_ref();
+        if credentials.is_some_and(|(user, password)| !fits(user.len()) || !fits(password.len())) {
+            return Err(proxy.error("takes a user name and a password of 1 to 255 bytes each"));
         }
-        NO_ACCEPTABLE_METHODS => {
-            return Err(proxy.error("does not accept user name and password authentication"));
-        }
-        _ => return Err(proxy.error("chose an authentication method that was not offered")),
+        Ok(Tunnel {
+            proxy: proxy.clone(),
+            request,
+            awaited: Awaited::Method,
+            heard: Vec::new(),
+        })
     }
-    if let Some((user, password)) = &proxy.credentials {
-        authenticate(stream, proxy, user.as_bytes(), password.as_bytes())?;
-    }
-    Ok(())
-}
 
-fn authenticate<S: Read + Write>(
-    stream: &mut S,
-    proxy: &Socks5Proxy,
-    user: &[u8],
-    password: &[u8],
-) -> Result<(), ForwardError> {
-    let mut request = SecretBytes::new(Vec::with_capacity(3 + user.len() + password.len()));
-    request.push(USERNAME_PASSWORD_VERSION);
-    request.push(user.len() as u8);
-    request.extend_from_slice(user);
-    request.push(password.len() as u8);
-    request.extend_from_slice(password);
-    stream.write_all(&request)?;
-    let mut status = [0u8; 2];
-    read_exact(stream, &mut status, proxy)?;
-    if status[1] != 0 {
-        return Err(proxy.error("rejected the user name or password"));
+    /// Offering one method keeps a proxy from picking no authentication.
+    fn method(&self) -> u8 {
+        match self.proxy.credentials {
+            Some(_) => USERNAME_PASSWORD,
+            None => NO_AUTHENTICATION,
+        }
     }
-    Ok(())
+
+    pub(crate) fn begin(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[VERSION, 1, self.method()]);
+    }
+
+    /// The server behind the proxy says nothing before this side has.
+    pub(crate) fn receive(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<bool, ForwardError> {
+        self.heard.extend_from_slice(data);
+        let Some(len) = self.reply_len()? else {
+            return Ok(false);
+        };
+        if self.heard.len() < len {
+            return Ok(false);
+        }
+        if self.heard.len() > len {
+            return Err(self.proxy.error("sent more than one reply to a request"));
+        }
+        match self.awaited {
+            Awaited::Method if self.method() == USERNAME_PASSWORD => {
+                self.authenticate(out);
+                self.awaited = Awaited::Permission;
+            }
+            Awaited::Method | Awaited::Permission => {
+                out.zeroize();
+                out.extend_from_slice(&self.request);
+                self.awaited = Awaited::Connection;
+            }
+            Awaited::Connection => return Ok(true),
+        }
+        self.heard.clear();
+        Ok(false)
+    }
+
+    /// Reserved first, or growing would leave a copy of the password behind.
+    fn authenticate(&self, out: &mut Vec<u8>) {
+        if let Some((user, password)) = &self.proxy.credentials {
+            out.reserve_exact(3 + user.len() + password.len());
+            out.extend_from_slice(&[USERNAME_PASSWORD_VERSION, user.len() as u8]);
+            out.extend_from_slice(user.as_bytes());
+            out.push(password.len() as u8);
+            out.extend_from_slice(password.as_bytes());
+        }
+    }
+
+    fn reply_len(&self) -> Result<Option<usize>, ForwardError> {
+        let refused = |reason: &str| Err(self.proxy.error(reason));
+        match (self.awaited, &self.heard[..]) {
+            (Awaited::Method | Awaited::Connection, &[version, ..]) if version != VERSION => {
+                refused("answered with something other than SOCKS5")
+            }
+            (Awaited::Method, &[_, method, ..]) if method == self.method() => Ok(Some(2)),
+            (Awaited::Method, &[_, NO_ACCEPTABLE_METHODS, ..]) => {
+                refused(if self.method() == NO_AUTHENTICATION {
+                    "requires a user name and password"
+                } else {
+                    "does not accept user name and password authentication"
+                })
+            }
+            (Awaited::Method, &[_, _, ..]) => {
+                refused("chose an authentication method that was not offered")
+            }
+            (Awaited::Permission, &[_, 0, ..]) => Ok(Some(2)),
+            (Awaited::Permission, &[_, _, ..]) => refused("rejected the user name or password"),
+            (Awaited::Connection, &[_, 0, _, ATYP_IPV4, ..]) => Ok(Some(4 + 4 + 2)),
+            (Awaited::Connection, &[_, 0, _, ATYP_IPV6, ..]) => Ok(Some(4 + 16 + 2)),
+            (Awaited::Connection, &[_, 0, _, ATYP_DOMAIN, len, ..]) => {
+                Ok(Some(5 + usize::from(len) + 2))
+            }
+            (Awaited::Connection, &[_, 0, _, ATYP_DOMAIN]) => Ok(None),
+            (Awaited::Connection, &[_, 0, _, _, ..]) => {
+                refused("answered with an unknown address type")
+            }
+            (Awaited::Connection, &[_, code, ..]) if code != 0 => {
+                refused(&format!("refused the connection: {}", reply_reason(code)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn closed(&self) -> ForwardError {
+        self.proxy.error("closed the connection")
+    }
 }
 
 fn connect_request(host: &str, port: u16) -> Option<Vec<u8>> {
@@ -181,33 +223,6 @@ fn connect_request(host: &str, port: u16) -> Option<Vec<u8>> {
     Some(request)
 }
 
-/// Whole, bound address included, so TLS starts on the tunnel's first byte.
-fn read_reply<S: Read>(stream: &mut S, proxy: &Socks5Proxy) -> Result<(), ForwardError> {
-    let mut head = [0u8; 4];
-    read_exact(stream, &mut head, proxy)?;
-    if head[0] != VERSION {
-        return Err(proxy.error("answered with something other than SOCKS5"));
-    }
-    if head[1] != 0 {
-        return Err(proxy.error(&format!(
-            "refused the connection: {}",
-            reply_reason(head[1])
-        )));
-    }
-    let address_len = match head[3] {
-        ATYP_IPV4 => 4,
-        ATYP_IPV6 => 16,
-        ATYP_DOMAIN => {
-            let mut len = [0u8; 1];
-            read_exact(stream, &mut len, proxy)?;
-            usize::from(len[0])
-        }
-        _ => return Err(proxy.error("answered with an unknown address type")),
-    };
-    let mut bound = [0u8; MAX_FIELD_LEN + 2];
-    read_exact(stream, &mut bound[..address_len + 2], proxy)
-}
-
 fn reply_reason(code: u8) -> String {
     match code {
         1 => "general failure".into(),
@@ -219,29 +234,6 @@ fn reply_reason(code: u8) -> String {
         7 => "command not supported".into(),
         8 => "address type not supported".into(),
         code => format!("reply code {code}"),
-    }
-}
-
-fn read_exact<S: Read>(
-    stream: &mut S,
-    buf: &mut [u8],
-    proxy: &Socks5Proxy,
-) -> Result<(), ForwardError> {
-    stream.read_exact(buf).map_err(|error| {
-        if error.kind() == ErrorKind::UnexpectedEof {
-            proxy.error("closed the connection")
-        } else {
-            ForwardError::from(error)
-        }
-    })
-}
-
-/// Only powers of two are logged, since a dead proxy fails every query.
-fn note_failure(proxy: &Socks5Proxy, host: &str, port: u16, error: &ForwardError) {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
-        onetdns_core::warn!(event = "forward.proxy_failed", proxy = %proxy, target = %host_port(host, port), count = count, %error, "Could not reach the upstream DNS server through the SOCKS5 proxy");
     }
 }
 

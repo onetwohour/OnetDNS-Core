@@ -10,7 +10,7 @@ use onetdns_core::poll::Poller;
 use onetdns_core::test_sockets::{alone, every_upstream_place, tcp_udp_pair};
 use onetdns_core::upstream::{left, limit};
 use onetdns_forward::reactor::{Completion, ForwardReactor, Submit};
-use onetdns_forward::{Forwarder, Upstream, MIN_PATIENCE};
+use onetdns_forward::{ConnectionExchange, Forwarder, Upstream, MIN_PATIENCE};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -115,7 +115,8 @@ fn a_kept_connection_gives_up_its_place() {
     let before = left();
     let (_, address) = upstream();
     let request = Message::query(0, name(0), RecordType::A);
-    forwarder(Upstream::tcp(address)).resolve(&request).unwrap();
+    let exchange = ConnectionExchange::tcp(address, &request, PATIENCE);
+    exchange.unwrap().run(&request).unwrap();
     assert_eq!(left(), before - 1);
     assert_eq!(
         every_upstream_place().len(),

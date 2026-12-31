@@ -7,6 +7,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_proto::Message;
 use onetdns_tls::TrustStore;
 
 use crate::forwarder::{Forwarder, Strategy};

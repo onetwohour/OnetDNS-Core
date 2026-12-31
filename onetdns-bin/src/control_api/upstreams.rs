@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::edit::{rewrite_config_string_array, upstream_key, upstream_values};
 use crate::native::config::stable_resource_id;
+use crate::resolver::upstream::stats::upstreams_in_use;
 
 impl ControlDeps {
     pub(super) fn upstream_test(&self, body: &str) -> Result<String, String> {
@@ -32,10 +33,10 @@ impl ControlDeps {
                 ),
             });
         };
-        let fwd = onetdns_forward::Forwarder::with_upstreams(
+        let fwd = Arc::new(onetdns_forward::Forwarder::with_upstreams(
             vec![up],
             Duration::from_secs(cfg.query_timeout_secs),
-        );
+        ));
         let probe = onetdns_proto::Message::query(
             0x4f54,
             onetdns_proto::Name::from_str("example.com")
@@ -73,12 +74,8 @@ impl ControlDeps {
         let mut ups: Vec<String> = snapshot.upstreams.iter().map(|u| u.to_string()).collect();
         ups.extend(snapshot.upstream_urls.clone());
 
-        let stats = self
-            .forward_stats
-            .lock_recover()
-            .as_ref()
-            .map(|handle| handle.snapshot())
-            .filter(|s| s.len() == ups.len());
+        let stats =
+            upstreams_in_use(&self.forward_slot, snapshot.backend).filter(|s| s.len() == ups.len());
         let items: Vec<String> = ups
             .iter()
             .enumerate()

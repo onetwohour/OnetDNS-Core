@@ -3,8 +3,6 @@ use crate::resolver::layers::testing::*;
 
 use onetdns_proto::{RecordType, ResponseCode};
 
-use crate::native::backend::Resolver;
-
 #[test]
 fn stub_routes_matching_suffix() {
     let inner = Mock::new(1, ResponseCode::NoError.0);

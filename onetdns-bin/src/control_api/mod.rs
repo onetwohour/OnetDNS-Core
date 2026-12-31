@@ -81,7 +81,7 @@ pub(crate) struct ControlDeps {
     pub(crate) cache_slot: Arc<cache::CacheSlot>,
     /// Weak, so it does not outlive this generation.
     pub(crate) query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
-    pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
+    pub(crate) forward_slot: native::ForwardSlot,
     pub(crate) listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     pub(crate) tls_slot_handle: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     pub(crate) dnscrypt_identity: crate::transport::dnscrypt::DnscryptIdentitySlot,

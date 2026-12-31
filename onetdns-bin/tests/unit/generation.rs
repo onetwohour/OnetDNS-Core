@@ -726,8 +726,11 @@ fn rebinding_config(zones: &str) -> Config {
 fn recursion_shows_no_forwarding_counts() {
     let forwarding = rebinding_config("upstreams = [\"192.0.2.53\"]\n");
     let handler = QueryHandler::build(forwarding.clone());
+    let counted = |cfg: &Config| {
+        crate::resolver::upstream::stats::upstreams_in_use(handler.forward(), cfg.backend)
+    };
     assert!(
-        handler.counts_upstreams(),
+        counted(&forwarding).is_some(),
         "포워딩 중인데 업스트림 통계가 없습니다"
     );
     let recursing = Config {
@@ -736,7 +739,7 @@ fn recursion_shows_no_forwarding_counts() {
     };
     assert_eq!(handler.apply(&recursing, |_| Ok(())), Ok(true));
     assert!(
-        !handler.counts_upstreams(),
+        counted(&recursing).is_none(),
         "재귀로 바꾼 뒤에도 쓰지 않는 포워더의 통계를 보입니다"
     );
 }
@@ -745,11 +748,11 @@ fn recursion_shows_no_forwarding_counts() {
 fn a_forwarder_built_again_keeps_counting_its_upstreams() {
     let forwarding = rebinding_config("upstreams = [\"192.0.2.53\"]\n");
     let handler = QueryHandler::build(forwarding.clone());
-    let replaced = handler.upstream_stats().unwrap();
+    let replaced = handler.forward().forwarder().unwrap();
     let answered = |ok| {
-        replaced.add(&[onetdns_forward::UpstreamStatReport {
+        replaced.add_stats(&[onetdns_forward::UpstreamStatReport {
             label: String::new(),
-            key: replaced.snapshot()[0].key.clone(),
+            key: replaced.stats()[0].key.clone(),
             queries: ok,
             ok,
             fail: 0,
@@ -764,7 +767,7 @@ fn a_forwarder_built_again_keeps_counting_its_upstreams() {
     assert_eq!(handler.apply(&next, |_| Ok(())), Ok(true));
     answered(2);
     assert_eq!(
-        handler.upstream_stats().unwrap().snapshot()[0].ok,
+        handler.forward().forwarder().unwrap().stats()[0].ok,
         5,
         "새 포워더가 같은 업스트림의 통계를 잇지 않았습니다"
     );

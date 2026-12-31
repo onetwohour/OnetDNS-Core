@@ -769,12 +769,13 @@ impl NativeServer {
             match v {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(br) => {
-                    cx.log.rec_rc(
+                    cx.log.rec_rule(
                         &scope.client,
                         Action::Blocked,
-                        Some(qname),
+                        qname,
                         Some(qtype),
-                        block_rcode(&br, qtype),
+                        Rcode::Code(block_rcode(&br, qtype).0),
+                        trigger,
                     );
                     return ControlFlow::Break(scope.reply(
                         block_resp(request, qname, qtype, br, scope.block_ttl),

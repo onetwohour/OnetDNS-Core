@@ -1,10 +1,13 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use onetdns_config::BackendKind;
 use onetdns_core::fs::read_regular_text;
 use onetdns_core::signal::Signal;
-use onetdns_core::MutexExt;
+use onetdns_forward::UpstreamStatReport;
 
 use crate::atomic_file::atomic_write;
+use crate::config::backend_uses_forward;
+use crate::native::ForwardSlot;
 
 const UPSTREAM_STATS_FILE: &str = "upstream-stats.json";
 
@@ -190,10 +193,19 @@ pub(crate) fn load_upstream_stats(
     }
 }
 
+/// Counts of a forwarder no query reaches would pass for the listed upstreams'.
+pub(crate) fn upstreams_in_use(
+    forward: &ForwardSlot,
+    backend: BackendKind,
+) -> Option<Vec<UpstreamStatReport>> {
+    let in_use = backend_uses_forward(backend).then(|| forward.forwarder());
+    in_use.flatten().map(|forwarder| forwarder.stats())
+}
+
 /// Spawned without forwarding too, as a hot apply may turn it on.
 pub(crate) fn spawn_flush(
     path: std::path::PathBuf,
-    stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
+    forward: ForwardSlot,
     runtime_cfg: Arc<onetdns_core::SnapshotCell<onetdns_config::Config>>,
     shutdown: Arc<Signal>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -202,8 +214,7 @@ pub(crate) fn spawn_flush(
         .spawn(move || loop {
             let flush_secs = runtime_cfg.load().persist_flush_secs.max(1);
             let stop = shutdown.sleep(std::time::Duration::from_secs(flush_secs));
-            let snapshot = stats.lock_recover().as_ref().map(|h| h.snapshot());
-            if let Some(reports) = snapshot {
+            if let Some(reports) = upstreams_in_use(&forward, runtime_cfg.load().backend) {
                 save_upstream_stats(&path, &reports);
             }
             if stop {

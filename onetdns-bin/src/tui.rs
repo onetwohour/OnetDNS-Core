@@ -13,6 +13,8 @@ use onetdns_config::{BackendKind, Config, Mode};
 use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
+use crate::resolver::upstream::stats::upstreams_in_use;
+
 const TICK: Duration = Duration::from_millis(200);
 
 /// Drawing happens under this lock, so `leave` never cuts into a frame.
@@ -27,7 +29,7 @@ pub(crate) struct Generation {
     pub(crate) cfg: Arc<SnapshotCell<Config>>,
     pub(crate) ready: Arc<AtomicBool>,
     pub(crate) listeners: Arc<Mutex<Vec<(&'static str, String, String)>>>,
-    pub(crate) upstreams: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
+    pub(crate) forward: crate::native::ForwardSlot,
 }
 
 pub(crate) type GenerationSlot = Arc<Mutex<Option<Generation>>>;
@@ -491,12 +493,7 @@ impl Feed {
                         .iter()
                         .map(|(kind, _, bound)| (*kind, bound.clone()))
                         .collect(),
-                    generation
-                        .upstreams
-                        .lock_recover()
-                        .as_ref()
-                        .map(|stats| stats.snapshot())
-                        .unwrap_or_default(),
+                    upstreams_in_use(&generation.forward, cfg.backend).unwrap_or_default(),
                 )
             }
             None => (None, None, Vec::new(), Vec::new()),

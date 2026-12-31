@@ -150,7 +150,7 @@ fn oblivious_responses_carry_their_own_media_type() {
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),
     ]);
-    assert!(response_metadata(&dns_typed, OBLIVIOUS).is_none());
+    assert!(response_metadata(&dns_typed, ODOH).is_none());
 
     let largest = crate::server::MAX_ODOH_MESSAGE.to_string();
     let message = owned_headers(&[
@@ -159,7 +159,7 @@ fn oblivious_responses_carry_their_own_media_type() {
         (b"content-length", largest.as_bytes()),
     ]);
     assert_eq!(
-        status_and_length(&message, OBLIVIOUS),
+        status_and_length(&message, ODOH),
         Some((200, Some(crate::server::MAX_ODOH_MESSAGE)))
     );
     assert!(
@@ -180,6 +180,43 @@ fn oblivious_responses_carry_their_own_media_type() {
         response_metadata(&request_typed, OHTTP).is_none(),
         "a relay must not pass on a request as a response"
     );
+}
+
+#[test]
+fn an_oblivious_request_names_the_media_type_of_its_protocol() {
+    let odoh = "application/oblivious-dns-message";
+    for (media, content_type, accept) in [
+        (ObliviousMedia::Odoh, odoh, odoh),
+        (
+            ObliviousMedia::Ohttp,
+            "message/ohttp-req",
+            "message/ohttp-res",
+        ),
+    ] {
+        let mut conn = connected(&[]);
+        let stream = conn.oblivious("relay.test", "/relay", b"sealed", media);
+        let sent = frames(conn.output());
+        assert_eq!(
+            (sent[0].0, sent[0].2),
+            (frame_type::HEADERS, stream.unwrap())
+        );
+        let fields = Decoder::new(4096).decoded(&sent[0].3).unwrap();
+        let named = [
+            (&b":path"[..], &b"/relay"[..]),
+            (b"accept", accept.as_bytes()),
+            (b"content-type", content_type.as_bytes()),
+        ];
+        for field in named {
+            assert!(
+                fields.iter().any(|sent| sent == field),
+                "{media:?}: {field:?}"
+            );
+        }
+        assert_eq!(
+            (sent[1].0, &sent[1].3[..]),
+            (frame_type::DATA, &b"sealed"[..])
+        );
+    }
 }
 
 #[test]

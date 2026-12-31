@@ -8,12 +8,11 @@ use std::time::Duration;
 use onetdns_core::FilterVerdict;
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
-use crate::native::backend::Resolver;
 use crate::resolver::layers::answer_message;
 
 #[test]
 fn below_nxdomain_cache_preserves_raw_name_octets() {
-    let layer = over(
+    let layer = recursing(
         Mock::new(1, ResponseCode::NoError.0),
         BelowNxdomainLayer::new(16, 0, 86_400),
     );
@@ -66,10 +65,7 @@ fn below_nxdomain_synthesizes_descendants() {
     let inner = Arc::new(NxThenCount {
         calls: AtomicU32::new(0),
     });
-    let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
-        BelowNxdomainLayer::new(1024, 0, 86_400),
-    );
+    let layer = recursing(inner.clone(), BelowNxdomainLayer::new(1024, 0, 86_400));
 
     let r = layer
         .resolve(&query("gone.example", RecordType::A))
@@ -152,10 +148,7 @@ fn below_nxdomain_keeps_only_the_records_its_proof_uses() {
     let inner = Arc::new(NxWithNoise {
         calls: AtomicU32::new(0),
     });
-    let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
-        BelowNxdomainLayer::new(1024, 0, 86_400),
-    );
+    let layer = recursing(inner.clone(), BelowNxdomainLayer::new(1024, 0, 86_400));
     layer.resolve(&query("gone.example", RecordType::A));
 
     let mut descendant = query("deep.gone.example", RecordType::A);
@@ -185,45 +178,42 @@ fn below_nxdomain_keeps_only_the_records_its_proof_uses() {
     );
 }
 
+struct SignedNx {
+    calls: AtomicU32,
+}
+impl Resolver for SignedNx {
+    fn resolve(&self, req: &Message) -> Option<Message> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let q = req.questions.first().unwrap();
+        let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+        m.header.rcode = ResponseCode::NXDomain.0;
+        m.header.authentic_data = true;
+        m.authorities = with_rrsigs(vec![
+            soa_record("example"),
+            nsec_record("example", "a.example", &[6, 46, 47]),
+            nsec_record("a.example", "z.example", &[6, 46, 47]),
+        ]);
+        Some(m)
+    }
+}
+
 #[test]
 fn an_nxdomain_with_a_nameserver_rule_is_passed_up_stripped_and_not_remembered() {
-    struct RuledNx {
-        calls: AtomicU32,
-    }
-    impl Resolver for RuledNx {
-        fn resolve(&self, _req: &Message) -> Option<Message> {
-            None
-        }
-
-        fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let q = req.questions.first().unwrap();
-            let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
-            m.header.rcode = ResponseCode::NXDomain.0;
-            m.header.authentic_data = true;
-            m.authorities = with_rrsigs(vec![
-                soa_record("example"),
-                nsec_record("example", "a.example", &[6, 46, 47]),
-                nsec_record("a.example", "z.example", &[6, 46, 47]),
-            ]);
-            ResolveOutcome::NsRule(m, FilterVerdict::Drop)
-        }
-    }
-    let inner = Arc::new(RuledNx {
+    let inner = Arc::new(SignedNx {
         calls: AtomicU32::new(0),
     });
-    let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
-        BelowNxdomainLayer::new(1024, 0, 86_400),
-    );
+    let layer = recursing(inner.clone(), BelowNxdomainLayer::new(1024, 0, 86_400));
 
-    let outcome = layer.resolve_outcome(&query("gone.example", RecordType::A));
+    let ruled = |request: &Message| {
+        ResolveOutcome::NsRule(inner.resolve(request).unwrap(), FilterVerdict::Drop)
+    };
+    let outcome = layer.resolve_with(&query("gone.example", RecordType::A), ruled);
     assert!(
         matches!(&outcome, ResolveOutcome::NsRule(m, FilterVerdict::Drop)
             if m.authorities.iter().all(|r| r.rtype == RecordType::SOA)),
         "DO 없이 물은 클라이언트에게는 규칙이 붙은 답에서도 DNSSEC 레코드를 걷어 내야 합니다"
     );
-    layer.resolve_outcome(&query("deep.gone.example", RecordType::A));
+    layer.resolve_with(&query("deep.gone.example", RecordType::A), ruled);
     assert_eq!(
         inner.calls.load(Ordering::SeqCst),
         2,
@@ -233,31 +223,10 @@ fn an_nxdomain_with_a_nameserver_rule_is_passed_up_stripped_and_not_remembered()
 
 #[test]
 fn below_nxdomain_learns_from_clients_without_do() {
-    struct SignedNx {
-        calls: AtomicU32,
-    }
-    impl Resolver for SignedNx {
-        fn resolve(&self, req: &Message) -> Option<Message> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let q = req.questions.first().unwrap();
-            let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
-            m.header.rcode = ResponseCode::NXDomain.0;
-            m.header.authentic_data = true;
-            m.authorities = with_rrsigs(vec![
-                soa_record("example"),
-                nsec_record("example", "a.example", &[6, 46, 47]),
-                nsec_record("a.example", "z.example", &[6, 46, 47]),
-            ]);
-            Some(m)
-        }
-    }
     let inner = Arc::new(SignedNx {
         calls: AtomicU32::new(0),
     });
-    let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
-        BelowNxdomainLayer::new(1024, 0, 86_400),
-    );
+    let layer = recursing(inner.clone(), BelowNxdomainLayer::new(1024, 0, 86_400));
 
     let r = layer
         .resolve(&query("gone.example", RecordType::A))
@@ -311,7 +280,7 @@ fn below_nxdomain_caches_the_terminal_alias_target() {
     let inner = Arc::new(AliasNx {
         calls: AtomicU32::new(0),
     });
-    let layer = over(inner.clone(), BelowNxdomainLayer::new(16, 0, 86_400));
+    let layer = recursing(inner.clone(), BelowNxdomainLayer::new(16, 0, 86_400));
     assert_eq!(
         layer
             .resolve(&query("alias.example", RecordType::A))
@@ -370,7 +339,7 @@ fn below_nxdomain_honors_configured_negative_ttl_bounds() {
         }
     }
 
-    let layer = over(Arc::new(ShortNx), BelowNxdomainLayer::new(16, 5, 5));
+    let layer = recursing(Arc::new(ShortNx), BelowNxdomainLayer::new(16, 5, 5));
     layer.resolve(&query("gone.example", RecordType::A));
 
     let gone = Name::from_str("gone.example").unwrap();
@@ -424,7 +393,7 @@ fn below_nxdomain_charges_what_a_proof_holds() {
     }
 
     let cap = 64;
-    let layer = over(Arc::new(HeavyNx), BelowNxdomainLayer::new(cap, 0, 86_400));
+    let layer = recursing(Arc::new(HeavyNx), BelowNxdomainLayer::new(cap, 0, 86_400));
     for index in 0..1_024 {
         layer.resolve(&query(&format!("n{index}.example"), RecordType::A));
     }
@@ -462,10 +431,7 @@ fn below_nxdomain_never_caches_zero_ttl_soa() {
     let inner = Arc::new(ZeroTtlNx {
         calls: AtomicU32::new(0),
     });
-    let layer = over(
-        inner.clone() as Arc<dyn Resolver>,
-        BelowNxdomainLayer::new(16, 0, 86_400),
-    );
+    let layer = recursing(inner.clone(), BelowNxdomainLayer::new(16, 0, 86_400));
     layer.resolve(&query("gone.example", RecordType::A));
     layer.resolve(&query("child.gone.example", RecordType::AAAA));
 
@@ -484,4 +450,44 @@ fn below_nxdomain_requires_replayable_signed_proof() {
     assert!(
         BelowNxdomainLayer::authenticated_proof(&response, &denied_name, DnsClass::IN).is_none()
     );
+}
+
+#[test]
+fn a_query_meets_what_was_learned_before_the_recursor() {
+    use crate::native::testing::recursion;
+    use crate::native::Base;
+    use onetdns_core::test_sockets::udp_server;
+
+    let asked = Arc::new(AtomicU32::new(0));
+    let counted = asked.clone();
+    let root = udp_server(([127, 0, 0, 1], 0), move |request| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let mut answer = Mock::new(1, 0).resolve(request)?;
+        answer.header.authoritative = true;
+        answer.answers = with_rrsigs(answer.answers);
+        Some(answer)
+    });
+    let recursor = onetdns_recurse::Recursor::new(vec![root], Duration::from_secs(2))
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+    let base = Base::Recurse(recursion(recursor, None));
+    let layer = over(base, BelowNxdomainLayer::new(16, 0, 86_400));
+
+    let gone = query("gone.example", RecordType::A);
+    let signed = SignedNx {
+        calls: AtomicU32::new(0),
+    };
+    layer.learn(&gone, &signed.resolve(&gone).unwrap());
+    let denied = layer.resolve(&query("deep.gone.example", RecordType::A));
+    assert_eq!(denied.unwrap().header.rcode, ResponseCode::NXDomain.0);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    let mut request = query("other", RecordType::A);
+    assert_eq!(layer.resolve(&request).unwrap().answers.len(), 1);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let edns = Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    };
+    request.additionals.push(edns.try_to_record().unwrap());
+    assert_eq!(layer.resolve(&request).unwrap().answers.len(), 2);
 }

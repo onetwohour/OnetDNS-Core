@@ -5,8 +5,6 @@ use std::sync::Arc;
 
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
-use crate::native::backend::Resolver;
-
 #[test]
 fn authority_layer_refers_below_root_delegation_without_hitting_backend() {
     let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
@@ -14,10 +12,7 @@ fn authority_layer_refers_below_root_delegation_without_hitting_backend() {
     let zs = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
     let backend = Mock::new(9, 2);
-    let layer = over(
-        backend.clone() as Arc<dyn Resolver>,
-        AuthorityLayer::new(store),
-    );
+    let layer = over(backend.clone(), AuthorityLayer::new(store));
 
     let q = Message::query(7, Name::from_str("a00.z0007.test").unwrap(), RecordType::A);
     let resp = layer.resolve(&q).expect("리퍼럴 응답");
@@ -91,10 +86,7 @@ fn signed_authority_serves_validatable_dnssec() {
     let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
     let zs = onetdns_authority::ZoneStore::from_iter([signed]);
     let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
-    let layer = over(
-        Mock::new(9, 0) as Arc<dyn Resolver>,
-        AuthorityLayer::new(store),
-    );
+    let layer = over(Mock::new(9, 0), AuthorityLayer::new(store));
 
     let do_query = |name: &str, qtype: RecordType| -> Message {
         let mut q = Message::query(7, Name::from_str(name).unwrap(), qtype);
@@ -288,10 +280,7 @@ fn a_post_quantum_signed_answer_moves_to_tcp() {
     let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
     let zs = onetdns_authority::ZoneStore::from_iter([signed]);
     let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
-    let layer = over(
-        Mock::new(9, 0) as Arc<dyn Resolver>,
-        AuthorityLayer::new(store),
-    );
+    let layer = over(Mock::new(9, 0), AuthorityLayer::new(store));
 
     for (owner, qtype) in [
         ("www.pq.test", RecordType::A),
@@ -363,7 +352,7 @@ fn signed_authority_proves_wildcard_and_empty_nonterminal_answers() {
         let signed = onetdns_authority::Zone::from_records(signed_records).unwrap();
         let zones = onetdns_authority::ZoneStore::from_iter([signed]);
         let layer = over(
-            Mock::new(9, 0) as Arc<dyn Resolver>,
+            Mock::new(9, 0),
             AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)))),
         );
         let query = |name: &str, qtype: RecordType| {
@@ -496,7 +485,7 @@ fn a_signed_wildcard_answer_carries_each_proof_record_once() {
             )
             .unwrap()]);
         let layer = over(
-            Mock::new(9, 0) as Arc<dyn Resolver>,
+            Mock::new(9, 0),
             AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)))),
         );
         for qname in ["host.wild.sec.test", "host.alias.sec.test"] {
@@ -530,7 +519,7 @@ fn signed_delegation_serves_ds_and_its_signature() {
     let signed = onetdns_authority::Zone::from_records(sign_zone(&records, &signer, now)).unwrap();
     let zones = onetdns_authority::ZoneStore::from_iter([signed]);
     let layer = over(
-        Mock::new(9, 0) as Arc<dyn Resolver>,
+        Mock::new(9, 0),
         AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)))),
     );
 
@@ -637,10 +626,7 @@ fn wildcard_answer_carries_reowned_rrsig() {
     let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
     let zs = onetdns_authority::ZoneStore::from_iter([signed]);
     let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
-    let layer = over(
-        Mock::new(9, 0) as Arc<dyn Resolver>,
-        AuthorityLayer::new(store),
-    );
+    let layer = over(Mock::new(9, 0), AuthorityLayer::new(store));
 
     let mut q = Message::query(7, Name::from_str("abc.w.sec.test").unwrap(), RecordType::A);
     q.additionals.push(
@@ -709,7 +695,7 @@ fn a_wildcard_answer_behind_an_alias_proves_its_own_name() {
         ))
         .unwrap();
         let layer = over(
-            Mock::new(9, 0) as Arc<dyn Resolver>,
+            Mock::new(9, 0),
             AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
                 onetdns_authority::ZoneStore::from_iter([signed]),
             )))),

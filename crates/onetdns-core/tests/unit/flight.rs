@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 type Answer = Result<u16, ()>;
 type Table = FlightTable<u16, Answer>;
@@ -21,25 +22,6 @@ fn follow(table: &Table) -> Follower<u16, Answer> {
         Joined::Follower(follower) => follower,
         Joined::Leader(_) => panic!("진행 중인 같은 요청은 팔로워여야 합니다"),
     }
-}
-
-#[test]
-fn a_waiting_follower_is_woken_with_the_leaders_result() {
-    let table = table();
-    let leader = lead(&table);
-    let (joined, on_join) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| {
-            let follower = follow(&table);
-            joined.send(()).unwrap();
-            follower.wait(Duration::from_secs(5))
-        });
-        on_join.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        leader.finish(&Ok(0x3131));
-        assert_eq!(waiting.join().unwrap(), Some(Ok(0x3131)));
-    });
-    assert_eq!(table.in_flight(), 0);
 }
 
 #[test]
@@ -103,11 +85,11 @@ fn a_flight_handed_to_another_thread_is_followed_by_all_who_ask() {
     let leader = leader.expect("처음 물은 쪽이 리더를 받아야 합니다");
     let (second, none) = follow();
     assert!(none.is_none(), "진행 중인 요청에 리더를 하나 더 냈습니다");
-    assert_eq!(first.wait(Duration::from_millis(20)), None);
+    assert_eq!(first.landed(), None);
 
     let led = std::thread::spawn(move || leader.finish(&Ok(9)));
-    assert_eq!(first.wait(Duration::from_secs(5)), Some(Ok(9)));
     led.join().unwrap();
+    assert_eq!(first.landed(), Some(Ok(9)));
     assert_eq!(second.landed(), Some(Ok(9)));
     assert_eq!(table.in_flight(), 0);
 
@@ -147,18 +129,11 @@ fn a_new_key_leads_however_many_flights_are_in_the_air() {
 }
 
 #[test]
-fn a_follower_gives_up_at_its_deadline() {
-    let table = table();
-    let _leader = lead(&table);
-    assert_eq!(follow(&table).wait(Duration::from_millis(20)), None);
-}
-
-#[test]
 fn a_leader_dropped_without_a_result_fails_its_followers() {
     let table = table();
     let leader = lead(&table);
     let follower = follow(&table);
     drop(leader);
-    assert_eq!(follower.wait(Duration::ZERO), Some(Err(())));
+    assert_eq!(follower.landed(), Some(Err(())));
     assert_eq!(table.in_flight(), 0);
 }

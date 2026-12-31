@@ -4,13 +4,24 @@ mod client {
     use super::*;
     use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use std::thread;
 
+    use onetdns_core::MutexExt;
     use onetdns_http2::{AppResponse, HttpReply, Oblivious, TestServer};
-    use onetdns_proto::{Name, RData, Record, RecordType};
+    use onetdns_proto::{Message, Name, RData, Record, RecordType};
     use onetdns_tls::{server_handshake, TlsStream};
 
+    use crate::forwarder::Forwarder;
+    use crate::testing::reactor::Lane;
     use crate::testing::tls::server_config;
+    use crate::upstream::Upstream;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn query(id: u16) -> Message {
+        Message::query(id, Name::from_str("page.test").unwrap(), RecordType::A)
+    }
 
     struct ProxyAndTarget {
         key: Mutex<TargetKey>,
@@ -18,6 +29,8 @@ mod client {
         relay: Relay,
         config_fetches: AtomicUsize,
         relayed_to: Mutex<Vec<(String, String)>>,
+        connections: AtomicUsize,
+        spoils: AtomicBool,
     }
 
     impl ProxyAndTarget {
@@ -45,6 +58,7 @@ mod client {
                 Err(_) => return AppResponse::Status("400"),
             };
             let request = Message::parse(&query).unwrap();
+            assert_eq!(request.header.id, 0, "an ID could tie queries together");
             let mut answer = Message::default();
             answer.header.id = request.header.id;
             answer.header.response = true;
@@ -60,6 +74,9 @@ mod client {
 
         fn proxy(&self, host: String, path: String, message: &[u8]) -> HttpReply {
             let media = ObliviousMedia::Odoh;
+            if self.spoils.load(Ordering::Relaxed) {
+                return HttpReply::sealed(media, message.to_vec());
+            }
             let timeout = Duration::from_secs(5);
             let relayed = self
                 .relay
@@ -83,12 +100,15 @@ mod client {
             relay: Relay::with_trust(trust.clone()),
             config_fetches: AtomicUsize::new(0),
             relayed_to: Mutex::new(Vec::new()),
+            connections: AtomicUsize::new(0),
+            spoils: AtomicBool::new(false),
         });
         let shared = server.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut tcp) = stream else { continue };
                 let (tls, server) = (tls.clone(), shared.clone());
+                server.connections.fetch_add(1, Ordering::Relaxed);
                 thread::spawn(move || {
                     let Ok(conn) = server_handshake(&mut tcp, tls) else {
                         return;
@@ -103,58 +123,72 @@ mod client {
         (server, trust)
     }
 
+    fn lane(server: &ProxyAndTarget, trust: &Arc<TrustStore>) -> Lane {
+        let target = format!("dns.test:{}", server.addr.port());
+        let path = proxy_request_path("/dns-query", &target, "/dns-query");
+        let upstream = Upstream::odoh(server.addr, "dns.test", path, "dns.test", server.addr);
+        Forwarder::with_upstreams(vec![upstream], LIMIT)
+            .with_trust(trust.clone())
+            .on_a_lane()
+    }
+
+    #[test]
+    fn a_spoiled_answer_does_not_cost_the_proxy_its_connection() {
+        let (server, trust) = serve();
+        let lane = lane(&server, &trust);
+        lane.resolve(&query(1)).unwrap();
+        let before = server.connections.load(Ordering::Relaxed);
+        server.spoils.store(true, Ordering::Relaxed);
+        for id in [2, 3] {
+            let refused = lane.resolve(&query(id));
+            assert_eq!(refused.err(), Some(ForwardError::BadResponse));
+        }
+        assert_eq!(server.connections.load(Ordering::Relaxed), before);
+    }
+
     #[test]
     fn queries_go_through_the_proxy_and_follow_a_key_change() {
         let (server, trust) = serve();
-        let target_host = format!("dns.test:{}", server.addr.port());
-        let path = proxy_request_path("/dns-query", &target_host, "/dns-query");
-        let upstream = crate::upstream::Upstream::odoh(
-            server.addr,
-            "dns.test",
-            path.clone(),
-            "dns.test",
-            server.addr,
-        );
-        let ask = |id: u16| {
-            let request = Message::query(id, Name::from_str("page.test").unwrap(), RecordType::A);
-            let wire = request.try_encode().unwrap();
-            crate::upstream::exchange_one(
-                &upstream,
-                &wire,
-                id,
-                &request,
-                Duration::from_secs(5),
-                Duration::from_secs(1),
-                &trust,
-            )
-        };
-
+        let using = lane(&server, &trust);
         for id in [1, 2] {
-            let answer = ask(id).unwrap();
-            assert_eq!(
-                answer.header.id, 0,
-                "sent with ID 0 like DoH; the caller restores it"
-            );
+            let answer = using.resolve(&query(id)).unwrap();
+            assert_eq!(answer.header.id, id);
             assert!(matches!(
                 answer.answers[0].rdata,
                 RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 7)
             ));
         }
+        let renewed_in = || {
+            using
+                .next_renewal()
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+        };
+        assert!(renewed_in() > Duration::from_secs(60 * 60));
         assert_eq!(server.config_fetches.load(Ordering::Relaxed), 1);
         assert_eq!(
             server.relayed_to.lock_recover()[0],
-            (target_host.clone(), "/dns-query".to_string())
+            (
+                format!("dns.test:{}", server.addr.port()),
+                "/dns-query".into()
+            )
         );
 
         *server.key.lock_recover() = TargetKey::new(PrivateKey::generate());
-        assert!(ask(3).is_err(), "the 401 fails the query");
+        let refused = using.resolve(&query(3)).unwrap_err().to_string();
+        assert!(
+            refused.contains("401; its key may have changed"),
+            "{refused}"
+        );
+        assert!(renewed_in() <= Duration::from_secs(300));
         assert_eq!(
             server.config_fetches.load(Ordering::Relaxed),
             1,
             "a fetch right after the 401 would tie this server's address to the query"
         );
-        refresh_due(Uptime::now() + REFETCH_WITHIN, Some(server.addr));
-        ask(4).expect("the refreshed config carries the new key");
+        lane(&server, &trust)
+            .resolve(&query(4))
+            .expect("a key fetched anew opens the query");
         assert_eq!(server.relayed_to.lock_recover().len(), 4);
     }
 
@@ -247,17 +281,10 @@ mod client {
             .is_ok()
     }
 
-    fn answered(addr: SocketAddr, trust: &Arc<TrustStore>) -> (Target, DohConn) {
+    fn answered(addr: SocketAddr, trust: &Arc<TrustStore>) -> (Destination, DohConn) {
         let scope = crate::trust::tls_cache_scope(trust);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let Ok(mut conn) = doh::connect_h2(
-            &Endpoint::Direct(addr),
-            "dns.test",
-            deadline,
-            trust,
-            scope.key_exchange(),
-            None,
-        ) else {
+        let Ok(mut conn) = doh::connect_h2((addr, "dns.test"), deadline, trust, scope) else {
             panic!("테스트 서버에 연결하지 못했습니다");
         };
         assert!(ask(&mut conn), "연결마다 첫 요청에는 답합니다");
@@ -342,63 +369,6 @@ fn a_target_silent_or_gone_in_the_handshake_is_no_tls_error() {
     let gone = send(Duration::from_secs(10));
     assert_eq!(gone, Err(RelayError::ConnectionTerminated));
     hang_up.join().unwrap();
-}
-
-fn cache_keys(name: &str, addr: SocketAddr, refresh_at: Uptime) -> ConfigKey {
-    let trust = TrustStore::system().clone();
-    let scope = crate::trust::tls_cache_scope(&trust);
-    let key = (KeySource::Odoh, name.to_string(), addr, scope);
-    let cached = CachedConfig {
-        keys: TargetKeys::Odoh(client_config(&target())),
-        trust,
-        timeout: Duration::from_millis(200),
-        refresh_at,
-        used_at: Uptime::now(),
-    };
-    config_cache().lock_recover().insert(key.clone(), cached);
-    key
-}
-
-#[test]
-fn keys_are_refreshed_in_the_second_half_of_their_lifetime() {
-    let now = Uptime::now();
-    for _ in 0..1_000 {
-        let after = next_refresh(now).saturating_duration_since(now);
-        assert!((CONFIG_LIFETIME / 2..=CONFIG_LIFETIME).contains(&after));
-    }
-}
-
-#[test]
-fn a_refused_query_does_not_put_a_near_refresh_off() {
-    let addr = "192.0.2.1:443".parse().unwrap();
-    let near = Uptime::now() + REFETCH_WITHIN / 2;
-    let key = cache_keys("near.test", addr, near);
-    refetch_later(key.0, ("near.test", addr), TrustStore::system());
-    let cached = config_cache().lock_recover().remove(&key).unwrap();
-    assert!(cached.refresh_at == near);
-}
-
-#[test]
-fn a_refresh_waits_as_long_as_the_queries_using_the_keys() {
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = silent.local_addr().unwrap();
-    let now = Uptime::now();
-    let key = cache_keys("silent.test", addr, now);
-    let started = Instant::now();
-    refresh_due(now, Some(addr));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "키 갱신이 그 키를 쓰는 질의의 시간 제한을 넘겨 기다렸습니다"
-    );
-    let ended = Uptime::now();
-    let cached = config_cache().lock_recover().remove(&key);
-    let retry_at = cached
-        .expect("갱신하지 못한 대상의 설정을 버렸습니다")
-        .refresh_at;
-    assert!(
-        retry_at > ended && retry_at <= ended + REFETCH_WITHIN,
-        "실패한 갱신을 바로 되풀이합니다"
-    );
 }
 
 fn target() -> TargetKey {

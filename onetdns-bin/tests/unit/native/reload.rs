@@ -198,7 +198,7 @@ fn one_query_decides_access_once() {
         )),
         acl.clone(),
         vec![],
-        Arc::new(layer),
+        layer,
         60,
     );
     let request = Message::query(0x52, ApName::from_str("ok.example").unwrap(), ApRt::A);

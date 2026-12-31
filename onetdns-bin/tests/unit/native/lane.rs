@@ -20,7 +20,6 @@ use onetdns_security::{CookieKeeper, IpAcl};
 use crate::cache::testing::{address, keep, new_address, Upstream, OLD};
 use crate::cache::wire::WireEntryFactory;
 use crate::cache::{CacheHandle, CacheLayer, StaleRules};
-use crate::native::backend::Resolver;
 use crate::native::testing::*;
 use crate::native::{Base, CookiePolicy, OPT_COOKIE, OPT_NSID};
 use crate::resolver::chain::Chain;
@@ -425,7 +424,8 @@ fn a_stale_answer_does_not_go_on_the_wire_as_the_new_one() {
             let cx = Cx { net, log: &log };
             server.answer(&cx, &features, &request, &ctx()).await
         });
-        cache.keep(cache.epoch(), &request, &mut new_address(&request));
+        let mut renewed = crate::native::ResolveOutcome::Response(new_address(&request).unwrap());
+        cache.keep(cache.epoch(), &request, &mut renewed);
         let mut out = Writer::new();
         let (transport, reply) = (Transport::Do53Udp, reply.unwrap());
         server.write_reply(
@@ -1019,15 +1019,6 @@ fn a_replaced_chain_answers_its_queries_and_goes() {
     );
 }
 
-struct PanicsFor(&'static str);
-
-impl Resolver for PanicsFor {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        assert_ne!(request.questions[0].name.to_ascii_lower(), self.0);
-        FixedAnswer.resolve(request)
-    }
-}
-
 struct PanickingLimiter(AtomicUsize);
 
 impl RateLimiter for PanickingLimiter {
@@ -1072,24 +1063,6 @@ fn a_panic_while_an_answer_is_written_sends_none_of_it() {
     });
     assert!(run(&net, work));
     assert!(net.out.borrow().buf.is_empty());
-}
-
-#[test]
-fn an_upstream_that_only_blocks_is_asked_off_the_lane() {
-    let base = Base::Blocking(Arc::new(PanicsFor("panics.example")));
-    let server = server_over("", base);
-    let poller = Poller::new().unwrap();
-    let mut lane = TestLane::new(&server, &poller);
-    for name in ["ok.example", "panics.example", "other.example"] {
-        assert_eq!(lane.submit(&q(name)), LaneDisposition::Submitted, "{name}");
-    }
-    lane.finish();
-    assert_eq!(lane.out.sent.len(), 3);
-    for answer in &lane.out.sent {
-        let panics = answer.questions[0].name.to_ascii_lower() == "panics.example";
-        assert_eq!(addresses(answer).len(), usize::from(!panics));
-        assert_eq!(answer.header.rcode == ResponseCode::ServFail.0, panics);
-    }
 }
 
 fn wide_authority() -> SocketAddr {

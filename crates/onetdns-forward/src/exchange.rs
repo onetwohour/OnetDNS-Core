@@ -106,7 +106,7 @@ impl Conn {
                     resumable: false,
                 })
             }
-            over => Stream::connect(server, bind, over.map(config)).map(Conn::Stream),
+            over => Stream::connect(server, bind, None, over.map(config)).map(Conn::Stream),
         }
     }
 

@@ -1,10 +1,7 @@
 use super::*;
 use crate::resolver::layers::testing::*;
-use std::sync::Arc;
 
 use onetdns_proto::{Name, Record, RecordType};
-
-use crate::native::backend::Resolver;
 
 fn wire(name: &str) -> Vec<u8> {
     Name::from_str(name)
@@ -138,23 +135,14 @@ fn untracked_answers_pass_through_untouched() {
 
 #[test]
 fn addresses_that_came_with_a_nameserver_rule_are_not_added() {
-    struct Ruled;
-    impl Resolver for Ruled {
-        fn resolve(&self, _req: &Message) -> Option<Message> {
-            None
-        }
-
-        fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-            let answer = Mock::new(1, 0).resolve(req).unwrap();
-            ResolveOutcome::NsRule(answer, onetdns_core::FilterVerdict::Drop)
-        }
-    }
-    let layer = over(Arc::new(Ruled), watched(v4_layer()));
-    assert!(matches!(
-        layer.resolve_outcome(&query("ads.example", RecordType::A)),
-        ResolveOutcome::NsRule(..)
-    ));
+    let layer = watched(v4_layer());
+    let request = query("ads.example", RecordType::A);
+    let answer = Mock::new(1, 0).resolve(&request).unwrap();
+    let rule = onetdns_core::FilterVerdict::Drop;
+    layer.watch(&request, &ResolveOutcome::NsRule(answer.clone(), rule));
     assert_eq!(added(&layer), 0, "규칙이 붙은 답의 주소를 넣으면 안 됩니다");
+    layer.watch(&request, &ResolveOutcome::Response(answer));
+    assert_eq!(added(&layer), 1, "대조군이 무효입니다");
 }
 
 #[cfg(target_os = "linux")]

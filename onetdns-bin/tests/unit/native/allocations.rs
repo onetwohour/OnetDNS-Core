@@ -1,6 +1,8 @@
 use super::*;
 use crate::generation::testing::QueryHandler;
 use onetdns_core::test_alloc;
+use onetdns_core::test_sockets::udp_server;
+use onetdns_forward::{ForwardError, Upstream};
 use onetdns_proto::Writer;
 use onetdns_runtime::{Asker, LaneDisposition, LaneSink, Now, Tag, SERVER_UDP_MAX};
 
@@ -121,6 +123,23 @@ fn a_busy_lane_reuses_what_held_its_queries() {
     );
 }
 
+fn sealing_to_the_silent() -> Arc<Forwarder> {
+    let provider = onetdns_dnscrypt::Provider::generate("2.dnscrypt-cert.test", 86_400);
+    let key = provider.provider_public_key();
+    let certified = udp_server(([127, 0, 0, 1], 0), move |request| {
+        let answer = provider.cert_txt_response(&request.try_encode().ok()?)?;
+        Message::parse(&answer).ok()
+    });
+    let upstream = Upstream::dnscrypt(certified, "2.dnscrypt-cert.test", key, None);
+    let forwarder = Forwarder::with_upstreams(vec![upstream], Duration::from_millis(800));
+    let forwarder = Arc::new(forwarder);
+    assert_eq!(
+        forwarder.resolve(&q("first")).err(),
+        Some(ForwardError::Timeout)
+    );
+    forwarder
+}
+
 #[test]
 fn a_query_that_waits_takes_no_more_than_its_room() {
     use onetdns_core::upstream::EXCHANGE_BYTES;
@@ -131,9 +150,15 @@ fn a_query_that_waits_takes_no_more_than_its_room() {
     const WAITING: usize = 512;
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let name = ["a".repeat(63), "b".repeat(63), "c".repeat(63)].join(".");
-    for parity in [Parity::Recurse, Parity::Forward] {
-        let upstream = silent.local_addr().unwrap();
-        let (server, _stats) = parity_server_recording(upstream, parity);
+    let upstream = silent.local_addr().unwrap();
+    let sealed = server_over("", Base::Forward(sealing_to_the_silent()));
+    for (what, server) in [
+        ("recurse", parity_server_with(upstream, Parity::Recurse)),
+        ("forward", parity_server_with(upstream, Parity::Forward)),
+        ("dnscrypt", sealed),
+    ] {
+        let (recorder, _stats) = querylog_recorder();
+        let server = server.with_recorder(Some(recorder));
         let poller = onetdns_core::poll::Poller::new().unwrap();
         let mut lane = server.lane(&poller);
         let mut writer = Writer::with_limit(SERVER_UDP_MAX);
@@ -149,7 +174,7 @@ fn a_query_that_waits_takes_no_more_than_its_room() {
         let each = kept / WAITING;
         assert!(
             each <= EXCHANGE_BYTES - KERNEL,
-            "질의 하나가 {each}바이트를 쥡니다"
+            "질의 하나가 {each}바이트를 쥡니다: {what}"
         );
     }
 }

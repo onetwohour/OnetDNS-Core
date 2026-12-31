@@ -1,5 +1,4 @@
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::time::Instant;
 
 use onetdns_core::poll::Poller;
@@ -11,9 +10,8 @@ use onetdns_runtime::LaneDisposition;
 use super::*;
 use crate::cache::testing::*;
 use crate::cache::CacheLayer;
-use crate::native::backend::Resolver;
-use crate::native::testing::{server_over, TestLane};
-use crate::native::ResolveOutcome;
+use crate::native::testing::{ruled, server_over, TestLane};
+use crate::native::{Base, ResolveFailure, ResolveOutcome};
 use crate::resolver::testing::{over, Over};
 
 const TTL: u32 = 10;
@@ -25,33 +23,29 @@ const RULES: StaleRules = StaleRules {
 };
 const PATIENCES: [Option<Duration>; 3] = [None, Some(Duration::from_secs(5)), Some(Duration::ZERO)];
 
-fn said(request: &Message, rcode: ResponseCode) -> ResolveOutcome {
-    ResolveOutcome::Response(reply(request, rcode.0, false, Default::default()))
+fn said(request: &Message, rcode: ResponseCode) -> Option<Message> {
+    Some(reply(request, rcode.0, false, Default::default()))
 }
 
-fn servfail(request: &Message) -> ResolveOutcome {
+fn servfail(request: &Message) -> Option<Message> {
     said(request, ResponseCode::ServFail)
 }
 
-fn refused(request: &Message) -> ResolveOutcome {
+fn refused(request: &Message) -> Option<Message> {
     said(request, ResponseCode::Refused)
 }
 
-fn no_name(request: &Message) -> ResolveOutcome {
+fn no_name(request: &Message) -> Option<Message> {
     said(request, ResponseCode::NXDomain)
 }
 
-fn no_data(request: &Message) -> ResolveOutcome {
+fn no_data(request: &Message) -> Option<Message> {
     said(request, ResponseCode::NoError)
 }
 
-fn ruled(request: &Message) -> ResolveOutcome {
-    ResolveOutcome::NsRule(address(request, 300, NEW), FilterVerdict::Drop)
-}
-
-fn caching(upstream: Arc<Upstream>, rules: StaleRules) -> Over<CacheLayer> {
+fn caching(upstream: impl Into<Base>, rules: StaleRules) -> Over<CacheLayer> {
     let cache = CacheLayer::new(1024, 1, 0, 86_400, 0, 86_400);
-    over(upstream, cache.with_renewal(None, Some(rules)))
+    over(upstream.into(), cache.with_renewal(None, Some(rules)))
 }
 
 fn keep_old(layer: &CacheLayer, request: &Message, over: u64) {
@@ -208,14 +202,17 @@ fn a_failure_starts_the_window_over_only_when_asked_to() {
 
 #[test]
 fn a_denial_or_an_answer_with_a_rule_ends_the_stale_answer() {
-    let answers: [(&str, Say); 3] = [
-        ("NXDOMAIN", no_name),
-        ("no data", no_data),
-        ("name server rule", ruled),
+    let answers = [
+        ("NXDOMAIN", Upstream::new(no_name).into()),
+        ("no data", Upstream::new(no_data).into()),
+        (
+            "name server rule",
+            ruled(|request| address(request, 300, NEW)),
+        ),
     ];
-    for (what, say) in answers {
+    for (what, base) in answers {
         for patience in PATIENCES {
-            let layer = caching(Upstream::new(say), StaleRules { patience, ..RULES });
+            let layer = caching(Base::clone(&base), StaleRules { patience, ..RULES });
             let request = query("gone.example");
             keep_old(&layer, &request, 1);
 
@@ -280,7 +277,7 @@ fn an_answer_still_good_is_not_given_as_a_stale_one() {
         Duration::ZERO,
     );
     let handle = layer.handle();
-    let mut lost = no_answer(&request);
+    let mut lost = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
     handle.keep(handle.epoch(), &request, &mut lost);
     assert!(matches!(lost, ResolveOutcome::Failure(_)));
 }

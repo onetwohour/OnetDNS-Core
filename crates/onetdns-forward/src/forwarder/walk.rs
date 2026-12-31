@@ -121,7 +121,7 @@ impl Walk {
         }
     }
 
-    pub(crate) fn left(&self) -> usize {
+    fn left(&self) -> usize {
         self.order.len() - self.taken
     }
 
@@ -155,7 +155,7 @@ impl Walk {
         self.choose(upstream, result)
     }
 
-    pub(crate) fn choose(
+    fn choose(
         &mut self,
         upstream: usize,
         result: Result<(Message, RespClass), ForwardError>,
@@ -192,7 +192,7 @@ impl Walk {
 }
 
 /// Counting referrals as success would keep an upstream that cannot answer on top.
-pub(crate) fn account(
+fn account(
     upstream: &Upstream,
     stat: &UpstreamStat,
     elapsed: Duration,

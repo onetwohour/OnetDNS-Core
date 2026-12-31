@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -14,18 +13,13 @@ use onetdns_quic::{
 };
 use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
 
-use crate::connect::{outgoing_bind, SourcedPool};
-use crate::deadline::deadline_after;
+use crate::connect::outgoing_bind;
 use crate::reply::Reply;
-use crate::trust::{tls_cache_scope, Clearance, TlsCacheScope};
-use crate::{note_upstream_connect_failure, validate_response, ForwardError, Lost};
+use crate::trust::{Clearance, TlsCacheScope};
+use crate::{validate_response, ForwardError, Lost};
 
 /// A flood cannot hold the caller; poll reports the socket again while more waits.
 const READS_PER_PUMP: usize = 64;
-
-thread_local! {
-    static POOL: RefCell<SourcedPool<Key, QuicConn>> = RefCell::default();
-}
 
 static SESSIONS: LazyLock<Mutex<HashMap<Key, TlsSession>>> = LazyLock::new(Mutex::default);
 
@@ -72,87 +66,6 @@ pub(crate) struct Key {
     pub(crate) name: String,
     pub(crate) protocol: Protocol,
     pub(crate) scope: TlsCacheScope,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Server<'a> {
-    addr: SocketAddr,
-    name: &'a str,
-    path: &'a str,
-    protocol: Protocol,
-}
-
-impl<'a> Server<'a> {
-    pub(crate) fn doq(addr: SocketAddr, name: &'a str) -> Self {
-        Server {
-            addr,
-            name,
-            path: "",
-            protocol: Protocol::Doq,
-        }
-    }
-
-    pub(crate) fn doh3(addr: SocketAddr, name: &'a str, path: &'a str) -> Self {
-        Server {
-            addr,
-            name,
-            path,
-            protocol: Protocol::Doh3,
-        }
-    }
-}
-
-/// 429 and 503 ask clients not to retry at once.
-pub(crate) fn exchange(
-    server: Server<'_>,
-    wire: &[u8],
-    request: &Message,
-    timeout: Duration,
-    trust: &Arc<TrustStore>,
-) -> Result<Message, ForwardError> {
-    let deadline = deadline_after(timeout);
-    let key = Key {
-        addr: server.addr,
-        name: server.name.to_string(),
-        protocol: server.protocol,
-        scope: tls_cache_scope(trust),
-    };
-    let mut kept = POOL.with_borrow_mut(|pool| {
-        pool.retire_moved();
-        pool.remove(&key)
-    });
-    kept.take_if(|conn| !conn.still_open(Instant::now()));
-    let mut retried = false;
-    loop {
-        let reused = kept.is_some();
-        let mut conn = match kept.take() {
-            Some(conn) => conn,
-            None => QuicConn::open(key.clone(), trust, Instant::now())?,
-        };
-        let lost = match conn.ask(server, wire, request, deadline) {
-            Ok(answer) => {
-                if conn.takes_queries() {
-                    POOL.with_borrow_mut(|pool| pool.insert(key, conn));
-                }
-                return answer;
-            }
-            Err(lost) => lost,
-        };
-        let label = server.protocol.label();
-        if !conn.is_up() {
-            note_upstream_connect_failure(label, server.addr, server.name, &lost.error);
-        }
-        if retried || !lost.asks_again(reused) || Instant::now() >= deadline {
-            return Err(lost.error);
-        }
-        retried = true;
-        onetdns_core::debug!(event = "forward.conn_retry",
-            transport = label,
-            addr = %server.addr,
-            reason = ?lost.error,
-            "Could not reuse the existing connection; retrying on a new one"
-        );
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -581,16 +494,6 @@ impl QuicConn {
         self.created.checked_add(Duration::from_millis(due))
     }
 
-    pub(crate) fn wait(&self, until: Instant) -> Result<(), ForwardError> {
-        let by = self.wake_by().map_or(until, |at| at.min(until));
-        let left = by.saturating_duration_since(Instant::now());
-        match self.checking() {
-            Some(check) => poll::readable(check, left)?,
-            None => poll::readable(self.socket(), left)?,
-        };
-        Ok(())
-    }
-
     pub(crate) fn poll_answer(
         &mut self,
         stream: u64,
@@ -613,27 +516,6 @@ impl QuicConn {
             self.reject();
         }
         Some(answer)
-    }
-
-    fn ask(
-        &mut self,
-        server: Server<'_>,
-        wire: &[u8],
-        request: &Message,
-        deadline: Instant,
-    ) -> Result<Result<Message, ForwardError>, Lost> {
-        let stream = self.send(wire, server.name, server.path)?;
-        self.flush(Instant::now())?;
-        loop {
-            self.wait(deadline)?;
-            let now = Instant::now();
-            if let Some(answer) = self.poll_answer(stream, request, now) {
-                return answer;
-            }
-            if now >= deadline {
-                return Err(ForwardError::Timeout.into());
-            }
-        }
     }
 }
 
