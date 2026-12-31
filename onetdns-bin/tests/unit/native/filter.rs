@@ -1201,8 +1201,6 @@ fn domain_needed_blocks_dotless_forward() {
 
 #[test]
 fn each_answered_query_counts_its_rule_once() {
-    use onetdns_runtime::WireDisposition;
-
     let (backend, cache) = fixed_answer_cache();
     let engine = onetdns_filter::build_from_str(
         "||blocked.example^\n@@||allowed.example^",

@@ -2,15 +2,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use onetdns_proto::{Edns, Message, Writer};
 
-use crate::{Transmit, Transport};
+use crate::Transport;
 
 pub const SERVER_UDP_MAX: usize = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD as usize;
 
 /// RFC 1035's limit without EDNS.
 pub const NON_EDNS_UDP_MAX: usize = 512;
-
-/// 48 bytes of its length go to the envelope, and padding fills up a multiple of 64.
-pub const DNSCRYPT_TCP_MAX: usize = (u16::MAX as usize - 48) / 64 * 64 - 1;
 
 pub fn encode_for<'w>(
     transport: Transport,
@@ -18,14 +15,11 @@ pub fn encode_for<'w>(
     response: &Message,
     writer: &'w mut Writer,
 ) -> &'w [u8] {
+    let limit = answer_limit(transport, request, writer);
     match transport {
-        Transport::Do53Udp => encode_limited(request, response, writer),
-        // The query packet limits the answer; EDNS does not.
-        Transport::DnsCryptUdp => {
-            let limit = writer.limit();
+        Transport::Do53Udp | Transport::DnsCryptUdp | Transport::DnsCryptTcp => {
             encode_within(request, response, writer, limit)
         }
-        Transport::DnsCryptTcp => encode_within(request, response, writer, DNSCRYPT_TCP_MAX),
         _ => {
             if !encode(response, writer) {
                 let encoded = encode(&encoding_failure_response(request, response), writer);
@@ -36,44 +30,12 @@ pub fn encode_for<'w>(
     }
 }
 
-pub struct Datagram<'a> {
-    request: &'a Message,
-    writer: &'a mut Writer,
-    limit: usize,
-}
-
-impl<'a> Datagram<'a> {
-    pub fn new(request: &'a Message, writer: &'a mut Writer) -> Self {
-        Self::within(request, writer, max_udp(request))
+/// A DNSCrypt packet limits its answer; EDNS does not.
+pub fn answer_limit(transport: Transport, request: &Message, writer: &Writer) -> usize {
+    match transport {
+        Transport::Do53Udp => writer.limit().min(max_udp(request)),
+        _ => writer.limit(),
     }
-
-    /// DNSCrypt limits by the query packet, not by EDNS.
-    pub fn within(request: &'a Message, writer: &'a mut Writer, limit: usize) -> Self {
-        Datagram {
-            request,
-            writer,
-            limit,
-        }
-    }
-}
-
-impl Transmit for Datagram<'_> {
-    fn send(&mut self, response: &Message) -> Option<&[u8]> {
-        Some(encode_within(
-            self.request,
-            response,
-            self.writer,
-            self.limit,
-        ))
-    }
-}
-
-pub fn encode_limited<'w>(
-    request: &Message,
-    response: &Message,
-    writer: &'w mut Writer,
-) -> &'w [u8] {
-    encode_within(request, response, writer, max_udp(request))
 }
 
 fn encode_within<'w>(

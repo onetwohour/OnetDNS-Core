@@ -124,8 +124,6 @@ fn bench_native_feature_snapshot_reuse() {
 
 #[test]
 fn one_query_loads_the_feature_set_once() {
-    use onetdns_runtime::WireDisposition;
-
     let zones = Arc::new(SnapshotCell::new(Arc::new(
         onetdns_authority::ZoneStore::new(),
     )));
@@ -234,8 +232,6 @@ fn a_new_chain_comes_with_its_own_cache() {
 
 #[test]
 fn a_new_chain_applies_the_new_ttl_policy() {
-    use onetdns_runtime::WireDisposition;
-
     let server = server_over("", Chain::default());
     let request = Message::query(1, ApName::from_str("ttl-swap.example").unwrap(), ApRt::A);
     let packet = request.try_encode().unwrap();

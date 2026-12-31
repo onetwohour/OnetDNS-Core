@@ -8,9 +8,8 @@ use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::isolation::catch_request;
 use onetdns_core::memory::{Budget, Buffer};
 use onetdns_core::pace::MESSAGE_DEADLINE;
-use onetdns_proto::Message;
 use onetdns_runtime::stream::{Service, Session, StreamConfig, Streams};
-use onetdns_runtime::{Handler, RequestCtx};
+use onetdns_runtime::Handler;
 
 use super::connection::ControlConnection;
 use super::http::{answer, overloaded, too_large, ConnInfo, Outcome, Response};
@@ -123,17 +122,14 @@ pub fn control_streams() -> io::Result<Streams> {
         loops: 1,
         pin_cores: false,
         connections: ConnectionLimiter::of_management().clone(),
+        ..StreamConfig::default()
     };
     Streams::start(Arc::new(NoQueries), &config)
 }
 
 struct NoQueries;
 
-impl Handler for NoQueries {
-    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        None
-    }
-}
+impl Handler for NoQueries {}
 
 #[cfg(test)]
 #[path = "../../tests/unit/api/serve.rs"]

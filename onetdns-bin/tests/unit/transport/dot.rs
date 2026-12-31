@@ -63,7 +63,14 @@ fn dot_declined_query_closes_without_an_error() {
     let listener = listen(Dot, handler());
     let before = error_count("dot", "connection");
     let mut client = TlsClient::of(&listener);
-    client.send(&framed(1, "zone.test", RecordType(252)));
+    let refusal = {
+        client.send(&framed(1, "zone.test", RecordType(252)));
+        client.message().unwrap().header
+    };
+    assert_eq!((refusal.id, refusal.rcode), (1, ResponseCode::Refused.0));
+    let mut response = framed(2, "response.test", RecordType::A);
+    response[4] |= 0x80;
+    client.send(&response);
     client.assert_closed_with_notice();
     assert_eq!(error_count("dot", "connection"), before);
 }

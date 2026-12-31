@@ -49,37 +49,6 @@ impl Resolver for FailBackend {
     }
 }
 
-struct Stream {
-    wire: Vec<u8>,
-    offered: usize,
-    room: usize,
-}
-
-impl Stream {
-    fn open() -> Self {
-        Self::taking(usize::MAX)
-    }
-
-    fn taking(room: usize) -> Self {
-        Stream {
-            wire: Vec::new(),
-            offered: 0,
-            room,
-        }
-    }
-}
-
-impl onetdns_runtime::Transmit for Stream {
-    fn send(&mut self, response: &Message) -> Option<&[u8]> {
-        self.offered += 1;
-        if self.offered > self.room {
-            return None;
-        }
-        self.wire = response.try_encode().ok()?;
-        Some(&self.wire)
-    }
-}
-
 struct FixedRcode(u16);
 
 impl Resolver for FixedRcode {

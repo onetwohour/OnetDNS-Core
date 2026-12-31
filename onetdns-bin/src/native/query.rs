@@ -246,87 +246,14 @@ impl NativeServer {
     }
 
     /// A query that passes has exactly one question.
-    #[expect(clippy::too_many_lines)]
     pub(super) fn admit<'r>(
         &'r self,
         cx: &Cx<'_, '_>,
         request: &'r Message,
-        ctx: &RequestCtx,
         f: &'r NativeFeatures,
         client: FilterClient<'r, 'r>,
         acl: AclDecision,
     ) -> Stage<QueryScope<'r>> {
-        if request.header.response {
-            return ControlFlow::Break(None);
-        }
-
-        if request.header.opcode == 4 || request.header.opcode == 5 {
-            // A wrong ZCLASS on UPDATE is NOTAUTH, not a format error (RFC 2136).
-            let valid_zone_question = request.questions.len() == 1
-                && request.questions[0].qtype == ApRt::SOA
-                && (request.header.opcode == 5 || request.questions[0].qclass == DnsClass::IN);
-            if !valid_zone_question {
-                return ControlFlow::Break(Some(edns_error_resp(
-                    request,
-                    ResponseCode::FormErr,
-                    f.edns_buffer,
-                )));
-            }
-        }
-
-        if request.header.opcode == 4 || request.header.opcode == 5 {
-            if acl == AclDecision::Deny {
-                let zone = &request.questions[0];
-                cx.log
-                    .rec(&client, Action::Denied, Some(&zone.name), Some(zone.qtype));
-                let edns = with_ede(
-                    None,
-                    request,
-                    f.edns_buffer,
-                    onetdns_proto::ede_code::PROHIBITED,
-                    "access denied by ACL",
-                );
-                return ControlFlow::Break(Some(finalize(
-                    error_resp(request, ResponseCode::Refused),
-                    edns,
-                )));
-            }
-            if self.rate_limiters.check(&client) == RateDecision::Throttle {
-                cx.log.rec_rc(
-                    &client,
-                    Action::Throttled,
-                    request.questions.first().map(|question| &question.name),
-                    request.questions.first().map(|question| question.qtype),
-                    ResponseCode::ServFail,
-                );
-                let edns = with_ede(
-                    None,
-                    request,
-                    f.edns_buffer,
-                    onetdns_proto::ede_code::PROHIBITED,
-                    "query rate limit exceeded",
-                );
-                return ControlFlow::Break(Some(finalize(
-                    error_resp(request, ResponseCode::ServFail),
-                    edns,
-                )));
-            }
-        }
-
-        if request.header.opcode == 5 {
-            return ControlFlow::Break(self.handle_update(cx.log, request, ctx, &client));
-        }
-
-        if request.header.opcode == 4 {
-            return ControlFlow::Break(self.handle_notify(request, ctx));
-        }
-        if request.header.opcode != 0 {
-            return ControlFlow::Break(Some(edns_error_resp(
-                request,
-                ResponseCode::NotImp,
-                f.edns_buffer,
-            )));
-        }
         if request.questions.len() != 1 {
             // RFC 9619 forbids QDCOUNT above 1, in this response too.
             let mut response = edns_error_resp(request, ResponseCode::FormErr, f.edns_buffer);
@@ -1038,11 +965,19 @@ pub(super) fn for_resolver<'r>(request: &'r Message, name: &ApName) -> Cow<'r, M
     {
         return Cow::Borrowed(request);
     }
-    let mut asked = request.clone();
+    let mut asked = Message {
+        header: request.header.clone(),
+        questions: request.questions.clone(),
+        additionals: request
+            .opt()
+            .map(strip_client_hop_edns)
+            .into_iter()
+            .collect(),
+        ..Message::default()
+    };
     for question in &mut asked.questions {
         question.name.clone_from(name);
     }
-    strip_client_hop_edns(&mut asked);
     asked.header.recursion_available = false;
     asked.header.rcode = 0;
     Cow::Owned(asked)
@@ -1053,23 +988,15 @@ fn ends_here(record: &ApRecord) -> bool {
         || Edns::options_in(record).any(|(code, _)| is_client_hop_option(code))
 }
 
-fn strip_client_hop_edns(request: &mut Message) {
-    request
-        .additionals
-        .retain(|record| record.rtype != ApRt(250));
-    for record in &mut request.additionals {
-        if !Edns::options_in(record).any(|(code, _)| is_client_hop_option(code)) {
-            continue;
-        }
-        let Some(mut edns) = Edns::from_record(record) else {
-            continue;
-        };
-        edns.options
-            .retain(|(code, _)| !is_client_hop_option(*code));
-        *record = edns
-            .try_to_record()
-            .expect("A record with EDNS options removed cannot be larger than the original");
-    }
+fn strip_client_hop_edns(opt: &ApRecord) -> ApRecord {
+    let edns = Edns::from_record(opt).filter(|_| ends_here(opt));
+    let Some(mut edns) = edns else {
+        return opt.clone();
+    };
+    edns.options
+        .retain(|(code, _)| !is_client_hop_option(*code));
+    edns.try_to_record()
+        .expect("A record with EDNS options removed cannot be larger than the original")
 }
 
 /// RFC 6891. `Err` is the BADVERS response.

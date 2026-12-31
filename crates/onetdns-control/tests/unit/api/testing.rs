@@ -6,9 +6,8 @@ use std::time::Duration;
 use onetdns_core::memory::Budget;
 use onetdns_core::test_sockets::deadline_connect;
 use onetdns_core::{json, HttpsOrigin, MutexExt, SnapshotCell};
-use onetdns_proto::Message;
 use onetdns_runtime::stream::{StreamListener, Streams};
-use onetdns_runtime::{Handler, RequestCtx};
+use onetdns_runtime::Handler;
 
 use crate::api::audit::AuditLog;
 use crate::api::auth::{Auth, Refusal, Role};
@@ -26,11 +25,7 @@ pub(super) const ISSUED_ID: &str =
 
 pub(super) struct NoQueries;
 
-impl Handler for NoQueries {
-    fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        None
-    }
-}
+impl Handler for NoQueries {}
 
 pub(super) struct Served {
     pub(super) server: Arc<ControlServer>,

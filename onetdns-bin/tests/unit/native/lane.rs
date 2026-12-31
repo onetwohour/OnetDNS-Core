@@ -11,10 +11,10 @@ use onetdns_core::workers::{Closures, Pool as WorkerPool};
 use onetdns_core::{BlockResponse, RateDecision, RateLimiter, SnapshotCell};
 use onetdns_filter::{BlockEngine, SharedFilter};
 use onetdns_proto::{
-    DnsClass, Edns, Name as ApName, RData as ApRData, Record as ApRecord, ResponseCode,
+    DnsClass, Edns, Name as ApName, RData as ApRData, Record as ApRecord, RecordType, ResponseCode,
 };
 use onetdns_recurse::Recursor;
-use onetdns_runtime::{Handler, Transport, SERVER_UDP_MAX};
+use onetdns_runtime::{Transport, SERVER_UDP_MAX};
 use onetdns_security::{CookieKeeper, IpAcl};
 
 use crate::cache::wire::WireEntryFactory;
@@ -95,7 +95,67 @@ fn a_dropped_client_gets_no_answer_and_starts_no_resolution() {
 }
 
 #[test]
-fn a_lane_leaves_only_what_reads_the_packet_or_blocks_on_more_than_an_answer() {
+fn a_dropped_query_is_not_taken_for_one_there_is_no_room_for() {
+    let (mut server, _) = lane_server(SILENT, no_rules());
+    let dropped = vec!["192.0.2.9/32".parse().unwrap()];
+    server.acl = Arc::new(IpAcl::allow_all().with_drop(dropped));
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    static NONE_LEFT: Pool = Pool::new(|| 0);
+    lane.net.limit_to(&NONE_LEFT);
+    assert_eq!(lane.submit(&q("only.")), LaneDisposition::Submitted);
+    assert_eq!(lane.submit(&q("other.")), LaneDisposition::Full);
+    let from = RequestCtx {
+        src: "192.0.2.9:5353".parse().unwrap(),
+        ..ctx()
+    };
+    assert_eq!(
+        lane.submit_from(&q("dropped."), &from),
+        LaneDisposition::Respond,
+        "버린 질의를 자리가 날 때까지 다시 묻습니다"
+    );
+    assert!(lane.out.sent.is_empty());
+}
+
+#[test]
+fn a_query_waits_with_no_more_than_answers_it() {
+    let record = || ApRecord::new(ApName::root(), 60, ApRData::A(Ipv4Addr::LOCALHOST));
+    let asked = with_options(q("ok."), &[(OPT_NSID, &[])]);
+    let mut request = asked.clone();
+    request.answers.push(record());
+    request.authorities.push(record());
+    request.additionals.insert(0, record());
+    keep_what_answers(&mut request);
+    assert_eq!(request.try_encode(), asked.try_encode());
+
+    let mut transfer = ask("zone.", RecordType(251));
+    transfer.answers.push(record());
+    transfer.authorities.push(record());
+    keep_what_answers(&mut transfer);
+    assert_eq!((transfer.answers.len(), transfer.authorities.len()), (0, 1));
+}
+
+#[test]
+fn a_query_kept_whole_is_counted_whole() {
+    let (server, _) = lane_server(SILENT, no_rules());
+    let notify = edited(|request| request.header.opcode = 4);
+    for (request, raw) in [(q("ok."), false), (notify, true)] {
+        let wire = request.try_encode().unwrap();
+        let packet = WirePacket::new(&wire, &server.features);
+        let (ctx, received) = (ctx(), Instant::now());
+        let asker = Asker {
+            src: ctx.src,
+            transport: ctx.transport,
+            limit: 0,
+            tag: Tag::default(),
+        };
+        let bytes = request.footprint() + if raw { wire.len() } else { 0 };
+        let query = LaneQuery::new(&packet, request, &ctx, asker, received);
+        assert_eq!(query.bytes(), bytes);
+    }
+}
+
+fn server_with_local_names() -> NativeServer {
     let (server, _) = lane_server(SILENT, no_rules());
     update_features(&server, |features| {
         features.ddr_enabled = true;
@@ -103,18 +163,39 @@ fn a_lane_leaves_only_what_reads_the_packet_or_blocks_on_more_than_an_answer() {
         features.lease_names = Some(lan_lease_scope());
         features.ipset_names = Some(video_names());
     });
-    let ask = |name: &str, qtype| Message::query(7, ApName::from_str(name).unwrap(), qtype);
-    let edit = |edit: fn(&mut Message)| {
-        let mut request = q("edited.example");
-        edit(&mut request);
-        request
+    server
+}
+
+fn ask(name: &str, qtype: RecordType) -> Message {
+    Message::query(7, ApName::from_str(name).unwrap(), qtype)
+}
+
+fn edited(edit: impl FnOnce(&mut Message)) -> Message {
+    let mut request = q("edited.example");
+    edit(&mut request);
+    request
+}
+
+#[test]
+fn a_lane_leaves_only_a_transfer_over_a_stream() {
+    let server = server_with_local_names();
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let tcp = RequestCtx {
+        transport: Transport::Do53Tcp,
+        ..ctx()
     };
+    let [ixfr, axfr] = [251, 252].map(|qtype| ask("zone.example", RecordType(qtype)));
+    for transfer in [&ixfr, &axfr] {
+        assert_eq!(lane.submit_from(transfer, &tcp), LaneDisposition::Transfer);
+    }
+
     let padding = [0; MAX_LARGE_QUERY_BYTES];
-    let long = with_options(
-        q("long.example"),
-        &[(onetdns_proto::EDNS_PADDING, &padding)],
-    );
-    let signed = edit(|query| {
+    let padding = [(onetdns_proto::EDNS_PADDING, &padding[..])];
+    let long = with_options(q("long.example"), &padding);
+    let notify = edited(|query| query.header.opcode = 4);
+    let unknown = edited(|query| query.header.opcode = 2);
+    let tsig_first = edited(|query| {
         query.additionals.push(ApRecord {
             name: ApName::from_str("client-key").unwrap(),
             rtype: RecordType(250),
@@ -125,61 +206,54 @@ fn a_lane_leaves_only_what_reads_the_packet_or_blocks_on_more_than_an_answer() {
         let opt = Edns::default().try_to_record().unwrap();
         query.additionals.push(opt);
     });
+    let mut broken = q("broken.example").try_encode().unwrap();
+    broken.truncate(20);
+    use ResponseCode as Rcode;
+    for (what, packet, rcode) in [
+        ("너무 긴 질의", long.try_encode(), None),
+        ("UDP 로 온 IXFR", ixfr.try_encode(), Some(Rcode::Refused)),
+        ("UDP 로 온 AXFR", axfr.try_encode(), Some(Rcode::Refused)),
+        (
+            "영역 없는 NOTIFY",
+            notify.try_encode(),
+            Some(Rcode::FormErr),
+        ),
+        ("모르는 opcode", unknown.try_encode(), Some(Rcode::NotImp)),
+        ("앞선 TSIG", tsig_first.try_encode(), Some(Rcode::FormErr)),
+        ("잘린 질의", Ok(broken), Some(Rcode::FormErr)),
+    ] {
+        lane.out.sent.clear();
+        let disposition = lane.submit_packet(&packet.unwrap(), &ctx());
+        assert_eq!(disposition, LaneDisposition::Respond, "{what}");
+        let answered = lane.out.sent.first().map(|answer| answer.header.rcode);
+        assert_eq!(answered, rcode.map(|rcode| rcode.0), "{what}");
+    }
+}
+
+#[test]
+fn a_lane_waits_only_for_what_another_host_must_answer() {
+    let server = server_with_local_names();
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
-    for (what, request) in [
-        ("너무 긴 질의", long),
-        ("IXFR", ask("zone.example", RecordType(251))),
-        ("AXFR", ask("zone.example", RecordType(252))),
-        ("NOTIFY", edit(|query| query.header.opcode = 4)),
-        ("마지막이 아닌 TSIG", signed),
-    ] {
-        assert_eq!(
-            lane.submit(&request),
-            LaneDisposition::Fallback,
-            "레인이 맡았습니다: {what}"
-        );
-    }
     let mut signed_any = ask("signed.example", RecordType::ANY);
     let edns = Edns {
         dnssec_ok: true,
         ..Edns::default()
     };
     signed_any.additionals.push(edns.try_to_record().unwrap());
+    let chaos = edited(|query| query.questions[0].qclass = DnsClass(3));
+    let twice = edited(|query| query.questions.push(query.questions[0].clone()));
     for (what, request, taken) in [
-        (
-            "보통 이름",
-            q("ordinary.example"),
-            LaneDisposition::Submitted,
-        ),
-        (
-            "임대 이름",
-            ask("Printer.lan", RecordType::AAAA),
-            LaneDisposition::Submitted,
-        ),
-        (
-            "ipset 이름",
-            q("cdn.video.example"),
-            LaneDisposition::Submitted,
-        ),
-        ("DO 를 켠 ANY", signed_any, LaneDisposition::Submitted),
-        (
-            "최소 ANY",
-            ask("any.example", RecordType::ANY),
-            LaneDisposition::Respond,
-        ),
-        (
-            "CHAOS",
-            edit(|query| query.questions[0].qclass = DnsClass(3)),
-            LaneDisposition::Respond,
-        ),
-        (
-            "질문 두 개",
-            edit(|query| query.questions.push(query.questions[0].clone())),
-            LaneDisposition::Respond,
-        ),
+        ("보통 이름", q("ordinary.example"), true),
+        ("임대 이름", ask("Printer.lan", RecordType::AAAA), true),
+        ("ipset 이름", q("cdn.video.example"), true),
+        ("DO 를 켠 ANY", signed_any, true),
+        ("최소 ANY", ask("any.example", RecordType::ANY), false),
+        ("CHAOS", chaos, false),
+        ("질문 두 개", twice, false),
     ] {
-        assert_eq!(lane.submit(&request), taken, "{what}");
+        let submitted = lane.submit(&request) == LaneDisposition::Submitted;
+        assert_eq!(submitted, taken, "{what}");
     }
 }
 
@@ -305,7 +379,11 @@ fn a_query_costs_one_token_whichever_path_answers_it() {
 
     let mut transfer = q("ok.example");
     transfer.questions[0].qtype = RecordType(252);
-    assert_eq!(lane.submit(&transfer), LaneDisposition::Fallback);
+    let tcp = RequestCtx {
+        transport: Transport::Do53Tcp,
+        ..ctx()
+    };
+    assert_eq!(lane.submit_from(&transfer, &tcp), LaneDisposition::Transfer);
     assert_eq!(spent(), 0, "넘긴 질의가 레인에서 토큰을 썼습니다");
 
     update_features(&server, |features| features.inflight_max = 1);
@@ -368,6 +446,7 @@ fn a_full_lane_still_answers_what_is_stored() {
     lane.finish();
     static NONE_LEFT: Pool = Pool::new(|| 0);
     lane.net.limit_to(&NONE_LEFT);
+    assert_eq!(lane.submit(&q("only.")), LaneDisposition::Submitted);
     assert_eq!(lane.submit(&q("other.")), LaneDisposition::Full);
     assert_eq!(lane.submit(&stored), LaneDisposition::Respond);
     assert_eq!(addresses(&lane.out.sent[1]).len(), 1);
@@ -508,7 +587,7 @@ fn a_lane_rewrites_names_like_a_blocking_caller() {
         let request = with_options(request.clone(), &[(OPT_COOKIE, &[1; 8])]);
         let poller = Poller::new().unwrap();
         let mut lane = TestLane::new(&servers[0], &poller);
-        assert_ne!(lane.submit(&request), LaneDisposition::Fallback, "{name}");
+        lane.submit(&request);
         lane.finish();
         let blocking = blocking_answer(&servers[1], &request);
         let answer = lane.out.sent.remove(0);
@@ -541,9 +620,7 @@ fn a_lane_records_what_a_blocking_caller_does() {
         let request = q(qname);
 
         let (server, blocking_stats) = parity_server_recording(authority, parity);
-        let mut w = Writer::new();
-        let mut out = onetdns_runtime::Datagram::new(&request, &mut w);
-        assert!(server.respond(&request, &ctx(), Instant::now(), &mut out));
+        assert!(server.respond(&request, &ctx(), Instant::now()).is_some());
         let blocking_events = drain_recent(&blocking_stats);
 
         let (server, lane_stats) = parity_server_recording(authority, parity);
@@ -971,9 +1048,8 @@ fn an_upstream_that_only_blocks_is_asked_off_the_lane() {
     }
 }
 
-#[test]
-fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
-    let authority = udp_server(([127, 0, 0, 1], 0), |request| {
+fn wide_authority() -> SocketAddr {
+    udp_server(([127, 0, 0, 1], 0), |request| {
         let address = |last| ApRData::A(Ipv4Addr::new(192, 0, 2, last));
         let name = &request.questions[0].name;
         let more = if name.to_ascii_lower() == "wide" {
@@ -986,8 +1062,32 @@ fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
         response.answers.extend((2..=more).map(record));
         response.header.authoritative = true;
         response
-    });
-    let (server, _) = lane_server(authority, no_rules());
+    })
+}
+
+#[test]
+fn each_answer_is_cut_to_what_its_own_query_takes() {
+    let (server, _) = lane_server(wide_authority(), no_rules());
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let tcp = RequestCtx {
+        transport: Transport::Do53Tcp,
+        ..ctx()
+    };
+    let wide = q("wide.");
+    assert_eq!(lane.submit_from(&wide, &tcp), LaneDisposition::Submitted);
+    lane.writer.limit_to(512);
+    assert_eq!(lane.submit(&q("short.")), LaneDisposition::Submitted);
+    lane.finish();
+    let sizes = lane.out.sent.iter().map(|sent| sent.answers.len());
+    let mut sizes: Vec<_> = sizes.collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [1, 40]);
+}
+
+#[test]
+fn a_lane_answers_a_connection_in_full_and_keeps_only_what_fits_a_datagram() {
+    let (server, _) = lane_server(wide_authority(), no_rules());
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     let tcp = RequestCtx {

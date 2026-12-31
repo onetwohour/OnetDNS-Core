@@ -2,7 +2,9 @@ use super::*;
 use crate::cache::wire::WireEntryFactory;
 use crate::cache::CacheHandle;
 use crate::native::backend::Resolver;
+use crate::native::handler::{asks_transfer, WirePacket};
 use crate::native::net::LaneNet;
+use crate::native::observe::QueryLog;
 use crate::native::response::base_response;
 use crate::resolver::testing::{over, Over};
 use crate::testing::upstream_answering;
@@ -11,9 +13,11 @@ use onetdns_core::{BlockResponse, RateDecision};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;
 use onetdns_proto::Record as ApRecord;
-use onetdns_proto::{Edns, RData as ApRData, RecordType, ResponseCode};
+use onetdns_proto::{Edns, RData as ApRData, RecordType, ResponseCode, Writer};
 use onetdns_recurse::Recursor;
-use onetdns_runtime::{RequestCtx, Transport as RtTransport};
+use onetdns_runtime::{
+    Asker, LaneDisposition, LaneSink, Now, RequestCtx, Tag, Transport as RtTransport,
+};
 use onetdns_security::IpAcl;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::Rc;
@@ -117,6 +121,105 @@ impl NativeServer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WireDisposition {
+    Respond,
+    Fallback,
+}
+
+impl NativeServer {
+    pub(crate) fn handle_wire_local(
+        &self,
+        packet: &[u8],
+        ctx: &RequestCtx,
+        out: &mut Writer,
+        now: Now,
+    ) -> WireDisposition {
+        let packet = WirePacket::new(packet, &self.features);
+        if self.wire_local(&packet, ctx, out, now) {
+            WireDisposition::Respond
+        } else {
+            WireDisposition::Fallback
+        }
+    }
+
+    pub(crate) fn handle_wire(
+        &self,
+        packet: &[u8],
+        ctx: &RequestCtx,
+        out: &mut Writer,
+        now: Now,
+    ) -> WireDisposition {
+        let packet = WirePacket::new(packet, &self.features);
+        if self.wire_local(&packet, ctx, out, now) {
+            return WireDisposition::Respond;
+        }
+        let Some(stamp) = packet.stamp() else {
+            return WireDisposition::Fallback;
+        };
+        let request = Message::parse(packet.bytes).unwrap();
+        let features = packet.features();
+        let log = QueryLog::until_sent(self.events(), now.instant);
+        let cx = Cx::caller(&log);
+        let reply = finish_now(self.answer(&cx, features, &request, ctx));
+        let reply = reply.expect("답을 받을 클라이언트의 질의");
+        let transport = ctx.transport;
+        log.sent(self.write_reply(features, &request, transport, &reply, Some(stamp), out));
+        WireDisposition::Respond
+    }
+
+    pub(super) fn build_transfer(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        emit: &mut dyn FnMut(Message) -> bool,
+    ) -> bool {
+        let log = QueryLog::new(self.events(), Instant::now());
+        let features = self.features.load();
+        self.emit_transfer(&log, &features, request, ctx, emit)
+            .is_some()
+    }
+
+    pub(super) fn handle_multi(&self, request: &Message, ctx: &RequestCtx) -> Option<Vec<Message>> {
+        if !asks_transfer(request) {
+            return Some(vec![self.handle(request, ctx)?]);
+        }
+        let mut built = Vec::new();
+        let whole = self.build_transfer(request, ctx, &mut |message| {
+            built.push(message);
+            true
+        });
+        whole.then_some(built)
+    }
+
+    pub(super) fn handle_preencoded_stream(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        out: &mut Writer,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<bool> {
+        let log = QueryLog::until_sent(self.events(), Instant::now());
+        self.handle_cached_axfr_wire(&log, request, ctx, out, &mut |wire| {
+            let sent = emit(wire);
+            if sent {
+                log.sent(wire);
+            } else {
+                log.cut();
+            }
+            sent
+        })
+    }
+
+    pub(super) fn handle_unparsable(&self, packet: &[u8], ctx: &RequestCtx) -> Option<Message> {
+        let error = Message::parse(packet).expect_err("해석되지 않을 질의");
+        let mut out = Writer::with_limit(onetdns_runtime::NON_EDNS_UDP_MAX);
+        self.refuse_unreadable(packet, ctx, &error, &mut out);
+        let answered = !out.buf.is_empty();
+        answered.then(|| Message::parse(&out.buf).unwrap())
+    }
+}
+
 pub(super) fn update_features(server: &NativeServer, update: impl FnOnce(&mut NativeFeatures)) {
     let mut features = (*server.features.load()).clone();
     update(&mut features);
@@ -140,7 +243,7 @@ pub(crate) struct TestLane<'a> {
     pub(super) lane: Box<dyn onetdns_runtime::Lane + 'a>,
     pub(crate) net: Rc<LaneNet<'a>>,
     poller: &'a onetdns_core::poll::Poller,
-    writer: onetdns_proto::Writer,
+    pub(super) writer: Writer,
     pub(crate) out: Outbox,
 }
 
@@ -148,10 +251,18 @@ pub(crate) struct TestLane<'a> {
 pub(crate) struct Outbox {
     pub(crate) sent: Vec<Message>,
     pub(super) silent: usize,
+    pub(super) waiting: usize,
 }
 
-impl onetdns_runtime::LaneSink for Outbox {
-    fn answer(&mut self, _asker: &onetdns_runtime::Asker, wire: &[u8]) {
+impl LaneSink for Outbox {
+    fn answer(&mut self, _: &Asker, wire: &mut Vec<u8>) {
+        self.waiting -= 1;
+        self.keep(wire);
+    }
+}
+
+impl Outbox {
+    fn keep(&mut self, wire: &[u8]) {
         if wire.is_empty() {
             self.silent += 1;
             return;
@@ -168,40 +279,35 @@ impl<'a> TestLane<'a> {
             lane: Box::new(crate::native::lane::open(server, net.clone())),
             net,
             poller,
-            writer: onetdns_proto::Writer::new(),
+            writer: Writer::new(),
             out: Outbox::default(),
         }
     }
 
-    pub(crate) fn submit(&mut self, request: &Message) -> onetdns_runtime::LaneDisposition {
+    pub(crate) fn submit(&mut self, request: &Message) -> LaneDisposition {
         self.submit_from(request, &ctx())
     }
 
-    pub(super) fn submit_from(
-        &mut self,
-        request: &Message,
-        ctx: &RequestCtx,
-    ) -> onetdns_runtime::LaneDisposition {
-        use onetdns_runtime::{Asker, LaneDisposition, LaneSink, Now, Tag};
-        let packet = request.try_encode().unwrap();
+    pub(super) fn submit_from(&mut self, request: &Message, ctx: &RequestCtx) -> LaneDisposition {
+        self.submit_packet(&request.try_encode().unwrap(), ctx)
+    }
+
+    pub(super) fn submit_packet(&mut self, packet: &[u8], ctx: &RequestCtx) -> LaneDisposition {
         let (now, tag) = (Now::read(), Tag::default());
         self.writer.clear();
         let disposition = self
             .lane
-            .submit(&packet, ctx, tag, now.instant, now, &mut self.writer);
-        if disposition == LaneDisposition::Respond && !self.writer.buf.is_empty() {
-            let asker = Asker {
-                src: ctx.src,
-                transport: ctx.transport,
-                tag,
-            };
-            self.out.answer(&asker, &self.writer.buf);
+            .submit(packet, ctx, tag, now.instant, now, &mut self.writer);
+        match disposition {
+            LaneDisposition::Respond => self.out.keep(&self.writer.buf),
+            LaneDisposition::Submitted => self.out.waiting += 1,
+            LaneDisposition::Full | LaneDisposition::Transfer => {}
         }
         disposition
     }
 
     pub(crate) fn finish(&mut self) {
-        self.run_until(|lane| !lane.lane.busy());
+        self.run_until(|lane| lane.out.waiting == 0);
     }
 
     pub(super) fn run_until(&mut self, done: impl Fn(&Self) -> bool) {

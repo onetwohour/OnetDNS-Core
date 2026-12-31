@@ -15,7 +15,7 @@ use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
 use onetdns_quic::{h3, qpack, Connection};
 use onetdns_runtime::stream::{
-    PlainDns, Service, StreamConfig, StreamListener, Streams, TestSession,
+    PlainDns, QueryService, Service, StreamConfig, StreamListener, Streams, TestSession,
 };
 use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag};
 use onetdns_security::IpAcl;
@@ -80,10 +80,6 @@ pub(super) struct Taking {
 }
 
 impl Handler for Taking {
-    fn handle(&self, _: &Message, _: &RequestCtx<'_>) -> Option<Message> {
-        None
-    }
-
     fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
         Box::new(TakingLane(self))
     }
@@ -128,10 +124,6 @@ struct Weighed {
 }
 
 impl Handler for Weighed {
-    fn handle(&self, query: &Message, ctx: &RequestCtx<'_>) -> Option<Message> {
-        self.lane.handle(query, ctx)
-    }
-
     fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
         self.lane.lane(poller)
     }
@@ -208,6 +200,15 @@ pub(super) fn listen_on(
     handler: Arc<dyn Handler>,
 ) -> StreamListener {
     one_loop(handler).listen(vec![socket], service).unwrap()
+}
+
+pub(super) fn listen_queries(
+    socket: UdpSocket,
+    service: impl QueryService,
+    handler: Arc<dyn Handler>,
+) -> StreamListener<UdpSocket> {
+    let streams = one_loop(handler);
+    streams.listen_queries(vec![socket], service).unwrap()
 }
 
 pub(super) fn quic_service<P: quic::Protocol>(

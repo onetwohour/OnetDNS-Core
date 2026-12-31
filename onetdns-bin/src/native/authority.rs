@@ -6,22 +6,32 @@ mod xfr;
 
 pub use journal::ZoneJournal;
 pub use notify::{NotifyKick, NotifySources};
-pub(crate) use tsig::SeenSignatures;
+pub(crate) use tsig::{write_signed, SeenSignatures, TsigContext};
 pub use update::UpdateRule;
 
 use std::sync::atomic::Ordering;
 
 use onetdns_control::{Action, EventDiag, QueryName};
 use onetdns_core::{AclDecision, ClientInfo, RateDecision, RateLimiter};
-use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
+use onetdns_filter::FilterClient;
+use onetdns_proto::{
+    DnsClass, Message, Name as ApName, Record as ApRecord, RecordType as ApRt, ResponseCode,
+};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::native::handler::WirePacket;
 use crate::native::observe::{
     scanned_query_flags, wire_rcode, wire_response_flags, wire_size, QueryLog,
 };
-use crate::native::{records_resp, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN};
+use crate::native::response::{edns_error_resp, error_resp, finalize, with_ede};
+use crate::native::{
+    records_resp, Cx, NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN,
+};
 use crate::resolver::layers::authority_message;
+
+const NOTIFY: u8 = 4;
+
+const UPDATE: u8 = 5;
 
 impl NativeServer {
     pub(crate) fn serves_zone_for(&self, qname: &ApName) -> bool {
@@ -46,27 +56,25 @@ impl NativeServer {
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
-    ) -> onetdns_runtime::WireDisposition {
-        use onetdns_runtime::WireDisposition as Wire;
-
+    ) -> bool {
         let Some(store) = &self.authority_wire_path else {
-            return Wire::Fallback;
+            return false;
         };
         if !self.features.lanes_hint().authority {
-            return Wire::Fallback;
+            return false;
         }
         let Some(scanned) = packet.scanned() else {
-            return Wire::Fallback;
+            return false;
         };
         if !matches!(scanned.qtype, 1 | 28) {
-            return Wire::Fallback;
+            return false;
         }
         // An advertised size below this server's limit needs the truncation ladder.
         let bare_len = 12 + scanned.qname.len() + 4;
         let has_opt = match &scanned.edns {
             None => {
                 if packet.bytes.len() != bare_len {
-                    return Wire::Fallback;
+                    return false;
                 }
                 false
             }
@@ -76,13 +84,13 @@ impl NativeServer {
                     || usize::from(edns.udp_payload) < onetdns_runtime::SERVER_UDP_MAX
                     || packet.bytes.len() != bare_len + EMPTY_OPT_WIRE_LEN
                 {
-                    return Wire::Fallback;
+                    return false;
                 }
                 true
             }
         };
         if self.filter.wire_blocked() {
-            return Wire::Fallback;
+            return false;
         }
         // After every filter on content, so declined queries pay no load.
         let features = packet.features();
@@ -90,7 +98,7 @@ impl NativeServer {
             || self.safe_search.load(Ordering::Acquire)
             || (features.ddr_enabled && scanned.canonical_qname() == DDR_OWNER_WIRE)
         {
-            return Wire::Fallback;
+            return false;
         }
         let edns = has_opt.then_some(features.edns_buffer.0);
         let acl_trivially_allows = self.acl.is_trivially_allow();
@@ -103,7 +111,7 @@ impl NativeServer {
                 .check(client.as_ref().expect("non-trivial ACL needs client"))
                 != AclDecision::Allow
         {
-            return Wire::Fallback;
+            return false;
         }
         let id = u16::from_be_bytes(scanned.id);
         let request_flags = (u16::from(scanned.rd) << 8)
@@ -121,7 +129,7 @@ impl NativeServer {
             .load()
             .write_simple_response(scanned.canonical_qname(), &simple, out)
         {
-            return Wire::Fallback;
+            return false;
         }
         // RFC 1035 caps UDP at 512 bytes without EDNS, and this path cannot truncate.
         if edns.is_none()
@@ -129,21 +137,64 @@ impl NativeServer {
             && out.buf.len() > onetdns_runtime::NON_EDNS_UDP_MAX
         {
             out.clear();
-            return Wire::Fallback;
+            return false;
         }
         if self.rate_limiters.is_active() {
             // The limiter came on after the check above.
             let Some(client) = client.as_ref() else {
                 out.clear();
-                return Wire::Fallback;
+                return false;
             };
             if self.rate_limiters.check(client) == RateDecision::Throttle {
                 out.clear();
-                return Wire::Fallback;
+                return false;
             }
         }
         self.record_authority_wire(ctx, scanned, client, out, now);
-        Wire::Respond
+        true
+    }
+
+    pub(super) async fn answer_opcode(
+        &self,
+        cx: &Cx<'_, '_>,
+        request: &Message,
+        ctx: &RequestCtx<'_>,
+        f: &NativeFeatures,
+        client: FilterClient<'_, '_>,
+        acl: AclDecision,
+    ) -> Option<Message> {
+        let opcode = request.header.opcode;
+        let fail = |rcode| Some(edns_error_resp(request, rcode, f.edns_buffer));
+        // A wrong ZCLASS on UPDATE is NOTAUTH, not a format error (RFC 2136).
+        let names_zone = matches!(
+            request.questions.as_slice(),
+            [zone] if zone.qtype == ApRt::SOA && (opcode == UPDATE || zone.qclass == DnsClass::IN)
+        );
+        if matches!(opcode, NOTIFY | UPDATE) && !names_zone {
+            return fail(ResponseCode::FormErr);
+        }
+        let zone = request.questions.first();
+        let (name, rtype) = (zone.map(|zone| &zone.name), zone.map(|zone| zone.qtype));
+        let prohibited = |rcode, why| {
+            let code = onetdns_proto::ede_code::PROHIBITED;
+            let edns = with_ede(None, request, f.edns_buffer, code, why);
+            Some(finalize(error_resp(request, rcode), edns))
+        };
+        if acl == AclDecision::Deny {
+            cx.log.rec(&client, Action::Denied, name, rtype);
+            return prohibited(ResponseCode::Refused, "access denied by ACL");
+        }
+        if self.rate_limiters.check(&client) == RateDecision::Throttle {
+            let rcode = ResponseCode::ServFail;
+            cx.log
+                .rec_rc(&client, Action::Throttled, name, rtype, rcode);
+            return prohibited(rcode, "query rate limit exceeded");
+        }
+        match opcode {
+            UPDATE => self.handle_update(cx, request, ctx, &client).await,
+            NOTIFY => self.handle_notify(request, ctx, name?),
+            _ => fail(ResponseCode::NotImp),
+        }
     }
 
     fn record_authority_wire(

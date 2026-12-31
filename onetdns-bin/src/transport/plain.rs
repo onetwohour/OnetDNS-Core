@@ -1,17 +1,16 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 
 use onetdns_config::Config;
-use onetdns_runtime::stream::{PlainDns, StreamListener};
-use onetdns_runtime::{UdpConfig, UdpServer};
+use onetdns_runtime::stream::{PlainDns, PlainUdp, StreamListener};
 
-use super::ListenerSet;
+use super::{open_when_free, ListenerSet};
 use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native::NativeServer;
 
 pub(super) struct PlainListener {
-    udp: Option<UdpServer>,
+    udp: Option<StreamListener<UdpSocket>>,
     tcp: Option<StreamListener>,
 }
 
@@ -24,19 +23,15 @@ impl PlainListener {
         addr: SocketAddr,
         workers: usize,
     ) -> io::Result<Self> {
-        let udp = cfg
-            .do_udp
-            .then(|| set.udp_sockets(SocketRole::Do53, addr, workers));
-        let tcp = cfg
-            .do_tcp
-            .then(|| set.tcp_sockets(SocketRole::Do53, addr, workers));
-        let (udp, tcp) = (udp.transpose()?, tcp.transpose()?);
+        let udp = || set.udp_sockets(SocketRole::Do53, addr, workers);
+        let udp = cfg.do_udp.then(|| open_when_free(udp)).transpose()?;
+        let tcp = || set.tcp_sockets(SocketRole::Do53, addr, workers);
+        let tcp = cfg.do_tcp.then(|| open_when_free(tcp)).transpose()?;
 
-        let config = UdpConfig {
-            workers,
-            ..Default::default()
-        };
-        let udp = udp.map(|sockets| UdpServer::serve(sockets, handler, &config));
+        let udp = udp.map(|sockets| {
+            let streams = set.udp_streams(handler, workers)?;
+            streams.listen_queries(sockets, PlainUdp)
+        });
         let proxied = cfg.proxy_protocol_ports.contains(&addr.port());
         let trusted_proxies = proxied.then(|| cfg.proxy_protocol_trusted.clone());
         let service = PlainDns::new(trusted_proxies);
@@ -48,17 +43,11 @@ impl PlainListener {
     }
 
     pub(super) fn udp_addr(&self) -> Option<SocketAddr> {
-        self.udp.as_ref().map(UdpServer::addr)
+        self.udp.as_ref().map(StreamListener::addr)
     }
 
     pub(super) fn tcp_addr(&self) -> Option<SocketAddr> {
         self.tcp.as_ref().map(StreamListener::addr)
-    }
-
-    pub(super) fn wake(&self) {
-        if let Some(udp) = &self.udp {
-            udp.wake();
-        }
     }
 
     pub(super) fn signal_stop(&mut self) {
@@ -81,11 +70,15 @@ impl PlainListener {
     }
 
     pub(super) fn drained(&self) -> bool {
-        self.tcp.as_ref().is_none_or(StreamListener::drained)
+        self.udp.as_ref().is_none_or(StreamListener::drained)
+            && self.tcp.as_ref().is_none_or(StreamListener::drained)
     }
 
     pub(super) fn drain(&mut self) {
         self.stop_reading();
+        if let Some(udp) = &mut self.udp {
+            udp.drain();
+        }
         if let Some(tcp) = &mut self.tcp {
             tcp.drain();
         }
@@ -99,5 +92,15 @@ impl PlainListener {
             pool.put_tcp(SocketRole::Do53, tcp)?;
         }
         Ok(())
+    }
+}
+
+/// A socket that nobody reads would keep getting queries.
+impl Drop for PlainListener {
+    fn drop(&mut self) {
+        self.signal_stop();
+        if let Some(udp) = &mut self.udp {
+            udp.drain();
+        }
     }
 }

@@ -1,12 +1,61 @@
 use std::io::{self, Read, Write};
 
 use onetdns_core::workers::Pool;
+use onetdns_proto::Message;
 
 use super::*;
-use crate::stream::fallback::Resolve;
 use crate::stream::inbox::Inbox;
+use crate::stream::spare::Spare;
 use crate::stream::Service;
-use crate::Handler;
+use crate::{encode_for, Handler, LaneDisposition, RequestCtx};
+
+pub struct EachQuery<F>(pub F);
+
+impl<F> Lane for EachQuery<F>
+where
+    F: FnMut(&[u8], &RequestCtx<'_>, &mut Writer) -> LaneDisposition,
+{
+    fn submit(
+        &mut self,
+        packet: &[u8],
+        ctx: &RequestCtx<'_>,
+        _: Tag,
+        _: Instant,
+        _: Now,
+        out: &mut Writer,
+    ) -> LaneDisposition {
+        (self.0)(packet, ctx, out)
+    }
+}
+
+pub struct Answering<F>(pub F);
+
+impl<F> Handler for Answering<F>
+where
+    F: Fn(&Message, &RequestCtx<'_>) -> Option<Message> + Send + Sync + 'static,
+{
+    fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(EachQuery(
+            |packet: &[u8], ctx: &RequestCtx<'_>, out: &mut Writer| {
+                answer_with(packet, ctx, out, |request| (self.0)(request, ctx))
+            },
+        ))
+    }
+}
+
+pub fn answer_with(
+    packet: &[u8],
+    ctx: &RequestCtx<'_>,
+    out: &mut Writer,
+    answer: impl FnOnce(&Message) -> Option<Message>,
+) -> LaneDisposition {
+    if let Ok(request) = Message::parse(packet) {
+        if let Some(response) = answer(&request) {
+            encode_for(ctx.transport, &request, &response, out);
+        }
+    }
+    LaneDisposition::Respond
+}
 
 pub struct TestQueries {
     pub turn: bool,
@@ -15,7 +64,7 @@ pub struct TestQueries {
     now: Now,
     handler: Arc<dyn Handler>,
     connections: Arc<ConnectionLimiter>,
-    fallbacks: Arc<Fallbacks>,
+    spares: Arc<Spares>,
     in_flight: InFlight,
     writer: Writer,
 }
@@ -23,7 +72,7 @@ pub struct TestQueries {
 impl TestQueries {
     pub fn new(handler: Arc<dyn Handler>) -> Self {
         let now = Now::read();
-        let resolve = Resolve {
+        let spare = Spare {
             handler: handler.clone(),
             inbox: Arc::new(Inbox::new().unwrap()),
         };
@@ -34,7 +83,7 @@ impl TestQueries {
             now,
             handler,
             connections: ConnectionLimiter::of_process().clone(),
-            fallbacks: Pool::taking_turns("test-spare", resolve, usize::MAX),
+            spares: Pool::taking_turns("test-spare", spare, usize::MAX),
             in_flight: InFlight::default(),
             writer: Writer::new(),
         }
@@ -57,7 +106,7 @@ impl TestQueries {
     }
 
     pub fn lose_threads(&self) {
-        self.fallbacks.close(None);
+        self.spares.close(None);
     }
 
     pub fn idle(&self) -> (bool, Instant) {
@@ -73,7 +122,7 @@ impl TestQueries {
             in_flight: &mut self.in_flight,
             used: &mut self.used,
             connections: &self.connections,
-            fallbacks: &self.fallbacks,
+            spares: &self.spares,
             tag: Tag::default(),
             received: self.now.instant,
             now: self.now,

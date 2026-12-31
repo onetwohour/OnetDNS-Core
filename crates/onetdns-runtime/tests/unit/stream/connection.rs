@@ -11,8 +11,8 @@ use onetdns_core::IpNet;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
 use super::*;
-use crate::stream::fallback::Resolve;
 use crate::stream::inbox::{Event, Inbox};
+use crate::stream::spare::Spare;
 use crate::stream::{PlainDns, Service, MESSAGE_DEADLINE};
 use crate::testing::{
     framed, query_wire, seen, v2_ipv4, wait_until, Commands, Finish, Script, LOOPBACK,
@@ -93,11 +93,11 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     };
     let connection = Connection::over_tcp(accepted, session, Tag::default(), now.instant);
     let script = Arc::new(Script::new(Finish::Never));
-    let resolve = Resolve {
+    let spare = Spare {
         handler: script.clone(),
         inbox: Arc::new(Inbox::new().unwrap()),
     };
-    let fallbacks = Pool::taking_turns("test-spare", resolve, usize::MAX);
+    let spares = Pool::taking_turns("test-spare", spare, usize::MAX);
     let poller = Poller::new().unwrap();
     let mut engine = Engine {
         lane: script.lane(&poller),
@@ -105,7 +105,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     };
     let mut cx = Context {
         poller: &poller,
-        fallbacks: &fallbacks,
+        spares: &spares,
         connections: &connections,
         out: Vec::new(),
         outgoing: Outgoing::default(),
@@ -350,7 +350,7 @@ fn a_connection_closes_when_there_is_no_memory_for_what_it_holds() {
     ];
     for (held, input, stays) in inputs {
         driven(None, |mut driven| {
-            driven.script.declines.store(true, Ordering::SeqCst);
+            driven.script.transfers.store(true, Ordering::SeqCst);
             let shares = [(); 2].map(|()| driven.cx.connections.share());
             assert!(shares[0].resize(0, shares[0].room()));
             assert!(shares[1].resize(0, 1));
@@ -385,11 +385,11 @@ fn what_a_session_holds_takes_memory() {
 #[test]
 fn what_the_pool_cannot_take_costs_no_memory() {
     driven(None, |driven| {
-        let resolve = Resolve {
+        let spare = Spare {
             handler: Arc::new(Script::new(Finish::Never)),
             inbox: Arc::new(Inbox::new().unwrap()),
         };
-        let closed = Pool::taking_turns("test-closed", resolve, usize::MAX);
+        let closed = Pool::taking_turns("test-closed", spare, usize::MAX);
         closed.close(None);
         let connections = driven.cx.connections;
         let other = connections.share();
@@ -478,7 +478,7 @@ fn the_last_word_does_not_go_into_an_unfinished_answer() {
 #[test]
 fn a_query_in_the_pool_takes_memory_until_it_is_answered() {
     driven(None, |mut driven| {
-        driven.script.declines.store(true, Ordering::SeqCst);
+        driven.script.transfers.store(true, Ordering::SeqCst);
         let other = driven.cx.connections.share();
         let room = other.room();
         assert!(driven.read(&framed(&query_wire(1, "miss.example")), 1));
@@ -486,7 +486,7 @@ fn a_query_in_the_pool_takes_memory_until_it_is_answered() {
 
         let events = RefCell::new(Vec::new());
         wait_until("풀이 답하지 않았습니다", || {
-            let inbox = &driven.cx.fallbacks.work().inbox;
+            let inbox = &driven.cx.spares.work().inbox;
             inbox.take(&mut events.borrow_mut());
             !events.borrow().is_empty()
         });

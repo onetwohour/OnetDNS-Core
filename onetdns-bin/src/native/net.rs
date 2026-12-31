@@ -11,7 +11,7 @@ use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::memory::shrink;
 use onetdns_core::poll::{Interest, Mailbox, Poller, Ready, Watch, WAITER};
 use onetdns_core::timers::Timers;
-use onetdns_core::upstream::Room;
+use onetdns_core::upstream::{Room, EXCHANGE_BYTES};
 use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::MutexExt;
 use onetdns_forward::reactor::{Completion, ForwardReactor, Submit};
@@ -71,7 +71,8 @@ pub(crate) fn aside<'a, F: Future + 'a>(
 }
 
 impl Net<'_, '_> {
-    pub(crate) fn admit(&self, base: &Base) -> bool {
+    /// None for a worker thread, which gets a copy of the query.
+    pub(crate) fn admit(&self, base: Option<&Base>) -> bool {
         match self {
             Net::Caller => true,
             Net::Lane(lane) => lane.state.borrow_mut().admit(base),
@@ -148,7 +149,12 @@ struct State<'p> {
     submitted: bool,
     room: Room,
     held: usize,
-    refused: Option<Base>,
+    refused: Option<Refused>,
+}
+
+struct Refused {
+    base: Option<Base>,
+    exchanges: usize,
 }
 
 struct Recursing<'p> {
@@ -169,6 +175,8 @@ struct Waits {
 #[derive(Default)]
 struct Wait {
     turn: u32,
+    /// Exchanges' worth of memory that the query itself takes.
+    own: usize,
     held: usize,
 }
 
@@ -222,11 +230,13 @@ impl Wait {
 }
 
 impl<'p> State<'p> {
-    fn admit(&mut self, base: &Base) -> bool {
-        let held = self.waits.list[self.running].held;
-        let more = base.exchanges().saturating_sub(held);
+    fn admit(&mut self, base: Option<&Base>) -> bool {
+        let &Wait { own, held, .. } = &self.waits.list[self.running];
+        let exchanges = own + base.map_or(own + 1, Base::exchanges);
+        let more = exchanges.saturating_sub(held);
         if more > 0 && !self.fits(base, more) && self.starting && held == 0 {
-            self.refused = Some(base.clone());
+            let base = base.cloned();
+            self.refused = Some(Refused { base, exchanges });
             return false;
         }
         self.held += more;
@@ -234,18 +244,19 @@ impl<'p> State<'p> {
         true
     }
 
-    fn fits(&self, base: &Base, more: usize) -> bool {
+    fn fits(&self, base: Option<&Base>, more: usize) -> bool {
         let free = match base {
-            Base::Forward(forwarder) => self.forward.has_capacity(forwarder),
-            Base::Recurse(recursion) => {
+            Some(Base::Forward(forwarder)) => self.forward.has_capacity(forwarder),
+            Some(Base::Recurse(recursion)) => {
                 let mut recursing = self.recursing.iter();
                 recursing
                     .find(|running| Arc::ptr_eq(&running.recursion, recursion))
                     .is_none_or(|running| running.reactor.has_capacity())
             }
-            Base::Blocking(_) => true,
+            Some(Base::Blocking(_)) | None => true,
         };
-        free && self.room.fits(self.held + more)
+        // One at a time always fits, however long it is.
+        free && (self.held == 0 || self.room.fits(self.held + more))
     }
 
     /// The request must have a question.
@@ -391,7 +402,7 @@ impl<'p> LaneNet<'p> {
         }
     }
 
-    pub(super) fn start(&self, slot: usize, now: Instant) {
+    pub(super) fn start(&self, slot: usize, now: Instant, bytes: usize) {
         let state = &mut *self.state.borrow_mut();
         state.now = now;
         state.starting = true;
@@ -400,6 +411,7 @@ impl<'p> LaneNet<'p> {
         if state.waits.list.len() <= slot {
             state.waits.list.resize_with(slot + 1, Wait::default);
         }
+        state.waits.list[slot].own = bytes / EXCHANGE_BYTES;
     }
 
     pub(super) fn refused(&self) -> bool {
@@ -408,12 +420,12 @@ impl<'p> LaneNet<'p> {
 
     pub(super) fn has_room(&self) -> bool {
         let state = &mut *self.state.borrow_mut();
-        let Some(base) = state.refused.take() else {
+        let Some(refused) = state.refused.take() else {
             return true;
         };
-        let fits = state.fits(&base, base.exchanges());
+        let fits = state.fits(refused.base.as_ref(), refused.exchanges);
         if !fits {
-            state.refused = Some(base);
+            state.refused = Some(refused);
         }
         fits
     }

@@ -3,40 +3,23 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::Ordering;
 
 use onetdns_core::admission::CONNECTION_BYTES;
-use onetdns_core::unix_now;
-use onetdns_dnscrypt::client::{Certificate, Session as Sealer};
-use onetdns_dnscrypt::RESOLVER_MAGIC;
-use onetdns_proto::{Message, RecordType};
+use onetdns_dnscrypt::client::Session as Sealer;
+use onetdns_dnscrypt::{Provider, RESOLVER_MAGIC};
+use onetdns_proto::Message;
 use onetdns_runtime::stream::{StreamListener, TestSession};
-use onetdns_runtime::DNSCRYPT_TCP_MAX;
 use onetdns_security::IpAcl;
 
 use super::*;
+use crate::native::NativeServer;
 use crate::testing::{error_count, upstream_answering};
+use crate::transport::dnscrypt::testing::{certificate_lookup, provider, query, sealer, server};
 use crate::transport::testing::{
-    connect, counting, framed, handler, handler_with, listen_to, memory_per_connection, Taking,
-    ANSWER,
+    connect, counting, handler, handler_with, listen_to, memory_per_connection, Taking, ANSWER,
 };
 
-const PROVIDER: &str = "2.dnscrypt-cert.test";
-
-fn provider() -> Provider {
-    Provider::generate(PROVIDER, 3_600)
-}
-
 fn listen(provider: &Provider, handler: Arc<NativeServer>, relay: Option<Relay>) -> StreamListener {
-    let server = Server {
-        provider: provider.clone(),
-        handler: handler.clone(),
-        relay: relay.map(Arc::new),
-    };
-    listen_to(DnscryptTcp(Arc::new(server)), handler)
-}
-
-fn sealer(provider: &Provider) -> Sealer {
-    let now = u32::try_from(unix_now()).unwrap();
-    let key = provider.provider_public_key();
-    Sealer::new(&Certificate::verify(&provider.cert_bytes(), &key, now).unwrap()).unwrap()
+    let service = DnscryptTcp(server(provider, handler.clone(), relay));
+    listen_to(service, handler)
 }
 
 fn send(stream: &mut TcpStream, packet: &[u8]) {
@@ -61,14 +44,6 @@ fn ask(listener: &StreamListener, sealer: &Sealer, query: &[u8], len: usize) -> 
     Some(Message::parse(&answer).unwrap())
 }
 
-fn query(name: &str) -> Vec<u8> {
-    framed(7, name, RecordType::A).split_off(2)
-}
-
-fn certificate_lookup() -> Vec<u8> {
-    framed(9, PROVIDER, RecordType::TXT).split_off(2)
-}
-
 #[test]
 fn a_query_is_answered_whether_the_upstream_or_the_filter_answers_it() {
     let provider = provider();
@@ -82,11 +57,7 @@ fn a_query_is_answered_whether_the_upstream_or_the_filter_answers_it() {
 }
 
 fn service(provider: &Provider, handler: Arc<NativeServer>) -> DnscryptTcp {
-    DnscryptTcp(Arc::new(Server {
-        provider: provider.clone(),
-        handler,
-        relay: None,
-    }))
+    DnscryptTcp(server(provider, handler, None))
 }
 
 #[test]
@@ -222,9 +193,10 @@ fn the_longest_answer_fits_its_length() {
         panic!("질의를 열지 못했습니다");
     };
     let mut out = b"before".to_vec();
-    assert!(!seal(&envelope, &vec![0; DNSCRYPT_TCP_MAX + 1], &mut out));
+    let longest = TRANSPORT.longest_stream_answer();
+    assert!(!seal(&envelope, &vec![0; longest + 1], &mut out));
     assert_eq!(out, b"before");
-    assert!(seal(&envelope, &vec![0; DNSCRYPT_TCP_MAX], &mut out));
+    assert!(seal(&envelope, &vec![0; longest], &mut out));
     let packet = &out[b"before".len() + 2..];
     assert_eq!(out[6..8], (packet.len() as u16).to_be_bytes());
 }

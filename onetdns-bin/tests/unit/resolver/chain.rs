@@ -90,6 +90,7 @@ fn a_query_that_found_no_room_does_not_count_against_its_name() {
     let server = server_over("", limited);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
+    assert_eq!(lane.submit(&q("nodata.")), LaneDisposition::Submitted);
     for _ in 0..3 {
         lane.net.limit_to(&NONE_LEFT);
         assert_eq!(lane.submit(&q("ok.")), LaneDisposition::Full);
@@ -97,5 +98,6 @@ fn a_query_that_found_no_room_does_not_count_against_its_name() {
     lane.net.limit_to(&PLENTY);
     assert_eq!(lane.submit(&q("ok.")), LaneDisposition::Submitted);
     lane.finish();
-    assert_eq!(lane.out.sent[0].header.rcode, ResponseCode::NoError.0);
+    let rcodes = lane.out.sent.iter().map(|answer| answer.header.rcode);
+    assert!(rcodes.eq([ResponseCode::NoError.0; 2]));
 }

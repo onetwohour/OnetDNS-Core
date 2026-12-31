@@ -1,5 +1,5 @@
 use super::*;
-use crate::native::testing::{ctx, q, shaped_server, update_features};
+use crate::native::testing::{ctx, q, shaped_server, update_features, WireDisposition};
 use std::sync::Arc;
 
 use onetdns_core::Transport;
@@ -7,7 +7,7 @@ use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
-use onetdns_runtime::{Handler, Transport as RtTransport};
+use onetdns_runtime::Transport as RtTransport;
 use onetdns_security::CookieKeeper;
 
 use crate::native::{CookiePolicy, OPT_COOKIE, OPT_NSID};
@@ -76,8 +76,6 @@ fn read_cookie(response: &Message) -> Option<Vec<u8>> {
 
 #[test]
 fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
-    use onetdns_runtime::WireDisposition;
-
     let server = shaped_server(true);
     update_features(&server, |features| {
         features.cookies = CookiePolicy {

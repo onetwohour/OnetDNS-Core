@@ -18,7 +18,8 @@ fn truncated_response_never_exceeds_negotiated_udp_limit() {
         });
     }
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let wire = encode_limited(&request, &response_to(&request), &mut writer);
+    let response = response_to(&request);
+    let wire = encode_for(Transport::Do53Udp, &request, &response, &mut writer);
 
     assert!(wire.len() <= 512);
     let parsed = Message::parse(wire).unwrap();
@@ -31,7 +32,7 @@ fn a_response_that_fits_goes_out_whole() {
     let request = Message::query(5, Name::from_str("fits.example").unwrap(), RecordType::A);
     let response = response_to(&request);
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let wire = encode_limited(&request, &response, &mut writer);
+    let wire = encode_for(Transport::Do53Udp, &request, &response, &mut writer);
     assert_eq!(wire, response.try_encode().unwrap());
 }
 
@@ -53,12 +54,34 @@ fn truncated_response_preserves_small_opt() {
         .additionals
         .push(Record::new(Name::root(), 0, large));
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    encode_limited(&request, &response, &mut writer);
+    encode_for(Transport::Do53Udp, &request, &response, &mut writer);
 
     assert!(writer.buf.len() <= 1232);
     let parsed = Message::parse(&writer.buf).unwrap();
     assert!(parsed.header.truncated);
     assert!(parsed.opt().is_some(), "작은 OPT 협상 정보 유지");
+}
+
+#[test]
+fn a_datagram_carries_no_more_than_its_writer_takes() {
+    let mut request = Message::query(9, Name::from_str("large.example").unwrap(), RecordType::A);
+    let edns = Edns {
+        udp_payload: 1232,
+        ..Default::default()
+    };
+    request.additionals.push(edns.try_to_record().unwrap());
+    let mut response = response_to(&request);
+    let large = RData::Unknown(16, vec![0; 900]);
+    response.answers.push(Record::new(Name::root(), 0, large));
+    let mut writer = Writer::new();
+    for (longest, cut) in [(1232, false), (900, true)] {
+        writer.limit_to(longest);
+        let limit = answer_limit(Transport::Do53Udp, &request, &writer);
+        assert_eq!(limit, longest);
+        let wire = encode_for(Transport::Do53Udp, &request, &response, &mut writer);
+        assert!(wire.len() <= longest);
+        assert_eq!(Message::parse(wire).unwrap().header.truncated, cut);
+    }
 }
 
 #[test]
@@ -95,10 +118,13 @@ fn an_answer_a_dnscrypt_packet_has_no_room_for_is_cut() {
         response
     };
     let mut writer = Writer::new();
-    for (len, cut) in [(DNSCRYPT_TCP_MAX, false), (DNSCRYPT_TCP_MAX + 1, true)] {
+    let longest = Transport::DnsCryptTcp.longest_stream_answer();
+    for (len, cut) in [(longest, false), (longest + 1, true)] {
+        writer.limit_to(longest);
         let wire = encode_for(Transport::DnsCryptTcp, &request, &answer(len), &mut writer);
         assert_eq!(wire.len() == len, !cut);
         assert_eq!(Message::parse(wire).unwrap().header.truncated, cut);
+        writer.limit_to(Transport::DoT.longest_stream_answer());
         let wire = encode_for(Transport::DoT, &request, &answer(len), &mut writer);
         assert_eq!(wire.len(), len);
     }

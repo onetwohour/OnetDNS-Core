@@ -609,16 +609,16 @@ fn a_port_moves_between_protocols_in_one_change() {
 }
 
 #[test]
-fn a_dnscrypt_address_given_up_leaves_the_status_list() {
+fn a_dnscrypt_address_given_up_leaves_nothing_to_show() {
     let dir = ScratchDir::new();
     let (first, second) = (free_addr(), free_addr());
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 4));
     let tracker = Arc::new(Mutex::new(Vec::new()));
     let registry = Arc::new(Mutex::new(Vec::new()));
     let identity = Arc::new(Mutex::new(None));
-    let open = |addr| {
+    let open = |addr: Option<SocketAddr>| {
         let cfg = Config {
-            listen_dnscrypt: vec![addr],
+            listen_dnscrypt: addr.into_iter().collect(),
             ..Config::default()
         };
         dnscrypt::reconcile_dnscrypt(
@@ -631,8 +631,8 @@ fn a_dnscrypt_address_given_up_leaves_the_status_list() {
             &identity,
         )
     };
-    open(first).expect("첫 주소");
-    open(second).expect("옮긴 주소");
+    open(Some(first)).expect("첫 주소");
+    open(Some(second)).expect("옮긴 주소");
     let listed: Vec<String> = registry
         .lock()
         .unwrap()
@@ -640,6 +640,40 @@ fn a_dnscrypt_address_given_up_leaves_the_status_list() {
         .map(|(_, configured, _)| configured.clone())
         .collect();
     assert_eq!(listed, [second.to_string()]);
+    assert!(identity.lock().unwrap().is_some());
+    open(None).expect("주소 없음");
+    assert!(registry.lock().unwrap().is_empty());
+    assert!(identity.lock().unwrap().is_none());
+    generation.close();
+}
+
+#[test]
+fn a_dnscrypt_address_opens_again_when_its_provider_changes() {
+    let dir = ScratchDir::new();
+    let addr = free_addr();
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 7));
+    let tracker = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(Mutex::new(Vec::new()));
+    let identity = Arc::new(Mutex::new(None));
+    for provider in ["2.dnscrypt-cert.old.test", "2.dnscrypt-cert.new.test"] {
+        let cfg = Config {
+            listen_dnscrypt: vec![addr],
+            dnscrypt_provider_name: provider.into(),
+            ..Config::default()
+        };
+        dnscrypt::reconcile_dnscrypt(
+            &cfg,
+            &generation.set,
+            &generation.handler,
+            &Some(dir.join(CONFIG_FILE_NAME)),
+            &tracker,
+            &registry,
+            &identity,
+        )
+        .unwrap_or_else(|error| panic!("{provider}: {error}"));
+        dnscrypt_resolver_key(addr, provider);
+        assert_eq!(registry.lock().unwrap().len(), 1, "{provider}");
+    }
     generation.close();
 }
 

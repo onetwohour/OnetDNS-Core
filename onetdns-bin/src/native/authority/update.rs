@@ -1,9 +1,12 @@
 mod named;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
+use onetdns_authority::ZoneStore;
 use onetdns_control::{Action, ChangeError};
-use onetdns_core::{unix_now, MutexExt, SnapshotCell};
+use onetdns_core::{unix_now, MutexExt, RateLimiter, SnapshotCell};
 use onetdns_filter::FilterClient;
 use onetdns_proto::{
     DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
@@ -11,14 +14,13 @@ use onetdns_proto::{
 };
 use onetdns_runtime::RequestCtx;
 
-use super::tsig::TsigContext;
-use crate::native::observe::QueryLog;
+use super::tsig::{self, SeenSignatures, TsigContext};
 use crate::native::response::base_response;
-use crate::native::NativeServer;
+use crate::native::{AuthoritySettings, Cx, NativeFeatureSwap, NativeServer};
 use crate::zones::signing::ZoneSigningCtx;
 use crate::zones::{
-    change_zone, has_apex_dnskey, zone_records_without_closing_soa, Keeper, Replaced,
-    ZoneJournalMap,
+    change_zone, has_apex_dnskey, zone_records_without_closing_soa, Keeper, Replaced, SharedLedger,
+    ZoneJournalMap, ZoneLedger,
 };
 use named::NamedRecords;
 
@@ -136,125 +138,193 @@ fn soa_update_moves_forward(current: Option<u32>, incoming: &ApRecord) -> bool {
 }
 
 impl NativeServer {
-    pub(crate) fn handle_update(
+    pub(super) async fn handle_update(
         &self,
-        log: &QueryLog,
+        cx: &Cx<'_, '_>,
         request: &Message,
-        ctx: &RequestCtx,
-        client: &FilterClient,
+        ctx: &RequestCtx<'_>,
+        client: &FilterClient<'_, '_>,
     ) -> Option<Message> {
-        let reply = |rcode: u16| Some(update_response(request, rcode, None));
-        let refused = || {
-            log.rec(client, Action::Refused, None, None);
-            reply(ResponseCode::Refused.0)
-        };
-
-        // Only these are format errors; a wrong ZCLASS gets NOTAUTH below (RFC 2136).
-        if request.questions.len() != 1 || request.questions[0].qtype != ApRt::SOA {
-            return reply(ResponseCode::FormErr.0);
-        }
-        // Before the lock too, so refused senders cannot hold it.
+        // Before a worker thread takes it, so refused senders cannot hold one.
         if !self.authority.load().update_allow.contains(&ctx.src.ip()) {
-            return refused();
+            cx.log.rec(client, Action::Refused, None, None);
+            return Some(update_response(request, ResponseCode::Refused.0, None));
         }
+        if !cx.net.admit(None) {
+            self.rate_limiters.refund(client);
+            return None;
+        }
+        let updater = Updater {
+            authority: self.authority.clone(),
+            features: self.features.clone(),
+            store: self.xfr_store.clone(),
+            ledger: self.ledger.clone(),
+            seen: self.seen_signatures.clone(),
+            notify: self.update_notify.clone(),
+        };
+        let (update, raw, src) = (request.clone(), ctx.raw.map(Box::from), ctx.src);
+        let work = move || updater.answer(&update, raw.as_deref(), src);
+        let Some((response, logged)) = cx.net.offload(work).await else {
+            let zone = request
+                .questions
+                .first()
+                .map(|zone| (&zone.name, zone.qtype));
+            cx.log.failure(client, zone, "internal", "update", || {
+                "The thread that applies updates did not finish this one".into()
+            });
+            return Some(update_response(request, ResponseCode::ServFail.0, None));
+        };
+        if let Some((action, about)) = logged {
+            let (name, rtype) = about.unzip();
+            cx.log.rec(client, action, name.as_ref(), rtype);
+        }
+        Some(response)
+    }
+}
+
+type Logged = Option<(Action, Option<(ApName, ApRt)>)>;
+
+struct Updater {
+    authority: Arc<SnapshotCell<AuthoritySettings>>,
+    features: Arc<NativeFeatureSwap>,
+    store: Option<Arc<SnapshotCell<ZoneStore>>>,
+    ledger: SharedLedger,
+    seen: Arc<Mutex<SeenSignatures>>,
+    notify: Option<Arc<dyn Fn(&ApName, u32) + Send + Sync>>,
+}
+
+struct Refusal {
+    rcode: u16,
+    logged: Logged,
+}
+
+impl From<u16> for Refusal {
+    fn from(rcode: u16) -> Self {
+        let logged = None;
+        Self { rcode, logged }
+    }
+}
+
+impl Refusal {
+    fn policy(about: (ApName, ApRt)) -> Self {
+        Self {
+            rcode: ResponseCode::Refused.0,
+            logged: Some((Action::Refused, Some(about))),
+        }
+    }
+}
+
+impl Updater {
+    fn answer(&self, request: &Message, raw: Option<&[u8]>, src: SocketAddr) -> (Message, Logged) {
         // Under this lock the zone and its signer come from the same config.
         let mut ledger = self.ledger.lock_recover();
         let authority = self.authority.load();
-        if !authority.update_allow.contains(&ctx.src.ip()) {
-            return refused();
+        let refused = Some((Action::Refused, None));
+        if !authority.update_allow.contains(&src.ip()) {
+            let response = update_response(request, ResponseCode::Refused.0, None);
+            return (response, refused);
         }
-
-        let tsig_ctx = match self.check_tsig(request, ctx.raw, authority.update_tsig_required, true)
-        {
-            Ok(t) => t,
-            Err(response) => {
-                log.rec(client, Action::Refused, None, None);
-                return Some(response);
+        let tsig = match self.check(request, raw, &authority) {
+            Ok(tsig) => tsig,
+            Err(response) => return (response, refused),
+        };
+        let identity = tsig.as_ref().map(|(key, _)| &key.name);
+        let changed = self.change(&mut ledger, &authority, request, identity, src);
+        drop(ledger);
+        let zone = &request.questions[0];
+        let (rcode, logged) = match changed {
+            Ok(serial) => {
+                if let Some(serial) = serial {
+                    if let Some(notify) = &self.notify {
+                        notify(&zone.name, serial);
+                    }
+                    onetdns_core::info!(event = "authority.ddns_applied", zone = %zone.name.to_ascii_lower(), src = %src, "Applied a dynamic DNS update and bumped the serial");
+                }
+                let about = (zone.name.clone(), ApRt::SOA);
+                let logged = Some((Action::Resolved, Some(about)));
+                (ResponseCode::NoError.0, logged)
             }
+            Err(Refusal { rcode, logged }) => (rcode, logged),
         };
-        let reply = |rcode: u16| Some(update_response(request, rcode, tsig_ctx.as_ref()));
+        (update_response(request, rcode, tsig.as_ref()), logged)
+    }
 
+    fn check(
+        &self,
+        request: &Message,
+        raw: Option<&[u8]>,
+        authority: &AuthoritySettings,
+    ) -> Result<Option<TsigContext>, Message> {
+        let (features, required) = (self.features.load(), authority.update_tsig_required);
+        let tsig = tsig::verify(request, raw, required, &features, &authority.tsig_keys)?;
+        let reused = tsig
+            .as_ref()
+            .and_then(|tsig| tsig::refuse_reuse(request, tsig, &features, &self.seen));
+        reused.map_or(Ok(tsig), Err)
+    }
+
+    /// None when the zone already says all of it.
+    fn change(
+        &self,
+        ledger: &mut ZoneLedger,
+        authority: &AuthoritySettings,
+        request: &Message,
+        identity: Option<&ApName>,
+        src: SocketAddr,
+    ) -> Result<Option<u32>, Refusal> {
         let zq = &request.questions[0];
-        let Some(store_swap) = self.xfr_store.as_ref() else {
-            return reply(9);
-        };
+        let not_auth = || Refusal::from(9);
         if zq.qclass != DnsClass::IN {
-            return reply(9);
+            return Err(not_auth());
         }
         // A zone with no file of its own would lose the update when it is next loaded.
+        let store_swap = self.store.as_ref().ok_or_else(not_auth)?;
         let store = store_swap.load();
-        let Some(zone) = store
+        let zone = store
             .zone_exact(&zq.name)
             .filter(|zone| Keeper::of(zone) == Keeper::Config)
-        else {
-            return reply(9);
-        };
+            .ok_or_else(not_auth)?;
 
         let names = std::iter::once(zone.origin())
             .chain(request.answers.iter().map(|record| &record.name))
             .chain(request.authorities.iter().map(|record| &record.name));
         let mut records = NamedRecords::split(zone_records_without_closing_soa(zone), names);
-        if let Err(rcode) = check_prerequisites(zone, &records, &request.answers) {
-            return reply(rcode);
-        }
-        let changes = match read_changes(zone, &request.authorities) {
-            Ok(changes) => changes,
-            Err(rcode) => return reply(rcode),
-        };
-        let apex = zone.origin().clone();
-        let signer = authority
-            .zone_signers
-            .iter()
-            .find(|(origin, _)| origin.eq_ignore_case(&apex))
+        check_prerequisites(zone, &records, &request.answers)?;
+        let changes = read_changes(zone, &request.authorities)?;
+        let apex = zone.origin();
+        let mut signers = authority.zone_signers.iter();
+        let signer = signers
+            .find(|(origin, _)| origin.eq_ignore_case(apex))
             .map(|(_, ctx)| ctx);
-        let identity = tsig_ctx.as_ref().map(|(key, _)| &key.name);
-        if let Some(refused) =
-            refused_by_policy(&authority.update_policy, identity, &request.authorities)
-                .or_else(|| signer.and_then(|_| made_by_signing(&request.authorities)))
+        let policy = &authority.update_policy;
+        if let Some(refused) = refused_by_policy(policy, identity, &request.authorities)
+            .or_else(|| signer.and_then(|_| made_by_signing(&request.authorities)))
         {
-            log.rec(
-                client,
-                Action::Refused,
-                Some(&refused.name),
-                Some(refused.rtype),
-            );
-            return reply(ResponseCode::Refused.0);
+            return Err(Refusal::policy((refused.name.clone(), refused.rtype)));
         }
 
-        if !apply_changes(&mut records, changes, &apex, signer.is_some()) {
-            log.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
-            return reply(ResponseCode::NoError.0);
+        if !apply_changes(&mut records, changes, apex, signer.is_some()) {
+            return Ok(None);
         }
         let old_recs = zone_records_without_closing_soa(zone);
         let recs = records.into_records();
+        let refused = || Refusal::policy((zq.name.clone(), ApRt::SOA));
         // Only the zone's signer can make the signatures and proofs the change needs.
         if signer.is_none() && (has_apex_dnskey(&old_recs) || has_apex_dnskey(&recs)) {
-            onetdns_core::warn!(event = "authority.ddns_signed_elsewhere", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update to a zone this server does not sign but which publishes, or would publish, DNSKEY at its apex");
-            log.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
-            return reply(ResponseCode::Refused.0);
+            onetdns_core::warn!(event = "authority.ddns_signed_elsewhere", zone = %apex.to_ascii_lower(), src = %src, "Refused a dynamic DNS update to a zone this server does not sign but which publishes, or would publish, DNSKEY at its apex");
+            return Err(refused());
         }
-        if authority.zonemd.misses_digest(&recs, &apex) {
-            onetdns_core::warn!(event = "authority.ddns_zonemd_required", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update that would leave the zone without the ZONEMD record the configuration requires");
-            log.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
-            return reply(ResponseCode::Refused.0);
+        if authority.zonemd.misses_digest(&recs, apex) {
+            onetdns_core::warn!(event = "authority.ddns_zonemd_required", zone = %apex.to_ascii_lower(), src = %src, "Refused a dynamic DNS update that would leave the zone without the ZONEMD record the configuration requires");
+            return Err(refused());
         }
-
         let replaced = Replaced {
             zone,
             records: &old_recs,
         };
-        let journals = &mut ledger.journals;
-        let Some(new_serial) = commit(store_swap, journals, replaced, recs, signer) else {
-            return reply(ResponseCode::ServFail.0);
-        };
-        drop(ledger);
-        if let Some(notify) = &self.update_notify {
-            notify(&apex, new_serial);
-        }
-        onetdns_core::info!(event = "authority.ddns_applied", zone = %apex.to_ascii_lower(), src = %ctx.src, "Applied a dynamic DNS update and bumped the serial");
-
-        log.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
-        reply(ResponseCode::NoError.0)
+        let serial = commit(store_swap, &mut ledger.journals, replaced, recs, signer);
+        let serial = serial.ok_or(Refusal::from(ResponseCode::ServFail.0))?;
+        Ok(Some(serial))
     }
 }
 

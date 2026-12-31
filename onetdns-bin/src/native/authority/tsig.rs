@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
 
 use onetdns_core::log::sampled;
 use onetdns_core::memory::{map_entry_bytes, Holder};
@@ -9,12 +10,14 @@ use onetdns_core::{unix_now, MutexExt};
 use onetdns_dnssec::tsig::{
     TsigError, TsigKey, TsigRecordData, UnsignedTsigError, VerifiedTsig, WireVerification,
 };
-use onetdns_proto::{Message, ResponseCode};
+use onetdns_proto::{Message, ResponseCode, Writer};
+use onetdns_runtime::{answer_limit, encode_for, Transport};
 
 use crate::native::response::edns_error_resp;
-use crate::native::NativeServer;
+use crate::native::{NativeFeatures, NativeServer};
+use crate::zones::tsig::TsigKeys;
 
-pub(super) type TsigContext = (std::sync::Arc<TsigKey>, VerifiedTsig);
+pub(crate) type TsigContext = (std::sync::Arc<TsigKey>, VerifiedTsig);
 
 #[derive(Debug, PartialEq, Eq)]
 enum SignatureUse {
@@ -79,88 +82,95 @@ impl NativeServer {
         request: &Message,
         raw: Option<&[u8]>,
         required: bool,
-        replay_protected: bool,
     ) -> Result<Option<TsigContext>, Message> {
-        let signed = onetdns_dnssec::tsig::contains_tsig(request);
-        if !signed && !required {
+        if !required && !onetdns_dnssec::tsig::contains_tsig(request) {
             return Ok(None);
         }
-        // Before any signature, which covers both.
-        let features = self.features.load();
-        let error = |code| {
-            let mut response = edns_error_resp(request, code, features.edns_buffer);
-            response.header.recursion_available =
-                features.recursion_available(request.header.opcode);
-            response
-        };
-        if !signed {
-            return Err(error(ResponseCode::Refused));
-        }
-        let form_err = || error(ResponseCode::FormErr);
-        let unsigned = |tsig_error| match onetdns_dnssec::tsig::request_data(request) {
-            Ok(request_tsig) => {
-                unsigned_tsig_error_response(error(ResponseCode(9)), &request_tsig, tsig_error)
-            }
-            Err(_) => form_err(),
-        };
-        let Some(key_name) = onetdns_dnssec::tsig::peek_key_name(request) else {
-            return Err(form_err());
-        };
-        let authority = self.authority.load();
-        let Some(key) = authority.tsig_keys.get(&key_name).cloned() else {
-            return Err(unsigned(UnsignedTsigError::BadKey));
-        };
-        let Some(wire) = raw else {
-            return Err(form_err());
-        };
-        let now = unix_now();
-        match onetdns_dnssec::tsig::verify_wire_detailed(wire, &key, now, None) {
-            Ok(WireVerification::Valid { tsig, .. }) => {
-                if replay_protected {
-                    if let Some(code) = self.reuse_refusal(&key, &tsig, now) {
-                        return Err(signed_tsig_error_response(error(code), &key, &tsig));
-                    }
-                }
-                Ok(Some((key, tsig)))
-            }
-            Ok(WireVerification::BadTime { tsig, .. }) => Err(signed_badtime_response(
-                error(ResponseCode(9)),
-                &key,
-                &tsig,
-                now,
-            )),
-            Err(TsigError::Missing | TsigError::InvalidMessage) => Err(form_err()),
-            Err(TsigError::BadKey | TsigError::BadAlg) => Err(unsigned(UnsignedTsigError::BadKey)),
-            Err(TsigError::BadSig) => Err(unsigned(UnsignedTsigError::BadSig)),
-            Err(TsigError::BadTime { .. }) => {
-                unreachable!("Detailed TSIG verification keeps the BADTIME context")
-            }
-        }
+        let (features, authority) = (self.features.load(), self.authority.load());
+        verify(request, raw, required, &features, &authority.tsig_keys)
     }
+}
 
-    fn reuse_refusal(&self, key: &TsigKey, tsig: &VerifiedTsig, now: u64) -> Option<ResponseCode> {
-        let noted =
-            self.seen_signatures
-                .lock_recover()
-                .note(tsig.replay_key(), tsig.valid_until(), now);
-        match noted {
-            SignatureUse::First => None,
-            SignatureUse::Replayed => {
-                static REPLAYED: AtomicU64 = AtomicU64::new(0);
-                if let Some(count) = sampled(&REPLAYED) {
-                    onetdns_core::warn!(event = "authority.tsig_replay_blocked", key = %key.name.to_ascii_lower(), count = count, "Blocked a replayed TSIG request");
-                }
-                Some(ResponseCode(9))
-            }
-            SignatureUse::NoRoom => {
-                static NO_ROOM: AtomicU64 = AtomicU64::new(0);
-                if let Some(count) = sampled(&NO_ROOM) {
-                    onetdns_core::warn!(event = "authority.tsig_signatures_full", key = %key.name.to_ascii_lower(), count = count, "Refused a TSIG request: signatures kept against replay fill their memory share until some expire");
-                }
-                Some(ResponseCode::ServFail)
-            }
+pub(super) fn verify(
+    request: &Message,
+    raw: Option<&[u8]>,
+    required: bool,
+    features: &NativeFeatures,
+    keys: &TsigKeys,
+) -> Result<Option<TsigContext>, Message> {
+    let signed = onetdns_dnssec::tsig::contains_tsig(request);
+    if !signed && !required {
+        return Ok(None);
+    }
+    let error = |code| {
+        let mut response = edns_error_resp(request, code, features.edns_buffer);
+        response.header.recursion_available = features.recursion_available(request.header.opcode);
+        response
+    };
+    if !signed {
+        return Err(error(ResponseCode::Refused));
+    }
+    let form_err = || error(ResponseCode::FormErr);
+    let unsigned = |tsig_error| match onetdns_dnssec::tsig::request_data(request) {
+        Ok(request_tsig) => {
+            unsigned_tsig_error_response(error(ResponseCode(9)), &request_tsig, tsig_error)
+        }
+        Err(_) => form_err(),
+    };
+    let Some(key_name) = onetdns_dnssec::tsig::peek_key_name(request) else {
+        return Err(form_err());
+    };
+    let Some(key) = keys.get(&key_name).cloned() else {
+        return Err(unsigned(UnsignedTsigError::BadKey));
+    };
+    let Some(wire) = raw else {
+        return Err(form_err());
+    };
+    let now = unix_now();
+    match onetdns_dnssec::tsig::verify_wire_detailed(wire, &key, now, None) {
+        Ok(WireVerification::Valid { tsig, .. }) => Ok(Some((key, tsig))),
+        Ok(WireVerification::BadTime { tsig, .. }) => Err(signed_badtime_response(
+            error(ResponseCode(9)),
+            &key,
+            &tsig,
+            now,
+        )),
+        Err(TsigError::Missing | TsigError::InvalidMessage) => Err(form_err()),
+        Err(TsigError::BadKey | TsigError::BadAlg) => Err(unsigned(UnsignedTsigError::BadKey)),
+        Err(TsigError::BadSig) => Err(unsigned(UnsignedTsigError::BadSig)),
+        Err(TsigError::BadTime { .. }) => {
+            unreachable!("Detailed TSIG verification keeps the BADTIME context")
         }
     }
+}
+
+pub(super) fn refuse_reuse(
+    request: &Message,
+    (key, tsig): &TsigContext,
+    features: &NativeFeatures,
+    seen: &Mutex<SeenSignatures>,
+) -> Option<Message> {
+    let mut seen = seen.lock_recover();
+    let code = match seen.note(tsig.replay_key(), tsig.valid_until(), unix_now()) {
+        SignatureUse::First => return None,
+        SignatureUse::Replayed => {
+            static REPLAYED: AtomicU64 = AtomicU64::new(0);
+            if let Some(count) = sampled(&REPLAYED) {
+                onetdns_core::warn!(event = "authority.tsig_replay_blocked", key = %key.name.to_ascii_lower(), count = count, "Blocked a replayed TSIG request");
+            }
+            ResponseCode(9)
+        }
+        SignatureUse::NoRoom => {
+            static NO_ROOM: AtomicU64 = AtomicU64::new(0);
+            if let Some(count) = sampled(&NO_ROOM) {
+                onetdns_core::warn!(event = "authority.tsig_signatures_full", key = %key.name.to_ascii_lower(), count = count, "Refused a TSIG request: signatures kept against replay fill their memory share until some expire");
+            }
+            ResponseCode::ServFail
+        }
+    };
+    let mut response = edns_error_resp(request, code, features.edns_buffer);
+    response.header.recursion_available = features.recursion_available(request.header.opcode);
+    Some(signed_tsig_error_response(response, key, tsig))
 }
 
 /// A peer whose key is unknown cannot be signed for.
@@ -176,6 +186,27 @@ pub(super) fn unsigned_tsig_error_response(
         onetdns_dnssec::tsig::append_unsigned_error(&mut response, request_tsig, error);
     }
     response
+}
+
+/// Signed as bytes, so that an answer cut to fit is signed as well.
+pub(crate) fn write_signed<'o>(
+    transport: Transport,
+    request: &Message,
+    answer: &Message,
+    (key, request_tsig): &TsigContext,
+    out: &'o mut Writer,
+) -> &'o [u8] {
+    let longest = out.limit();
+    let room = answer_limit(transport, request, out).saturating_sub(key.signature_bytes());
+    out.clear();
+    if room >= 12 {
+        out.limit_to(room);
+        encode_for(transport, request, answer, out);
+        out.limit_to(longest);
+        onetdns_dnssec::tsig::sign_response_wire(out, key, unix_now(), request_tsig)
+            .expect("the room for the signature was left");
+    }
+    &out.buf
 }
 
 /// Carries this server's time so the peer can correct its clock.

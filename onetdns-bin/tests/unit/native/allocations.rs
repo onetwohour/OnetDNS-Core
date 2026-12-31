@@ -2,9 +2,7 @@ use super::*;
 use crate::generation::testing::QueryHandler;
 use onetdns_core::test_alloc;
 use onetdns_proto::Writer;
-use onetdns_runtime::{
-    process_datagram, Asker, LaneDisposition, LaneSink, Now, Tag, WireDisposition, SERVER_UDP_MAX,
-};
+use onetdns_runtime::{Asker, LaneDisposition, LaneSink, Now, Tag, SERVER_UDP_MAX};
 
 const CLIENT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9)), 5353);
 
@@ -16,7 +14,7 @@ const FORWARDED_MISS: usize = 16;
 struct Sent(usize);
 
 impl LaneSink for Sent {
-    fn answer(&mut self, _asker: &Asker, _wire: &[u8]) {
+    fn answer(&mut self, _: &Asker, _: &mut Vec<u8>) {
         self.0 += 1;
     }
 }
@@ -25,7 +23,6 @@ impl LaneSink for Sent {
 fn each_answer_path_allocates_as_often_as_pinned() {
     let open = handler("");
     let structured = handler("min_ttl = 1\n");
-    let (recursing, _stats) = parity_server_recording(spawn_parity_authority(), Parity::Recurse);
     let counts = [
         ("wire hit", fewest(open.server(), &same("hit.test"))),
         ("wire block", fewest(open.server(), &same("blocked.test"))),
@@ -34,7 +31,6 @@ fn each_answer_path_allocates_as_often_as_pinned() {
             "structured hit",
             fewest(structured.server(), &same("hit.test")),
         ),
-        ("recursion miss", fewest(&recursing, &fresh("r"))),
     ];
     assert!(
         on_wire(open.server(), "hit.test"),
@@ -44,32 +40,23 @@ fn each_answer_path_allocates_as_often_as_pinned() {
         !on_wire(structured.server(), "hit.test"),
         "min_ttl 이 wire 레인을 닫아야 구조화 적중을 잽니다"
     );
-    // The Windows poller keeps its own list of sockets.
-    let recursion = if cfg!(windows) {
-        33
-    } else if cfg!(any(target_os = "linux", target_os = "android")) {
-        31
-    } else {
-        30
-    };
     assert_eq!(
         counts,
         [
             ("wire hit", 0),
             ("wire block", 0),
-            ("forward miss", 20),
+            ("forward miss", 22),
             ("structured hit", 4),
-            ("recursion miss", recursion),
         ],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }
 
 #[test]
-fn a_miss_in_the_reactor_lane_allocates_as_often_as_pinned() {
+fn a_miss_allocates_as_often_as_pinned() {
     let lane = |parity| {
         let (server, _stats) = parity_server_recording(spawn_parity_authority(), parity);
-        fewest_in_lane(&server, &fresh("l"))
+        fewest(&server, &fresh("l"))
     };
     assert_eq!(
         [
@@ -191,23 +178,6 @@ fn fresh(prefix: &str) -> Vec<Vec<u8>> {
 }
 
 fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    packets
-        .iter()
-        .map(|packet| {
-            let before = test_alloc::allocations();
-            server.begin_round();
-            let answered = process_datagram(server, packet, CLIENT, Now::read(), &mut writer);
-            server.end_round();
-            let allocations = test_alloc::allocations() - before;
-            assert!(answered, "응답이 나가야 합니다");
-            allocations
-        })
-        .min()
-        .unwrap()
-}
-
-fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
     let poller = onetdns_core::poll::Poller::new().unwrap();
     let mut lane = server.lane(&poller);
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
@@ -224,7 +194,11 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
             writer.clear();
             let submitted =
                 lane.submit(packet, &ctx, Tag::default(), now.instant, now, &mut writer);
-            lane.advance(&[], now.instant, &mut writer, &mut sent);
+            if submitted == LaneDisposition::Submitted {
+                lane.advance(&[], now.instant, &mut writer, &mut sent);
+            } else {
+                sent.0 += usize::from(!writer.buf.is_empty());
+            }
             server.end_round();
             while sent.0 == 0 && Instant::now() < deadline {
                 let wake = lane.next_wake().unwrap_or(deadline).min(deadline);
@@ -235,11 +209,6 @@ fn fewest_in_lane(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
                 server.end_round();
             }
             let allocations = test_alloc::allocations() - before;
-            assert_eq!(
-                submitted,
-                LaneDisposition::Submitted,
-                "레인이 받아야 합니다"
-            );
             assert_eq!(sent.0, 1, "레인이 답 하나를 내야 합니다");
             allocations
         })

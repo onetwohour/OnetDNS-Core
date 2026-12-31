@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use onetdns_core::poll::Poller;
 use onetdns_proto::{Message, Name, RData, Record, RecordType, Writer};
 
-use crate::{Handler, Lane, LaneDisposition, Now, RequestCtx, Tag, UdpConfig, UdpServer};
+use crate::stream::{answer_with, EachQuery, PlainUdp, StreamConfig, StreamListener, Streams};
+use crate::{Handler, Lane, LaneDisposition, RequestCtx};
 
 mod commands;
 mod letters;
@@ -18,21 +19,24 @@ pub(crate) use script::{seen, Finish, Script};
 
 pub(crate) const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
-pub(crate) fn server<H: Handler>(
-    handler: Arc<H>,
-    workers: usize,
-) -> (UdpServer, UdpSocket, SocketAddr) {
+pub(crate) fn datagrams(
+    handler: Arc<dyn Handler>,
+    loops: usize,
+) -> (StreamListener<UdpSocket>, UdpSocket, SocketAddr) {
     let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    let server = UdpServer::serve(vec![socket], &handler, &config(workers)).unwrap();
-    let addr = server.addr();
-    (server, loopback_client(), addr)
+    let streams = datagram_loops(handler, loops);
+    let listener = streams.listen_queries(vec![socket], PlainUdp).unwrap();
+    let addr = listener.addr();
+    (listener, loopback_client(), addr)
 }
 
-pub(crate) fn config(workers: usize) -> UdpConfig {
-    UdpConfig {
-        workers,
+pub(crate) fn datagram_loops(handler: Arc<dyn Handler>, loops: usize) -> Streams {
+    let config = StreamConfig {
+        loops,
         pin_cores: false,
-    }
+        ..StreamConfig::of_plain_udp()
+    };
+    Streams::start(handler, &config).unwrap()
 }
 
 pub(crate) fn loopback_client() -> UdpSocket {
@@ -116,8 +120,8 @@ pub(crate) struct EchoA {
     pub(crate) asked: AtomicUsize,
 }
 
-impl Handler for EchoA {
-    fn handle(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
+impl EchoA {
+    fn answer(&self, request: &Message) -> Option<Message> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let mut response = response_to(request);
         let name = request.questions.first()?.name.clone();
@@ -127,30 +131,39 @@ impl Handler for EchoA {
     }
 }
 
-pub(crate) struct FormErr;
-
-impl Handler for FormErr {
-    fn handle(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-        Some(response_to(request))
+impl Handler for EchoA {
+    fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(EachQuery(
+            |packet: &[u8], ctx: &RequestCtx<'_>, out: &mut Writer| {
+                answer_with(packet, ctx, out, |request| self.answer(request))
+            },
+        ))
     }
+}
 
-    fn handle_unparsable(&self, packet: &[u8], _ctx: &RequestCtx<'_>) -> Option<Message> {
-        let mut response = Message::default();
-        response.header.id = id(packet);
-        response.header.response = true;
-        response.header.rcode = 1;
-        Some(response)
+pub(crate) type OnTheSpot = fn(&[u8], &RequestCtx<'_>, &mut Writer) -> LaneDisposition;
+
+pub(crate) struct Spot(pub(crate) OnTheSpot);
+
+impl Spot {
+    pub(crate) const ECHO: Self = Self(|packet, _, out| echo(packet, out));
+    pub(crate) const SILENT: Self = Self(|_, _, _| LaneDisposition::Respond);
+}
+
+impl Handler for Spot {
+    fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(EachQuery(self.0))
     }
 }
 
 #[derive(Default)]
-pub(crate) struct SlowFallback {
+pub(crate) struct Slow {
     open: Mutex<bool>,
     opened: Condvar,
     pub(crate) entered: AtomicUsize,
 }
 
-impl SlowFallback {
+impl Slow {
     const SLOW: &'static [u8] = b"\x04slow";
 
     pub(crate) fn open(&self) {
@@ -159,35 +172,31 @@ impl SlowFallback {
     }
 }
 
-impl Handler for SlowFallback {
-    fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message> {
-        if ctx.raw.is_some_and(|packet| asks(packet, Self::SLOW)) {
-            self.entered.fetch_add(1, Ordering::SeqCst);
-            let open = self.open.lock().unwrap();
-            let wait = Duration::from_secs(5);
-            drop(self.opened.wait_timeout_while(open, wait, |open| !*open));
-        }
-        Some(response_to(request))
-    }
-
+impl Handler for Slow {
     fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
-        Box::new(self)
+        Box::new(EachQuery(
+            |packet: &[u8], _: &RequestCtx<'_>, out: &mut Writer| {
+                if asks(packet, Self::SLOW) {
+                    return LaneDisposition::Transfer;
+                }
+                echo(packet, out)
+            },
+        ))
     }
-}
 
-impl Lane for &SlowFallback {
-    fn submit(
-        &mut self,
+    fn transfer(
+        &self,
         packet: &[u8],
-        _ctx: &RequestCtx<'_>,
-        _tag: Tag,
-        _received: Instant,
-        _now: Now,
+        _: &RequestCtx<'_>,
+        _: Instant,
         out: &mut Writer,
-    ) -> LaneDisposition {
-        if asks(packet, SlowFallback::SLOW) {
-            return LaneDisposition::Fallback;
-        }
-        echo(packet, out)
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> bool {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let open = self.open.lock().unwrap();
+        let wait = Duration::from_secs(5);
+        drop(self.opened.wait_timeout_while(open, wait, |open| !*open));
+        echo(packet, out);
+        emit(&out.buf)
     }
 }

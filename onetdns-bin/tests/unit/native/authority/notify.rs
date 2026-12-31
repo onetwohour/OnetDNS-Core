@@ -3,7 +3,8 @@ use crate::native::testing::server;
 use std::sync::Arc;
 
 use onetdns_proto::Name as ApName;
-use onetdns_runtime::{Handler, Transport as RtTransport};
+use onetdns_proto::{DnsClass, RecordType as ApRt};
+use onetdns_runtime::Transport as RtTransport;
 
 impl NotifyKick {
     pub(crate) fn take_pending(&self) -> HashSet<Name> {

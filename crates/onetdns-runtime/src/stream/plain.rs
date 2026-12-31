@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::IpNet;
 
-use super::{Messages, Next, Queries, Received, Service, Session};
+use super::{refusal, Messages, Next, Opened, Queries, QueryService, Received, Service, Session};
 use crate::proxy::{parse, ProxyParse};
-use crate::Transport;
+use crate::{Transport, SERVER_UDP_MAX};
 
 const TRANSPORT: Transport = Transport::Do53Tcp;
 
@@ -41,6 +41,39 @@ impl Service for PlainDns {
         }
         let left = None;
         Some(Box::new(Proxied { left, messages }))
+    }
+}
+
+/// RFC 6891's suggested EDNS size.
+pub const MAX_UDP_REQUEST: usize = 4096;
+
+pub struct PlainUdp;
+
+impl QueryService for PlainUdp {
+    type Envelope = ();
+
+    fn transport(&self) -> Transport {
+        Transport::Do53Udp
+    }
+
+    fn datagram_bytes(&self) -> usize {
+        MAX_UDP_REQUEST
+    }
+
+    fn open<'d>(&self, datagram: &'d mut [u8], _: SocketAddr, _: &mut Vec<u8>) -> Opened<'d, ()> {
+        if refusal(datagram).is_some() {
+            return Opened::Ignore;
+        }
+        Opened::Query {
+            packet: datagram,
+            limit: SERVER_UDP_MAX,
+            envelope: (),
+        }
+    }
+
+    fn seal(&self, (): (), answer: &mut Vec<u8>, out: &mut Vec<u8>) -> bool {
+        std::mem::swap(answer, out);
+        true
     }
 }
 

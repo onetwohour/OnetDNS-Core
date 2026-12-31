@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use onetdns_core::admission::ConnectionGuard;
 use onetdns_core::poll::Waker;
 
+use super::crew::Crew;
+use super::intake::AnyQueryService;
 use super::{DatagramService, Listener, Service};
 use crate::Tag;
 
 pub(super) enum Event {
-    Listen(Listen),
+    Listen(Listen, Sender<io::Result<()>>),
+    Help(Arc<Crew>),
     Stop(Arc<Listener>),
     Connection(Accepted, Arc<dyn Service>),
     Answer { tag: Tag, wire: Vec<u8>, then: Then },
@@ -21,9 +24,10 @@ pub(super) struct Listen {
     pub socket: ListenSocket,
     pub listener: Arc<Listener>,
     pub reading: Sender<()>,
-    pub outcome: Sender<io::Result<()>>,
+    pub parked: bool,
 }
 
+#[derive(Clone)]
 pub(super) enum ListenSocket {
     Tcp {
         socket: Arc<TcpListener>,
@@ -34,6 +38,11 @@ pub(super) enum ListenSocket {
         socket: Arc<UdpSocket>,
         service: Arc<dyn DatagramService>,
         at: usize,
+    },
+    Queries {
+        socket: Arc<UdpSocket>,
+        service: Arc<dyn AnyQueryService>,
+        crew: Option<Arc<Crew>>,
     },
 }
 

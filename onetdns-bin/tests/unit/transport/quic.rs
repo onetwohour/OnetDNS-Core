@@ -34,7 +34,6 @@ struct Link<P: Protocol> {
     asked: u32,
     answered: u32,
     done: u32,
-    charge: usize,
 }
 
 fn service<P: Protocol>(protocol: P, alpn: &[u8], reset: &ResetKey) -> QuicService<P> {
@@ -80,7 +79,6 @@ impl<P: Protocol> Link<P> {
             asked: 0,
             answered: 0,
             done: 0,
-            charge: 0,
         }
     }
 
@@ -98,8 +96,7 @@ impl<P: Protocol> Link<P> {
 
     fn held(&self) -> usize {
         let session = self.session.as_ref();
-        let queries = self.waiting() as usize * self.charge;
-        queries + session.map_or(0, |(_, session)| session.held())
+        session.map_or(0, |(_, session)| session.held())
     }
 
     fn room(&self) -> usize {
@@ -232,7 +229,6 @@ impl Link<Doq> {
             self.client.send_dns_message(stream, query).unwrap();
             self.asked += 1;
         }
-        self.charge = QUERY_BYTES + query.len();
     }
 
     fn finish(&mut self, bytes: usize) {
@@ -427,7 +423,6 @@ fn a_connection_is_idle_once_its_last_answer_is_acknowledged() {
 #[test]
 fn a_connection_is_first_allowed_what_it_has_room_for() {
     let stream = Connection::PEER_STREAM_BYTES
-        + QUERY_BYTES
         + 2 * MAX_DNS_WIRE_LEN
         + Connection::sent_packets_bytes(MAX_DNS_WIRE_LEN);
     let one = doq::MAX_STREAM_BYTES as u64;
@@ -539,7 +534,6 @@ fn requests_held_back_by_their_last_byte_still_finish() {
         link.client.send_stream(id, last, true).unwrap();
     }
     link.asked += 2;
-    link.charge = QUERY_BYTES + MAX_DNS_WIRE_LEN;
     link.finish(100);
 }
 

@@ -3,22 +3,16 @@ pub mod observe;
 pub mod proxy;
 pub mod stream;
 mod sys;
-mod udp;
 
-pub use encode::{
-    encode_for, encode_limited, max_udp, Datagram, DNSCRYPT_TCP_MAX, NON_EDNS_UDP_MAX,
-    SERVER_UDP_MAX,
-};
+pub use encode::{answer_limit, encode_for, max_udp, NON_EDNS_UDP_MAX, SERVER_UDP_MAX};
+pub use stream::{recv_batch_counters, MAX_UDP_REQUEST};
 pub use sys::{bind_tcp, bind_udp, worker_count};
-pub use udp::{
-    fallbacks_dropped, process_datagram, recv_batch_counters, UdpConfig, UdpServer, MAX_UDP_REQUEST,
-};
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{Poller, Ready};
-use onetdns_proto::Writer;
+use onetdns_proto::wire::{Writer, MAX_DNS_WIRE_LEN};
 
 pub use onetdns_proto::Message;
 
@@ -46,6 +40,14 @@ impl Transport {
     /// A transfer does not fit one UDP response, and DoH and DoQ take one answer a query.
     pub fn supports_xfr(self) -> bool {
         matches!(self, Transport::Do53Tcp | Transport::DoT)
+    }
+
+    pub fn longest_stream_answer(self) -> usize {
+        match self {
+            // 48 bytes go to the envelope, and padding fills up a multiple of 64.
+            Transport::DnsCryptTcp => (MAX_DNS_WIRE_LEN - 48) / 64 * 64 - 1,
+            _ => MAX_DNS_WIRE_LEN,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -89,15 +91,6 @@ impl RequestCtx<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WireDisposition {
-    Fallback,
-
-    Respond,
-
-    Drop,
-}
-
 /// `uptime` ages cached answers, as it alone counts the time the system slept.
 #[derive(Debug, Clone, Copy)]
 pub struct Now {
@@ -114,7 +107,6 @@ impl Now {
     }
 }
 
-/// Every datagram has the same.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tag {
     slot: u32,
@@ -127,18 +119,20 @@ pub struct Tag {
 pub struct Asker {
     pub src: SocketAddr,
     pub transport: Transport,
+    pub limit: u16,
     pub tag: Tag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneDisposition {
+    /// With nothing written, the client gets no answer.
     Respond,
 
     Submitted,
 
     Full,
 
-    Fallback,
+    Transfer,
 }
 
 /// Its sockets' tags leave `onetdns_core::poll::WAITER` clear.
@@ -152,16 +146,11 @@ pub trait Lane {
         _now: Now,
         _out: &mut Writer,
     ) -> LaneDisposition {
-        LaneDisposition::Fallback
+        LaneDisposition::Respond
     }
 
     fn has_room(&mut self) -> bool {
         true
-    }
-
-    /// Connections kept idle do not count, or the drain at shutdown would wait for them.
-    fn busy(&self) -> bool {
-        false
     }
 
     fn next_wake(&self) -> Option<Instant> {
@@ -180,91 +169,32 @@ pub trait Lane {
 
 /// Every query a lane took comes back once, even after a panic: its connection waits.
 pub trait LaneSink {
-    fn answer(&mut self, asker: &Asker, wire: &[u8]);
+    fn answer(&mut self, asker: &Asker, wire: &mut Vec<u8>);
 }
 
 impl Lane for () {}
 
-pub trait Transmit {
-    fn send(&mut self, response: &Message) -> Option<&[u8]>;
-}
-
 pub trait Handler: Send + Sync + 'static {
-    fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message>;
+    fn lane<'a>(&'a self, _poller: &'a Poller) -> Box<dyn Lane + 'a> {
+        Box::new(())
+    }
 
-    fn respond(
+    /// On a thread of its own, so `emit` may wait for a slow client. False when cut short.
+    fn transfer(
         &self,
-        request: &Message,
-        ctx: &RequestCtx<'_>,
+        _packet: &[u8],
+        _ctx: &RequestCtx<'_>,
         _received: Instant,
-        out: &mut dyn Transmit,
+        _out: &mut Writer,
+        _emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> bool {
-        self.handle(request, ctx)
-            .is_some_and(|response| out.send(&response).is_some())
-    }
-
-    fn handle_wire(
-        &self,
-        _packet: &[u8],
-        _ctx: &RequestCtx<'_>,
-        _out: &mut Writer,
-        _now: Now,
-    ) -> WireDisposition {
-        WireDisposition::Fallback
-    }
-
-    fn handle_wire_local(
-        &self,
-        _packet: &[u8],
-        _ctx: &RequestCtx<'_>,
-        _out: &mut Writer,
-        _now: Now,
-    ) -> WireDisposition {
-        WireDisposition::Fallback
-    }
-
-    fn handle_multi(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Vec<Message>> {
-        self.handle(request, ctx).map(|m| vec![m])
-    }
-
-    /// Before parsing, so the implementation checks access control and rate limits itself.
-    fn handle_unparsable(&self, _packet: &[u8], _ctx: &RequestCtx<'_>) -> Option<Message> {
-        None
+        false
     }
 
     /// Work the responses do not need waits until `end_round`.
     fn begin_round(&self) {}
 
     fn end_round(&self) {}
-
-    fn lane<'a>(&'a self, _poller: &'a Poller) -> Box<dyn Lane + 'a> {
-        Box::new(())
-    }
-
-    fn handle_stream(
-        &self,
-        request: &Message,
-        ctx: &RequestCtx<'_>,
-        out: &mut dyn Transmit,
-    ) -> bool {
-        let Some(responses) = self.handle_multi(request, ctx) else {
-            return false;
-        };
-        !responses.is_empty()
-            && responses
-                .iter()
-                .all(|response| out.send(response).is_some())
-    }
-
-    fn handle_preencoded_stream(
-        &self,
-        _request: &Message,
-        _ctx: &RequestCtx<'_>,
-        _out: &mut Writer,
-        _emit: &mut dyn FnMut(&[u8]) -> bool,
-    ) -> Option<bool> {
-        None
-    }
 
     /// RFC 7828: the timeout advertised is the one the connection keeps.
     fn stream_idle_timeout(&self) -> Option<Duration> {

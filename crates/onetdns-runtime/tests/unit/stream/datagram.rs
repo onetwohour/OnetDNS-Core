@@ -20,6 +20,7 @@ fn start(handler: Arc<dyn Handler>, connections: Arc<ConnectionLimiter>) -> Stre
         loops: 1,
         pin_cores: false,
         connections,
+        ..StreamConfig::default()
     };
     Streams::start(handler, &config).unwrap()
 }
@@ -138,7 +139,7 @@ fn every_way_to_an_answer_leads_back_to_the_stream() {
     };
     assert!(answered(1, "hit.example"), "바로 한 답");
     assert!(answered(2, "miss.example"), "레인의 답");
-    script.declines.store(true, Ordering::SeqCst);
+    script.transfers.store(true, Ordering::SeqCst);
     assert!(answered(3, "miss.example"), "풀의 답");
 }
 
@@ -160,7 +161,7 @@ fn a_query_the_pool_has_no_memory_for_ends_alone() {
     let listener = streams.listen_udp(sockets::<1>(), Letters::default());
     let listener = listener.unwrap();
     let client = Correspondent::opened(listener.addr(), 1);
-    script.declines.store(true, Ordering::SeqCst);
+    script.transfers.store(true, Ordering::SeqCst);
     let shares = [(); 2].map(|()| connections.share());
     assert!(shares[0].resize(0, shares[0].room()));
     assert!(shares[1].resize(0, 1));

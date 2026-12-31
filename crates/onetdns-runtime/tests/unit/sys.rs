@@ -22,26 +22,6 @@ fn udp_sockets_are_grouped_so_workers_can_share_one_client() {
 }
 
 #[test]
-fn fan_out_gives_every_worker_a_socket_round_robin() {
-    let groups: Vec<UdpSocket> = (0..2)
-        .map(|_| onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("bind"))
-        .collect();
-    let ports: Vec<u16> = groups
-        .iter()
-        .map(|s| s.local_addr().expect("addr").port())
-        .collect();
-    let socks = fan_out_udp(&groups, 5).expect("fan out");
-    assert_eq!(socks.len(), 5);
-    for (idx, sock) in socks.iter().enumerate() {
-        assert_eq!(
-            sock.local_addr().expect("addr").port(),
-            ports[idx % ports.len()],
-            "워커 {idx}가 라운드로빈 순서를 벗어났습니다"
-        );
-    }
-}
-
-#[test]
 fn a_port_left_to_the_system_is_a_single_one() {
     let any = SocketAddr::from(([127, 0, 0, 1], 0));
     let (udp, tcp) = (bind_udp(any, 4).unwrap(), bind_tcp(any, 4).unwrap());

@@ -1,10 +1,22 @@
 use super::*;
-use crate::resolver::testing::over;
-use crate::transport::testing::listen_on;
+use crate::transport::testing::{listen_on, listen_queries};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{tcp_udp_pair, udp_server};
 use onetdns_dnscrypt::relay;
+use onetdns_proto::Message;
 use std::net::TcpListener;
+
+fn server(
+    handler: &Arc<NativeServer>,
+    provider: &Provider,
+    relay: Option<Arc<Relay>>,
+) -> Arc<Server> {
+    Arc::new(Server {
+        provider: provider.clone(),
+        handler: handler.clone(),
+        relay,
+    })
+}
 
 fn listen_tcp(
     socket: TcpListener,
@@ -12,12 +24,18 @@ fn listen_tcp(
     provider: &Provider,
     relay: Option<Arc<Relay>>,
 ) -> StreamListener {
-    let server = Server {
-        provider: provider.clone(),
-        handler: handler.clone(),
-        relay,
-    };
-    listen_on(socket, DnscryptTcp(Arc::new(server)), handler.clone())
+    let service = DnscryptTcp(server(handler, provider, relay));
+    listen_on(socket, service, handler.clone())
+}
+
+fn listen_udp(
+    socket: UdpSocket,
+    handler: &Arc<NativeServer>,
+    provider: &Provider,
+    relay: Option<Arc<Relay>>,
+) -> StreamListener<UdpSocket> {
+    let service = DnscryptUdp(server(handler, provider, relay));
+    listen_queries(socket, service, handler.clone())
 }
 
 #[test]
@@ -109,27 +127,14 @@ fn many_answers_upstream(answers: u8) -> SocketAddr {
 
 #[test]
 fn a_query_through_a_relay_is_answered_by_the_listener() {
-    let stop = Arc::<Signal>::default();
     let handler = native_handler(
         onetdns_security::IpAcl::allow_all(),
         many_answers_upstream(40),
     );
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
-    let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server_addr = server.local_addr().unwrap();
-    let (server_provider, server_handler, server_stop) =
-        (provider.clone(), handler.clone(), stop.clone());
-    std::thread::spawn(move || {
-        serve(
-            server_handler,
-            server,
-            server_provider,
-            None,
-            2,
-            server_stop,
-            || {},
-        )
-    });
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let served = listen_udp(socket, &handler, &provider, None);
+    let server_addr = served.addr();
 
     let cfg = Config::from_toml_str(&format!(
         "dnscrypt_relay = true\n\
@@ -141,18 +146,7 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
     let (relay_tcp, relay_udp, relay_addr) = tcp_udp_pair();
     let relay_provider = Provider::generate("2.dnscrypt-cert.relay", 86_400);
     let _relay_tcp = listen_tcp(relay_tcp, &handler, &relay_provider, relay(&cfg));
-    let (relay_handler, relay_stop) = (handler.clone(), stop.clone());
-    std::thread::spawn(move || {
-        serve(
-            relay_handler,
-            relay_udp,
-            relay_provider,
-            relay(&cfg),
-            2,
-            relay_stop,
-            || {},
-        )
-    });
+    let _relay_udp = listen_udp(relay_udp, &handler, &relay_provider, relay(&cfg));
 
     let client = onetdns_forward::Forwarder::with_upstreams(
         vec![onetdns_forward::Upstream::dnscrypt(
@@ -168,9 +162,7 @@ fn a_query_through_a_relay_is_answered_by_the_listener() {
         onetdns_proto::Name::from_str("many.test").unwrap(),
         onetdns_proto::RecordType::A,
     );
-    let response = client.resolve(&query);
-    stop.raise();
-    let response = response.expect("릴레이를 거친 응답");
+    let response = client.resolve(&query).expect("릴레이를 거친 응답");
     assert_eq!(response.header.id, 0x5151);
     assert!(!response.header.truncated);
     assert_eq!(response.answers.len(), 40);
@@ -193,9 +185,7 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
     let (tcp, udp, addr) = tcp_udp_pair();
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
     let _tcp = listen_tcp(tcp, &handler, &provider, None);
-    let stop = Arc::<Signal>::default();
-    let (udp_handler, udp_provider, udp_stop) = (handler.clone(), provider.clone(), stop.clone());
-    std::thread::spawn(move || serve(udp_handler, udp, udp_provider, None, 2, udp_stop, || {}));
+    let _udp = listen_udp(udp, &handler, &provider, None);
 
     let client = onetdns_forward::Forwarder::with_upstreams(
         vec![onetdns_forward::Upstream::dnscrypt(
@@ -211,9 +201,8 @@ fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
         onetdns_proto::Name::from_str("many.test").unwrap(),
         onetdns_proto::RecordType::A,
     );
-    let response = client.resolve(&query);
-    stop.raise();
-    assert_eq!(response.expect("TCP 로 다시 물은 응답").answers.len(), 40);
+    let response = client.resolve(&query).expect("TCP 로 다시 물은 응답");
+    assert_eq!(response.answers.len(), 40);
 
     // A message opens with its type, the client's address family, then the protocol.
     let holds = |file: &[u8], protocol: u8| {
@@ -263,23 +252,11 @@ fn slow_upstream(delay: Duration) -> SocketAddr {
 fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
     const DELAY: Duration = Duration::from_millis(200);
     const CLIENTS: u16 = 8;
-    let stop = Arc::<Signal>::default();
     let handler = native_handler(onetdns_security::IpAcl::allow_all(), slow_upstream(DELAY));
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
-    let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let addr = server.local_addr().unwrap();
-    let (server_provider, server_stop) = (provider.clone(), stop.clone());
-    std::thread::spawn(move || {
-        serve(
-            handler,
-            server,
-            server_provider,
-            None,
-            1,
-            server_stop,
-            || {},
-        )
-    });
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let served = listen_udp(socket, &handler, &provider, None);
+    let addr = served.addr();
 
     let key = provider.provider_public_key();
     let started = std::time::Instant::now();
@@ -312,7 +289,6 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
         .filter_map(|client| client.join().unwrap())
         .collect();
     let elapsed = started.elapsed();
-    stop.raise();
     assert!(
         failed.is_empty(),
         "답을 받지 못한 질의가 있습니다: {failed:?}"
@@ -320,93 +296,5 @@ fn a_slow_upstream_answer_does_not_hold_up_other_queries() {
     assert!(
         elapsed < DELAY * 4,
         "업스트림을 기다리는 질의 {CLIENTS}개가 차례로 처리됐습니다: {elapsed:?}"
-    );
-}
-
-struct Addresses(u8);
-
-impl crate::native::backend::Resolver for Addresses {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        let mut response = request.clone();
-        response.header.response = true;
-        response.additionals.clear();
-        let name = response.questions.first()?.name.clone();
-        for index in 0..self.0 {
-            response.answers.push(onetdns_proto::Record::new(
-                name.clone(),
-                60,
-                onetdns_proto::RData::A(std::net::Ipv4Addr::new(192, 0, 2, index)),
-            ));
-        }
-        Some(response)
-    }
-}
-
-fn cached_pipeline(addresses: u8) -> Pipeline {
-    let layer = over(
-        Arc::new(Addresses(addresses)),
-        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
-    );
-    let cache = layer.handle().clone();
-    let server = NativeServer::over(
-        Arc::new(onetdns_filter::SharedFilter::from_pointee(
-            onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
-        )),
-        Arc::new(onetdns_security::IpAcl::allow_all()),
-        vec![],
-        Arc::new(layer),
-        60,
-    )
-    .with_wire_fast_path(Some((
-        crate::cache::wire::WireEntryFactory::new(0, 86_400),
-        cache,
-    )));
-    Pipeline(Arc::new(server))
-}
-
-fn query_for(name: &str) -> Vec<u8> {
-    Message::query(
-        0x0101,
-        onetdns_proto::Name::from_str(name).unwrap(),
-        onetdns_proto::RecordType::A,
-    )
-    .try_encode()
-    .unwrap()
-}
-
-#[test]
-fn the_reader_answers_what_a_spare_resolved_before() {
-    let pipeline = cached_pipeline(1);
-    let src: SocketAddr = "192.0.2.10:5353".parse().unwrap();
-    let query = query_for("cached.test");
-    assert!(
-        matches!(pipeline.local(&query, src, 400), Local::Resolve),
-        "처음 묻는 이름을 리더가 답했습니다"
-    );
-    let resolved = pipeline.resolve(&query, src, 400).expect("예비 워커의 답");
-    let Local::Answer(hit) = pipeline.local(&query, src, 400) else {
-        panic!("예비 워커가 푼 답을 리더가 캐시에서 내주지 않았습니다");
-    };
-    let (hit, resolved) = (
-        Message::parse(&hit).unwrap(),
-        Message::parse(&resolved).unwrap(),
-    );
-    assert_eq!(hit.answers.len(), 1);
-    assert_eq!(hit.answers[0].rdata, resolved.answers[0].rdata);
-}
-
-#[test]
-fn an_answer_too_long_for_do53_is_sent_whole_but_not_cached() {
-    let pipeline = cached_pipeline(40);
-    let src: SocketAddr = "192.0.2.10:5353".parse().unwrap();
-    let query = query_for("many.test");
-    let answer = pipeline.resolve(&query, src, 1000).expect("답");
-    assert!(answer.len() > 512, "{}B", answer.len());
-    let answer = Message::parse(&answer).unwrap();
-    assert!(!answer.header.truncated, "예산 안에 드는 답을 잘랐습니다");
-    assert_eq!(answer.answers.len(), 40);
-    assert!(
-        matches!(pipeline.local(&query, src, 1000), Local::Resolve),
-        "Do53 클라이언트가 받을 수 없는 답을 wire 캐시에 담았습니다"
     );
 }

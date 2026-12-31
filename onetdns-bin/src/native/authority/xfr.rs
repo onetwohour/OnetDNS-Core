@@ -66,7 +66,7 @@ impl NativeServer {
             });
 
         let tsig_ctx = if tsig::contains_tsig(request) {
-            match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required, false) {
+            match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required) {
                 Ok(Some(context)) => Some(context),
                 Ok(None) | Err(_) => return None,
             }
@@ -154,7 +154,6 @@ impl NativeServer {
         let question = request.questions.first()?;
         let (qname, qtype) = (&question.name, question.qtype);
 
-        let store = self.xfr_store.as_ref()?.load();
         if !authority.xfr_allow.contains(&ctx.src.ip()) {
             static NOT_ALLOWED: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&NOT_ALLOWED) {
@@ -166,7 +165,7 @@ impl NativeServer {
             return emit(refused).then_some(());
         }
 
-        let tsig_ctx = match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required, false) {
+        let tsig_ctx = match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required) {
             Ok(t) => t,
             Err(response) => {
                 static TSIG_FAILED: AtomicU64 = AtomicU64::new(0);
@@ -183,7 +182,9 @@ impl NativeServer {
             edns,
             tsig: tsig_ctx,
         };
-        let Some(zone) = store.zone_exact(qname) else {
+        let store = self.xfr_store.as_ref().map(|store| store.load());
+        let zone = store.as_ref().and_then(|store| store.zone_exact(qname));
+        let Some(zone) = zone else {
             static UNKNOWN_ZONE: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&UNKNOWN_ZONE) {
                 onetdns_core::warn!(event = "xfr.unknown_zone", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), count = count, "Refused transfer of a zone this server is not authoritative for");

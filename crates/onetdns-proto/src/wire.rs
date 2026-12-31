@@ -89,6 +89,10 @@ impl Writer {
         self.limit
     }
 
+    pub fn limit_to(&mut self, limit: usize) {
+        self.limit = limit.min(MAX_DNS_WIRE_LEN);
+    }
+
     pub fn clear(&mut self) {
         self.buf.clear();
         self.names.clear();

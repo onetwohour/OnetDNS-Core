@@ -3,10 +3,11 @@ use crate::native::NativeServer;
 use std::net::SocketAddr;
 use std::sync::mpsc;
 
+use onetdns_core::upstream::Pool as Rooms;
 use onetdns_forward::{Strategy, Upstream};
-use onetdns_proto::{Name, RecordType, ResponseCode};
+use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use onetdns_recurse::Recursor;
-use onetdns_runtime::{Handler, LaneDisposition};
+use onetdns_runtime::{LaneDisposition, RequestCtx, Transport};
 
 use crate::resolver::layers::FallbackLayer;
 
@@ -14,10 +15,10 @@ use crate::cache::CacheLayer;
 use crate::native::testing::*;
 use crate::resolver::testing::over;
 
-static NONE_LEFT: onetdns_core::upstream::Pool = onetdns_core::upstream::Pool::new(|| 0);
+static NONE_LEFT: Rooms = Rooms::new(|| 0);
 
 impl LaneNet<'_> {
-    pub(crate) fn limit_to(&self, pool: &'static onetdns_core::upstream::Pool) {
+    pub(crate) fn limit_to(&self, pool: &'static Rooms) {
         self.state.borrow_mut().room = Room::of(pool);
     }
 
@@ -122,7 +123,7 @@ fn a_query_taken_after_the_advance_is_not_left_waiting() {
 fn an_answer_to_an_earlier_ticket_does_not_count() {
     let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
-    net.start(0, Instant::now());
+    net.start(0, Instant::now(), 0);
     let mut state = net.state.borrow_mut();
     let earlier = state.waits.ticket(0);
     let ticket = state.waits.ticket(0);
@@ -145,7 +146,7 @@ fn an_answer_to_an_earlier_ticket_does_not_count() {
 fn a_panic_in_a_reactor_wakes_whoever_waits() {
     let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
-    net.start(1, Instant::now());
+    net.start(1, Instant::now(), 0);
     let mut state = net.state.borrow_mut();
     assert_eq!(state.waits.outlive(|| 7), Some(7));
     assert_eq!(state.next_woken(), None);
@@ -204,7 +205,7 @@ fn a_lane_wakes_for_an_upstream_that_never_answers() {
 }
 
 #[test]
-fn only_a_query_that_neither_waited_nor_holds_room_is_refused() {
+fn a_query_that_waited_or_holds_room_or_is_alone_is_not_refused() {
     let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
     let net = LaneNet::new(&poller, &blocking);
     let log = QueryLog::off();
@@ -216,22 +217,100 @@ fn only_a_query_that_neither_waited_nor_holds_room_is_refused() {
     let admitted = |exchanges| {
         let upstreams = vec![SocketAddr::from(([127, 0, 0, 1], 5399)); exchanges];
         let forwarder = Forwarder::new(upstreams, Duration::from_secs(1));
-        cx.net
-            .admit(&forwarder.with_strategy(Strategy::Parallel).into())
+        let base = forwarder.with_strategy(Strategy::Parallel).into();
+        cx.net.admit(Some(&base))
     };
-    net.start(0, Instant::now());
+    net.start(0, Instant::now(), 0);
     assert!(admitted(1));
     net.limit_to(&NONE_LEFT);
     assert!(admitted(2), "자리를 쥔 질의를 물렸습니다");
     assert_eq!(net.state.borrow().held, 2);
-    net.end(0);
 
-    net.start(0, Instant::now());
-    assert!(!admitted(1) && net.refused());
-    net.start(0, Instant::now());
+    net.start(1, Instant::now(), 0);
+    assert!(!admitted(1) && net.refused() && !net.has_room());
+    net.end(0);
+    assert!(net.has_room(), "혼자 남은 질의도 받지 않습니다");
+    net.start(0, Instant::now(), 0);
+    assert!(admitted(9), "하나뿐인 질의를 물렸습니다");
+
+    net.start(1, Instant::now(), 0);
     net.lose_reactors();
-    assert_eq!(net.next_woken(), Some(0));
+    assert_eq!(net.next_woken(), Some(1));
     assert!(admitted(1), "기다렸던 질의를 물렸습니다");
+}
+
+#[test]
+fn a_query_takes_room_for_its_own_bytes_too() {
+    let (poller, blocking) = (Poller::new().unwrap(), Pool::new("test", Closures, 0));
+    let net = LaneNet::new(&poller, &blocking);
+    let log = QueryLog::off();
+    let cx = Cx {
+        net: Net::Lane(&net),
+        log: &log,
+        refresh: false,
+    };
+    let forwarder = Forwarder::new(vec![([127, 0, 0, 1], 5399).into()], Duration::from_secs(1));
+    let base = Base::from(forwarder);
+    for (bytes, asking, copied) in [
+        (0, 1, 1),
+        (EXCHANGE_BYTES - 1, 1, 1),
+        (3 * EXCHANGE_BYTES, 4, 7),
+    ] {
+        for (base, held) in [(Some(&base), asking), (None, copied)] {
+            net.start(0, Instant::now(), bytes);
+            assert!(cx.net.admit(base));
+            assert_eq!(net.state.borrow().held, held, "{bytes} 바이트");
+            net.end(0);
+        }
+    }
+    net.start(0, Instant::now(), 0);
+    assert!(cx.net.admit(Some(&base)));
+    net.start(1, Instant::now(), EXCHANGE_BYTES);
+    static SMALL: Rooms = Rooms::new(|| 7);
+    net.limit_to(&SMALL);
+    assert!(!cx.net.admit(None), "질의의 사본이 들어갈 자리가 없습니다");
+    assert!(net.refused() && !net.has_room());
+    static ENOUGH: Rooms = Rooms::new(|| 8);
+    net.limit_to(&ENOUGH);
+    assert!(net.has_room());
+}
+
+#[test]
+fn a_long_query_keeps_no_more_than_the_room_it_took() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let base = Forwarder::new(vec![silent.local_addr().unwrap()], Duration::from_secs(1));
+    let key = onetdns_dnssec::tsig::TsigKey::new(Name::from_str("k").unwrap(), vec![7; 32]);
+    let key = key.unwrap();
+    let server = server_over("", Base::from(base)).with_tsig(vec![key.clone()], false);
+    let poller = Poller::new().unwrap();
+    let mut lane = TestLane::new(&server, &poller);
+    let mut long = q("long.example");
+    let root = Record::new(Name::root(), 0, RData::A([0; 4].into()));
+    long.answers = vec![root.clone(); 1_000];
+    long.authorities = long.answers.clone();
+    long.additionals = vec![root; 1_900];
+    let mut signed = long.clone();
+    signed.questions[0].name = Name::from_str("signed.example").unwrap();
+    let now = onetdns_core::unix_now();
+    onetdns_dnssec::tsig::sign_message(&mut signed, &key, now, None).unwrap();
+    let tcp = RequestCtx {
+        transport: Transport::Do53Tcp,
+        ..ctx()
+    };
+    assert_eq!(lane.submit(&q("first.example")), LaneDisposition::Submitted);
+    let mut rooms = lane.net.state.borrow().held;
+    for (request, keeps_all) in [(long, false), (signed, true)] {
+        let packet = request.try_encode().unwrap();
+        assert!(packet.len() > 58_000);
+        let kept = onetdns_core::test_alloc::kept(|| {
+            let submitted = lane.submit_packet(&packet, &tcp);
+            assert_eq!(submitted, LaneDisposition::Submitted);
+        });
+        let taken = lane.net.state.borrow().held - rooms;
+        rooms += taken;
+        assert_eq!((kept > packet.len(), taken > 1), (keeps_all, keeps_all));
+        assert!(kept < (taken + 1) * EXCHANGE_BYTES, "{kept} / {taken}");
+    }
 }
 
 #[test]
@@ -359,7 +438,7 @@ fn a_lane_sleeps_until_the_flight_of_another_thread_lands() {
         request.header.id = 7;
         assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
         lane.run_until(|_| true);
-        assert!(lane.lane.busy());
+        assert!(lane.out.sent.is_empty());
         assert_eq!(lane.lane.next_wake(), None, "답이 오지 않았는데 깨어납니다");
         opened.send(()).unwrap();
         lane.finish();

@@ -54,6 +54,18 @@ impl TsigKey {
     pub fn from_base64(name: &str, secret_b64: &str) -> Option<TsigKey> {
         Self::new(Name::from_str(name).ok()?, b64_decode(secret_b64)?)
     }
+
+    pub fn signature_bytes(&self) -> usize {
+        self.record_bytes(MAX_MAC_LEN, 0)
+    }
+
+    fn record_bytes(&self, mac: usize, other: usize) -> usize {
+        self.name.as_uncompressed_wire().len() + 10 + rdata_bytes(mac, other)
+    }
+}
+
+fn rdata_bytes(mac: usize, other: usize) -> usize {
+    ALG_HMAC_SHA256_WIRE.len() + 6 + 2 + 2 + mac + 2 + 2 + 2 + other
 }
 
 impl PartialEq for TsigKey {
@@ -762,15 +774,7 @@ fn append_tsig_wire(
     let Some(next_arcount) = arcount.checked_add(1) else {
         return Err(ProtoError::Message("No section space to add TSIG".into()));
     };
-    let owner_len = key
-        .name
-        .labels()
-        .iter()
-        .fold(1usize, |sum, label| sum.saturating_add(1 + label.len()));
-    let rdata_len = ALG_HMAC_SHA256_WIRE
-        .len()
-        .saturating_add(6 + 2 + 2 + mac.len() + 2 + 2 + 2 + other.len());
-    let additional = owner_len.saturating_add(10).saturating_add(rdata_len);
+    let additional = key.record_bytes(mac.len(), other.len());
     if writer.buf.len().saturating_add(additional) > MAX_DNS_WIRE_LEN {
         return Err(ProtoError::Message(
             "Adding TSIG would exceed the DNS message size limit".into(),
@@ -782,7 +786,7 @@ fn append_tsig_wire(
     writer.push_u16(TSIG_TYPE);
     writer.push_u16(255);
     writer.push_u32(0);
-    writer.push_u16(rdata_len as u16);
+    writer.push_u16(rdata_bytes(mac.len(), other.len()) as u16);
     writer.push_bytes(ALG_HMAC_SHA256_WIRE);
     writer.push_bytes(&time48(now));
     writer.push_u16(fudge);

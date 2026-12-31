@@ -280,7 +280,7 @@ impl Backend {
     fn admit(&self, cx: &Cx<'_, '_>, req: &Message) -> bool {
         let way = self.way(req);
         let base = way.as_ref().and_then(Way::base);
-        base.is_none_or(|base| cx.net.admit(base))
+        base.is_none_or(|base| cx.net.admit(Some(base)))
     }
 
     fn recursion(&self) -> Option<&Arc<Recursion>> {

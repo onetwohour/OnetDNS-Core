@@ -351,6 +351,26 @@ fn response_preserves_forwarded_request_original_id() {
 }
 
 #[test]
+fn a_signature_takes_the_room_its_key_says() {
+    let now = 1_700_000_000;
+    for name in ["k", "a.much.longer.transfer-key.example"] {
+        let key = TsigKey::new(Name::from_str(name).unwrap(), vec![7; 32]).unwrap();
+        let mut request = axfr_query();
+        sign_message(&mut request, &key, now, None).unwrap();
+        let wire = request.try_encode().unwrap();
+        let Ok(WireVerification::Valid { tsig, .. }) = verify_wire_detailed(&wire, &key, now, None)
+        else {
+            panic!("방금 서명한 요청입니다");
+        };
+        let mut writer = Writer::new();
+        writer.push_bytes(&axfr_query().try_encode().unwrap());
+        let unsigned = writer.buf.len();
+        sign_response_wire(&mut writer, &key, now, &tsig).unwrap();
+        assert_eq!(writer.buf.len() - unsigned, key.signature_bytes(), "{name}");
+    }
+}
+
+#[test]
 fn b64_roundtrip() {
     assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
     assert_eq!(b64_decode("aGVsbG8h").unwrap(), b"hello!");

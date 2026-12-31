@@ -2,15 +2,8 @@ use std::cell::RefCell;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
-
-mod receivers;
-
-pub use receivers::{Receivers, Receiving};
-
-pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 /// On Windows std lets ICMP errors fail later receives and gives ports in sequence.
 pub fn bind(addr: impl Into<SocketAddr>) -> io::Result<UdpSocket> {

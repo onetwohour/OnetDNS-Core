@@ -83,8 +83,6 @@ fn ra_and_rcode_query_bits_share_the_normal_cache() {
 
 #[test]
 fn wire_lane_hits_patch_id_and_respect_filter_generation() {
-    use onetdns_runtime::WireDisposition;
-
     let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::over(
@@ -187,8 +185,6 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
 
 #[test]
 fn wire_answers_are_timed_from_the_datagram_arrival() {
-    use onetdns_runtime::WireDisposition;
-
     let cases = [
         (BlockEngine::empty(BlockResponse::NxDomain), "ok.example"),
         (
@@ -258,8 +254,6 @@ fn wire_answers_are_timed_from_the_datagram_arrival() {
 
 #[test]
 fn wire_lane_long_key_falls_back_to_structured_response() {
-    use onetdns_runtime::WireDisposition;
-
     let server = shaped_server(true);
     let name = ApName::from_str(&"a".repeat(55)).expect("정상 55바이트 라벨");
     let request = Message::query(0x5151, name.clone(), ApRt::A);
@@ -281,8 +275,6 @@ fn wire_lane_long_key_falls_back_to_structured_response() {
 
 #[test]
 fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
-    use onetdns_runtime::WireDisposition;
-
     for response in [
         BlockResponse::NxDomain,
         BlockResponse::ZeroIp,
@@ -421,7 +413,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
         let mut output = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
             server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-            onetdns_runtime::WireDisposition::Respond
+            WireDisposition::Respond
         );
         let started = Instant::now();
         for _ in 0..ITERS {
@@ -432,7 +424,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
                     &mut output,
                     onetdns_runtime::Now::read(),
                 ),
-                onetdns_runtime::WireDisposition::Respond
+                WireDisposition::Respond
             );
             std::hint::black_box(&output.buf);
         }
@@ -493,7 +485,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, now),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 17);
     let old_wire = handle.wire_entry_for(&request).expect("고정 로컬 wire");
@@ -505,7 +497,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
 
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(3_600),),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     assert_eq!(
         Message::parse(&output.buf).unwrap().answers[0].ttl,
@@ -518,7 +510,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     assert!(handle.install_local_wire_for_test(&request, old_wire.clone()));
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(7_200),),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     assert_eq!(
         Message::parse(&output.buf).unwrap().answers[0].ttl,
@@ -532,7 +524,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
 
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(86_400),),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 0);
     let zero_hit = handle.wire_entry_for(&request).expect("TTL 0 wire hit");
@@ -542,7 +534,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     update_features(&server, |features| features.wire_epoch += 1);
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, later(172_800),),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     assert_eq!(
         Message::parse(&output.buf).unwrap().answers[0].ttl,
@@ -557,7 +549,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     let txt_packet = txt.try_encode().unwrap();
     assert_eq!(
         server.handle_wire(&txt_packet, &ctx(), &mut output, later(172_801),),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     assert!(Message::parse(&output.buf).unwrap().answers.is_empty());
     assert!(
@@ -614,7 +606,7 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     let response = Message::parse(&output.buf).unwrap();
     assert_eq!(response.answers[0].ttl, 300, "바깥 Stub 응답이 우선");
@@ -626,8 +618,6 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
 
 #[test]
 fn wire_fast_path_answers_match_the_normal_path() {
-    use onetdns_runtime::WireDisposition;
-
     let mut compared = 0usize;
     for name in [
         "ok.example",
@@ -704,8 +694,6 @@ fn wire_fast_path_answers_match_the_normal_path() {
 
 #[test]
 fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
-    use onetdns_runtime::WireDisposition;
-
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     assert!(engine.is_trivially_allow(), "빈 필터는 자명-허용");
     let (backend, cache) = fixed_answer_cache();
@@ -748,8 +736,6 @@ fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
 
 #[test]
 fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
-    use onetdns_runtime::WireDisposition;
-
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let cache_layer = over(
         Arc::new(FixedAnswer),
@@ -809,8 +795,6 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
 
 #[test]
 fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
-    use onetdns_runtime::WireDisposition;
-
     let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
 
     let engine =
@@ -871,8 +855,6 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
 }
 
 fn udp_answer(server: &NativeServer, name: &str, ctx: &RequestCtx) -> Message {
-    use onetdns_runtime::WireDisposition;
-
     let query = Message::query(0x1, ApName::from_str(name).unwrap(), ApRt::A);
     let mut out = onetdns_proto::Writer::with_limit(1232);
     let wire = query.try_encode().unwrap();
@@ -1027,7 +1009,7 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Fallback,
+        WireDisposition::Fallback,
         "512바이트를 넘는 답을 EDNS 없는 UDP 로 그대로 내보냈습니다"
     );
     assert!(output.buf.is_empty(), "물러설 때 절반 쓴 응답을 남겼습니다");
@@ -1041,7 +1023,7 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     let mut tcp_output = onetdns_proto::Writer::with_limit(65535);
     assert_eq!(
         server.handle_wire(&packet, &tcp, &mut tcp_output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Respond,
+        WireDisposition::Respond,
         "TCP 에는 512바이트 상한이 없습니다"
     );
     assert!(tcp_output.buf.len() > 512);
@@ -1049,8 +1031,6 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
 
 #[test]
 fn wire_fast_path_stops_answering_a_cached_name_that_gets_noresponse() {
-    use onetdns_runtime::WireDisposition;
-
     let server = shaped_server(true);
     let request = Message::query(0x0606, ApName::from_str("multi.example").unwrap(), ApRt::A);
     let wire = request.try_encode().unwrap();
@@ -1082,8 +1062,6 @@ fn wire_fast_path_stops_answering_a_cached_name_that_gets_noresponse() {
 
 #[test]
 fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
-    use onetdns_runtime::WireDisposition;
-
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
@@ -1139,8 +1117,6 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn wire_lane_block_answers_match_the_normal_path() {
-    use onetdns_runtime::WireDisposition;
-
     let blocks = [
         BlockResponse::NxDomain,
         BlockResponse::NoData,
@@ -1214,7 +1190,12 @@ fn wire_lane_block_answers_match_the_normal_path() {
                 let request = Message::parse(&wire).unwrap();
                 let response = server.handle(&request, &ctx()).unwrap();
                 let mut normal = onetdns_proto::Writer::with_limit(1232);
-                onetdns_runtime::encode_limited(&request, &response, &mut normal);
+                onetdns_runtime::encode_for(
+                    onetdns_runtime::Transport::Do53Udp,
+                    &request,
+                    &response,
+                    &mut normal,
+                );
                 assert_eq!(
                     format!("{:?}", Message::parse(&fast.buf).unwrap()),
                     format!("{:?}", Message::parse(&normal.buf).unwrap()),
@@ -1250,8 +1231,6 @@ fn wire_lane_block_answers_match_the_normal_path() {
 
 #[test]
 fn the_local_wire_path_answers_what_needs_no_upstream() {
-    use onetdns_runtime::WireDisposition;
-
     let (backend, cache) = fixed_answer_cache();
     let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
     let server = NativeServer::over(
@@ -1361,7 +1340,7 @@ fn a_query_beside_an_authority_zone_is_scanned_once() {
         let mut out = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
             server.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
-            onetdns_runtime::WireDisposition::Respond,
+            WireDisposition::Respond,
             "{round}"
         );
         assert_eq!(
@@ -1390,8 +1369,7 @@ fn a_tcp_query_hits_what_a_udp_one_stored() {
         out.clear();
         let answered =
             server.handle_wire_local(&packet, ctx, &mut out, onetdns_runtime::Now::read());
-        (answered == onetdns_runtime::WireDisposition::Respond)
-            .then(|| Message::parse(&out.buf).unwrap())
+        (answered == WireDisposition::Respond).then(|| Message::parse(&out.buf).unwrap())
     };
     assert!(
         local(&tcp).is_none(),
@@ -1414,7 +1392,7 @@ fn bench_cached_wire_hit_beside_an_authority_zone() {
             let mut output = onetdns_proto::Writer::with_limit(1232);
             assert_eq!(
                 server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-                onetdns_runtime::WireDisposition::Respond
+                WireDisposition::Respond
             );
             let started = Instant::now();
             for _ in 0..ITERS {
@@ -1425,7 +1403,7 @@ fn bench_cached_wire_hit_beside_an_authority_zone() {
                         &mut output,
                         onetdns_runtime::Now::read(),
                     ),
-                    onetdns_runtime::WireDisposition::Respond
+                    WireDisposition::Respond
                 );
                 std::hint::black_box(&output.buf);
             }

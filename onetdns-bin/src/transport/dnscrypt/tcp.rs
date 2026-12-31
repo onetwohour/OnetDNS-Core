@@ -7,23 +7,14 @@ use std::time::{Duration, Instant};
 
 use onetdns_dnscrypt::relay::{self, Relay};
 use onetdns_dnscrypt::server::{open, Envelope, Packet};
-use onetdns_dnscrypt::Provider;
 use onetdns_runtime::stream::{Asked, Next, Queries, Received, Service, Session, MESSAGE_DEADLINE};
 use onetdns_runtime::{observe, RequestCtx, Transport};
 
-use super::is_query;
-use crate::native::NativeServer;
+use super::{is_query, Server};
 
 const TRANSPORT: Transport = Transport::DnsCryptTcp;
 
 const LARGEST_PACKET: usize = u16::MAX as usize;
-
-#[derive(Clone)]
-pub(super) struct Server {
-    pub provider: Provider,
-    pub handler: Arc<NativeServer>,
-    pub relay: Option<Arc<Relay>>,
-}
 
 pub(super) struct DnscryptTcp(pub Arc<Server>);
 
@@ -190,8 +181,7 @@ impl Exchange {
     }
 
     fn allowed(&self) -> bool {
-        let ctx = RequestCtx::new(self.client, TRANSPORT);
-        self.server.handler.client_allowed(&ctx)
+        self.server.allows(self.client, TRANSPORT)
     }
 
     fn record(&self, detail: impl std::fmt::Display) {

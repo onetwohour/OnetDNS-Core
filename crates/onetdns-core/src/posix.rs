@@ -92,18 +92,24 @@ pub fn address(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
 pub fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     // SAFETY: all-zero bytes are a valid sockaddr_storage.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = write_sockaddr(addr, &mut storage);
+    (storage, len)
+}
+
+pub fn write_sockaddr(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
     // BSD systems have an extra length field, so no struct literal.
     let len = match addr {
         SocketAddr::V4(v4) => {
             // SAFETY: sockaddr_storage is larger than sockaddr_in and at least as aligned.
             let raw = unsafe {
-                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>()
+                &mut *(storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>()
             };
             raw.sin_family = libc::AF_INET as libc::sa_family_t;
             raw.sin_port = v4.port().to_be();
             raw.sin_addr = libc::in_addr {
                 s_addr: u32::from_ne_bytes(v4.ip().octets()),
             };
+            raw.sin_zero = [0; 8];
             #[cfg(any(
                 target_vendor = "apple",
                 target_os = "dragonfly",
@@ -119,7 +125,7 @@ pub fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
         SocketAddr::V6(v6) => {
             // SAFETY: sockaddr_storage is larger than sockaddr_in6 and at least as aligned.
             let raw = unsafe {
-                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+                &mut *(storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
             };
             raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             raw.sin6_port = v6.port().to_be();
@@ -141,7 +147,7 @@ pub fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
             size_of::<libc::sockaddr_in6>()
         }
     };
-    (storage, len as libc::socklen_t)
+    len as libc::socklen_t
 }
 
 #[cfg(test)]

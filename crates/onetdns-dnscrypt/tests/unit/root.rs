@@ -1,14 +1,6 @@
 use super::*;
-use crate::testing::{pad, respond, secretbox_seal, unsealed};
+use crate::testing::{pad, respond, secretbox_seal, txt_query, unsealed};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
-fn txt_query(label: &[u8]) -> Vec<u8> {
-    let mut packet = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    packet.push(label.len() as u8);
-    packet.extend_from_slice(label);
-    packet.extend_from_slice(&[0, 0, 16, 0, 1]);
-    packet
-}
 
 #[test]
 fn provider_name_preserves_raw_query_octets() {
@@ -260,102 +252,4 @@ fn full_dnscrypt_roundtrip() {
     assert_eq!(rct.len() % 64, 16);
     let plain = unsealed(&client_shared, rnonce, rct).expect("클라이언트 복호화");
     assert_eq!(plain, dns_response, "복호화된 응답 = 원본");
-}
-
-#[test]
-fn dnscrypt_listener_answers_over_a_real_socket() {
-    use std::sync::Arc;
-
-    let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
-    let provider_pub = provider.provider_public_key();
-    let server_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("서버 소켓");
-    let server_addr = server_socket.local_addr().expect("서버 주소");
-    let shutdown = Arc::new(onetdns_core::signal::Signal::default());
-
-    let answer: &[u8] =
-        b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-    let listener_shutdown = shutdown.clone();
-    let (ready, readied) = std::sync::mpsc::channel();
-    let listener = std::thread::spawn(move || {
-        crate::server::serve(
-            provider,
-            server_socket,
-            Arc::new(crate::testing::Answering::new(|query: &[u8]| {
-                assert_eq!(&query[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
-                Some(answer.to_vec())
-            })),
-            None,
-            2,
-            &listener_shutdown,
-            move || ready.send(()).expect("준비 알림"),
-        )
-    });
-    readied
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("작업자가 읽기 시작하면 준비를 알립니다");
-
-    let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("클라이언트 소켓");
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .expect("수신 제한 시간");
-    let mut buf = [0u8; 4096];
-
-    let mut question = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in "2.dnscrypt-cert.onetdns".split('.') {
-        question.push(label.len() as u8);
-        question.extend_from_slice(label.as_bytes());
-    }
-    question.extend_from_slice(&[0, 0, 16, 0, 1]);
-    client.send_to(&question, server_addr).expect("인증서 조회");
-    let (n, _) = client.recv_from(&mut buf).expect("인증서 응답");
-    // Pointer (2), type (2), class (2), TTL (4), length (2) and string length (1).
-    let cert_start = question.len() + 13;
-    let (resolver_pk, client_magic) = client_parse_cert(&buf[cert_start..n], &provider_pub);
-
-    let mut client_secret = [0u8; 32];
-    onetdns_core::fill_random(&mut client_secret);
-    let client_sk = StaticSecret::from(client_secret);
-    let client_pk = PublicKey::from(&client_sk).to_bytes();
-    let shared = box_beforenm(
-        &client_sk
-            .diffie_hellman(&PublicKey::from(resolver_pk))
-            .to_bytes(),
-    );
-
-    let dns_query: &[u8] =
-        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-    let mut client_nonce = [0u8; 12];
-    onetdns_core::fill_random(&mut client_nonce);
-    let mut nonce = [0u8; 24];
-    nonce[..12].copy_from_slice(&client_nonce);
-    let mut packet = Vec::new();
-    packet.extend_from_slice(&client_magic);
-    packet.extend_from_slice(&client_pk);
-    packet.extend_from_slice(&client_nonce);
-    packet.extend_from_slice(&secretbox_seal(&shared, &nonce, &pad(dns_query, 256)));
-    client.send_to(&packet, server_addr).expect("암호화 질의");
-
-    let (n, from) = client.recv_from(&mut buf).expect("암호화 응답");
-    assert_eq!(from, server_addr, "응답은 질의를 보낸 주소에서 옵니다");
-    assert_eq!(&buf[..8], &RESOLVER_MAGIC, "응답 매직");
-    assert!(
-        n <= packet.len(),
-        "UDP 응답이 질의보다 길면 증폭이 됩니다: 응답={n} 질의={}",
-        packet.len()
-    );
-    let mut response_nonce = [0u8; 24];
-    response_nonce.copy_from_slice(&buf[8..32]);
-    assert_eq!(
-        &response_nonce[..12],
-        &client_nonce,
-        "논스 앞절반은 클라이언트 것"
-    );
-    let plain = unsealed(&shared, &response_nonce, &buf[32..n]).expect("응답 복호화");
-    assert_eq!(plain, answer, "와이어로 받은 응답 = 서버가 만든 응답");
-
-    shutdown.raise();
-    listener
-        .join()
-        .expect("리스너 스레드")
-        .expect("리스너 종료");
 }

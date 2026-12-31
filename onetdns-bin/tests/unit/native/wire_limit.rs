@@ -1,5 +1,5 @@
 use super::*;
-use onetdns_runtime::{Now, WireDisposition};
+use onetdns_runtime::Now;
 
 fn counted_server(block_list: &str, limiter: &Arc<CountingLimiter>) -> NativeServer {
     let engine = onetdns_filter::build_from_str(block_list, "", BlockResponse::NxDomain);

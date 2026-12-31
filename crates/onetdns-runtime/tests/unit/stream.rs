@@ -15,10 +15,10 @@ use onetdns_proto::{Message, Writer};
 use super::inbox::Accepted;
 use super::*;
 use crate::testing::{
-    echo, error_count, framed, id, query_wire, response_to, seen, unparsable, v2_ipv4, wait_until,
-    Commands, EchoA, Finish, FormErr, Script, SlowFallback, LOOPBACK,
+    echo, error_count, framed, id, loopback_client, query_wire, response_to, seen, unparsable,
+    v2_ipv4, wait_until, Commands, EchoA, Finish, Script, Slow, Spot, LOOPBACK,
 };
-use crate::{Lane, LaneDisposition, Now, RequestCtx, Tag, Transmit, Transport, WireDisposition};
+use crate::{Lane, LaneDisposition, RequestCtx, Transport, SERVER_UDP_MAX};
 
 fn config(loops: usize) -> StreamConfig {
     StreamConfig {
@@ -132,35 +132,43 @@ mod messages {
         }
     }
 
-    struct WireOnly;
-
-    impl Handler for WireOnly {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn handle_wire(
-            &self,
-            packet: &[u8],
-            ctx: &RequestCtx<'_>,
-            out: &mut Writer,
-            _now: Now,
-        ) -> WireDisposition {
-            assert_eq!(ctx.transport, Transport::Do53Tcp);
-            echo(packet, out);
-            WireDisposition::Respond
-        }
-    }
-
     #[test]
-    fn tcp_wire_response_bypasses_message_parser_and_handler() {
-        let listener = serve(Arc::new(WireOnly));
+    fn a_lane_hears_which_transport_asks_and_how_long_an_answer_it_takes() {
+        let listener = serve(Arc::new(Spot(|packet, ctx, out| {
+            assert_eq!(ctx.transport, Transport::Do53Tcp);
+            assert_eq!(out.limit(), MAX_DNS_WIRE_LEN);
+            echo(packet, out)
+        })));
         assert!(Client::of(&listener).asked(1));
     }
 
     #[test]
+    fn a_datagram_before_it_does_not_shorten_an_answer_over_a_stream() {
+        let handler = Arc::new(Spot(|packet, _, out| {
+            let longest = out.limit() as u16;
+            echo(packet, out);
+            out.buf[..2].copy_from_slice(&longest.to_be_bytes());
+            LaneDisposition::Respond
+        }));
+        let streams = start(handler, 1);
+        let listener = listen(&streams, PlainDns::new(None));
+        let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
+        let datagrams = streams.listen_queries(vec![socket], PlainUdp).unwrap();
+        let (mut stream, client) = (Client::of(&listener), loopback_client());
+        for _ in 0..2 {
+            let query = query_wire(1, "a.example");
+            client.send_to(&query, datagrams.addr()).unwrap();
+            let mut answer = [0; 512];
+            client.recv_from(&mut answer).unwrap();
+            assert_eq!(usize::from(id(&answer)), SERVER_UDP_MAX);
+            stream.ask([1], "a.example");
+            assert_eq!(stream.answered().map(usize::from), Some(MAX_DNS_WIRE_LEN));
+        }
+    }
+
+    #[test]
     fn the_longest_message_arrives_over_many_reads() {
-        let listener = serve(Arc::new(WireOnly));
+        let listener = serve(Arc::new(Spot::ECHO));
         let mut client = Client::of(&listener);
         let mut packet = query_wire(1, "long.example");
         packet.resize(MAX_DNS_WIRE_LEN, 7);
@@ -187,14 +195,11 @@ mod messages {
 
     #[test]
     fn a_malformed_message_does_not_end_the_tcp_connection() {
-        let listener = serve(Arc::new(FormErr));
+        let listener = serve(Arc::new(Spot::ECHO));
         let mut client = Client::of(&listener);
         client.send(&framed(&unparsable(1)));
-        let answer = Message::parse(&client.message().unwrap()).unwrap();
-        assert_eq!((answer.header.id, answer.header.rcode), (1, 1));
-        client.ask([2], "ok.example");
-        let answer = Message::parse(&client.message().unwrap()).unwrap();
-        assert_eq!((answer.header.id, answer.header.rcode), (2, 0));
+        assert_eq!(client.answered(), Some(1));
+        assert!(client.asked(2));
 
         let listener = serve(Arc::new(EchoA::default()));
         let mut client = Client::of(&listener);
@@ -205,39 +210,14 @@ mod messages {
         );
     }
 
-    struct Silent(WireDisposition);
-
-    impl Handler for Silent {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn handle_wire(
-            &self,
-            _packet: &[u8],
-            _ctx: &RequestCtx<'_>,
-            _out: &mut Writer,
-            _now: Now,
-        ) -> WireDisposition {
-            self.0
-        }
-    }
-
-    struct Faulty;
-
-    impl Handler for Faulty {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            panic!("crafted query")
-        }
-    }
-
     #[test]
     fn a_query_that_gets_no_answer_closes_its_connection() {
-        let handlers: [(&str, Arc<dyn Handler>); 4] = [
-            ("panic", Arc::new(Faulty)),
-            ("wire", Arc::new(Silent(WireDisposition::Drop))),
-            ("pool", Arc::new(Silent(WireDisposition::Fallback))),
-            ("lane", Arc::new(Script::new(Finish::Drop))),
+        let handlers: [(&str, Arc<dyn Handler>); 5] = [
+            ("panic", Arc::new(Spot(|_, _, _| panic!("crafted query")))),
+            ("at once", Arc::new(Spot::SILENT)),
+            ("later", Arc::new(Script::new(Finish::Drop))),
+            ("cut", Arc::new(Transfer(Vec::new(), false))),
+            ("empty", Arc::new(Transfer(Vec::new(), true))),
         ];
         for (name, handler) in handlers {
             let listener = serve(handler);
@@ -247,78 +227,38 @@ mod messages {
         }
     }
 
-    struct Triple;
+    struct Transfer(Vec<&'static [u8]>, bool);
 
-    impl Handler for Triple {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
+    impl Handler for Transfer {
+        fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
+            Box::new(EachQuery(|_: &[u8], _: &RequestCtx<'_>, _: &mut Writer| {
+                LaneDisposition::Transfer
+            }))
         }
 
-        fn handle_multi(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Vec<Message>> {
-            let numbered = |rcode| {
-                let mut message = response_to(request);
-                message.header.rcode = rcode;
-                message
-            };
-            Some((0..3).map(numbered).collect())
+        fn transfer(
+            &self,
+            _: &[u8],
+            _: &RequestCtx<'_>,
+            _: Instant,
+            _: &mut Writer,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> bool {
+            self.0.iter().all(|message| emit(message)) && self.1
         }
     }
 
     #[test]
-    fn tcp_multi_message_response() {
-        let listener = serve(Arc::new(Triple));
+    fn a_transfer_sends_its_messages_in_order_and_leaves_the_connection_open() {
+        let messages: [&[u8]; 3] = [b"first", b"second", b"last"];
+        let listener = serve(Arc::new(Transfer(messages.into(), true)));
         let mut client = Client::of(&listener);
         for id in [1, 2] {
             client.ask([id], "transfer.example");
-            for number in 0..3 {
-                let message = Message::parse(&client.message().unwrap()).unwrap();
-                assert_eq!((message.header.id, message.header.rcode), (id, number));
+            for message in messages {
+                assert_eq!(client.message().as_deref(), Some(message));
             }
         }
-    }
-
-    struct Mute;
-
-    impl Handler for Mute {
-        fn handle(&self, _: &Message, _: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
-        fn handle_stream(&self, _: &Message, _: &RequestCtx<'_>, _: &mut dyn Transmit) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn a_query_that_ends_without_an_answer_closes_its_connection() {
-        let listener = listen(&start(Arc::new(Mute), 1), PlainDns::new(None));
-        let mut client = Client::of(&listener);
-        client.ask([1], "example.com");
-        assert!(client.closed());
-    }
-
-    struct OverHttp;
-
-    impl Service for OverHttp {
-        fn name(&self) -> &'static str {
-            Transport::DoH.name()
-        }
-
-        fn idle_timeout(&self) -> Duration {
-            Duration::from_secs(30)
-        }
-
-        fn open(&self, client: SocketAddr) -> Option<Box<dyn Session>> {
-            Some(Box::new(Messages::new(client, Transport::DoH, None)))
-        }
-    }
-
-    #[test]
-    fn a_query_over_http_is_not_asked_for_many_messages() {
-        let listener = listen(&start(Arc::new(Triple), 1), OverHttp);
-        let mut client = Client::of(&listener);
-        client.ask([1], "transfer.example");
-        assert!(client.closed());
     }
 
     #[test]
@@ -335,7 +275,7 @@ mod messages {
 
     #[test]
     fn a_slow_query_holds_up_no_other_on_its_connection() {
-        let handler = Arc::new(SlowFallback::default());
+        let handler = Arc::new(Slow::default());
         let listener = serve(handler.clone());
         let mut client = Client::of(&listener);
         client.ask([1], "slow.example");
@@ -346,7 +286,7 @@ mod messages {
 
     #[test]
     fn a_client_that_closed_its_half_still_gets_its_answers() {
-        let handler = Arc::new(SlowFallback::default());
+        let handler = Arc::new(Slow::default());
         let listener = serve(handler.clone());
         let mut client = Client::of(&listener);
         client.ask([1], "slow.example");
@@ -366,29 +306,15 @@ mod messages {
     }
 
     impl Handler for Long {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
         fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
-            Box::new(self)
-        }
-    }
-
-    impl Lane for &Long {
-        fn submit(
-            &mut self,
-            packet: &[u8],
-            _ctx: &RequestCtx<'_>,
-            _tag: Tag,
-            _received: Instant,
-            _now: Now,
-            out: &mut Writer,
-        ) -> LaneDisposition {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            echo(packet, out);
-            out.push_bytes(&[0; 60_000]);
-            LaneDisposition::Respond
+            Box::new(EachQuery(
+                move |packet: &[u8], _: &RequestCtx<'_>, out: &mut Writer| {
+                    self.asked.fetch_add(1, Ordering::SeqCst);
+                    echo(packet, out);
+                    out.push_bytes(&[0; 60_000]);
+                    LaneDisposition::Respond
+                },
+            ))
         }
     }
 
@@ -700,14 +626,15 @@ mod lane {
     }
 
     #[test]
-    fn what_the_lane_declines_is_resolved_by_the_pool() {
+    fn a_transfer_keeps_the_time_its_query_came() {
         let script = Arc::new(Script::new(Finish::Never));
-        script.declines.store(true, Ordering::SeqCst);
-        let listener = serve(script);
+        script.transfers.store(true, Ordering::SeqCst);
+        let listener = serve(script.clone());
         let mut client = Client::of(&listener);
         client.ask([1], "miss.example");
         assert_eq!(client.answered(), Some(1));
         assert!(client.asked(2));
+        assert_eq!(seen(&script.sent), seen(&script.passed));
     }
 
     #[test]
@@ -829,7 +756,7 @@ mod limit {
     }
 
     #[test]
-    fn a_query_the_pool_has_no_memory_for_closes_its_connection() {
+    fn a_transfer_there_is_no_memory_for_closes_its_connection() {
         let script = Arc::new(Script::new(Finish::Never));
         let connections = limiter(1);
         let config = StreamConfig {
@@ -840,13 +767,13 @@ mod limit {
         let listener = listen(&streams, PlainDns::new(None));
         let mut client = Client::of(&listener);
         assert!(client.asked(1));
-        script.declines.store(true, Ordering::SeqCst);
+        script.transfers.store(true, Ordering::SeqCst);
         let shares = [(); 2].map(|()| connections.share());
         assert!(shares[0].resize(0, shares[0].room()));
         assert!(shares[1].resize(0, 1));
         client.ask([2], "miss.example");
         assert!(client.closed());
-        assert_eq!(seen(&script.declined).len(), 1);
+        assert_eq!(seen(&script.passed).len(), 1);
     }
 
     #[test]
@@ -888,8 +815,8 @@ mod limit {
     struct Idle(Duration);
 
     impl Handler for Idle {
-        fn handle(&self, request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            Some(response_to(request))
+        fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
+            Spot::ECHO.lane(poller)
         }
 
         fn stream_idle_timeout(&self) -> Option<Duration> {
@@ -973,27 +900,13 @@ mod sockets {
     struct Threads(Mutex<HashSet<ThreadId>>);
 
     impl Handler for Threads {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
         fn lane<'a>(&'a self, _: &'a Poller) -> Box<dyn Lane + 'a> {
-            Box::new(self)
-        }
-    }
-
-    impl Lane for &Threads {
-        fn submit(
-            &mut self,
-            packet: &[u8],
-            _ctx: &RequestCtx<'_>,
-            _tag: Tag,
-            _received: Instant,
-            _now: Now,
-            out: &mut Writer,
-        ) -> LaneDisposition {
-            self.0.lock().unwrap().insert(std::thread::current().id());
-            echo(packet, out)
+            Box::new(EachQuery(
+                move |packet: &[u8], _: &RequestCtx<'_>, out: &mut Writer| {
+                    self.0.lock().unwrap().insert(std::thread::current().id());
+                    echo(packet, out)
+                },
+            ))
         }
     }
 
@@ -1061,19 +974,20 @@ mod stop {
     struct Endless;
 
     impl Handler for Endless {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
+        fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
+            Spot(|_, _, _| LaneDisposition::Transfer).lane(poller)
         }
 
-        fn handle_preencoded_stream(
+        fn transfer(
             &self,
-            _request: &Message,
-            _ctx: &RequestCtx<'_>,
-            _out: &mut Writer,
+            _: &[u8],
+            _: &RequestCtx<'_>,
+            _: Instant,
+            _: &mut Writer,
             emit: &mut dyn FnMut(&[u8]) -> bool,
-        ) -> Option<bool> {
+        ) -> bool {
             while emit(&[0; 60_000]) {}
-            Some(false)
+            false
         }
     }
 
@@ -1120,10 +1034,6 @@ mod stop {
     struct Dying(AtomicBool);
 
     impl Handler for Dying {
-        fn handle(&self, _request: &Message, _ctx: &RequestCtx<'_>) -> Option<Message> {
-            None
-        }
-
         fn end_round(&self) {
             assert!(!self.0.load(Ordering::SeqCst), "crafted round");
         }
@@ -1152,20 +1062,15 @@ mod proxy_header {
     use super::*;
     use crate::proxy::V1_MAX;
 
-    #[derive(Default)]
-    struct Sources(Mutex<Vec<SocketAddr>>);
-
-    impl Handler for Sources {
-        fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message> {
-            self.0.lock().unwrap().push(ctx.src);
-            Some(response_to(request))
-        }
-    }
-
     fn client_behind(header: &[u8], size: usize) -> Option<SocketAddr> {
-        let handler = Arc::new(Sources::default());
+        let sources = Arc::<Mutex<Vec<_>>>::default();
+        let asked = sources.clone();
+        let handler = Answering(move |request: &Message, ctx: &RequestCtx<'_>| {
+            asked.lock().unwrap().push(ctx.src);
+            Some(response_to(request))
+        });
         let trusted = vec![IpNet::host(LOOPBACK.ip())];
-        let listener = listen(&start(handler.clone(), 1), PlainDns::new(Some(trusted)));
+        let listener = listen(&start(Arc::new(handler), 1), PlainDns::new(Some(trusted)));
         let mut client = Client::of(&listener);
         let sent = [header, &framed(&query_wire(1, "proxied.example"))].concat();
         for piece in sent.chunks(size) {
@@ -1173,7 +1078,7 @@ mod proxy_header {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(client.answered()?, 1);
-        let sources = handler.0.lock().unwrap();
+        let sources = sources.lock().unwrap();
         assert_eq!(sources.len(), 1);
         Some(sources[0])
     }
@@ -1216,8 +1121,10 @@ mod proxy_header {
 
     #[test]
     fn a_header_from_an_untrusted_address_is_refused() {
-        let handler = Arc::new(Sources::default());
-        let listener = listen(&start(handler, 1), PlainDns::new(Some(Vec::new())));
+        let listener = listen(
+            &start(Arc::new(Spot::ECHO), 1),
+            PlainDns::new(Some(Vec::new())),
+        );
         let refused = error_count("do53-tcp", "untrusted_proxy");
         assert!(Client::of(&listener).closed());
         assert!(error_count("do53-tcp", "untrusted_proxy") > refused);

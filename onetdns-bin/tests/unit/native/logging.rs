@@ -172,13 +172,14 @@ fn structured_responses_log_the_size_that_went_out() {
     let s = server("||blocked.test^\n").with_recorder(Some(recorder));
     let mut sizes = Vec::new();
     for name in ["blocked.test", "other.test"] {
-        let mut out = Stream::open();
-        assert!(s.respond(&q(name), &ctx(), Instant::now(), &mut out));
-        sizes.push((name, out.wire.len()));
+        let wire = s.respond(&q(name), &ctx(), Instant::now());
+        sizes.push((name, wire.unwrap().len()));
     }
-    let mut out = Stream::open();
-    assert!(s.handle_stream(&q("stream.test"), &ctx(), &mut out));
-    sizes.push(("stream.test", out.wire.len()));
+    let poller = onetdns_core::poll::Poller::new().unwrap();
+    let mut lane = TestLane::new(&s, &poller);
+    lane.submit(&q("lane.test"));
+    lane.finish();
+    sizes.push(("lane.test", lane.out.sent[0].try_encode().unwrap().len()));
     for (name, size) in sizes {
         let event = wait_for_event(&stats, &format!("{name}."));
         assert_eq!(
@@ -193,11 +194,11 @@ fn structured_responses_log_the_size_that_went_out() {
 fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
     let (recorder, stats) = querylog_recorder();
     let s = server("||cut.test^$dnsrewrite=192.0.2.7\n").with_recorder(Some(recorder));
-    let request = q("cut.test");
-    let mut wire = onetdns_proto::Writer::new();
-    let mut out = onetdns_runtime::Datagram::within(&request, &mut wire, 40);
-    assert!(s.respond(&request, &ctx(), Instant::now(), &mut out));
-    let sent = Message::parse(&wire.buf).unwrap();
+    let poller = onetdns_core::poll::Poller::new().unwrap();
+    let mut lane = TestLane::new(&s, &poller);
+    lane.writer.limit_to(40);
+    lane.submit(&q("cut.test"));
+    let sent = lane.out.sent.remove(0);
     assert!(
         sent.header.truncated && sent.answers.is_empty(),
         "대조군이 무효입니다: 응답이 잘리지 않았습니다"
@@ -213,7 +214,7 @@ fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
         event.answers, "",
         "클라이언트가 받지 못한 답이 기록에 남았습니다"
     );
-    assert_eq!(usize::from(event.response_size), wire.buf.len());
+    assert_eq!(usize::from(event.response_size), lane.writer.buf.len());
 }
 
 #[test]
@@ -228,23 +229,21 @@ fn dnstap_logs_the_response_as_it_went_out() {
     });
     let request = q("cut.test");
     let whole = s.handle(&request, &ctx()).unwrap().try_encode().unwrap();
-    let mut wire = onetdns_proto::Writer::new();
-    let mut out = onetdns_runtime::Datagram::within(&request, &mut wire, 40);
-    assert!(s.respond(&request, &ctx(), Instant::now(), &mut out));
-    assert_ne!(
-        wire.buf, whole,
-        "대조군이 무효입니다: 응답이 잘리지 않았습니다"
-    );
-
     let poller = onetdns_core::poll::Poller::new().unwrap();
     let mut lane = TestLane::new(&s, &poller);
+    lane.writer.limit_to(40);
+    lane.submit(&request);
+    let cut = lane.writer.buf.clone();
+    assert_ne!(cut, whole, "대조군이 무효입니다: 응답이 잘리지 않았습니다");
+
+    lane.writer.limit_to(1232);
     lane.submit(&q("lane.test"));
     lane.finish();
-    let answered = lane.out.sent[0].try_encode().unwrap();
+    let answered = lane.out.sent[1].try_encode().unwrap();
     drop(lane);
 
     let holds = |file: &[u8], wire: &[u8]| file.windows(wire.len()).any(|bytes| bytes == wire);
-    let holds_both = |file: &[u8]| holds(file, &wire.buf) && holds(file, &answered);
+    let holds_both = |file: &[u8]| holds(file, &cut) && holds(file, &answered);
     let deadline = Instant::now() + Duration::from_secs(10);
     let logged = loop {
         let file = std::fs::read(&path).unwrap_or_default();

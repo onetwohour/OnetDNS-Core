@@ -11,25 +11,26 @@ use onetdns_config::Config;
 use onetdns_core::signal::Signal;
 use onetdns_core::MutexExt;
 use onetdns_dnscrypt::relay::Relay;
-use onetdns_dnscrypt::server::{Handler, Local};
 use onetdns_dnscrypt::Provider;
-use onetdns_proto::{Message, Writer};
 use onetdns_runtime::stream::StreamListener;
-use onetdns_runtime::{
-    worker_count, Datagram, Handler as _, Now, RequestCtx, Transport, WireDisposition,
-};
+use onetdns_runtime::{worker_count, RequestCtx, Transport};
 
 use super::{
     forget_listener, listener_open_error, load_or_create_key_seed, open_when_free, KeyFileError,
     ListenerSet,
 };
-use crate::generation::handoff::{ListeningSocket, SocketPool, SocketRole};
+use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native::NativeServer;
 use crate::threads;
 
 mod tcp;
+#[cfg(test)]
+#[path = "../../tests/unit/transport/dnscrypt/testing.rs"]
+mod testing;
+mod udp;
 
-use tcp::{DnscryptTcp, Server};
+use tcp::DnscryptTcp;
+use udp::DnscryptUdp;
 
 /// The protocol intends a certificate to last a day.
 const CERT_VALID_SECS: u32 = 24 * 60 * 60;
@@ -42,7 +43,27 @@ pub(crate) struct DnscryptIdentity {
 
 pub(crate) type DnscryptIdentitySlot = Arc<Mutex<Option<DnscryptIdentity>>>;
 
-#[expect(clippy::too_many_lines)]
+fn wanted(cfg: &Config, loops: usize) -> Vec<(String, SocketAddr)> {
+    // The relay refuses this server's own listeners.
+    let relay = cfg.dnscrypt_relay.then(|| {
+        format!(
+            "relay {:?} {:?} {:?}",
+            cfg.dnscrypt_relay_ports,
+            cfg.dnscrypt_relay_allow_targets,
+            crate::resolver::upstream::dns_listeners(cfg)
+        )
+    });
+    let settings = format!(
+        "{}|{loops}|{}",
+        cfg.dnscrypt_provider_name,
+        relay.unwrap_or_default()
+    );
+    let addrs = cfg.listen_dnscrypt.iter();
+    addrs
+        .map(|addr| (format!("dnscrypt|{addr}|{settings}"), *addr))
+        .collect()
+}
+
 pub(crate) fn reconcile_dnscrypt(
     cfg: &Config,
     set: &ListenerSet,
@@ -52,32 +73,8 @@ pub(crate) fn reconcile_dnscrypt(
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     identity: &DnscryptIdentitySlot,
 ) -> Result<(), String> {
-    // The relay refuses this server's own listeners.
-    let relay_settings = if cfg.dnscrypt_relay {
-        format!(
-            "relay {:?} {:?} {:?}",
-            cfg.dnscrypt_relay_ports,
-            cfg.dnscrypt_relay_allow_targets,
-            crate::resolver::upstream::dns_listeners(cfg)
-        )
-    } else {
-        String::new()
-    };
-    let workers = worker_count(0);
     let loops = worker_count(cfg.workers);
-    let wanted: Vec<(String, SocketAddr)> = cfg
-        .listen_dnscrypt
-        .iter()
-        .map(|addr| {
-            (
-                format!(
-                    "dnscrypt|{addr}|{}|{workers}|{loops}|{relay_settings}",
-                    cfg.dnscrypt_provider_name
-                ),
-                *addr,
-            )
-        })
-        .collect();
+    let wanted = wanted(cfg, loops);
     let mut live = set.dnscrypt.lock_recover();
     let need_new = wanted
         .iter()
@@ -142,90 +139,19 @@ pub(crate) fn reconcile_dnscrypt(
             Some(secret) => provider.with_resolver_secret(&secret, CERT_VALID_SECS),
             None => provider.clone(),
         };
-        let socket = open_when_free(|| match set.take_udp(SocketRole::Dnscrypt, *addr) {
-            Some(socket) => Ok(socket),
-            None => onetdns_core::listen::udp(*addr),
-        })
-        .map_err(|error| listener_open_error("DNSCrypt", *addr, &error))?;
-        onetdns_core::udp::allow_fragmentation(&socket);
-        let kept = socket
-            .try_clone()
-            .map_err(|error| listener_open_error("DNSCrypt", *addr, &error))?;
-        let bound = socket
-            .local_addr()
-            .map(|value| value.to_string())
-            .unwrap_or_else(|_| addr.to_string());
-        let stop = Arc::<Signal>::default();
         let server = Server {
-            provider: provider.clone(),
+            provider,
             handler: handler.clone(),
             relay: relay.clone(),
         };
-        let tcp = open_when_free(|| set.tcp_sockets(SocketRole::Dnscrypt, *addr, loops))
-            .and_then(|sockets| {
-                let service = DnscryptTcp(Arc::new(server));
-                set.streams(handler, loops)?.listen(sockets, service)
-            })
-            .map_err(|error| listener_open_error("DNSCrypt TCP", *addr, &error))?;
-        let handler = handler.clone();
-        let udp_provider = provider.clone();
-        let udp_relay = relay.clone();
-        let listener_stop = stop.clone();
-        let (started, starting) = std::sync::mpsc::channel::<Result<(), String>>();
-        let thread = std::thread::Builder::new()
-            .name(format!("dnscrypt-{bound}"))
-            .spawn(move || {
-                let ready = started.clone();
-                let served = serve(
-                    handler,
-                    socket,
-                    udp_provider,
-                    udp_relay,
-                    workers,
-                    listener_stop,
-                    move || drop(ready.send(Ok(()))),
-                );
-                // An error comes only before any reader started, so the opener reports it.
-                if let Err(error) = served {
-                    let _ = started.send(Err(error.to_string()));
-                }
-            })
-            .map_err(|error| {
-                format!("Could not start the DNSCrypt listener thread: {bound}: {error}")
-            })?;
-        let outcome = starting
-            .recv()
-            .unwrap_or_else(|_| Err("its thread stopped".into()));
-        outcome
-            .map_err(|error| format!("Could not start the DNSCrypt workers on {bound}: {error}"))?;
-        let renewal_provider = provider.clone();
-        let listener = Listener {
-            key: key.clone(),
-            stop: stop.clone(),
-            udp_thread: Some(thread),
-            udp: Some(kept),
-            tcp,
-            provider,
-        };
+        let listener = Listener::open(set, server, key, *addr, loops)?;
         // Last, as only a listener stops it.
-        let renewal = std::thread::Builder::new()
-            .name("dnscrypt-cert-refresh".into())
-            .spawn(move || loop {
-                if stop.sleep(Duration::from_secs((CERT_VALID_SECS / 2) as u64)) {
-                    break;
-                }
-                renewal_provider.reissue_cert(CERT_VALID_SECS);
-                onetdns_core::info!(
-                    event = "dnscrypt.cert_rotated",
-                    "Renewed the DNSCrypt resolver certificate before it expired"
-                );
-            })
-            .map_err(|error| {
-                format!("Could not start the DNSCrypt certificate renewal task: {error}")
-            })?;
+        let renewal = listener.renew_certificate().map_err(|error| {
+            format!("Could not start the DNSCrypt certificate renewal task: {error}")
+        })?;
         threads::track_service_thread(tracker, renewal);
+        opened.push((addr.to_string(), listener.udp.addr().to_string()));
         fresh.push(listener);
-        opened.push((addr.to_string(), bound));
     }
     retire_unwanted(&mut live);
     live.extend(fresh);
@@ -237,50 +163,101 @@ pub(crate) fn reconcile_dnscrypt(
     Ok(())
 }
 
+struct Server {
+    provider: Provider,
+    handler: Arc<NativeServer>,
+    relay: Option<Arc<Relay>>,
+}
+
+impl Server {
+    fn allows(&self, client: SocketAddr, transport: Transport) -> bool {
+        let ctx = RequestCtx::new(client, transport);
+        self.handler.client_allowed(&ctx)
+    }
+}
+
 pub(super) struct Listener {
     key: String,
     stop: Arc<Signal>,
-    udp_thread: Option<JoinHandle<()>>,
-    udp: Option<UdpSocket>,
+    udp: StreamListener<UdpSocket>,
     tcp: StreamListener,
     provider: Provider,
 }
 
 impl Listener {
+    fn open(
+        set: &ListenerSet,
+        server: Server,
+        key: &str,
+        addr: SocketAddr,
+        loops: usize,
+    ) -> Result<Self, String> {
+        let provider = server.provider.clone();
+        let serve = || {
+            let udp = open_when_free(|| set.udp_sockets(SocketRole::Dnscrypt, addr, loops))?;
+            let tcp = open_when_free(|| set.tcp_sockets(SocketRole::Dnscrypt, addr, loops))?;
+            udp.iter().for_each(onetdns_core::udp::allow_fragmentation);
+            // Not with plain UDP, which would wait for every key exchange.
+            let streams = set.streams(&server.handler, loops)?;
+            let server = Arc::new(server);
+            let udp = streams.listen_queries(udp, DnscryptUdp(server.clone()))?;
+            io::Result::Ok((udp, streams.listen(tcp, DnscryptTcp(server))?))
+        };
+        let (udp, tcp) = serve().map_err(|error| listener_open_error("DNSCrypt", addr, &error))?;
+        Ok(Self {
+            key: key.into(),
+            stop: Arc::default(),
+            udp,
+            tcp,
+            provider,
+        })
+    }
+
+    fn renew_certificate(&self) -> io::Result<JoinHandle<()>> {
+        let (stop, provider) = (self.stop.clone(), self.provider.clone());
+        std::thread::Builder::new()
+            .name("dnscrypt-cert-refresh".into())
+            .spawn(move || loop {
+                if stop.sleep(Duration::from_secs((CERT_VALID_SECS / 2) as u64)) {
+                    break;
+                }
+                provider.reissue_cert(CERT_VALID_SECS);
+                onetdns_core::info!(
+                    event = "dnscrypt.cert_rotated",
+                    "Renewed the DNSCrypt resolver certificate before it expired"
+                );
+            })
+    }
+
     pub(super) fn addr(&self) -> SocketAddr {
         self.tcp.addr()
     }
 
     pub(super) fn signal_stop(&mut self) {
         self.stop.raise();
+        self.udp.signal_stop();
         self.tcp.signal_stop();
     }
 
     pub(super) fn stop_reading(&mut self) {
         self.signal_stop();
-        if let Some(thread) = self.udp_thread.take() {
-            let _ = thread.join();
-        }
-        self.udp = None;
+        self.udp.stop_reading();
         self.tcp.stop_reading();
     }
 
     pub(super) fn drained(&self) -> bool {
-        self.tcp.drained()
+        self.udp.drained() && self.tcp.drained()
     }
 
     pub(super) fn drain(&mut self) {
         self.stop_reading();
+        self.udp.drain();
         self.tcp.drain();
     }
 
     pub(super) fn export(&self, pool: &mut SocketPool) -> io::Result<()> {
-        let udp = match &self.udp {
-            Some(udp) => udp.try_clone()?,
-            None => return Err(io::Error::other("the listener has stopped reading")),
-        };
-        let addr = udp.local_addr()?;
-        pool.put(SocketRole::Dnscrypt, addr, ListeningSocket::Udp(udp));
+        let addr = self.udp.addr();
+        pool.put_udp(SocketRole::Dnscrypt, addr, self.udp.sockets()?);
         pool.put_dnscrypt_key(addr, self.provider.resolver_secret());
         pool.put_tcp(SocketRole::Dnscrypt, &self.tcp)
     }
@@ -288,7 +265,8 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.stop_reading();
+        self.signal_stop();
+        self.udp.drain();
     }
 }
 
@@ -327,64 +305,9 @@ fn load_or_create_provider(
     ))
 }
 
-struct Pipeline(Arc<NativeServer>);
-
-fn udp_ctx(src: SocketAddr, raw: Option<&[u8]>) -> RequestCtx<'_> {
-    RequestCtx {
-        raw,
-        ..RequestCtx::new(src, Transport::DnsCryptUdp)
-    }
-}
-
 /// Long enough for a header, with QR clear.
 fn is_query(message: &[u8]) -> bool {
     message.len() >= 12 && message[2] & 0x80 == 0
-}
-
-impl Handler for Pipeline {
-    fn local(&self, query: &[u8], src: SocketAddr, budget: usize) -> Local {
-        if !is_query(query) {
-            return Local::Drop;
-        }
-        let mut out = Writer::with_limit(budget);
-        let ctx = udp_ctx(src, Some(query));
-        match self.0.handle_wire_local(query, &ctx, &mut out, Now::read()) {
-            WireDisposition::Respond if !out.buf.is_empty() => Local::Answer(out.buf),
-            WireDisposition::Respond | WireDisposition::Drop => Local::Drop,
-            WireDisposition::Fallback => Local::Resolve,
-        }
-    }
-
-    /// The wire path first, so what it resolves lands in the wire cache.
-    fn resolve(&self, query: &[u8], src: SocketAddr, budget: usize) -> Option<Vec<u8>> {
-        if !is_query(query) {
-            return None;
-        }
-        let mut out = Writer::with_limit(budget);
-        let ctx = udp_ctx(src, Some(query));
-        let now = Now::read();
-        match self.0.handle_wire(query, &ctx, &mut out, now) {
-            WireDisposition::Respond => return (!out.buf.is_empty()).then_some(out.buf),
-            WireDisposition::Drop => return None,
-            WireDisposition::Fallback => out.clear(),
-        }
-        let request = Message::parse(query).ok()?;
-        let sent = self.0.respond(
-            &request,
-            &ctx,
-            now.instant,
-            &mut Datagram::within(&request, &mut out, budget),
-        );
-        sent.then(|| out.finish().ok()).flatten()
-    }
-
-    fn allowed(&self, src: SocketAddr) -> bool {
-        self.0.client_allowed(&udp_ctx(src, None))
-    }
-
-    fn drops(&self, src: SocketAddr) -> bool {
-        self.0.drops_source(src.ip())
-    }
 }
 
 /// Only a public address, unless an allowed network names it.
@@ -408,19 +331,6 @@ fn relay(cfg: &Config) -> Option<Arc<Relay>> {
             None
         }
     }
-}
-
-fn serve(
-    handler: Arc<NativeServer>,
-    socket: UdpSocket,
-    provider: Provider,
-    relay: Option<Arc<Relay>>,
-    workers: usize,
-    shutdown: Arc<Signal>,
-    ready: impl FnOnce(),
-) -> io::Result<()> {
-    let pipeline = Arc::new(Pipeline(handler));
-    onetdns_dnscrypt::server::serve(provider, socket, pipeline, relay, workers, &shutdown, ready)
 }
 
 #[cfg(test)]

@@ -57,7 +57,8 @@ impl Udp {
 
     fn transmit(&mut self, cx: &mut Context<'_>) {
         let now = cx.now.instant;
-        while self.session.transmit(now, cx.outgoing.next(&self.endpoint)) {
+        let outlet = &self.endpoint.outlet;
+        while self.session.transmit(now, cx.outgoing.next(outlet)) {
             cx.outgoing.push(self.client);
         }
     }

@@ -1,5 +1,7 @@
 use super::*;
-use crate::native::testing::{big_zone_store, ctx, negative_soa_ttl, q, server, shared_filter};
+use crate::native::testing::{
+    big_zone_store, ctx, negative_soa_ttl, q, server, shared_filter, WireDisposition,
+};
 use crate::resolver::testing::over;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -9,7 +11,7 @@ use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType,
     RecordType as ApRt, ResponseCode,
 };
-use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
+use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 use onetdns_security::IpAcl;
 
 use crate::native::backend::Resolver;
@@ -594,8 +596,6 @@ fn dns64_synthesis_caps_ttl_with_negative_soa() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn wire_store_does_not_leak_client_specific_cname_block() {
-    use onetdns_runtime::WireDisposition;
-
     struct CloakedAnswer;
     impl Resolver for CloakedAnswer {
         fn resolve(&self, request: &Message) -> Option<Message> {

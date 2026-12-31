@@ -1,14 +1,18 @@
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
-use crate::server::{open, Handler, Local, Packet};
+use crate::server::{open, Packet};
 use crate::{padded_len, seal_in_place, secretbox_open, unpadded_len, Provider};
 
 pub(crate) fn pad(message: &[u8], len: usize) -> Vec<u8> {
     let mut padded = [message, &[0x80]].concat();
     padded.resize(len.max(padded_len(message.len())), 0);
     padded
+}
+
+pub(crate) fn txt_query(label: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    packet.push(label.len() as u8);
+    packet.extend_from_slice(label);
+    packet.extend_from_slice(&[0, 0, 16, 0, 1]);
+    packet
 }
 
 pub(crate) fn secretbox_seal(key: &[u8; 32], nonce: &[u8; 24], plaintext: &[u8]) -> Vec<u8> {
@@ -39,39 +43,5 @@ pub(crate) fn respond(
             envelope.seal(&answer(message)?, &mut out).then_some(out)
         }
         Packet::Certificate(answer) => Some(answer),
-    }
-}
-
-pub(crate) struct Answering<F> {
-    pub(crate) answer: F,
-    pub(crate) allow: Arc<AtomicBool>,
-    pub(crate) drop: bool,
-}
-
-impl<F: Fn(&[u8]) -> Option<Vec<u8>>> Answering<F> {
-    pub(crate) fn new(answer: F) -> Self {
-        Answering {
-            answer,
-            allow: Arc::new(AtomicBool::new(true)),
-            drop: false,
-        }
-    }
-}
-
-impl<F: Fn(&[u8]) -> Option<Vec<u8>>> Handler for Answering<F> {
-    fn local(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Local {
-        Local::Resolve
-    }
-
-    fn resolve(&self, query: &[u8], _src: SocketAddr, _budget: usize) -> Option<Vec<u8>> {
-        (self.answer)(query)
-    }
-
-    fn allowed(&self, _src: SocketAddr) -> bool {
-        self.allow.load(Ordering::Relaxed)
-    }
-
-    fn drops(&self, _src: SocketAddr) -> bool {
-        self.drop
     }
 }

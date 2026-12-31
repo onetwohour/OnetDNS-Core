@@ -13,7 +13,7 @@ use onetdns_quic::reset::{ResetKey, TOKEN_LEN};
 use onetdns_quic::retry::{parse_initial_header, RetryKey};
 use onetdns_quic::{doq, h3, packet, Cid, ClosePeriod, Connection, H3Connection, QuicError};
 use onetdns_runtime::stream::{
-    Asked, DatagramService, DatagramSession, Ending, Greeting, Next, Queries, Route, QUERY_BYTES,
+    Asked, DatagramService, DatagramSession, Ending, Greeting, Next, Queries, Route,
 };
 use onetdns_runtime::{observe, RequestCtx, Transport};
 use onetdns_tls::ServerConfig;
@@ -314,7 +314,7 @@ impl Largest {
     fn streams<C: ServerConn>(self, room: usize) -> u64 {
         let answer = or_most(self.answer);
         let messages = or_most(self.query) + answer + Connection::sent_packets_bytes(answer);
-        (room / (C::STREAM_BYTES + QUERY_BYTES + messages)) as u64
+        (room / (C::STREAM_BYTES + messages)) as u64
     }
 
     /// Room for one request more, or unfinished ones could fill the window for good.

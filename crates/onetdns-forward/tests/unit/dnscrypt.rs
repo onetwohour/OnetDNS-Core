@@ -2,9 +2,10 @@ use super::*;
 use crate::forwarder::Forwarder;
 use crate::upstream::{Transport, Upstream};
 use onetdns_core::signal::Signal;
-use onetdns_dnscrypt::server::{open, Handler, Local, Packet};
+use onetdns_dnscrypt::server::{open, Packet};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::Record;
+use std::net::UdpSocket;
 use std::sync::Barrier;
 use std::time::Duration;
 
@@ -31,12 +32,19 @@ struct Answers {
     refuse: Arc<AtomicBool>,
 }
 
-impl Handler for Answers {
-    fn local(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Local {
-        Local::Resolve
+impl Answers {
+    fn reply(&self, provider: &Provider, packet: &mut [u8], largest: usize) -> Option<Vec<u8>> {
+        match open(provider, packet, largest, || self.allows())? {
+            Packet::Query(query, envelope) => {
+                let mut sealed = Vec::new();
+                let answer = self.resolve(query, envelope.longest_answer())?;
+                envelope.seal(&answer, &mut sealed).then_some(sealed)
+            }
+            Packet::Certificate(answer) => Some(answer),
+        }
     }
 
-    fn resolve(&self, query: &[u8], _src: SocketAddr, budget: usize) -> Option<Vec<u8>> {
+    fn resolve(&self, query: &[u8], budget: usize) -> Option<Vec<u8>> {
         let mut response = Message::parse(query).ok()?;
         response.header.response = true;
         let name = response.questions[0].name.clone();
@@ -55,14 +63,27 @@ impl Handler for Answers {
         response.try_encode().ok()
     }
 
-    fn allowed(&self, _src: SocketAddr) -> bool {
+    fn allows(&self) -> bool {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         !self.refuse.load(Ordering::Relaxed)
     }
+}
 
-    fn drops(&self, _src: SocketAddr) -> bool {
-        false
-    }
+fn serve_datagrams(
+    socket: UdpSocket,
+    stop: Arc<Signal>,
+    mut take: impl FnMut(&UdpSocket, &mut [u8], SocketAddr) + Send + 'static,
+) {
+    let moment = Some(Duration::from_millis(5));
+    socket.set_read_timeout(moment).unwrap();
+    std::thread::spawn(move || {
+        let mut packet = [0; relay::MAX_ANONYMIZED];
+        while !stop.is_raised() {
+            if let Ok((len, peer)) = socket.recv_from(&mut packet) {
+                take(&socket, &mut packet[..len], peer);
+            }
+        }
+    });
 }
 
 fn spawn_server(answers: usize) -> TestServer {
@@ -85,13 +106,16 @@ fn spawn_server(answers: usize) -> TestServer {
 
     let (udp_provider, udp_handler, stop) =
         (provider.clone(), handler.clone(), server.stop.clone());
-    std::thread::spawn(move || {
-        onetdns_dnscrypt::server::serve(udp_provider, udp, udp_handler, None, 2, &stop, || {})
+    serve_datagrams(udp, stop, move |socket, packet, peer| {
+        let largest = packet.len();
+        if let Some(reply) = udp_handler.reply(&udp_provider, packet, largest) {
+            socket.send_to(&reply, peer).unwrap();
+        }
     });
     let (tcp_queries, stop) = (server.tcp_queries.clone(), server.stop.clone());
     std::thread::spawn(move || {
         while !stop.is_raised() {
-            let Ok((mut stream, peer)) = tcp.accept() else {
+            let Ok((mut stream, _)) = tcp.accept() else {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             };
@@ -104,17 +128,7 @@ fn spawn_server(answers: usize) -> TestServer {
                 tcp_queries.fetch_add(1, Ordering::Relaxed);
             }
             let largest = usize::from(u16::MAX);
-            let allowed = || handler.allowed(peer);
-            let reply = match open(&provider, &mut packet, largest, allowed) {
-                Some(Packet::Query(query, envelope)) => {
-                    let mut sealed = Vec::new();
-                    let answer = handler.resolve(query, peer, largest).unwrap();
-                    envelope.seal(&answer, &mut sealed).then_some(sealed)
-                }
-                Some(Packet::Certificate(answer)) => Some(answer),
-                None => None,
-            };
-            if let Some(reply) = reply {
+            if let Some(reply) = handler.reply(&provider, &mut packet, largest) {
                 let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
                 framed.extend_from_slice(&reply);
                 let _ = stream.write_all(&framed);
@@ -203,49 +217,25 @@ fn a_certificate_not_signed_by_the_stamp_key_is_refused() {
     );
 }
 
-struct RelayOnly;
-
-impl Handler for RelayOnly {
-    fn local(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Local {
-        Local::Drop
-    }
-
-    fn resolve(&self, _query: &[u8], _src: SocketAddr, _budget: usize) -> Option<Vec<u8>> {
-        None
-    }
-
-    fn allowed(&self, _src: SocketAddr) -> bool {
-        true
-    }
-
-    fn drops(&self, _src: SocketAddr) -> bool {
-        false
-    }
-}
-
 #[test]
 fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
     let server = spawn_server(1);
     let relay_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let relay_addr = relay_socket.local_addr().unwrap();
     let relayed = Arc::new(AtomicUsize::new(0));
-    let (count, target, stop) = (relayed.clone(), server.addr, server.stop.clone());
-    std::thread::spawn(move || {
-        onetdns_dnscrypt::server::serve(
-            Provider::generate("2.dnscrypt-cert.relay", 3_600),
-            relay_socket,
-            Arc::new(RelayOnly),
-            Some(Arc::new(
-                relay::Relay::new(move |to| {
-                    count.fetch_add(1, Ordering::Relaxed);
-                    to == target
-                })
-                .unwrap(),
-            )),
-            2,
-            &stop,
-            || {},
-        )
+    let (count, target) = (relayed.clone(), server.addr);
+    let relay = relay::Relay::new(move |to| {
+        count.fetch_add(1, Ordering::Relaxed);
+        to == target
+    });
+    let relay = relay.unwrap();
+    let stop = server.stop.clone();
+    serve_datagrams(relay_socket, stop, move |socket, packet, peer| {
+        let forward = relay.accept(packet).expect("릴레이할 질의");
+        let socket = socket.try_clone().unwrap();
+        relay.send(forward, move |answer| {
+            socket.send_to(answer, peer).unwrap();
+        });
     });
     let relayed_upstream =
         Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, Some(relay_addr));

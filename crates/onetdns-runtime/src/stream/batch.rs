@@ -3,15 +3,20 @@ use std::net::{SocketAddr, UdpSocket};
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::source::Endpoint;
+use super::source::Outlet;
 #[cfg(not(target_os = "linux"))]
-use crate::sys::recv_from_now;
+use crate::sys::{recv_from_now, send_datagram};
 
 #[derive(Default)]
 pub(super) struct Incoming {
     pub taken: Vec<(Range<usize>, SocketAddr)>,
     #[cfg(target_os = "linux")]
     headers: Headers,
+    /// The places `headers` point at: where they start, how long each is, and how many.
+    #[cfg(target_os = "linux")]
+    places: (usize, usize, usize),
+    #[cfg(target_os = "linux")]
+    named: usize,
 }
 
 impl Incoming {
@@ -23,22 +28,36 @@ impl Incoming {
         buffer: &mut [u8],
         longest: usize,
     ) -> io::Result<()> {
+        const NAME_LEN: libc::socklen_t = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+
         self.taken.clear();
-        // SAFETY: all-zero bytes are a valid sockaddr_storage.
-        let unnamed = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
-        let name = (unnamed, size_of_val(&unnamed) as libc::socklen_t);
-        let places = buffer.chunks_exact_mut(longest);
-        let headers = self
-            .headers
-            .describe(places.map(|place| (place.as_mut_ptr(), longest, name)));
+        let places = (buffer.as_ptr() as usize, longest, buffer.len() / longest);
+        self.headers.make_room(places.2);
+        let headers = &mut self.headers.headers;
+        if self.places != places {
+            self.places = places;
+            for (header, place) in headers.iter_mut().zip(buffer.chunks_exact_mut(longest)) {
+                header.msg_hdr.msg_namelen = NAME_LEN;
+                // SAFETY: each header has a part of its own.
+                let part = unsafe { &mut *header.msg_hdr.msg_iov };
+                part.iov_base = place.as_mut_ptr().cast();
+                part.iov_len = longest;
+            }
+        } else {
+            for header in &mut headers[..self.named] {
+                header.msg_hdr.msg_namelen = NAME_LEN;
+            }
+        }
+        self.named = 0;
         // SAFETY: each header has a name of its own and `longest` bytes of `buffer`.
-        let received = unsafe { crate::sys::recv_many(socket, headers) };
+        let received = unsafe { crate::sys::recv_many(socket, &mut headers[..places.2]) };
         let count = match received {
             Ok(count) => count,
             Err(error) if error.kind() == ErrorKind::WouldBlock => 0,
             Err(error) => return Err(error),
         };
-        let received = self.headers.headers.iter().zip(&self.headers.names);
+        self.named = count;
+        let received = headers.iter().zip(&self.headers.names);
         for (at, (header, name)) in received.take(count).enumerate() {
             if let Some(client) = onetdns_core::posix::address(name) {
                 let start = at * longest;
@@ -77,7 +96,7 @@ impl Incoming {
 
 #[derive(Default)]
 pub(super) struct Outgoing {
-    endpoint: Option<Rc<Endpoint>>,
+    outlet: Option<Rc<Outlet>>,
     /// The first `count` are yet to be sent; the others lend their buffers.
     datagrams: Vec<(Vec<u8>, SocketAddr)>,
     count: usize,
@@ -86,11 +105,11 @@ pub(super) struct Outgoing {
 }
 
 impl Outgoing {
-    pub(super) fn next(&mut self, endpoint: &Rc<Endpoint>) -> &mut Vec<u8> {
-        let same = |of: &Rc<Endpoint>| Rc::ptr_eq(of, endpoint);
-        if self.count == endpoint.batch() || !self.endpoint.as_ref().is_some_and(same) {
+    pub(super) fn next(&mut self, outlet: &Rc<Outlet>) -> &mut Vec<u8> {
+        let same = |of: &Rc<Outlet>| Rc::ptr_eq(of, outlet);
+        if self.count == outlet.batch || !self.outlet.as_ref().is_some_and(same) {
             self.flush();
-            self.endpoint = Some(endpoint.clone());
+            self.outlet = Some(outlet.clone());
         }
         if self.count == self.datagrams.len() {
             let nobody = SocketAddr::from(([0; 4], 0));
@@ -107,34 +126,41 @@ impl Outgoing {
     }
 
     pub(super) fn flush(&mut self) {
-        let Some(endpoint) = self.endpoint.take() else {
+        let Some(outlet) = self.outlet.take() else {
             return;
         };
         let datagrams = &mut self.datagrams[..std::mem::take(&mut self.count)];
         let failed = |client, _, error: &io::Error| {
-            endpoint
-                .listener
-                .record("send_datagram", Some(client), error);
+            outlet.listener.record("send_datagram", Some(client), error);
         };
         #[cfg(target_os = "linux")]
         {
-            let described = datagrams.iter_mut().map(|(datagram, client)| {
-                let name = onetdns_core::posix::sockaddr(*client);
-                (datagram.as_mut_ptr(), datagram.len(), name)
-            });
-            let headers = self.headers.describe(described);
+            let count = datagrams.len();
+            self.headers.make_room(count);
+            let Headers { names, headers, .. } = &mut self.headers;
+            let headers = &mut headers[..count];
+            let described = headers.iter_mut().zip(names).zip(datagrams);
+            for ((header, name), (datagram, client)) in described {
+                let name_len = onetdns_core::posix::write_sockaddr(*client, name);
+                header.msg_hdr.msg_namelen = name_len;
+                // SAFETY: each header has a part of its own.
+                let part = unsafe { &mut *header.msg_hdr.msg_iov };
+                part.iov_base = datagram.as_mut_ptr().cast();
+                part.iov_len = datagram.len();
+            }
             // SAFETY: each header has the name of a client and one part, a datagram.
-            unsafe { crate::sys::send_many(&endpoint.socket, headers, failed) };
+            unsafe { crate::sys::send_many(&outlet.socket, headers, failed) };
         }
         #[cfg(not(target_os = "linux"))]
         for (datagram, client) in datagrams {
-            if let Err(error) = endpoint.socket.send_to(datagram, *client) {
+            if let Err(error) = send_datagram(&outlet.socket, datagram, *client) {
                 failed(*client, datagram.len(), &error);
             }
         }
     }
 }
 
+/// Each header points at the name and the part with its number.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Headers {
@@ -144,33 +170,23 @@ struct Headers {
 }
 
 #[cfg(target_os = "linux")]
-type Described = (*mut u8, usize, (libc::sockaddr_storage, libc::socklen_t));
-
-#[cfg(target_os = "linux")]
 impl Headers {
-    fn describe(&mut self, datagrams: impl Iterator<Item = Described>) -> &mut [libc::mmsghdr] {
-        self.names.clear();
-        self.parts.clear();
-        self.headers.clear();
-        for (bytes, len, (name, name_len)) in datagrams {
-            self.names.push(name);
-            self.parts.push(libc::iovec {
-                iov_base: bytes.cast(),
-                iov_len: len,
-            });
-            // SAFETY: all-zero bytes are a valid mmsghdr.
-            let mut header: libc::mmsghdr = unsafe { std::mem::zeroed() };
-            header.msg_hdr.msg_namelen = name_len;
-            header.msg_hdr.msg_iovlen = 1;
-            self.headers.push(header);
+    fn make_room(&mut self, count: usize) {
+        if count <= self.headers.len() {
+            return;
         }
-        // Only now that they no longer grow do the names and parts stay where they are.
-        let described = self.names.iter_mut().zip(&mut self.parts);
-        for (header, (name, part)) in self.headers.iter_mut().zip(described) {
+        // SAFETY: all-zero bytes are valid for each of these C structs.
+        unsafe {
+            self.names.resize_with(count, || std::mem::zeroed());
+            self.parts.resize_with(count, || std::mem::zeroed());
+            self.headers.resize_with(count, || std::mem::zeroed());
+        }
+        let pointed = self.names.iter_mut().zip(&mut self.parts);
+        for (header, (name, part)) in self.headers.iter_mut().zip(pointed) {
             header.msg_hdr.msg_name = std::ptr::from_mut(name).cast();
             header.msg_hdr.msg_iov = part;
+            header.msg_hdr.msg_iovlen = 1;
         }
-        &mut self.headers
     }
 }
 

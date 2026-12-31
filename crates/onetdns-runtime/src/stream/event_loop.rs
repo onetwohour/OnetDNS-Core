@@ -17,24 +17,23 @@ use onetdns_proto::Writer;
 
 use super::batch::{Incoming, Outgoing};
 use super::connection::{Connection, Context, Engine, Turn, Udp};
+use super::crew::Crew;
 use super::datagram::{Greeting, Route};
-use super::fallback::{Fallbacks, Resolve};
 use super::inbox::{Accepted, Event, Inbox, Listen, Then};
 use super::networks::Networks;
 use super::source::{Acceptor, Endpoint, Kind, Source};
+use super::spare::{Spare, Spares};
 use super::{Listener, Next, Service};
 use crate::{observe, Asker, Handler, LaneSink, Now, Tag};
 
 const INBOX: u32 = u32::MAX;
 
-/// Set in the tags of `sources`, next to their number. Other tags are slots.
+/// Set in the tags and slots of `sources`, next to their number.
 const SOURCE: u32 = WAITER >> 1;
-
-/// Also what one TCP connection may bring in a round, so others get their turn.
-pub(super) const READ_BYTES: usize = 16 << 10;
 
 pub(super) struct Setup {
     pub at: usize,
+    pub input: usize,
     pub inboxes: Arc<[Arc<Inbox>]>,
     pub handler: Arc<dyn Handler>,
     pub connections: Arc<ConnectionLimiter>,
@@ -42,27 +41,27 @@ pub(super) struct Setup {
 
 struct Ended<'a> {
     inbox: &'a Inbox,
-    fallbacks: &'a Fallbacks,
+    spares: &'a Spares,
 }
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
         self.inbox.close();
-        self.fallbacks.abandon(None);
+        self.spares.abandon(None);
     }
 }
 
 pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
     let inbox = &setup.inboxes[setup.at];
-    let resolve = Resolve {
+    let spare = Spare {
         handler: setup.handler.clone(),
         inbox: inbox.clone(),
     };
     // What waits there is bounded by what each connection may hold.
-    let fallbacks = Pool::taking_turns("onetdns-spare", resolve, usize::MAX);
+    let spares = Pool::taking_turns("onetdns-spare", spare, usize::MAX);
     let _ended = Ended {
         inbox,
-        fallbacks: &fallbacks,
+        spares: &spares,
     };
     let mut woken = Watch::default();
     let poller = Poller::new().and_then(|poller| {
@@ -86,7 +85,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
         setup,
         Context {
             poller: &poller,
-            fallbacks: &fallbacks,
+            spares: &spares,
             connections: &setup.connections,
             out: Vec::new(),
             outgoing: Outgoing::default(),
@@ -135,7 +134,7 @@ impl<'a> Loop<'a> {
         Self {
             setup,
             cx,
-            input: vec![0; READ_BYTES].into_boxed_slice(),
+            input: vec![0; setup.input].into_boxed_slice(),
             incoming: Incoming::default(),
             sources: Vec::new(),
             slots: Vec::new(),
@@ -203,11 +202,13 @@ impl<'a> Loop<'a> {
             self.end_sources();
         }
         handler.end_round();
-        self.open || self.free.len() < self.slots.len()
+        self.open || self.stopping || self.free.len() < self.slots.len()
     }
 
     fn patience(&self, engine: &mut Engine<'a>) -> Option<Duration> {
-        let waits = !self.waiting.is_empty();
+        let sources = self.sources.iter().flatten();
+        let mut ports = sources.clone().filter_map(Source::port);
+        let waits = !self.waiting.is_empty() || ports.any(|port| port.intake.waits());
         if !self.shaking.is_empty() || (waits && engine.lane.has_room()) {
             return Some(Duration::ZERO);
         }
@@ -218,6 +219,7 @@ impl<'a> Loop<'a> {
             self.accept_at,
             // Another thread may free the room, which wakes nobody here.
             waits.then(|| now + ACCEPT_RETRY),
+            sources.filter_map(Source::drained_by).min(),
         ];
         let next = times.into_iter().flatten().min()?;
         Some(next.saturating_duration_since(now))
@@ -232,10 +234,17 @@ impl<'a> Loop<'a> {
         let room = queue_room(events.len(), events.capacity());
         for event in events.drain(..) {
             match event {
-                Event::Listen(listen) => self.listen(listen),
+                Event::Listen(listen, outcome) => {
+                    let _ = outcome.send(self.listen(listen));
+                }
+                Event::Help(crew) => self.help(&crew),
                 Event::Stop(listener) => self.stop(&listener),
                 Event::Connection(accepted, service) => self.open(accepted, &*service, engine),
-                Event::Answer { tag, wire, then } => self.answer(tag, &wire, then),
+                Event::Answer {
+                    tag,
+                    mut wire,
+                    then,
+                } => self.answer(tag, &mut wire, then),
                 Event::End => self.open = false,
             }
         }
@@ -245,27 +254,42 @@ impl<'a> Loop<'a> {
         self.events = events;
     }
 
-    fn listen(&mut self, listen: Listen) {
+    fn listen(&mut self, listen: Listen) -> io::Result<()> {
         let free = self.sources.iter().position(Option::is_none);
         let at = free.unwrap_or(self.sources.len());
-        let source = Source::new(listen.socket, listen.listener, listen.reading);
-        let watched = source.and_then(|mut source| {
-            source.follow(self.cx.poller, source_tag(at))?;
-            Ok(source)
-        });
-        let _ = listen.outcome.send(watched.map(|source| {
-            if at == self.sources.len() {
-                self.sources.push(None);
+        let tag = self.tag(SOURCE | at as u32);
+        let mut source = Source::new(listen, self.setup.input, tag, self.setup.at)?;
+        source.follow(self.cx.poller, source_tag(at))?;
+        if at == self.sources.len() {
+            self.sources.push(None);
+        }
+        self.sources[at] = Some(source);
+        Ok(())
+    }
+
+    fn help(&mut self, crew: &Arc<Crew>) {
+        for source in self.sources.iter_mut().flatten() {
+            if let Some(port) = source.port_mut() {
+                port.parked &= !port.crew.as_ref().is_some_and(|of| Arc::ptr_eq(of, crew));
             }
-            self.sources[at] = Some(source);
-        }));
+        }
+        self.accept_again();
     }
 
     fn end_sources(&mut self) {
         self.stopping = false;
+        let now = self.cx.now.instant;
         for place in &mut self.sources {
-            if let Some(mut source) = place.take_if(|source| source.is_over()) {
+            if let Some(mut source) = place.take_if(|source| source.is_over(now)) {
                 source.unfollow(self.cx.poller);
+                let owed = source.port().map_or(0, |port| port.intake.owes());
+                if owed > 0 {
+                    source.listener().record(
+                        "drain",
+                        None,
+                        format_args!("{owed} queries had no answer by the end"),
+                    );
+                }
             }
             let left = place.as_ref();
             self.stopping |= left.is_some_and(|source| source.listener().is_stopped());
@@ -274,6 +298,11 @@ impl<'a> Loop<'a> {
 
     fn stop(&mut self, listener: &Arc<Listener>) {
         self.stopping = true;
+        for source in self.sources.iter_mut().flatten() {
+            if Arc::ptr_eq(source.listener(), listener) {
+                source.stop(self.cx.poller);
+            }
+        }
         for slot in 0..self.slots.len() {
             let connection = self.slots[slot].connection.as_ref();
             let stopped = connection.filter(|connection| connection.is_from(listener));
@@ -287,17 +316,48 @@ impl<'a> Loop<'a> {
     }
 
     fn take_in(&mut self, at: usize, engine: &mut Engine<'a>) {
-        let Some(Some(source)) = self.sources.get(at) else {
+        let Some(Some(source)) = self.sources.get_mut(at) else {
             return;
         };
-        let (stage, taken) = match source.kind.clone() {
-            Kind::Tcp(acceptor) => ("accept", self.accept(&acceptor, engine)),
-            Kind::Udp(endpoint) => ("recv_datagram", self.read(&endpoint, engine)),
+        let (stage, taken) = match &mut source.kind {
+            Kind::Tcp(acceptor) => {
+                let acceptor = acceptor.clone();
+                ("accept", self.accept(&acceptor, engine))
+            }
+            Kind::Udp(endpoint) => {
+                let endpoint = endpoint.clone();
+                ("recv_datagram", self.read(&endpoint, engine))
+            }
+            Kind::Queries(port) => {
+                let (input, incoming) = (&mut self.input, &mut self.incoming);
+                let read = port.intake.read(input, incoming, engine, &mut self.cx);
+                ("recv_datagram", read.map(|count| self.share(at, count)))
+            }
         };
         if let (Err(error), Some(source)) = (taken, &mut self.sources[at]) {
             source.listener().record(stage, None, &error);
             source.unfollow(self.cx.poller);
             self.accept_at = Some(self.cx.now.instant + ACCEPT_RETRY);
+        }
+    }
+
+    fn share(&mut self, at: usize, count: usize) {
+        let Some(source) = &mut self.sources[at] else {
+            return;
+        };
+        let Some(port) = source.port_mut() else {
+            return;
+        };
+        let Some(crew) = &port.crew else {
+            return;
+        };
+        if count == port.outlet.batch {
+            if let Some(helper) = crew.call() {
+                self.setup.inboxes[helper].post(Event::Help(crew.clone()));
+            }
+        } else if count == 0 && crew.park(self.setup.at) {
+            port.parked = true;
+            source.unfollow(self.cx.poller);
         }
     }
 
@@ -336,7 +396,7 @@ impl<'a> Loop<'a> {
     /// Emptied before the handshake that ends the round, as what overflows is lost.
     fn read(&mut self, endpoint: &Rc<Endpoint>, engine: &mut Engine<'a>) -> io::Result<()> {
         for _ in 0..endpoint.batches {
-            if self.read_batch(endpoint, engine)? < endpoint.batch() {
+            if self.read_batch(endpoint, engine)? < endpoint.outlet.batch {
                 break;
             }
         }
@@ -350,7 +410,8 @@ impl<'a> Loop<'a> {
     ) -> io::Result<usize> {
         let mut input = std::mem::take(&mut self.input);
         let mut incoming = std::mem::take(&mut self.incoming);
-        let received = incoming.receive(&endpoint.socket, &mut input, endpoint.longest);
+        let socket = &endpoint.outlet.socket;
+        let received = incoming.receive(socket, &mut input, endpoint.longest);
         let count = incoming.taken.len();
         for (range, client) in incoming.taken.drain(..) {
             self.on_datagram(endpoint, &mut input[range], client, engine);
@@ -370,7 +431,7 @@ impl<'a> Loop<'a> {
         let route = catch_request(|| service.route(datagram)).ok().flatten();
         let slot = route.and_then(|route| self.routes.get(&route).copied());
         let known = slot.and_then(|slot| self.slots[slot as usize].connection.as_deref());
-        let known = known.filter(|connection| connection.is_from(&endpoint.listener));
+        let known = known.filter(|connection| connection.is_from(&endpoint.outlet.listener));
         let known = known.map(|connection| (connection.tag(), connection.is_with(client)));
         if service.ignores(client.ip()) {
             if let Some((tag, true)) = known {
@@ -382,7 +443,7 @@ impl<'a> Loop<'a> {
             Some((tag, true)) => tag,
             Some((_, false)) => {
                 let detail = "datagram for a connection from another address";
-                let listener = &endpoint.listener;
+                let listener = &endpoint.outlet.listener;
                 listener.record("connection_migration", Some(client), detail);
                 return;
             }
@@ -403,11 +464,11 @@ impl<'a> Loop<'a> {
         datagram: &[u8],
         client: SocketAddr,
     ) -> Option<Tag> {
-        let (service, listener) = (&endpoint.service, &endpoint.listener);
+        let (service, listener) = (&endpoint.service, &endpoint.outlet.listener);
         if listener.is_stopped() {
             return None;
         }
-        let reply = self.cx.outgoing.next(endpoint);
+        let reply = self.cx.outgoing.next(&endpoint.outlet);
         let greeting = catch_request(|| service.greet(endpoint.at, datagram, client, reply));
         let (route, ticket) = match greeting {
             Ok(Greeting::Open { route, ticket }) => (route, ticket),
@@ -534,15 +595,19 @@ impl<'a> Loop<'a> {
             self.slots.push(Slot::default());
             self.slots.len() as u32 - 1
         });
-        self.generation = self.generation.wrapping_add(1);
-        let tag = Tag {
-            slot,
-            generation: self.generation,
-            stream: 0,
-        };
+        let tag = self.tag(slot);
         self.slots[slot as usize].connection = Some(Box::new(make(tag)));
         self.networks.add(slot, client, socket);
         tag
+    }
+
+    fn tag(&mut self, slot: u32) -> Tag {
+        self.generation = self.generation.wrapping_add(1);
+        Tag {
+            slot,
+            generation: self.generation,
+            stream: 0,
+        }
     }
 
     fn serve(
@@ -600,7 +665,15 @@ impl<'a> Loop<'a> {
         }
     }
 
-    fn answer(&mut self, tag: Tag, wire: &[u8], then: Then) {
+    fn answer(&mut self, tag: Tag, wire: &mut Vec<u8>, then: Then) {
+        if tag.slot & SOURCE != 0 {
+            let source = self.sources.get_mut((tag.slot & !SOURCE) as usize);
+            let port = source.and_then(Option::as_mut).and_then(Source::port_mut);
+            if let Some(port) = port.filter(|port| port.tag.generation == tag.generation) {
+                port.intake.answer(tag.stream, wire, &mut self.cx);
+            }
+            return;
+        }
         self.touch(tag, |connection, cx| {
             connection.answer(tag.stream, wire, then, cx.now.instant);
             true
@@ -632,6 +705,10 @@ impl<'a> Loop<'a> {
             self.serve(slot, engine, |connection, _, engine, cx| {
                 !connection.waits_for(Next::Room) || connection.resume(turn, engine, cx)
             });
+        }
+        let sources = self.sources.iter_mut().flatten();
+        for port in sources.filter_map(Source::port_mut) {
+            port.intake.let_in(engine, &mut self.cx);
         }
     }
 
@@ -671,7 +748,7 @@ fn source_tag(at: usize) -> u32 {
 struct Sink<'l, 'a>(&'l mut Loop<'a>);
 
 impl LaneSink for Sink<'_, '_> {
-    fn answer(&mut self, asker: &Asker, wire: &[u8]) {
+    fn answer(&mut self, asker: &Asker, wire: &mut Vec<u8>) {
         let then = Then::Done {
             paid: 0,
             close: wire.is_empty(),

@@ -124,8 +124,6 @@ fn acl_drop_answers_nothing_even_to_allowed_clients() {
 
 #[test]
 fn acl_drop_withholds_cached_wire_answers() {
-    use onetdns_runtime::WireDisposition;
-
     let (backend, cache) = fixed_answer_cache();
     let mut server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
@@ -196,7 +194,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Respond,
+        WireDisposition::Respond,
         "대조군이 무효입니다. 허용된 클라이언트에게 권한 영역의 답이 나가지 않았습니다"
     );
 
@@ -204,7 +202,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_ne!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Respond,
+        WireDisposition::Respond,
         "권한 영역의 답을 버린 클라이언트에게 내보냈습니다"
     );
     assert!(
@@ -223,25 +221,17 @@ fn acl_drop_withholds_zone_transfers() {
     };
     let axfr = Message::query(7, ApName::from_str("big.test").unwrap(), ApRt(252));
     let mut emitted = 0usize;
-    let mut writer = onetdns_proto::Writer::new();
-    let preencoded = srv.handle_preencoded_stream(&axfr, &tcp, &mut writer, &mut |_| {
+    let (packet, mut writer) = (axfr.try_encode().unwrap(), onetdns_proto::Writer::new());
+    let completed = srv.transfer(&packet, &tcp, Instant::now(), &mut writer, &mut |_| {
         emitted += 1;
         true
     });
-    assert_ne!(
-        preencoded,
-        Some(true),
-        "버린 클라이언트의 영역 전송을 미리 인코딩한 경로가 처리했습니다"
-    );
-    let mut out = Stream::open();
-    let completed = srv.handle_stream(&axfr, &tcp, &mut out);
     assert!(
         !completed,
         "버린 클라이언트의 영역 전송을 끝까지 보냈습니다"
     );
     assert_eq!(
-        (emitted, out.offered),
-        (0, 0),
+        emitted, 0,
         "버린 클라이언트에게 영역 전송 응답을 보냈습니다"
     );
 }

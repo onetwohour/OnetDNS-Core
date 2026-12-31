@@ -9,9 +9,9 @@ use onetdns_proto::Writer;
 
 use super::batch::Outgoing;
 use super::datagram::Route;
-use super::fallback::Fallbacks;
 use super::inbox::{Accepted, Then};
 use super::networks::Network;
+use super::spare::Spares;
 use super::{Listener, Next, Session};
 use crate::{Lane, Now, Tag};
 
@@ -26,7 +26,7 @@ pub use queries::{Asked, Queries};
 use queries::{InFlight, Use};
 use tcp::Tcp;
 #[cfg(any(test, feature = "test-session"))]
-pub use test_session::{TestQueries, TestSession};
+pub use test_session::{answer_with, Answering, EachQuery, TestQueries, TestSession};
 pub(super) use udp::Udp;
 
 pub(super) struct Engine<'a> {
@@ -36,7 +36,7 @@ pub(super) struct Engine<'a> {
 
 pub(super) struct Context<'a> {
     pub poller: &'a Poller,
-    pub fallbacks: &'a Arc<Fallbacks>,
+    pub spares: &'a Arc<Spares>,
     pub connections: &'a Arc<ConnectionLimiter>,
     pub out: Vec<u8>,
     pub outgoing: Outgoing,
@@ -93,7 +93,7 @@ impl Common {
             in_flight: &mut self.in_flight,
             used: &mut self.used,
             connections: cx.connections,
-            fallbacks: cx.fallbacks,
+            spares: cx.spares,
             tag: self.tag,
             received: self.received,
             now: cx.now,
@@ -139,7 +139,8 @@ impl Connection {
         tag: Tag,
         now: Instant,
     ) -> Self {
-        let mut common = Common::new(tag, place, udp.endpoint.listener.clone(), now);
+        let listener = udp.endpoint.outlet.listener.clone();
+        let mut common = Common::new(tag, place, listener, now);
         common.in_flight.share = Some(share);
         Self {
             link: Link::Udp(udp),

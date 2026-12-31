@@ -421,6 +421,7 @@ pub(crate) fn tls_configs_from(
 #[derive(Default)]
 pub(crate) struct ListenerSet {
     plain: Mutex<Vec<(String, PlainListener)>>,
+    udp_streams: Mutex<Option<(usize, Streams)>>,
     streams: Mutex<Option<(usize, Streams)>>,
     dot: Mutex<Vec<(String, StreamListener)>>,
     doh: Mutex<Vec<(String, StreamListener)>>,
@@ -464,11 +465,10 @@ impl ListenerSet {
     }
 
     pub(crate) fn wake(&self) {
-        for (_, listener) in self.plain.lock_recover().iter() {
-            listener.wake();
-        }
-        if let Some((_, streams)) = &*self.streams.lock_recover() {
-            streams.wake();
+        for streams in [&self.udp_streams, &self.streams] {
+            if let Some((_, streams)) = &*streams.lock_recover() {
+                streams.wake();
+            }
         }
     }
 
@@ -536,6 +536,7 @@ impl ListenerSet {
 
     pub(crate) fn take_all(&self) -> Closed {
         self.stop_reading();
+        self.udp_streams.lock_recover().take();
         self.streams.lock_recover().take();
         Closed {
             plain: std::mem::take(&mut *self.plain.lock_recover()),
@@ -588,22 +589,35 @@ impl ListenerSet {
         handler: &Arc<native::NativeServer>,
         loops: usize,
     ) -> std::io::Result<Streams> {
-        let mut streams = self.streams.lock_recover();
-        if let Some((_, running)) = streams.as_ref().filter(|(count, _)| *count == loops) {
-            return Ok(running.clone());
-        }
         let config = StreamConfig {
             loops,
             ..Default::default()
         };
-        let started = Streams::start(handler.clone(), &config)?;
-        *streams = Some((loops, started.clone()));
-        Ok(started)
+        running(&self.streams, handler, &config)
+    }
+
+    fn udp_streams(
+        &self,
+        handler: &Arc<native::NativeServer>,
+        loops: usize,
+    ) -> std::io::Result<Streams> {
+        let config = StreamConfig {
+            loops,
+            ..StreamConfig::of_plain_udp()
+        };
+        running(&self.udp_streams, handler, &config)
     }
 
     fn release_streams(&self) {
-        let plain = |(_, listener): &(String, PlainListener)| listener.tcp_addr().is_some();
-        let needed = self.plain.lock_recover().iter().any(plain)
+        let mut plain = (false, false);
+        for (_, listener) in self.plain.lock_recover().iter() {
+            plain.0 |= listener.udp_addr().is_some();
+            plain.1 |= listener.tcp_addr().is_some();
+        }
+        if !plain.0 {
+            self.udp_streams.lock_recover().take();
+        }
+        let needed = plain.1
             || !self.dot.lock_recover().is_empty()
             || !self.doh.lock_recover().is_empty()
             || !self.doq.lock_recover().is_empty()
@@ -643,10 +657,6 @@ impl ListenerSet {
         }
     }
 
-    fn take_udp(&self, role: SocketRole, addr: SocketAddr) -> Option<UdpSocket> {
-        self.inherited.lock_recover().take_udp(role, addr).pop()
-    }
-
     fn take_dnscrypt_key(&self, addr: SocketAddr) -> Option<Zeroizing<[u8; 32]>> {
         self.inherited.lock_recover().take_dnscrypt_key(addr)
     }
@@ -654,6 +664,20 @@ impl ListenerSet {
     fn take_ticket_keys(&self) -> TicketKeys {
         self.inherited.lock_recover().take_ticket_keys()
     }
+}
+
+fn running(
+    streams: &Mutex<Option<(usize, Streams)>>,
+    handler: &Arc<native::NativeServer>,
+    config: &StreamConfig,
+) -> std::io::Result<Streams> {
+    let mut streams = streams.lock_recover();
+    if let Some((_, running)) = streams.as_ref().filter(|(count, _)| *count == config.loops) {
+        return Ok(running.clone());
+    }
+    let started = Streams::start(handler.clone(), config)?;
+    *streams = Some((config.loops, started.clone()));
+    Ok(started)
 }
 
 fn plain_listener_key(cfg: &Config, addr: &SocketAddr, workers: usize) -> String {

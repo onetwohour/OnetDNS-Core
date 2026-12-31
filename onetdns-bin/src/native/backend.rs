@@ -150,7 +150,7 @@ impl Base {
         if request.questions.is_empty() {
             return failed(ResolveFailure::Permanent(None));
         }
-        if !cx.net.admit(self) {
+        if !cx.net.admit(Some(self)) {
             return failed(ResolveFailure::Full);
         }
         if let Base::Blocking(resolver) = self {

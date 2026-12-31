@@ -9,13 +9,11 @@ use onetdns_core::memory::{queue_room, shrink};
 use onetdns_core::poll::Ready;
 use onetdns_core::Snapshot;
 use onetdns_proto::{Message, RecordType, Writer};
-use onetdns_runtime::{
-    Asker, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag, WireDisposition,
-};
+use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, RequestCtx, Tag};
 
 use crate::cache::WireStamp;
-use crate::native::handler::WirePacket;
-use crate::native::net::{Cx, LaneNet, Net};
+use crate::native::handler::{asks_transfer, is_signed, WirePacket};
+use crate::native::net::{aside, Cx, LaneNet, Net};
 use crate::native::observe::{tap, QueryLog};
 use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
@@ -41,6 +39,8 @@ struct LaneQuery {
     asker: Asker,
     identity: Option<Box<str>>,
     received: Instant,
+    /// Kept for what looks at more than the message says: its length, or a signature over it.
+    raw: Option<Box<[u8]>>,
     request: Message,
     features: Snapshot<NativeFeatures>,
     stamp: Option<WireStamp>,
@@ -69,7 +69,7 @@ fn serve<'a>(
         let ctx = RequestCtx {
             src: query.asker.src,
             transport: query.asker.transport,
-            raw: None,
+            raw: query.raw.as_deref(),
             auth_identity: query.identity.as_deref(),
         };
         let (features, request) = (&*query.features, &query.request);
@@ -79,7 +79,12 @@ fn serve<'a>(
             log: &log,
             refresh: false,
         };
-        let Some(reply) = server.answer(&cx, features, request, &ctx).await else {
+        let reply = if query.raw.is_some() && is_signed(request) {
+            aside(|| server.answer_signed(&cx, features, request, &ctx)).await
+        } else {
+            server.answer(&cx, features, request, &ctx).await
+        };
+        let Some(reply) = reply else {
             return;
         };
         let mut out = net.out.borrow_mut();
@@ -109,16 +114,29 @@ where
             instant: received,
             ..now
         };
-        let answered = self.server.wire_local(&packet, ctx, out, arrived);
-        if answered != WireDisposition::Fallback {
+        if self.server.wire_local(&packet, ctx, out, arrived) {
             return LaneDisposition::Respond;
         }
-        let Some(query) = LaneQuery::read(&packet, ctx, tag, received) else {
-            return LaneDisposition::Fallback;
+        let request = match Message::parse(packet.bytes) {
+            Ok(request) => request,
+            Err(error) => {
+                self.server
+                    .refuse_unreadable(packet.bytes, ctx, &error, out);
+                return LaneDisposition::Respond;
+            }
         };
-        let asker = query.asker;
+        if ctx.transport.supports_xfr() && asks_transfer(&request) {
+            return LaneDisposition::Transfer;
+        }
+        let asker = Asker {
+            src: ctx.src,
+            transport: ctx.transport,
+            limit: out.limit() as u16,
+            tag,
+        };
+        let query = LaneQuery::new(&packet, request, ctx, asker, received);
         let slot = self.slot();
-        self.net.start(slot, now.instant);
+        self.net.start(slot, now.instant, query.bytes());
         let mut work = self.spare.pop().unwrap_or_else(|| Box::pin(None));
         work.set(Some((self.start)(query)));
         if !self.net.writing(out, || run(&self.net, &mut work)) {
@@ -138,10 +156,6 @@ where
 
     fn has_room(&mut self) -> bool {
         self.net.has_room()
-    }
-
-    fn busy(&self) -> bool {
-        self.waiting > 0
     }
 
     fn next_wake(&self) -> Option<Instant> {
@@ -186,10 +200,12 @@ impl<S, F: Future<Output = ()>> ServerLane<'_, S, F> {
         let Some(task) = self.tasks.get_mut(slot).and_then(Option::as_mut) else {
             return;
         };
+        let limit = usize::from(task.asker.limit);
+        self.net.out.borrow_mut().limit_to(limit);
         if !run(&self.net, &mut task.work) {
             return;
         }
-        sink.answer(&task.asker, &self.net.out.borrow().buf);
+        sink.answer(&task.asker, &mut self.net.out.borrow_mut().buf);
         if let Some(task) = self.tasks[slot].take() {
             self.spare.push(task.work);
         }
@@ -237,37 +253,48 @@ fn run<F: Future<Output = ()>>(net: &LaneNet<'_>, work: &mut Work<F>) -> bool {
 }
 
 impl LaneQuery {
-    fn read(
+    fn new(
         packet: &WirePacket,
+        mut request: Message,
         ctx: &RequestCtx<'_>,
-        tag: Tag,
+        asker: Asker,
         received: Instant,
-    ) -> Option<Self> {
+    ) -> Self {
         let features = packet.features();
-        if features.harden_large_queries && packet.bytes.len() > MAX_LARGE_QUERY_BYTES {
-            return None;
+        let bytes = packet.bytes;
+        let whole = features.harden_large_queries && bytes.len() > MAX_LARGE_QUERY_BYTES
+            || request.header.opcode != 0
+            || onetdns_dnssec::tsig::contains_tsig(&request);
+        if !whole {
+            keep_what_answers(&mut request);
         }
-        let request = Message::parse(packet.bytes).ok()?;
-        let mut questions = request.questions.iter();
-        if request.header.opcode != 0
-            || questions.any(|question| matches!(question.qtype, RecordType(251 | 252)))
-            || onetdns_dnssec::tsig::contains_tsig(&request)
-        {
-            return None;
-        }
-        Some(LaneQuery {
-            asker: Asker {
-                src: ctx.src,
-                transport: ctx.transport,
-                tag,
-            },
+        LaneQuery {
+            asker,
             identity: ctx.auth_identity.map(Box::from),
             received,
+            raw: whole.then(|| bytes.into()),
             request,
             features: features.clone(),
             stamp: packet.stamp(),
-        })
+        }
     }
+
+    fn bytes(&self) -> usize {
+        self.request.footprint() + self.raw.as_ref().map_or(0, |raw| raw.len())
+    }
+}
+
+/// A query may bring other records, whose names and data would wait with it.
+fn keep_what_answers(request: &mut Message) {
+    let transfer = asks_transfer(request);
+    request.answers = Vec::new();
+    if !transfer {
+        request.authorities = Vec::new();
+    }
+    request
+        .additionals
+        .retain(|record| record.rtype == RecordType::OPT);
+    shrink(&mut request.additionals);
 }
 
 #[cfg(test)]

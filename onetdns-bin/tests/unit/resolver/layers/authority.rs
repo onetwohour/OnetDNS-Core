@@ -310,8 +310,13 @@ fn a_post_quantum_signed_answer_moves_to_tcp() {
         let full = layer.resolve(&query).unwrap();
 
         let mut writer = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
-        let udp =
-            Message::parse(onetdns_runtime::encode_limited(&query, &full, &mut writer)).unwrap();
+        let udp = Message::parse(onetdns_runtime::encode_for(
+            onetdns_runtime::Transport::Do53Udp,
+            &query,
+            &full,
+            &mut writer,
+        ))
+        .unwrap();
         assert!(
             udp.header.truncated && udp.answers.is_empty(),
             "{owner}: UDP 는 TC 와 빈 답"

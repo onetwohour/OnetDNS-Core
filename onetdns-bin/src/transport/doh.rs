@@ -11,7 +11,7 @@ use onetdns_http2::{
 };
 use onetdns_proto::{Message, RecordType};
 use onetdns_runtime::stream::{refusal, Asked, Next, Queries, Received, Session};
-use onetdns_runtime::{observe, Handler, RequestCtx, Transmit, Transport};
+use onetdns_runtime::{observe, RequestCtx, Transport};
 use onetdns_tls::TlsConnection;
 
 use super::odoh::{ObliviousConn, ObliviousDoh};
@@ -109,19 +109,6 @@ fn shortest_life(wire: &[u8]) -> Option<u32> {
         shortest = Some(shortest.map_or(life, |shortest: u32| shortest.min(life)));
     }
     shortest
-}
-
-struct Body(Option<Result<DohAnswer, &'static str>>);
-
-impl Transmit for Body {
-    fn send(&mut self, response: &Message) -> Option<&[u8]> {
-        let encoded = response.try_encode().map_err(|_| "502");
-        let answer = encoded.map(|body| DohAnswer {
-            max_age: http_freshness_secs(&body),
-            body,
-        });
-        Some(&self.0.insert(answer).as_ref().ok()?.body)
-    }
 }
 
 /// Anyone can make a token up, and a refused one is logged by its identity.
@@ -363,12 +350,13 @@ impl Client {
             self.record("dns_parse", error);
             "400"
         })?;
-        let mut body = Body(None);
         let ctx = self.ctx(Some(query), None);
-        self.doh
-            .handler
-            .respond(&request, &ctx, Instant::now(), &mut body);
-        body.0.transpose()
+        let handler = &self.doh.handler;
+        let body = handler.respond(&request, &ctx, Instant::now());
+        Ok(body.map(|body| DohAnswer {
+            max_age: http_freshness_secs(&body),
+            body,
+        }))
     }
 
     fn run(&self, errand: &Errand) -> Option<Vec<u8>> {

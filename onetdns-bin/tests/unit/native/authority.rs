@@ -4,7 +4,6 @@ use crate::native::response::edns_error_resp;
 use crate::native::testing::{ctx, q, shaped_server};
 
 use onetdns_proto::{Edns, Message, ResponseCode};
-use onetdns_runtime::Handler;
 
 #[test]
 fn protocol_error_responses_echo_the_request_opt() {

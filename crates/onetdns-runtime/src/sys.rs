@@ -42,18 +42,6 @@ fn udp_socket_groups(n: usize) -> usize {
     n.min(cpus).max(1)
 }
 
-/// The first handle of every socket comes before any second one.
-pub(crate) fn fan_out_udp(groups: &[UdpSocket], n: usize) -> io::Result<Vec<UdpSocket>> {
-    if groups.is_empty() {
-        return Err(io::Error::other("no UDP socket to serve"));
-    }
-    let mut socks = Vec::with_capacity(n);
-    for idx in 0..n {
-        socks.push(groups[idx % groups.len()].try_clone()?);
-    }
-    Ok(socks)
-}
-
 /// Port 0 does not use SO_REUSEPORT: each socket would get a different port.
 pub fn bind_udp(addr: SocketAddr, n: usize) -> io::Result<Vec<UdpSocket>> {
     #[cfg(target_os = "linux")]
@@ -170,10 +158,20 @@ pub(crate) fn recv_from_now(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(u
 
 #[cfg(windows)]
 pub(crate) fn recv_from_now(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    if !onetdns_core::poll::readable(socket, std::time::Duration::ZERO)? {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
     socket.recv_from(buf)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn send_datagram(socket: &UdpSocket, wire: &[u8], client: SocketAddr) -> io::Result<()> {
+    use onetdns_core::poll::{any_ready, Interest};
+    loop {
+        match socket.send_to(wire, client) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                any_ready([(socket as _, Interest::Write)], std::time::Duration::MAX)?;
+            }
+            sent => return sent.map(drop),
+        }
+    }
 }
 
 #[allow(unused_variables)]

@@ -2,6 +2,7 @@ use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_proto::Record as ApRecord;
 
+mod on_lane;
 mod signed;
 
 #[test]

@@ -616,51 +616,6 @@ fn parallel_survives_dead_upstream() {
 }
 
 #[test]
-fn e2e_runtime_plus_forwarder() {
-    use onetdns_runtime::{Handler, RequestCtx, UdpConfig, UdpServer};
-
-    let up = mock_udp(Ipv4Addr::new(2, 2, 2, 2));
-
-    struct FwdHandler {
-        fwd: Forwarder,
-    }
-    impl Handler for FwdHandler {
-        fn handle(&self, request: &Message, _ctx: &RequestCtx) -> Option<Message> {
-            self.fwd.resolve(request).ok()
-        }
-    }
-
-    let handler = Arc::new(FwdHandler {
-        fwd: Forwarder::new(vec![up], Duration::from_secs(2)),
-    });
-    let cfg = UdpConfig {
-        pin_cores: false,
-        ..Default::default()
-    };
-    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let server = UdpServer::serve(vec![socket], &handler, &cfg).unwrap();
-    let addr = server.addr();
-
-    let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    client
-        .send_to(&query("e2e.example.com").try_encode().unwrap(), addr)
-        .unwrap();
-    let mut buf = [0u8; 4096];
-    let (n, _) = client.recv_from(&mut buf).unwrap();
-    let resp = Message::parse(&buf[..n]).unwrap();
-
-    assert_eq!(resp.header.id, 0xBEEF);
-    assert_eq!(resp.answers.len(), 1);
-    match &resp.answers[0].rdata {
-        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(2, 2, 2, 2)),
-        _ => panic!("A 기대"),
-    }
-}
-
-#[test]
 fn an_answer_sent_before_the_deadline_passed_is_taken() {
     let blackholes = vec![SocketAddr::from(([192, 0, 2, 1], 53)); 2];
     let forwarder = Forwarder::new(blackholes, Duration::from_secs(1));

@@ -69,7 +69,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     let response = Message::parse(&output.buf).unwrap();
     assert_eq!(response.header.id, 0x4567);
@@ -96,12 +96,17 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     assert_eq!(output.buf, direct_wire, "TCP와 UDP direct wire가 동일함");
     let structured = server.handle(&request, &ctx()).unwrap();
     let mut structured_wire = onetdns_proto::Writer::with_limit(1232);
-    onetdns_runtime::encode_limited(&request, &structured, &mut structured_wire);
+    onetdns_runtime::encode_for(
+        onetdns_runtime::Transport::Do53Udp,
+        &request,
+        &structured,
+        &mut structured_wire,
+    );
     assert_eq!(direct_wire, structured_wire.buf);
 
     let missing = Message::query(
@@ -118,7 +123,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     let negative = Message::parse(&output.buf).unwrap();
     assert_eq!(negative.header.rcode, ResponseCode::NXDomain.0);
@@ -146,7 +151,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Respond
+        WireDisposition::Respond
     );
     let wildcard_response = Message::parse(&output.buf).unwrap();
     assert!(matches!(
@@ -165,13 +170,18 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     output.clear();
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Respond,
+        WireDisposition::Respond,
         "옵션 없는 EDNS 질의는 빠른 경로가 맡아야 합니다"
     );
     let edns_wire = output.buf.clone();
     let structured = server.handle(&with_edns, &ctx()).unwrap();
     let mut structured_wire = onetdns_proto::Writer::with_limit(1232);
-    onetdns_runtime::encode_limited(&with_edns, &structured, &mut structured_wire);
+    onetdns_runtime::encode_for(
+        onetdns_runtime::Transport::Do53Udp,
+        &with_edns,
+        &structured,
+        &mut structured_wire,
+    );
     assert_eq!(
         edns_wire, structured_wire.buf,
         "EDNS 질의의 빠른 경로 응답이 구조적 경로와 다릅니다"
@@ -198,7 +208,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Fallback,
+        WireDisposition::Fallback,
         "DO를 켠 질의는 구조적 경로가 맡아야 합니다"
     );
     assert!(output.buf.is_empty());
@@ -219,7 +229,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Fallback,
+        WireDisposition::Fallback,
         "옵션이 붙은 질의는 구조적 경로가 맡아야 합니다"
     );
     assert!(output.buf.is_empty());
@@ -236,7 +246,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Fallback,
+        WireDisposition::Fallback,
         "이 서버의 상한보다 작게 알린 질의는 절단 사다리가 필요합니다"
     );
     assert!(output.buf.is_empty());
@@ -250,7 +260,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Fallback,
+        WireDisposition::Fallback,
         "권한 경로 조건이 닫히면 단순 질의도 구조적 경로가 맡아야 합니다"
     );
     assert_eq!(
@@ -260,7 +270,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
             &mut output,
             onetdns_runtime::Now::read()
         ),
-        onetdns_runtime::WireDisposition::Fallback,
+        WireDisposition::Fallback,
         "권한 경로 조건이 닫히면 TCP 질의도 구조적 경로가 맡아야 합니다"
     );
     assert!(output.buf.is_empty());
@@ -304,7 +314,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(&special, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Fallback,
+        WireDisposition::Fallback,
         "DDR 계층이 NODATA로 닫아야 할 이름을 권한 A 레코드가 가로채면 안 됩니다"
     );
 
@@ -317,7 +327,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     .unwrap();
     assert_eq!(
         server.handle_wire(&ordinary, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Respond,
+        WireDisposition::Respond,
         "DDR 때문에 관계없는 권한 이름까지 느린 경로로 보내면 안 됩니다"
     );
 }
@@ -325,8 +335,6 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn authority_lane_answers_ignore_settings_that_leave_it_open() {
-    use onetdns_runtime::WireDisposition;
-
     let zones: onetdns_authority::ZoneStore = [
         (
             "lan",
@@ -396,7 +404,12 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
         );
         let structured = server.handle(&request, &ctx()).unwrap();
         let mut structured_wire = onetdns_proto::Writer::with_limit(1232);
-        onetdns_runtime::encode_limited(&request, &structured, &mut structured_wire);
+        onetdns_runtime::encode_for(
+            onetdns_runtime::Transport::Do53Udp,
+            &request,
+            &structured,
+            &mut structured_wire,
+        );
         assert_eq!(
             output.buf, structured_wire.buf,
             "{name}: 빠른 경로의 답이 구조적 경로와 다릅니다"
@@ -549,12 +562,15 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
         output: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) {
-        if server.handle_wire(packet, context, output, now)
-            == onetdns_runtime::WireDisposition::Fallback
-        {
+        if server.handle_wire(packet, context, output, now) == WireDisposition::Fallback {
             let request = Message::parse(packet).unwrap();
             let response = server.handle(&request, context).unwrap();
-            onetdns_runtime::encode_limited(&request, &response, output);
+            onetdns_runtime::encode_for(
+                onetdns_runtime::Transport::Do53Udp,
+                &request,
+                &response,
+                output,
+            );
         }
     }
 
@@ -691,7 +707,7 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        onetdns_runtime::WireDisposition::Fallback
+        WireDisposition::Fallback
     );
     assert!(
         output.buf.is_empty(),
@@ -833,13 +849,13 @@ fn axfr_large_zone_streams_multiple_envelopes() {
     let rebuilt = onetdns_authority::Zone::from_records(all).expect("재조립 영역 구성");
     assert_eq!(rebuilt.soa().serial, 1);
 
-    let mut closed = Stream::taking(0);
-    let completed = srv.handle_stream(&axfr, &tcp, &mut closed);
+    let mut offered = 0;
+    let completed = srv.build_transfer(&axfr, &tcp, &mut |_| {
+        offered += 1;
+        false
+    });
     assert!(!completed, "전송 중단을 즉시 전파");
-    assert_eq!(
-        closed.offered, 1,
-        "나머지 AXFR envelope을 미리 생성하지 않음"
-    );
+    assert_eq!(offered, 1, "나머지 AXFR envelope을 미리 생성하지 않음");
 
     let first = srv.handle(&axfr, &tcp).unwrap();
     assert_eq!(first.answers.first().unwrap().rtype, RecordType::SOA);
@@ -1020,7 +1036,7 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         server.features.take_test_loads();
         assert_eq!(
             server.handle_wire(&request.try_encode().unwrap(), &ctx(), &mut output, arrived),
-            onetdns_runtime::WireDisposition::Respond,
+            WireDisposition::Respond,
             "{name}은 무할당 경로가 맡아야 합니다"
         );
         assert_eq!(
@@ -1352,7 +1368,7 @@ fn ra_follows_whether_the_server_offers_recursion() {
         let mut fast = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
             srv.handle_wire(&address, &ctx(), &mut fast, onetdns_runtime::Now::read()),
-            onetdns_runtime::WireDisposition::Respond,
+            WireDisposition::Respond,
             "대조군이 무효입니다: 권한 빠른 경로가 답해야 합니다"
         );
         let mut preencoded = Vec::new();
@@ -1378,7 +1394,7 @@ fn ra_follows_whether_the_server_offers_recursion() {
             ("TSIG 오류", header(srv.handle(&unknown_key, &ctx()))),
             (
                 "해석할 수 없는 질의",
-                header(srv.handle_unparsable(&[0, 1, 1, 0], &ctx())),
+                header(srv.handle_unparsable(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0], &ctx())),
             ),
         ];
         for (path, ra) in paths {

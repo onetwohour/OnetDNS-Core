@@ -6,9 +6,9 @@ use onetdns_core::memory::Share;
 use onetdns_core::workers::{waiting_bytes, Flow, Refused};
 use onetdns_proto::Writer;
 
-use crate::stream::fallback::{Fallbacks, Query, Task};
 use crate::stream::inbox::Promise;
-use crate::{Asker, Lane, LaneDisposition, Now, RequestCtx, Tag};
+use crate::stream::spare::{Spares, Task, Transfer};
+use crate::{Lane, LaneDisposition, Now, RequestCtx, Tag};
 
 #[derive(Clone, Copy)]
 pub(in crate::stream) struct Turn {
@@ -48,7 +48,7 @@ impl InFlight {
     pub(super) fn leave(
         &mut self,
         connections: &ConnectionLimiter,
-        fallbacks: &Arc<Fallbacks>,
+        spares: &Arc<Spares>,
         len: usize,
         make: impl FnOnce(usize) -> Task,
     ) -> bool {
@@ -56,10 +56,10 @@ impl InFlight {
         if !self.resize(connections, 0, paid) {
             return false;
         }
-        let left = match fallbacks.submit_in_turn(&mut self.flow, paid, || make(paid)) {
+        let left = match spares.submit_in_turn(&mut self.flow, paid, || make(paid)) {
             // With every place for an extra thread taken, one of the pool's own starts.
             Err(Refused::Unserved(make)) => {
-                fallbacks.start(1).is_ok() && fallbacks.hold_with(paid, make).is_ok()
+                spares.start(1).is_ok() && spares.hold_with(paid, make).is_ok()
             }
             left => left.is_ok(),
         };
@@ -115,7 +115,7 @@ pub struct Queries<'a> {
     pub(super) in_flight: &'a mut InFlight,
     pub(super) used: &'a mut Use,
     pub(super) connections: &'a ConnectionLimiter,
-    pub(super) fallbacks: &'a Arc<Fallbacks>,
+    pub(super) spares: &'a Arc<Spares>,
     pub(super) tag: Tag,
     pub(super) received: Instant,
     pub(super) now: Now,
@@ -143,28 +143,27 @@ impl Queries<'_> {
         let tag = Tag { stream, ..self.tag };
         let received = self.received;
         self.writer.clear();
+        self.writer.limit_to(ctx.transport.longest_stream_answer());
         let lane = &mut self.lane;
         match lane.submit(packet, ctx, tag, received, self.now, self.writer) {
             LaneDisposition::Respond if self.writer.buf.is_empty() => return Asked::Silent,
             LaneDisposition::Respond => return Asked::Answer(&self.writer.buf),
             LaneDisposition::Full => return Asked::Full,
             LaneDisposition::Submitted => {}
-            LaneDisposition::Fallback => {
+            LaneDisposition::Transfer => {
                 let make = |paid| {
-                    Task::Query(Query {
+                    Task::Transfer(Transfer {
                         packet: packet.into(),
-                        asker: Asker {
-                            src: ctx.src,
-                            transport: ctx.transport,
-                            tag,
-                        },
+                        client: ctx.src,
+                        transport: ctx.transport,
                         identity: ctx.auth_identity.map(Box::from),
                         received,
+                        tag,
                         paid,
                     })
                 };
                 let in_flight = &mut self.in_flight;
-                if !in_flight.leave(self.connections, self.fallbacks, packet.len(), make) {
+                if !in_flight.leave(self.connections, self.spares, packet.len(), make) {
                     return Asked::Silent;
                 }
             }
@@ -180,11 +179,11 @@ impl Queries<'_> {
         holds: usize,
         job: impl FnOnce(Promise) + Send + 'static,
     ) -> bool {
-        let inbox = self.fallbacks.work().inbox.clone();
+        let inbox = self.spares.work().inbox.clone();
         let tag = Tag { stream, ..self.tag };
         let make = |paid| Task::Job(Promise::new(inbox, tag, paid), Box::new(job));
         let in_flight = &mut self.in_flight;
-        if !in_flight.leave(self.connections, self.fallbacks, holds, make) {
+        if !in_flight.leave(self.connections, self.spares, holds, make) {
             return false;
         }
         *self.used = Use::at(self.now.instant);
@@ -198,7 +197,7 @@ impl Queries<'_> {
         }
         *self.used = Use::at(self.now.instant);
         self.in_flight.count += 1;
-        let inbox = self.fallbacks.work().inbox.clone();
+        let inbox = self.spares.work().inbox.clone();
         let tag = Tag { stream, ..self.tag };
         Some(Promise::new(inbox, tag, holds))
     }

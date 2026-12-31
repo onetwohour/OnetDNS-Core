@@ -6,7 +6,7 @@ use std::sync::Arc;
 use onetdns_core::log::sampled;
 use onetdns_core::poll::Waker;
 use onetdns_core::{unix_now, MutexExt};
-use onetdns_proto::{DnsClass, Message, Name, RecordType as ApRt, ResponseCode};
+use onetdns_proto::{Message, Name, ResponseCode};
 use onetdns_runtime::RequestCtx;
 
 use super::tsig::signed_tsig_error_response;
@@ -98,11 +98,13 @@ impl NotifySources {
 }
 
 impl NativeServer {
-    pub(crate) fn handle_notify(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
+    pub(super) fn handle_notify(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        origin: &Name,
+    ) -> Option<Message> {
         let authority = self.authority.load();
-        if request.header.response {
-            return None;
-        }
         let mut m = base_response(request);
         m.header.opcode = 4;
         m.header.authoritative = true;
@@ -114,16 +116,9 @@ impl NativeServer {
                 Some(base_edns(request, self.features.load().edns_buffer)),
             );
         }
-        let Some(q) = request.questions.first().filter(|q| {
-            request.questions.len() == 1 && q.qtype == ApRt::SOA && q.qclass == DnsClass::IN
-        }) else {
-            m.header.rcode = ResponseCode::FormErr.0;
-            return Some(m);
-        };
-        let origin = &q.name;
         match authority.notify.keys(origin, ctx.src.ip()) {
             Some(keys) => {
-                let tsig_ctx = match self.check_tsig(request, ctx.raw, !keys.is_empty(), false) {
+                let tsig_ctx = match self.check_tsig(request, ctx.raw, !keys.is_empty()) {
                     Ok(context) => context,
                     Err(response) => return Some(response),
                 };

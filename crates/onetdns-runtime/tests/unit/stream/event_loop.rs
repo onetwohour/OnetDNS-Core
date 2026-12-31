@@ -1,8 +1,9 @@
 use std::net::UdpSocket;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, TryRecvError};
 
 use super::*;
 use crate::stream::inbox::ListenSocket;
+use crate::stream::{PlainUdp, StreamConfig};
 use crate::testing::{Correspondent, EchoA, Letters, LOOPBACK};
 
 fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
@@ -10,23 +11,24 @@ fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
     let inbox = Arc::new(Inbox::new().unwrap());
     let setup = Setup {
         at: 0,
+        input: StreamConfig::default().input,
         inboxes: Arc::new([inbox.clone()]),
         handler: handler.clone(),
         connections: Arc::new(ConnectionLimiter::new(|| 1, || usize::MAX)),
     };
     let poller = Poller::new().unwrap();
-    let resolve = Resolve {
+    let spare = Spare {
         handler: handler.clone(),
         inbox: inbox.clone(),
     };
-    let fallbacks = Pool::taking_turns("test-spare", resolve, usize::MAX);
+    let spares = Pool::taking_turns("test-spare", spare, usize::MAX);
     let mut engine = Engine {
         lane: handler.lane(&poller),
         writer: Writer::new(),
     };
     let context = Context {
         poller: &poller,
-        fallbacks: &fallbacks,
+        spares: &spares,
         connections: &setup.connections,
         out: Vec::new(),
         outgoing: Outgoing::default(),
@@ -60,19 +62,83 @@ fn try_to_listen(
     socket: Arc<UdpSocket>,
 ) -> (Arc<Listener>, io::Result<()>) {
     socket.set_nonblocking(true).unwrap();
-    let (outcome, told) = mpsc::channel();
+    let socket = ListenSocket::Udp {
+        socket,
+        service: Arc::new(Letters::default()),
+        at: 0,
+    };
+    listen_on(serving, socket, mpsc::channel().0)
+}
+
+fn listen_on(
+    serving: &mut Loop<'_>,
+    socket: ListenSocket,
+    reading: Sender<()>,
+) -> (Arc<Listener>, io::Result<()>) {
     let listener = Arc::new(Listener::new("letters", Duration::MAX, mpsc::channel().0));
-    serving.listen(Listen {
-        socket: ListenSocket::Udp {
-            socket,
-            service: Arc::new(Letters::default()),
-            at: 0,
-        },
+    let outcome = serving.listen(Listen {
+        socket,
         listener: listener.clone(),
-        reading: mpsc::channel().0,
-        outcome,
+        reading,
+        parked: false,
     });
-    (listener, told.recv().unwrap())
+    (listener, outcome)
+}
+
+fn query_socket(crew: Option<Arc<Crew>>) -> (UdpSocket, ListenSocket) {
+    let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
+    #[cfg(windows)]
+    socket.set_nonblocking(true).unwrap();
+    let taken = socket.try_clone().unwrap();
+    let (socket, service) = (Arc::new(socket), Arc::new(PlainUdp));
+    let queries = ListenSocket::Queries {
+        socket,
+        service,
+        crew,
+    };
+    (taken, queries)
+}
+
+fn a_datagram_wakes(serving: &Loop<'_>, socket: &UdpSocket) -> bool {
+    Correspondent::of(socket.local_addr().unwrap(), 1).send(b'?', b"");
+    let mut ready = Vec::new();
+    let moment = Some(Duration::from_millis(50));
+    serving.cx.poller.wait(&mut ready, moment).unwrap();
+    !ready.is_empty()
+}
+
+#[test]
+fn a_loop_that_finds_nothing_leaves_the_socket_to_the_others() {
+    for loops in [1, 2] {
+        by_hand(|serving, _, _| {
+            let (taken, socket) = query_socket(Some(Arc::new(Crew::new(loops))));
+            let (_, outcome) = listen_on(serving, socket, mpsc::channel().0);
+            outcome.unwrap();
+            serving.share(0, 0);
+            assert_eq!(a_datagram_wakes(serving, &taken), loops == 1);
+        });
+    }
+}
+
+#[test]
+fn a_stopped_socket_is_left_alone_and_the_stop_is_over_once_it_is_closed() {
+    by_hand(|serving, _, _| {
+        let (taken, socket) = query_socket(None);
+        let addr = taken.local_addr().unwrap();
+        let (reading, read) = mpsc::channel();
+        let (listener, outcome) = listen_on(serving, socket, reading);
+        outcome.unwrap();
+        listener.stopped.set(Instant::now()).unwrap();
+        serving.stop(&listener);
+        serving.accept_again();
+        assert!(!a_datagram_wakes(serving, &taken));
+
+        drop(taken);
+        assert_eq!(read.try_recv(), Err(TryRecvError::Empty));
+        serving.end_sources();
+        assert_eq!(read.try_recv(), Err(TryRecvError::Disconnected));
+        onetdns_core::udp::bind(addr).unwrap();
+    });
 }
 
 #[test]
@@ -122,9 +188,9 @@ fn a_round_takes_what_the_receive_buffer_holds_and_no_more() {
             unreachable!();
         };
         let endpoint = Rc::get_mut(endpoint).unwrap();
-        assert!(endpoint.batches * READ_BYTES >= holds);
+        assert!(endpoint.batches * serving.setup.input >= holds);
         endpoint.batches = 2;
-        let batch = endpoint.batch();
+        let batch = endpoint.outlet.batch;
         for _ in 0..3 * batch {
             client.send(b'?', b"");
         }

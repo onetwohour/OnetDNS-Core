@@ -8,33 +8,35 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::tcp::DRAIN_LIMIT;
-use onetdns_core::workers::waiting_bytes;
 
 use crate::{observe, sys, Handler};
 
 mod batch;
 mod connection;
+mod crew;
 mod datagram;
 mod event_loop;
-mod fallback;
 mod inbox;
+mod intake;
 mod messages;
 mod networks;
 mod plain;
 mod source;
+mod spare;
 
-pub use connection::{Asked, Queries};
 #[cfg(any(test, feature = "test-session"))]
-pub use connection::{TestQueries, TestSession};
+pub use connection::{answer_with, Answering, EachQuery, TestQueries, TestSession};
+pub use connection::{Asked, Queries};
+use crew::Crew;
 pub use datagram::{DatagramService, DatagramSession, Ending, Greeting, Route};
 use event_loop::Setup;
 pub use inbox::Promise;
 use inbox::{Event, Inbox, Listen, ListenSocket};
+use intake::AnyQueryService;
+pub use intake::{recv_batch_counters, Opened, QueryService};
 pub use messages::{refusal, Messages};
 pub use onetdns_core::pace::MESSAGE_DEADLINE;
-pub use plain::PlainDns;
-
-pub const QUERY_BYTES: usize = waiting_bytes::<fallback::Task>();
+pub use plain::{PlainDns, PlainUdp, MAX_UDP_REQUEST};
 
 pub trait Service: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -83,21 +85,40 @@ pub enum Next {
     End,
 }
 
+const UDP_BATCH: usize = 32;
+
 #[derive(Clone)]
 pub struct StreamConfig {
+    pub name: &'static str,
+
     /// Zero derives the count from the cores.
     pub loops: usize,
 
     pub pin_cores: bool,
 
+    /// The most bytes one connection may bring in a round, and one call may read.
+    pub input: usize,
+
     pub connections: Arc<ConnectionLimiter>,
+}
+
+impl StreamConfig {
+    pub fn of_plain_udp() -> Self {
+        Self {
+            name: "onetdns-udp",
+            input: UDP_BATCH * PlainUdp.place_bytes(),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for StreamConfig {
     fn default() -> Self {
         Self {
+            name: "onetdns-loop",
             loops: 0,
             pin_cores: true,
+            input: 16 << 10,
             connections: ConnectionLimiter::of_process().clone(),
         }
     }
@@ -165,12 +186,13 @@ impl Streams {
         for at in 0..loops {
             let setup = Setup {
                 at,
+                input: config.input,
                 inboxes: inboxes.clone(),
                 handler: handler.clone(),
                 connections: config.connections.clone(),
             };
             let (pin, started) = (config.pin_cores, started.clone());
-            let builder = std::thread::Builder::new().name(format!("onetdns-loop-{at}"));
+            let builder = std::thread::Builder::new().name(format!("{}-{at}", config.name));
             builder.spawn(move || {
                 if pin {
                     sys::pin_to_core(at);
@@ -195,16 +217,18 @@ impl Streams {
         sockets: Vec<TcpListener>,
         service: impl Service,
     ) -> io::Result<StreamListener> {
-        let first = sockets.first();
-        let addr = first.map(TcpListener::local_addr);
-        let addr = addr.unwrap_or_else(|| Err(io::Error::other("no TCP socket to serve")))?;
         for socket in &sockets {
             onetdns_core::listen::prepare(socket)?;
         }
+        let spread = Spread {
+            addr: first_addr(&sockets, TcpListener::local_addr)?,
+            from: 0,
+            count: sockets.len(),
+        };
         let deal = sockets.len() < self.0.inboxes.len();
         let service: Arc<dyn Service> = Arc::new(service);
         let of = (service.name(), service.idle_timeout());
-        self.serve(sockets, addr, of, 0, |socket, _| ListenSocket::Tcp {
+        self.serve(sockets, spread, of, |socket, _| ListenSocket::Tcp {
             socket,
             service: service.clone(),
             deal,
@@ -216,25 +240,55 @@ impl Streams {
         sockets: Vec<UdpSocket>,
         service: impl DatagramService,
     ) -> io::Result<StreamListener<UdpSocket>> {
-        let first = sockets.first();
-        let addr = first.map(UdpSocket::local_addr);
-        let addr = addr.unwrap_or_else(|| Err(io::Error::other("no UDP socket to serve")))?;
+        let spread = self.spread(&sockets, sockets.len())?;
         let service: Arc<dyn DatagramService> = Arc::new(service);
         let of = (service.name(), Duration::MAX);
-        let from = self.0.first.fetch_add(sockets.len(), Ordering::Relaxed);
-        self.serve(sockets, addr, of, from, |socket, at| ListenSocket::Udp {
+        self.serve(sockets, spread, of, |socket, at| ListenSocket::Udp {
             socket,
             service: service.clone(),
             at,
         })
     }
 
+    pub fn listen_queries(
+        &self,
+        sockets: Vec<UdpSocket>,
+        service: impl QueryService,
+    ) -> io::Result<StreamListener<UdpSocket>> {
+        let count = sockets.len().max(self.0.inboxes.len());
+        let spread = self.spread(&sockets, count)?;
+        let crews = (0..sockets.len()).map(|at| {
+            let size = (at..count).step_by(sockets.len()).len();
+            (size > 1).then(|| Arc::new(Crew::new(size)))
+        });
+        let crews: Vec<_> = crews.collect();
+        let of = (service.transport().name(), Duration::MAX);
+        let service: Arc<dyn AnyQueryService> = Arc::new(service);
+        self.serve(sockets, spread, of, |socket, at| ListenSocket::Queries {
+            socket,
+            service: service.clone(),
+            crew: crews[at % crews.len()].clone(),
+        })
+    }
+
+    fn spread(&self, sockets: &[UdpSocket], count: usize) -> io::Result<Spread> {
+        let addr = first_addr(sockets, UdpSocket::local_addr)?;
+        #[cfg(windows)]
+        for socket in sockets {
+            socket.set_nonblocking(true)?;
+        }
+        Ok(Spread {
+            addr,
+            from: self.0.first.fetch_add(sockets.len(), Ordering::Relaxed),
+            count,
+        })
+    }
+
     fn serve<S>(
         &self,
         sockets: Vec<S>,
-        addr: SocketAddr,
+        Spread { addr, from, count }: Spread,
         (name, idle): (&'static str, Duration),
-        from: usize,
         make: impl Fn(Arc<S>, usize) -> ListenSocket,
     ) -> io::Result<StreamListener<S>> {
         let loops = &self.0.inboxes;
@@ -242,28 +296,43 @@ impl Streams {
         let (reading, read) = mpsc::channel();
         let (outcome, outcomes) = mpsc::channel();
         let listener = Arc::new(Listener::new(name, idle, open));
-        let mut served = StreamListener {
+        let sockets: Vec<_> = sockets.into_iter().map(Arc::new).collect();
+        let served = StreamListener {
             addr,
-            sockets: Vec::with_capacity(sockets.len()),
+            sockets: sockets.iter().map(Arc::downgrade).collect(),
             listener: Some(listener.clone()),
             read,
             open: ended,
             streams: self.clone(),
         };
-        for (at, socket) in sockets.into_iter().enumerate() {
-            let socket = Arc::new(socket);
-            served.sockets.push(Arc::downgrade(&socket));
-            loops[from.wrapping_add(at) % loops.len()].post(Event::Listen(Listen {
-                socket: make(socket, at),
+        for at in 0..count {
+            let listen = Listen {
+                socket: make(sockets[at % sockets.len()].clone(), at),
                 listener: listener.clone(),
                 reading: reading.clone(),
-                outcome: outcome.clone(),
-            }));
+                parked: at >= sockets.len(),
+            };
+            let of = from.wrapping_add(at) % loops.len();
+            loops[of].post(Event::Listen(listen, outcome.clone()));
         }
-        drop((reading, outcome));
-        every_loop_did(served.sockets.len(), &outcomes)?;
+        drop((sockets, reading, outcome));
+        every_loop_did(count, &outcomes)?;
         Ok(served)
     }
+}
+
+struct Spread {
+    addr: SocketAddr,
+    from: usize,
+    count: usize,
+}
+
+fn first_addr<S>(
+    sockets: &[S],
+    addr: impl Fn(&S) -> io::Result<SocketAddr>,
+) -> io::Result<SocketAddr> {
+    let first = sockets.first().map(addr);
+    first.unwrap_or_else(|| Err(io::Error::other("no socket to serve")))
 }
 
 fn every_loop_did(count: usize, outcomes: &Receiver<io::Result<()>>) -> io::Result<()> {
