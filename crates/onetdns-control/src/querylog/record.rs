@@ -404,10 +404,10 @@ fn list_wire(out: &mut Vec<u8>, wire: &[u8]) -> Option<()> {
     out.extend_from_slice(&total.to_le_bytes());
     let mut pos = skip_questions(wire)?;
     for _ in 0..usize::from(total).min(MAX_LISTED) {
-        let record = record_at(wire, pos)?;
-        pos = record.end;
+        let (record, end) = record_at(wire, pos)?;
+        pos = end;
         list(out, record.rtype, |out| {
-            copy_answer_data(out, wire, &record)
+            copy_answer_data(out, &wire[..end], &record)
         })?;
     }
     Some(())
@@ -446,7 +446,7 @@ fn copy_answer_data(out: &mut Vec<u8>, wire: &[u8], record: &WireRecord) -> Opti
     };
     out.extend_from_slice(record.rdata.get(..name_at)?);
     let mut name = Reader::new(wire);
-    name.pos = record.end - record.rdata.len() + name_at;
+    name.pos = wire.len() - record.rdata.len() + name_at;
     let mut space = [0; MAX_NAME_LEN];
     out.extend_from_slice(Name::read(&mut name, &mut space).ok()?);
     Some(())

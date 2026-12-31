@@ -191,6 +191,17 @@ fn nsec_proves_nodata_and_nonexistence() {
     )
     .unwrap();
     assert!(selected.len() <= 3);
+
+    let [apex, stale, wildcard] = wildcard_nodata;
+    let has_the_type = nsec_record("b.test", "c.test", &[1, 46]);
+    assert!(
+        !prove_nodata(
+            &[apex, stale, has_the_type, wildcard],
+            &Name::from_str("b.test").unwrap(),
+            RecordType::A.0
+        ),
+        "이름에 그 타입이 있다는 NSEC보다 그 이름을 건너뛰는 NSEC을 믿었습니다"
+    );
 }
 
 #[test]
@@ -210,6 +221,20 @@ fn an_empty_non_terminal_exists_without_data() {
         !prove_name_nonexistent(&chain, &ent),
         "있는 빈 중간 노드를 없다고 증명했습니다"
     );
+}
+
+#[test]
+fn a_wildcard_that_is_an_empty_non_terminal_answers_without_data() {
+    let chain = [
+        nsec_record("example.test", "x.*.example.test", &[2, 6, 46, 47]),
+        nsec_record("x.*.example.test", "example.test", &[1, 46, 47]),
+    ];
+    let answered = Name::from_str("q.example.test").unwrap();
+    let proof = |records: &[Record]| {
+        nsec_nodata_proof(records, &answered, RecordType::A.0).map(|proof| proof.len())
+    };
+    assert_eq!(proof(&chain), Some(2));
+    assert_eq!(proof(&chain[1..]), None);
 }
 
 #[test]

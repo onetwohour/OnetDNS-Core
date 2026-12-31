@@ -42,7 +42,7 @@ pub(super) fn save_secondary_cache(path: &Path, zone: &Zone, checked: u64) -> st
         out.write_all(&zone.soa().serial.to_be_bytes())?;
         out.write_all(&checked.to_be_bytes())?;
         let mut wire = Writer::new();
-        for record in zone.all_records() {
+        for record in zone.wire_records() {
             wire.clear();
             record.encode(&mut wire);
             if let Some(error) = wire.error() {

@@ -224,7 +224,7 @@ impl AnchorManager {
                 k.key.flags,
                 k.key.algorithm,
                 k.last_seen,
-                crate::tsig::b64_encode(&k.key.public_key)
+                onetdns_core::to_base64(&k.key.public_key)
             ));
         }
         out
@@ -288,7 +288,7 @@ fn read_key<'a>(values: &mut impl Iterator<Item = &'a str>) -> Option<ManagedKey
     let flags: u16 = values.next()?.parse().ok()?;
     let algorithm: u8 = values.next()?.parse().ok()?;
     let last_seen: u64 = values.next()?.parse().ok()?;
-    let public_key = crate::tsig::b64_decode(values.next()?)?;
+    let public_key = onetdns_core::from_base64(values.next()?)?;
     if public_key.is_empty() {
         return None;
     }

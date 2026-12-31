@@ -99,8 +99,8 @@ fn shortest_life(wire: &[u8]) -> Option<u32> {
     let mut pos = skip_questions(wire)?;
     let mut shortest = None;
     for at in 0..answers + authorities {
-        let record = record_at(wire, pos)?;
-        pos = record.end;
+        let (record, end) = record_at(wire, pos)?;
+        pos = end;
         let mut life = record.ttl;
         if at >= answers {
             if record.rtype != RecordType::SOA {

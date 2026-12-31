@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use onetdns_authority::{parse_zone, Zone, ZoneStore};
+use onetdns_authority::{parse_zone, record_to_master_line, Zone, ZoneStore};
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
 struct TrackingAllocator;
@@ -139,6 +139,56 @@ fn zone_text(host_count: usize) -> String {
     text
 }
 
+fn signed_zone_text(host_count: usize) -> String {
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let apex = name("parsed.test");
+    let signature = |owner: &Name, covered: RecordType| {
+        let mut rdata = covered.0.to_be_bytes().to_vec();
+        rdata.extend([13, 3, 0, 0, 0, 60, 0x68, 0, 0, 0, 0x67, 0, 0, 0, 0x30, 0x39]);
+        rdata.extend_from_slice(apex.as_uncompressed_wire());
+        rdata.extend((0..64).map(|at| at * 3));
+        Record::new(owner.clone(), 60, RData::Unknown(46, rdata))
+    };
+    let mut text = String::from(
+        "$ORIGIN parsed.test.\n$TTL 300\n@ IN SOA ns hostmaster 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n",
+    );
+    for index in 0..host_count {
+        let owner = name(&format!("h{index:06}.parsed.test"));
+        let next = name(&format!("h{:06}.parsed.test", (index + 1) % host_count));
+        let mut nsec = next.as_uncompressed_wire().to_vec();
+        nsec.extend([0, 6, 0x40, 0, 0, 0, 0, 3]);
+        let address = RData::A(Ipv4Addr::new(192, 0, 2, 1));
+        for record in [
+            Record::new(owner.clone(), 300, address),
+            signature(&owner, RecordType::A),
+            Record::new(owner.clone(), 60, RData::Unknown(47, nsec)),
+            signature(&owner, RecordType::NSEC),
+        ] {
+            text.push_str(&record_to_master_line(&record));
+        }
+    }
+    text
+}
+
+fn measure_parse(label: &str, text: &str) {
+    let allocation_baseline = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(allocation_baseline, Ordering::Relaxed);
+    let started = Instant::now();
+    let parsed = parse_zone(text, "parsed.test").unwrap();
+    let elapsed = started.elapsed();
+    let above = |bytes: &AtomicUsize| {
+        let bytes = bytes.load(Ordering::Relaxed);
+        bytes.saturating_sub(allocation_baseline) as f64 / 1_048_576.0
+    };
+    println!(
+        "{label}: text={:.1} MiB retained={:.1} MiB peak={:.1} MiB parse={elapsed:?}",
+        text.len() as f64 / 1_048_576.0,
+        above(&CURRENT),
+        above(&PEAK),
+    );
+    black_box(&parsed);
+}
+
 #[expect(clippy::too_many_lines)]
 fn main() {
     let origin = Name::from_str("bench.test").unwrap();
@@ -201,24 +251,11 @@ fn main() {
         started.elapsed() / 100
     );
 
-    let text = zone_text(100_000);
-    let allocation_baseline = CURRENT.load(Ordering::Relaxed);
-    PEAK.store(allocation_baseline, Ordering::Relaxed);
-    let parse_started = Instant::now();
-    let parsed = parse_zone(&text, "parsed.test").unwrap();
-    let parse_elapsed = parse_started.elapsed();
-    let retained = CURRENT
-        .load(Ordering::Relaxed)
-        .saturating_sub(allocation_baseline);
-    let peak = PEAK
-        .load(Ordering::Relaxed)
-        .saturating_sub(allocation_baseline);
-    println!(
-        "authority-parse(100k owners): retained={:.1} MiB peak={:.1} MiB parse={parse_elapsed:?}",
-        retained as f64 / 1_048_576.0,
-        peak as f64 / 1_048_576.0,
+    measure_parse("authority-parse(100k owners)", &zone_text(100_000));
+    measure_parse(
+        "authority-parse(100k signed owners)",
+        &signed_zone_text(100_000),
     );
-    black_box(&parsed);
 
     let zones: Vec<Zone> = (0..10_000)
         .map(|index| {

@@ -1,4 +1,5 @@
 pub mod alias;
+pub mod canonical;
 mod compression;
 pub mod master_file;
 pub mod message;

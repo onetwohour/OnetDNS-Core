@@ -17,9 +17,10 @@ fn over(transport: RtTransport, raw: Option<&[u8]>) -> RequestCtx<'_> {
     }
 }
 
-fn opt_in_first_only(messages: &[Message]) -> bool {
-    let carried: Vec<bool> = messages.iter().map(|m| m.opt().is_some()).collect();
-    carried.len() > 1 && carried[0] && !carried[1..].contains(&true)
+fn opt_and_question_in_first_only(messages: &[Message]) -> bool {
+    let whole = |m: &Message| (m.opt().is_some(), m.questions.len()) == (true, 1);
+    let bare = |m: &Message| (m.opt().is_some(), m.questions.len()) == (false, 0);
+    messages.len() > 1 && whole(&messages[0]) && messages[1..].iter().all(bare)
 }
 
 #[test]
@@ -38,7 +39,7 @@ fn the_first_message_of_a_transfer_answers_the_request_opt() {
     let tcp = over(RtTransport::Do53Tcp, None);
 
     let built = srv.handle_multi(&with_edns(axfr.clone(), 0), &tcp).unwrap();
-    assert!(opt_in_first_only(&built), "만들어 보내는 전송");
+    assert!(opt_and_question_in_first_only(&built), "서명하지 않은 전송");
     let plain = srv.handle_multi(&axfr, &tcp).unwrap();
     assert!(
         plain.iter().all(|m| m.opt().is_none()),
@@ -49,30 +50,12 @@ fn the_first_message_of_a_transfer_answers_the_request_opt() {
     let request_mac =
         tsig::sign_message(&mut signed, &key, onetdns_core::unix_now(), None).unwrap();
     let wire = signed.try_encode().unwrap();
-    let mut writer = onetdns_proto::Writer::new();
-    let mut cached = Vec::new();
-    let sent = srv.handle_preencoded_stream(
-        &signed,
-        &over(RtTransport::Do53Tcp, Some(&wire)),
-        &mut writer,
-        &mut |wire| {
-            cached.push(Message::parse(wire).unwrap());
-            true
-        },
-    );
-    assert_eq!(
-        sent,
-        Some(true),
-        "대조군이 무효입니다: 미리 만든 전송이 답하지 않았습니다"
-    );
-    assert!(opt_in_first_only(&cached), "미리 만든 전송");
-    tsig::verify_message(
-        &cached[0],
-        &key,
-        onetdns_core::unix_now(),
-        Some(&request_mac),
-    )
-    .expect("OPT 를 넣은 첫 메시지의 서명이 맞아야 합니다");
+    let sent = srv
+        .handle_multi(&signed, &over(RtTransport::Do53Tcp, Some(&wire)))
+        .unwrap();
+    assert!(opt_and_question_in_first_only(&sent), "서명한 전송");
+    tsig::verify_message(&sent[0], &key, onetdns_core::unix_now(), Some(&request_mac))
+        .expect("OPT 를 넣은 첫 메시지의 서명이 맞아야 합니다");
 
     let mut ixfr = with_edns(Message::query(9, origin.clone(), ApRt(251)), 0);
     ixfr.authorities
@@ -126,17 +109,47 @@ fn a_record_that_leaves_no_room_for_a_signature_ends_the_transfer() {
     let whole = sendable
         .handle_multi(&axfr, &over(RtTransport::Do53Tcp, None))
         .unwrap();
-    assert!(whole.iter().all(|message| message.try_encode().is_ok()));
     let mut sent = 0;
-    let mut writer = onetdns_proto::Writer::new();
-    let ended = sendable.handle_preencoded_stream(&signed, &tcp, &mut writer, &mut |_| {
+    let ended = sendable.send_transfer(&signed, &tcp, &mut |_| {
         sent += 1;
         true
     });
-    assert_eq!((ended, sent), (Some(false), whole.len() - 2));
+    assert_eq!((ended, sent), (false, whole.len() - 2));
 
     let too_long = with_record_of(65_510);
     assert!(too_long.handle_multi(&signed, &tcp).is_none());
+}
+
+#[test]
+fn the_first_message_of_a_transfer_leaves_room_for_its_opt() {
+    let origin = ApName::from_str("big.test").unwrap();
+    let transfer = |grown: usize, request: &Message| {
+        let store = big_zone_store(1);
+        let mut records = store.load().zone_exact(&origin).unwrap().axfr_records();
+        records.pop();
+        records.extend((0..200).map(|index| {
+            let owner = ApName::from_str(&format!("r{index:03}.big.test")).unwrap();
+            let length = if index == 0 { 500 + grown } else { 500 };
+            ApRecord::new(owner, 60, ApRData::Unknown(65280, vec![0; length]))
+        }));
+        let zone = onetdns_authority::Zone::from_records(records).unwrap();
+        store.store(Arc::new([zone].into_iter().collect()));
+        let srv = server("").with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()]);
+        let mut lengths = Vec::new();
+        let whole = srv.send_transfer(request, &over(RtTransport::Do53Tcp, None), &mut |wire| {
+            lengths.push(wire.len());
+            true
+        });
+        assert!(whole, "전송이 도중에 끝났습니다");
+        lengths
+    };
+    let plain = Message::query(7, origin.clone(), ApRt(252));
+    // An owner written in full takes 8 bytes more than one that points at the question.
+    let full = 65_535 - 8;
+    let left = full - transfer(0, &plain)[0];
+    assert_eq!(transfer(left, &plain)[0], full);
+    let with_opt = transfer(left, &with_edns(plain, 0));
+    assert!(with_opt.iter().all(|&length| length <= 65_535));
 }
 
 #[test]
@@ -147,22 +160,64 @@ fn a_transfer_with_an_unknown_edns_version_gets_badvers() {
         1,
     );
     let tcp = over(RtTransport::Do53Tcp, None);
-    let mut writer = onetdns_proto::Writer::new();
-    assert_eq!(
-        srv.handle_preencoded_stream(&request, &tcp, &mut writer, &mut |_| true),
-        None,
-        "미리 만든 전송은 이 요청에 답하지 않습니다"
-    );
     let rcodes: Vec<u16> = srv
         .handle_multi(&request, &tcp)
         .unwrap()
         .iter()
-        .map(|answer| {
-            Message::parse(&answer.try_encode().unwrap())
-                .unwrap()
-                .header
-                .rcode
-        })
+        .map(|answer| answer.header.rcode)
         .collect();
     assert_eq!(rcodes, [ResponseCode::BadVers.0]);
+}
+
+#[test]
+fn a_transfer_message_ends_only_where_the_next_record_does_not_fit() {
+    let key = tsig::TsigKey::new(
+        ApName::from_str("xfr-key.test").unwrap(),
+        b"0123456789abcdef0123456789abcdef".to_vec(),
+    )
+    .unwrap();
+    let origin = ApName::from_str("big.test").unwrap();
+    let store = big_zone_store(1);
+    let mut records = store.load().zone_exact(&origin).unwrap().axfr_records();
+    records.pop();
+    let sized = |index: u16| {
+        let owner = ApName::from_str(&format!("r{index}.big.test")).unwrap();
+        ApRecord::new(
+            owner,
+            60,
+            ApRData::Unknown(65280, vec![0; 500 + usize::from(index)]),
+        )
+    };
+    records.extend((0..600).map(sized));
+    let zone = onetdns_authority::Zone::from_records(records).unwrap();
+    let lengths: Vec<usize> = zone.axfr().map(|record| record.wire_bytes()).collect();
+    store.store(Arc::new([zone].into_iter().collect()));
+    let srv = server("")
+        .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
+        .with_tsig(vec![key.clone()], false);
+
+    let plain = with_edns(Message::query(7, origin, ApRt(252)), 0);
+    let mut signed = plain.clone();
+    tsig::sign_message(&mut signed, &key, onetdns_core::unix_now(), None).unwrap();
+    let wire = signed.try_encode().unwrap();
+    for (request, raw, signature) in [
+        (&plain, None, 0),
+        (&signed, Some(&wire[..]), tsig::MAX_REQUEST_TSIG_LEN),
+    ] {
+        let (mut sent, mut at) = (0, 0);
+        let whole = srv.send_transfer(request, &over(RtTransport::Do53Tcp, raw), &mut |wire| {
+            assert!(wire.len() <= 65_535);
+            at += Message::parse(wire).unwrap().answers.len();
+            if let Some(next) = lengths.get(at) {
+                assert!(
+                    wire.len() + next + signature > 65_535,
+                    "{}바이트 메시지에 {next}바이트 레코드가 더 들어갑니다",
+                    wire.len()
+                );
+            }
+            sent += 1;
+            true
+        });
+        assert!(whole && sent > 2 && at == lengths.len());
+    }
 }

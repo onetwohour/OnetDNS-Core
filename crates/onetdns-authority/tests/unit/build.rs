@@ -49,17 +49,39 @@ fn a_zone_holds_only_records_of_its_own_names_in_class_in() {
 }
 
 #[test]
-fn a_set_of_types_has_one_bitmap() {
-    assert!(valid_type_bitmaps(&[0, 1, 0x40, 1, 2, 0, 1]));
-    for (case, raw) in [
-        ("같은 창이 두 번", &[0, 1, 0x40, 0, 1, 0x40][..]),
-        ("줄어드는 창 번호", &[1, 1, 0x40, 0, 1, 0x40]),
-        ("0으로 끝나는 창", &[0, 2, 0x40, 0]),
-        ("빈 창", &[0, 0]),
-        ("잘린 창", &[0, 2, 0x40]),
-        ("33바이트 창", &[&[0, 33][..], &[1; 33]].concat()),
+fn a_zone_refuses_data_its_type_cannot_hold() {
+    let of = |rtype, rdata| Record {
+        rtype,
+        ..Record::new(n("odd.example.com"), 60, rdata)
+    };
+    let built = |record| {
+        let mut records = zone().axfr_records();
+        records.push(record);
+        Zone::from_records(records).err()
+    };
+    let raw = |rtype: RecordType, bytes: &[u8]| of(rtype, RData::Unknown(rtype.0, bytes.to_vec()));
+    let address = RData::A(Ipv4Addr::LOCALHOST);
+    let unfit = RData::Txt(vec![vec![0; 256]]);
+    for record in [
+        raw(RecordType::A, &[127, 0, 0]),
+        raw(RecordType::A, &[127, 0, 0, 1]),
+        raw(RecordType::MX, &[0]),
+        of(RecordType::AAAA, address.clone()),
+        of(RecordType::TXT, unfit),
     ] {
-        assert!(!valid_type_bitmaps(raw), "{case}을 받았습니다");
+        let shown = format!("{record:?}");
+        let error = built(record).unwrap_or_else(|| panic!("받았습니다: {shown}"));
+        assert!(error.contains("Malformed"), "{shown}: {error}");
+    }
+    for record in [
+        of(RecordType::A, address),
+        raw(RecordType(65_280), &[1, 2, 3]),
+        raw(
+            RecordType::DS,
+            &[[0, 1, 13, 2].as_slice(), &[7; 32]].concat(),
+        ),
+    ] {
+        assert_eq!(built(record.clone()), None, "{record:?}");
     }
 }
 
@@ -165,17 +187,18 @@ fn a_loaded_zone_obeys_the_ttl_rules() {
 /// Every address differs, or duplicate suppression would keep the limit out of reach.
 #[test]
 fn rejects_owner_rrsets_that_cannot_fit_a_dns_message() {
-    let mut records = zone().axfr_records();
     let owner = n("oversized.example.com");
-    for index in 0..=MAX_OWNER_RECORDS {
-        let octets = (index as u32).to_be_bytes();
-        records.push(Record::new(
-            owner.clone(),
-            60,
-            RData::A(Ipv4Addr::new(10, octets[1], octets[2], octets[3])),
-        ));
-    }
-    assert!(Zone::from_records(records).is_err());
+    let holding = |count: usize| {
+        let mut records = zone().axfr_records();
+        records.extend((0..count).map(|index| {
+            let octets = (index as u32).to_be_bytes();
+            let address = Ipv4Addr::new(10, octets[1], octets[2], octets[3]);
+            Record::new(owner.clone(), 60, RData::A(address))
+        }));
+        Zone::from_records(records)
+    };
+    assert!(holding(MAX_OWNER_RECORDS).is_ok());
+    assert!(holding(MAX_OWNER_RECORDS + 1).is_err());
 }
 
 #[test]
@@ -264,66 +287,31 @@ fn zone_validates_long_cname_chains_and_cycles() {
     assert!(error.contains("CNAME loop"), "{error}");
 }
 
-fn nsec3_record(owner: &str, iterations: u16, salt: &[u8]) -> Record {
-    let mut raw = vec![1, 0];
-    raw.extend_from_slice(&iterations.to_be_bytes());
-    raw.push(salt.len() as u8);
-    raw.extend_from_slice(salt);
-    raw.push(20);
-    raw.extend_from_slice(&[0x11; 20]);
-    raw.extend_from_slice(&[0, 1, 0x40]);
-    Record::new(n(owner), 60, RData::Unknown(50, raw))
-}
-
 #[test]
-fn presigned_zone_rejects_unsafe_or_inconsistent_nsec3() {
-    let valid = nsec3_record("00000000000000000000000000000000.example.com", 0, b"salt");
-    let mut records = zone().axfr_records();
-    records.push(valid.clone());
-    assert!(Zone::from_records(records).is_ok());
-
-    let mut records = zone().axfr_records();
-    let mut expensive = valid.clone();
-    if let RData::Unknown(_, raw) = &mut expensive.rdata {
-        raw[2..4].copy_from_slice(&1u16.to_be_bytes());
+fn a_zone_refuses_an_nsec3_it_could_not_prove_with() {
+    let refused = |above: &str, change: fn(&mut Vec<u8>)| {
+        let salt = [&[4][..], b"salt"].concat();
+        let mut raw = [&[1, 1, 0, 0], &salt[..], &[20], &[0x11; 20], &[0, 1, 0x40]].concat();
+        change(&mut raw);
+        let owner = n(&format!("{}{above}.example.com", "0".repeat(32)));
+        let mut records = zone().axfr_records();
+        records.push(Record::new(owner, 60, RData::Unknown(50, raw)));
+        Zone::from_records(records).err()
+    };
+    assert_eq!(refused("", |_| ()), None);
+    assert!(refused(".extra", |_| ()).unwrap().contains("owner name"));
+    let changes: [(fn(&mut Vec<u8>), &str); 8] = [
+        (|raw| raw[0] = 2, "algorithm"),
+        (|raw| raw[1] = 2, "flags"),
+        (|raw| raw[2] = 1, "iterations"),
+        (|raw| raw[3] = 1, "iterations"),
+        (|raw| raw[4] = 255, "salt"),
+        (|raw| raw[9] = 19, "length must be 20"),
+        (|raw| raw.truncate(29), "next hash"),
+        (|raw| raw[32] = 0, "bitmap"),
+    ];
+    for (change, why) in changes {
+        let error = refused("", change).unwrap();
+        assert!(error.contains(why), "{why}: {error}");
     }
-    records.push(expensive);
-    let error = match Zone::from_records(records) {
-        Ok(_) => panic!("반복 NSEC3가 허용됨"),
-        Err(error) => error,
-    };
-    assert!(error.contains("iterations"));
-
-    let mut records = zone().axfr_records();
-    records.push(valid.clone());
-    records.push(nsec3_record(
-        "11111111111111111111111111111111.example.com",
-        0,
-        b"other",
-    ));
-    let error = match Zone::from_records(records) {
-        Ok(_) => panic!("혼합 NSEC3 파라미터가 허용됨"),
-        Err(error) => error,
-    };
-    assert!(error.contains("differ within one zone"));
-
-    let mut records = zone().axfr_records();
-    records.push(nsec3_record(
-        "00000000000000000000000000000000.extra.example.com",
-        0,
-        b"salt",
-    ));
-    let error = match Zone::from_records(records) {
-        Ok(_) => panic!("잘못된 NSEC3 owner가 허용됨"),
-        Err(error) => error,
-    };
-    assert!(error.contains("owner name"));
-
-    let mut records = zone().axfr_records();
-    let mut malformed = valid;
-    if let RData::Unknown(_, raw) = &mut malformed.rdata {
-        raw[9] = 19;
-    }
-    records.push(malformed);
-    assert!(Zone::from_records(records).is_err());
 }

@@ -107,13 +107,6 @@ fn pem_roundtrip() {
 }
 
 #[test]
-fn b64_known_vectors() {
-    assert_eq!(b64_encode(b"abc"), "YWJj");
-    assert_eq!(b64_encode(b"a"), "YQ==");
-    assert_eq!(b64_decode("YWJj").unwrap(), b"abc");
-}
-
-#[test]
 fn key_cert_match_detects_mismatch() {
     let (certs, key) = self_signed_material("match.test").unwrap();
 

@@ -968,6 +968,7 @@ version = "0.2.0"
 dependencies = [
  "hmac 0.12.1",
  "onetdns-core",
+ "onetdns-dnssec",
  "onetdns-http",
  "onetdns-proto",
  "onetdns-tls",

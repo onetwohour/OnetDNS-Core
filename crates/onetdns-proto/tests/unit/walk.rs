@@ -36,10 +36,11 @@ fn walking_finds_what_parsing_finds() {
             Name::read(&mut owner, &mut space).unwrap(),
             record.name.as_uncompressed_wire()
         );
-        let walked = record_at(&wire, pos).unwrap();
+        let (walked, end) = record_at(&wire, pos).unwrap();
         assert_eq!((walked.rtype, walked.ttl), (record.rtype, record.ttl));
-        assert!(walked.rdata.as_ptr_range().end == wire[..walked.end].as_ptr_range().end);
-        pos = walked.end;
+        assert!(walked.owner.as_ptr_range().start == wire[pos..].as_ptr_range().start);
+        assert!(walked.rdata.as_ptr_range().end == wire[..end].as_ptr_range().end);
+        pos = end;
     }
     assert_eq!(pos, wire.len());
 }
@@ -76,7 +77,7 @@ fn a_cut_message_ends_the_walk_everywhere() {
     let records = |wire: &[u8]| {
         let mut pos = skip_questions(wire)?;
         for _ in 0..3 {
-            pos = record_at(wire, pos)?.end;
+            (_, pos) = record_at(wire, pos)?;
         }
         Some(pos)
     };

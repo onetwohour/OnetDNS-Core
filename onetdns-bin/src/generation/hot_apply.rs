@@ -30,6 +30,7 @@ use crate::threads::JobGroup;
 use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::{ListenerSet, PreparedTls, TlsSlots};
 use crate::zones::notify::NotifyTargets;
+use crate::zones::signing::ZoneSigners;
 use crate::zones::{check_zone_files, read_sources, Basis, SourceRead, ZoneBuild, ZoneState};
 use crate::{cache, native, os::mac, resolver};
 use onetdns_edge::{dhcp, dhcp6};
@@ -572,7 +573,8 @@ impl HotApplyDeps {
             return Ok(None);
         }
         let zones = &self.zones;
-        let settings = build_authority_settings(next)?;
+        let signers = Arc::new(ZoneSigners::load(&next.zones)?);
+        let settings = build_authority_settings(next, signers)?;
         let notify_targets = NotifyTargets::from_config(&next.notify, &settings.tsig_keys)?;
         // A source may take seconds to answer, which zone changes do not wait for.
         let running = zones.ledger.lock_recover().running();
@@ -696,7 +698,7 @@ impl HotApplyDeps {
         };
         let saved = build.save()?;
         // Under one lock, so an update never signs a zone with another config's keys.
-        let signers = Arc::new(settings.zone_signers.clone());
+        let signers = settings.zone_signers.clone();
         if let Some(native) = native {
             native.authority.store(Arc::new(settings));
         }

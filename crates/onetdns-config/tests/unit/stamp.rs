@@ -41,18 +41,7 @@ fn stamp(kind: u8, fields: &[&[u8]]) -> String {
         bytes.push(field.len() as u8);
         bytes.extend_from_slice(field);
     }
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut text = String::from("sdns://");
-    for chunk in bytes.chunks(3) {
-        let word = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, b)| acc | u32::from(*b) << (16 - 8 * i));
-        for i in 0..=chunk.len() {
-            text.push(char::from(ALPHABET[(word >> (18 - 6 * i) & 63) as usize]));
-        }
-    }
-    text
+    format!("sdns://{}", onetdns_core::to_base64url(&bytes))
 }
 
 #[test]

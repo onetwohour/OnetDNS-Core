@@ -1,4 +1,4 @@
-use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
+use onetdns_proto::{Name, RData, Record, RecordType};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::SigningKey;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
@@ -129,9 +129,26 @@ impl SignKey {
     }
 }
 
+pub(super) struct Key {
+    secret: SignKey,
+    pub(super) dnskey: Dnskey,
+    pub(super) tag: u16,
+}
+
+impl Key {
+    fn new(secret: SignKey, flags: u16) -> Self {
+        let dnskey = dnskey_of(&secret, flags);
+        Self {
+            tag: dnskey.key_tag(),
+            dnskey,
+            secret,
+        }
+    }
+}
+
 pub struct ZoneSigner {
-    key: SignKey,
-    ksk: Option<SignKey>,
+    key: Key,
+    ksk: Option<Key>,
 
     pub owner: Name,
 
@@ -139,21 +156,22 @@ pub struct ZoneSigner {
 }
 
 impl ZoneSigner {
-    pub fn generate(owner: Name, seed: [u8; 32]) -> ZoneSigner {
-        Self::generate_with(owner, seed, SignAlgorithm::default())
-    }
-
-    pub fn generate_with(owner: Name, seed: [u8; 32], algorithm: SignAlgorithm) -> ZoneSigner {
-        ZoneSigner {
-            key: SignKey::from_seed(algorithm, seed),
-            ksk: None,
+    fn new(owner: Name, key: SignKey, ksk: Option<SignKey>) -> Self {
+        let flags = if ksk.is_some() { 256 } else { 257 };
+        Self {
+            key: Key::new(key, flags),
+            ksk: ksk.map(|ksk| Key::new(ksk, 257)),
             owner,
             published_extra: Vec::new(),
         }
     }
 
-    pub fn algorithm(&self) -> SignAlgorithm {
-        self.key.algorithm()
+    pub fn generate(owner: Name, seed: [u8; 32]) -> ZoneSigner {
+        Self::generate_with(owner, seed, SignAlgorithm::default())
+    }
+
+    pub fn generate_with(owner: Name, seed: [u8; 32], algorithm: SignAlgorithm) -> ZoneSigner {
+        Self::new(owner, SignKey::from_seed(algorithm, seed), None)
     }
 
     pub fn generate_split(owner: Name, zsk_seed: [u8; 32], ksk_seed: [u8; 32]) -> ZoneSigner {
@@ -166,22 +184,12 @@ impl ZoneSigner {
         ksk_seed: [u8; 32],
         algorithm: SignAlgorithm,
     ) -> ZoneSigner {
-        ZoneSigner {
-            key: SignKey::from_seed(algorithm, zsk_seed),
-            ksk: Some(SignKey::from_seed(algorithm, ksk_seed)),
-            owner,
-            published_extra: Vec::new(),
-        }
+        let key = SignKey::from_seed(algorithm, zsk_seed);
+        Self::new(owner, key, Some(SignKey::from_seed(algorithm, ksk_seed)))
     }
 
     pub fn from_pkcs8_pem(pem: &str, owner: Name) -> Option<ZoneSigner> {
-        let key = SignKey::from_pkcs8_pem(pem)?;
-        Some(ZoneSigner {
-            key,
-            ksk: None,
-            owner,
-            published_extra: Vec::new(),
-        })
+        Self::from_pkcs8_pems(pem, None, owner)
     }
 
     pub fn from_pkcs8_pems(
@@ -191,15 +199,10 @@ impl ZoneSigner {
     ) -> Option<ZoneSigner> {
         let key = SignKey::from_pkcs8_pem(zsk_pem)?;
         let ksk = match ksk_pem {
-            Some(p) => Some(SignKey::from_pkcs8_pem(p)?),
+            Some(pem) => Some(SignKey::from_pkcs8_pem(pem)?),
             None => None,
         };
-        Some(ZoneSigner {
-            key,
-            ksk,
-            owner,
-            published_extra: Vec::new(),
-        })
+        Some(Self::new(owner, key, ksk))
     }
 
     /// RFC 6781: a key signs only after validators have seen it published.
@@ -209,91 +212,70 @@ impl ZoneSigner {
     }
 
     pub fn to_pkcs8_pem(&self) -> Option<Zeroizing<String>> {
-        self.key.to_pkcs8_pem()
+        self.key.secret.to_pkcs8_pem()
     }
 
     pub fn ksk_pem(&self) -> Option<Zeroizing<String>> {
-        self.ksk.as_ref()?.to_pkcs8_pem()
+        self.ksk.as_ref()?.secret.to_pkcs8_pem()
     }
 
     pub fn is_split(&self) -> bool {
         self.ksk.is_some()
     }
 
-    pub fn dnskeys(&self) -> Vec<Dnskey> {
-        let mut v = vec![self.dnskey()];
-        if let Some(k) = self.ksk_dnskey() {
-            v.push(k);
+    pub(super) fn key_for(&self, rtype: RecordType) -> &Key {
+        match &self.ksk {
+            Some(ksk) if rtype == RecordType::DNSKEY => ksk,
+            _ => &self.key,
         }
-        v.extend(self.published_extra.iter().cloned());
-        v
+    }
+
+    pub fn algorithm(&self) -> SignAlgorithm {
+        self.key.secret.algorithm()
+    }
+
+    pub fn dnskeys(&self) -> Vec<Dnskey> {
+        std::iter::once(&self.key)
+            .chain(&self.ksk)
+            .map(|key| &key.dnskey)
+            .chain(&self.published_extra)
+            .cloned()
+            .collect()
     }
 
     pub fn dnskey(&self) -> Dnskey {
-        let flags = if self.ksk.is_some() { 256 } else { 257 };
-        dnskey_of(&self.key, flags)
+        self.key.dnskey.clone()
     }
 
     pub fn ksk_dnskey(&self) -> Option<Dnskey> {
-        self.ksk.as_ref().map(|k| dnskey_of(k, 257))
+        self.ksk.as_ref().map(|ksk| ksk.dnskey.clone())
+    }
+
+    fn apex_record(&self, rtype: RecordType, ttl: u32, rdata: Vec<u8>) -> Record {
+        Record::new(self.owner.clone(), ttl, RData::Unknown(rtype.0, rdata))
     }
 
     pub fn dnskey_records(&self, ttl: u32) -> Vec<Record> {
-        let mut v = vec![Record {
-            name: self.owner.clone(),
-            rtype: RecordType(48),
-            class: DnsClass::IN,
-            ttl,
-            rdata: RData::Unknown(48, self.dnskey().rdata_bytes()),
-        }];
-        if let Some(ksk) = self.ksk_dnskey() {
-            v.push(Record {
-                name: self.owner.clone(),
-                rtype: RecordType(48),
-                class: DnsClass::IN,
-                ttl,
-                rdata: RData::Unknown(48, ksk.rdata_bytes()),
-            });
-        }
-
-        for k in &self.published_extra {
-            v.push(Record {
-                name: self.owner.clone(),
-                rtype: RecordType(48),
-                class: DnsClass::IN,
-                ttl,
-                rdata: RData::Unknown(48, k.rdata_bytes()),
-            });
-        }
-        v
+        self.dnskeys()
+            .iter()
+            .map(|key| self.apex_record(RecordType::DNSKEY, ttl, key.rdata_bytes()))
+            .collect()
     }
 
     pub fn ds(&self) -> Option<Ds> {
-        let key = self.ksk_dnskey().unwrap_or_else(|| self.dnskey());
-        Ds::from_dnskey(&key, &self.owner, 2)
+        let key = self.key_for(RecordType::DNSKEY);
+        Ds::from_dnskey(&key.dnskey, &self.owner, 2)
     }
 
     /// A parent applies CDS as it is, so it must match the key that signs the DNSKEY set.
     pub fn cds_cdnskey_records(&self, ttl: u32) -> Vec<Record> {
-        let key = self.ksk_dnskey().unwrap_or_else(|| self.dnskey());
         let Some(ds) = self.ds() else {
             return Vec::new();
         };
+        let key = &self.key_for(RecordType::DNSKEY).dnskey;
         vec![
-            Record {
-                name: self.owner.clone(),
-                rtype: RecordType(59),
-                class: DnsClass::IN,
-                ttl,
-                rdata: RData::Unknown(59, ds.rdata_bytes()),
-            },
-            Record {
-                name: self.owner.clone(),
-                rtype: RecordType(60),
-                class: DnsClass::IN,
-                ttl,
-                rdata: RData::Unknown(60, key.rdata_bytes()),
-            },
+            self.apex_record(RecordType::CDS, ttl, ds.rdata_bytes()),
+            self.apex_record(RecordType::CDNSKEY, ttl, key.rdata_bytes()),
         ]
     }
 
@@ -319,50 +301,41 @@ impl ZoneSigner {
         let digest = [0x5au8; 32];
         let started = std::time::Instant::now();
         for _ in 0..iterations {
-            std::hint::black_box(self.key.sign(std::hint::black_box(&digest)));
+            std::hint::black_box(self.key.secret.sign(std::hint::black_box(&digest)));
         }
         started.elapsed().as_secs_f64() * 1e6 / iterations as f64
     }
 
-    /// The labels field leaves out a leading `*`; validators undo wildcard expansion with it.
-    pub fn sign_rrset(&self, rrset: &[Record], now: u64) -> Option<Record> {
+    pub(super) fn signature(&self, rrset: &[Record], now: u64) -> Option<RData> {
         let first = rrset.first()?;
-        let (signing_key, key_tag) = if first.rtype.0 == 48 {
-            match (self.ksk.as_ref(), self.ksk_dnskey()) {
-                (Some(key), Some(dnskey)) => (key, dnskey.key_tag()),
-                _ => (&self.key, self.dnskey().key_tag()),
-            }
-        } else {
-            (&self.key, self.dnskey().key_tag())
-        };
-
-        let labels = first
-            .name
-            .labels()
-            .iter()
-            .filter(|l| !l.is_empty() && *l != b"*")
-            .count() as u8;
-        let mut meta = Rrsig {
+        let key = self.key_for(first.rtype);
+        let mut signature = Rrsig {
             type_covered: first.rtype.0,
-            algorithm: signing_key.algorithm().number(),
-            labels,
+            algorithm: key.dnskey.algorithm,
+            labels: signed_labels(&first.name),
             original_ttl: first.ttl,
             expiration: (now + VALIDITY) as u32,
             inception: now.saturating_sub(INCEPTION_SKEW) as u32,
-            key_tag,
+            key_tag: key.tag,
             signer: self.owner.clone(),
             signature: Vec::new(),
         };
-        let data = signed_data(&meta, rrset);
-        meta.signature = signing_key.sign(&data);
-        Some(Record {
-            name: first.name.clone(),
-            rtype: RecordType(46),
-            class: DnsClass::IN,
-            ttl: first.ttl,
-            rdata: RData::Unknown(46, meta.rdata_bytes()),
-        })
+        signature.signature = key.secret.sign(&signed_data(&signature, rrset));
+        Some(RData::Unknown(46, signature.rdata_bytes()))
     }
+
+    pub fn sign_rrset(&self, rrset: &[Record], now: u64) -> Option<Record> {
+        let signature = self.signature(rrset, now)?;
+        let first = rrset.first()?;
+        Some(Record::new(first.name.clone(), first.ttl, signature))
+    }
+}
+
+/// RFC 4034: the labels field leaves out only a leading `*`.
+pub(super) fn signed_labels(owner: &Name) -> u8 {
+    let labels = owner.labels();
+    let wildcard = usize::from(labels.first() == Some(b"*"));
+    (labels.len() - wildcard) as u8
 }
 
 fn key_from_seed(seed: [u8; 32]) -> SigningKey {

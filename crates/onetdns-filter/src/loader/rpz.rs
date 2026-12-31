@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
-use onetdns_proto::master_file::for_each_logical_line;
+use onetdns_proto::master_file::for_each_record;
 use onetdns_proto::Name;
 
 use super::file::{max_list_bytes, too_large};
@@ -28,8 +28,8 @@ pub fn parse_rpz_text(text: &str, parts: &mut EngineParts) {
         ..ZoneReader::default()
     };
     parts.rpz_zones += 1;
-    let Ok(()) = for_each_logical_line(text, |omits_owner, line| {
-        reader.read(omits_owner, line, parts);
+    let Ok(()) = for_each_record(text, |omits_owner, fields| {
+        reader.read(omits_owner, fields, parts);
         Ok::<_, Infallible>(())
     });
 }
@@ -43,29 +43,20 @@ struct ZoneReader {
 }
 
 impl ZoneReader {
-    fn read(&mut self, omits_owner: bool, line: &str, parts: &mut EngineParts) {
-        let mut tokens = line.split_whitespace();
-        if line.starts_with('$') {
-            // `$INCLUDE` would read a local file.
-            if let (Some(directive), Some(origin)) = (tokens.next(), tokens.next()) {
-                if directive.eq_ignore_ascii_case("$ORIGIN") {
-                    let mut absolute = String::new();
-                    absolute_into(&self.origin, origin, &mut absolute);
-                    absolute.make_ascii_lowercase();
-                    self.origin = absolute;
-                }
-            }
-            return;
-        }
+    fn read(&mut self, omits_owner: bool, fields: &[&str], parts: &mut EngineParts) {
+        let mut fields = fields.iter().copied();
         if !omits_owner {
-            let Some(owner) = tokens.next() else {
+            let Some(owner) = fields.next() else {
                 return;
             };
+            if owner.starts_with('$') {
+                return self.direct(owner, fields.next());
+            }
             absolute_into(&self.origin, owner, &mut self.owner);
             self.owner.make_ascii_lowercase();
         }
         let (Some(rtype), Some(rdata)) =
-            (tokens.find(|token| !is_ttl_or_class(token)), tokens.next())
+            (fields.find(|field| !is_ttl_or_class(field)), fields.next())
         else {
             return;
         };
@@ -83,14 +74,25 @@ impl ZoneReader {
             add_trigger(owner, verdict, self.zone, parts);
         }
     }
+
+    /// `$INCLUDE` would read a local file.
+    fn direct(&mut self, directive: &str, value: Option<&str>) {
+        let Some(origin) = value.filter(|_| directive.eq_ignore_ascii_case("$ORIGIN")) else {
+            return;
+        };
+        let mut absolute = String::new();
+        absolute_into(&self.origin, origin, &mut absolute);
+        absolute.make_ascii_lowercase();
+        self.origin = absolute;
+    }
 }
 
 /// In either order (RFC 1035); a TTL starts with a digit, and no type does.
-fn is_ttl_or_class(token: &str) -> bool {
-    token.starts_with(|c: char| c.is_ascii_digit())
+fn is_ttl_or_class(field: &str) -> bool {
+    field.starts_with(|c: char| c.is_ascii_digit())
         || ["IN", "CH", "HS", "CS"]
             .iter()
-            .any(|class| token.eq_ignore_ascii_case(class))
+            .any(|class| field.eq_ignore_ascii_case(class))
 }
 
 fn absolute_into(origin: &str, name: &str, out: &mut String) {

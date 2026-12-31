@@ -125,6 +125,7 @@ fn cname_targets_follow_the_origin() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
         "$ORIGIN RPZ.Example.
+$TTL 300
 walled CNAME garden
 far CNAME garden.example.
 pass CNAME rpz-passthru

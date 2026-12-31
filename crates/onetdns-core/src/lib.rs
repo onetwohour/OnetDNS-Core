@@ -1,8 +1,11 @@
 pub mod admission;
+mod ascii;
 mod base32hex;
+mod base64;
 pub mod bounded_map;
 pub mod client;
 mod counter;
+pub mod date;
 pub mod flight;
 pub mod fs;
 #[cfg(any(test, feature = "fuzz"))]
@@ -21,6 +24,7 @@ pub mod ml_dsa;
 pub mod order;
 pub mod origin;
 pub mod pace;
+pub mod parallel;
 pub mod places;
 pub mod policy;
 pub mod poll;
@@ -52,13 +56,17 @@ pub mod upstream;
 mod winsock;
 pub mod workers;
 
-pub use base32hex::{from_base32hex, from_base32hex_array, to_base32hex};
+pub use ascii::{push_ascii, push_decimal};
+pub use base32hex::{
+    base32hex_digits, from_base32hex, from_base32hex_array, read_base32hex, to_base32hex,
+};
+pub use base64::{from_base64, from_base64url, push_base64, read_base64, to_base64, to_base64url};
 pub use bounded_map::{BoundedMap, Prehashed};
 pub use client::{
     canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, ClientSource, Transport,
 };
 pub use counter::Counter;
-pub use hex::{from_hex, from_hex_array, from_lower_hex_array, push_hex, to_hex};
+pub use hex::{from_hex, from_hex_array, from_lower_hex_array, push_hex, read_hex, to_hex};
 pub use ipnet::{is_globally_routable, IpNet, NetIndex};
 pub use key_counts::KeyCounts;
 pub use origin::{dashboard_path_overlap, HttpsOrigin, DASHBOARD_PATHS};

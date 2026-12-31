@@ -257,7 +257,7 @@ fn unknown_scheme_rejected() {
 fn rsa_certificate_verify_all_current_schemes() {
     use onetdns_core::rsa::testsign::TestRsaKey;
 
-    let private_der = crate::trust::base64_decode(include_bytes!(
+    let private_der = onetdns_core::from_base64(include_bytes!(
         "../../../../testdata/rsa_test_private_key_2048.pk8.b64"
     ))
     .unwrap();

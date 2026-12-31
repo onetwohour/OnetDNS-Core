@@ -1,3 +1,4 @@
+use onetdns_proto::canonical::push_rrset;
 use onetdns_proto::{Name, Record};
 
 use crate::p256fast;
@@ -212,18 +213,9 @@ pub fn signed_data(rrsig: &Rrsig, rrset: &[Record]) -> Vec<u8> {
     out.extend_from_slice(&rrsig.key_tag.to_be_bytes());
     rrsig.signer.push_canonical_key(&mut out);
 
-    let mut items: Vec<(Vec<u8>, &Record)> =
-        rrset.iter().map(|r| (r.rdata.canonical(), r)).collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (crdata, rec) in &items {
-        let owner = owner_for_signing(&rec.name, rrsig.labels);
-        owner.push_canonical_key(&mut out);
-        out.extend_from_slice(&rrsig.type_covered.to_be_bytes());
-        out.extend_from_slice(&rec.class.0.to_be_bytes());
-        out.extend_from_slice(&rrsig.original_ttl.to_be_bytes());
-        out.extend_from_slice(&(crdata.len() as u16).to_be_bytes());
-        out.extend_from_slice(crdata);
+    if let Some(first) = rrset.first() {
+        let owner = owner_for_signing(&first.name, rrsig.labels);
+        push_rrset(&mut out, &owner, |_| rrsig.original_ttl, rrset.iter());
     }
     out
 }

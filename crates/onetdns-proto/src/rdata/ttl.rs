@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use super::{RData, Record, RecordType};
+use crate::canonical;
 
 /// RFC 2181: a larger TTL counts as 0.
 pub const MAX_TTL: u32 = 0x7fff_ffff;
@@ -10,31 +11,39 @@ fn ttl_field_is_not_a_lifetime(rtype: RecordType) -> bool {
     matches!(rtype.0, 41 | 249 | 250)
 }
 
-/// RRSIGs covering different types are different RRsets.
-fn covered_type(record: &Record) -> u16 {
-    match &record.rdata {
-        RData::Unknown(_, raw) if record.rtype == RecordType::RRSIG && raw.len() >= 2 => {
-            u16::from_be_bytes([raw[0], raw[1]])
+impl Record {
+    pub(crate) fn covered_type(&self) -> u16 {
+        match &self.rdata {
+            RData::Unknown(_, raw) if self.rtype == RecordType::RRSIG => raw
+                .first_chunk()
+                .map_or(0, |&rtype| u16::from_be_bytes(rtype)),
+            _ => 0,
         }
-        _ => 0,
     }
 }
 
 fn rrset_key(record: &Record) -> (Vec<u8>, u16, u16, u16) {
-    let covered = covered_type(record);
     (
         record.name.canonical_key(),
         record.rtype.0,
         record.class.0,
-        covered,
+        record.covered_type(),
     )
 }
 
 fn same_rrset(a: &Record, b: &Record) -> bool {
-    a.rtype == b.rtype
-        && a.class == b.class
-        && covered_type(a) == covered_type(b)
-        && a.name.eq_ignore_case(&b.name)
+    a.class == b.class && canonical::same_rrset(a, b)
+}
+
+pub(crate) fn give_one_ttl(rrset: &mut [Record]) {
+    let lifetime = |record: &Record| Some(record.ttl).filter(|&ttl| ttl <= MAX_TTL);
+    let lowest = rrset
+        .iter()
+        .map(|record| lifetime(record).unwrap_or(0))
+        .min();
+    for record in rrset {
+        record.ttl = lowest.unwrap_or(0);
+    }
 }
 
 fn next_run(records: &[Record], from: &mut usize) -> Option<std::ops::Range<usize>> {
@@ -50,18 +59,10 @@ fn next_run(records: &[Record], from: &mut usize) -> Option<std::ops::Range<usiz
 }
 
 pub fn normalize_ttls(records: &mut [Record]) {
-    for record in records.iter_mut() {
-        if !ttl_field_is_not_a_lifetime(record.rtype) && record.ttl > MAX_TTL {
-            record.ttl = 0;
-        }
-    }
-
     // An RRset usually arrives as adjacent records, and lowering a run needs no memory.
     let (mut runs, mut from) = (0, 0);
     while let Some(run) = next_run(records, &mut from) {
-        let run = &mut records[run];
-        let lowest = run.iter().map(|record| record.ttl).fold(u32::MAX, u32::min);
-        run.iter_mut().for_each(|record| record.ttl = lowest);
+        give_one_ttl(&mut records[run]);
         runs += 1;
     }
     if runs < 2 {

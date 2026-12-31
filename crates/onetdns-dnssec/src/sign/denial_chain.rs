@@ -1,4 +1,7 @@
-use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
+use onetdns_proto::name::{parent_canonical_key, shared_suffix_len, MAX_NAME_LEN};
+use onetdns_proto::{Name, RData, Record};
+
+use crate::nsec3::{nsec3_hash_wire, Nsec3Hash};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Nsec3Params {
@@ -13,122 +16,115 @@ pub enum DenialMode {
     Nsec3(Nsec3Params),
 }
 
-/// NSEC and RRSIG exist at each owner; leaving them out would prove NODATA for them.
-pub(super) fn build_nsec_chain(ordered: &[(Name, Vec<u16>)], ttl: u32) -> Vec<Record> {
-    let n = ordered.len();
-    let mut nsecs = Vec::with_capacity(n);
-    for i in 0..n {
-        let (owner, types) = &ordered[i];
-        let (next, _) = &ordered[(i + 1) % n];
-        let mut all_types: Vec<u16> = types.clone();
-        all_types.push(46);
-        all_types.push(47);
-        let mut rdata = Vec::new();
-        next.push_canonical_key(&mut rdata);
-        rdata.extend_from_slice(&type_bitmap(&all_types));
-        nsecs.push(Record {
-            name: owner.clone(),
-            rtype: RecordType(47),
-            class: DnsClass::IN,
-            ttl,
-            rdata: RData::Unknown(47, rdata),
-        });
+impl Nsec3Params {
+    fn rdata(&self) -> Vec<u8> {
+        let mut rdata = vec![1, 0];
+        rdata.extend_from_slice(&self.iterations.to_be_bytes());
+        rdata.push(self.salt.len() as u8);
+        rdata.extend_from_slice(&self.salt);
+        rdata
     }
-    nsecs
-}
 
-pub(super) fn nsec3param_record(apex: &Name, p: &Nsec3Params, ttl: u32) -> Record {
-    let mut rdata = vec![1u8, 0u8];
-    rdata.extend_from_slice(&p.iterations.to_be_bytes());
-    rdata.push(p.salt.len() as u8);
-    rdata.extend_from_slice(&p.salt);
-    Record {
-        name: apex.clone(),
-        rtype: RecordType(51),
-        class: DnsClass::IN,
-        ttl,
-        rdata: RData::Unknown(51, rdata),
+    pub(super) fn record(&self, apex: &Name, ttl: u32) -> Record {
+        Record::new(apex.clone(), ttl, RData::Unknown(51, self.rdata()))
     }
 }
 
-/// Two NSEC3 at one owner are ambiguous, so colliding hashes merge.
-pub(super) fn build_nsec3_chain(
-    apex: &Name,
-    ordered: &[(Name, Vec<u16>)],
-    p: &Nsec3Params,
-    ttl: u32,
-) -> Vec<Record> {
-    let mut nodes: Vec<(crate::Nsec3Hash, Vec<u16>)> = ordered
-        .iter()
-        .map(|(name, types)| {
-            let mut t = types.clone();
-            t.push(46);
-            if name.eq_ignore_case(apex) {
-                t.push(51);
-            }
-            (crate::nsec3_hash(name, &p.salt, p.iterations), t)
-        })
-        .collect();
-    nodes.sort_by(|a, b| a.0.cmp(&b.0));
-    nodes.dedup_by(|a, b| a.0 == b.0);
-
-    let n = nodes.len();
-    let mut out = Vec::with_capacity(n);
-    let mut skipped = 0usize;
-    for i in 0..n {
-        let (hash, types) = &nodes[i];
-        let (next_hash, _) = &nodes[(i + 1) % n];
-        let owner_label = onetdns_core::to_base32hex(hash);
-        let mut owner_labels = Vec::with_capacity(apex.labels().len() + 1);
-        owner_labels.push(owner_label.into_bytes());
-        owner_labels.extend(apex.labels().map(<[u8]>::to_vec));
-
-        let owner = match Name::from_labels(owner_labels) {
-            Ok(owner) => owner,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        let mut rdata = vec![1u8, 0u8];
-        rdata.extend_from_slice(&p.iterations.to_be_bytes());
-        rdata.push(p.salt.len() as u8);
-        rdata.extend_from_slice(&p.salt);
-        rdata.push(next_hash.len() as u8);
-        rdata.extend_from_slice(next_hash);
-        rdata.extend_from_slice(&type_bitmap(types));
-        out.push(Record {
-            name: owner,
-            rtype: RecordType(50),
-            class: DnsClass::IN,
-            ttl,
-            rdata: RData::Unknown(50, rdata),
-        });
-    }
-    if skipped > 0 {
-        onetdns_core::error!(event = "dnssec.nsec3_owner_invalid", zone = %apex.to_ascii_lower(), skipped = skipped, nodes = n, "Could not build an NSEC3 owner name, leaving a gap in the chain; denial proofs for this zone will fail validation");
-    }
-    out
+pub(super) fn nsec_record(owner: &Name, next: &Name, types: &[u16], ttl: u32) -> Record {
+    let mut rdata = Vec::with_capacity(MAX_NAME_LEN);
+    next.push_canonical_key(&mut rdata);
+    push_type_bitmap(types, &mut rdata);
+    rdata.shrink_to_fit();
+    Record::new(owner.clone(), ttl, RData::Unknown(47, rdata))
 }
 
-fn type_bitmap(types: &[u16]) -> Vec<u8> {
-    use std::collections::BTreeMap;
-    let mut windows: BTreeMap<u8, [u8; 32]> = BTreeMap::new();
-    for &t in types {
-        let w = (t >> 8) as u8;
-        let lo = (t & 0xff) as usize;
-        let bm = windows.entry(w).or_insert([0u8; 32]);
-        bm[lo / 8] |= 0x80 >> (lo % 8);
-    }
-    let mut out = Vec::new();
-    for (w, bm) in windows {
-        let len = bm.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
-        if len == 0 {
-            continue;
+pub(super) struct Nsec3Chain<'a> {
+    params: &'a Nsec3Params,
+    apex: &'a Name,
+    last: Vec<u8>,
+    nodes: Vec<(Nsec3Hash, Vec<u8>)>,
+}
+
+impl<'a> Nsec3Chain<'a> {
+    pub(super) fn new(params: &'a Nsec3Params, apex: &'a Name) -> Self {
+        Self {
+            params,
+            apex,
+            last: apex.canonical_key(),
+            nodes: Vec::new(),
         }
-        out.push(w);
-        out.push(len as u8);
-        out.extend_from_slice(&bm[..len]);
     }
-    out
+
+    /// Owners come in canonical order, so an ancestor the last owner lacks is new.
+    pub(super) fn add(&mut self, owner: &Name, types: &[u16]) {
+        let key = owner.canonical_key();
+        let known = shared_suffix_len(&self.last, &key);
+        let mut above = parent_canonical_key(&key);
+        while let Some(empty) = above.filter(|name| name.len() > known) {
+            self.push(empty, &[]);
+            above = parent_canonical_key(empty);
+        }
+        self.push(&key, types);
+        self.last = key;
+    }
+
+    fn push(&mut self, name: &[u8], types: &[u16]) {
+        let hash = nsec3_hash_wire(&[], name, &self.params.salt, self.params.iterations);
+        let mut rdata = self.params.rdata();
+        rdata.push(size_of::<Nsec3Hash>() as u8);
+        rdata.extend_from_slice(&Nsec3Hash::default());
+        push_type_bitmap(types, &mut rdata);
+        self.nodes.push((hash, rdata));
+    }
+
+    /// Two NSEC3 at one owner are ambiguous, so colliding hashes merge.
+    pub(super) fn into_records(mut self, ttl: u32) -> impl Iterator<Item = Record> + 'a {
+        self.nodes.sort_unstable_by_key(|(hash, _)| *hash);
+        self.nodes.dedup_by_key(|(hash, _)| *hash);
+        let next_at = 6 + self.params.salt.len();
+        let mut next = self
+            .nodes
+            .first()
+            .map_or_else(Default::default, |(hash, _)| *hash);
+        for (hash, rdata) in self.nodes.iter_mut().rev() {
+            rdata[next_at..][..size_of::<Nsec3Hash>()].copy_from_slice(&next);
+            next = *hash;
+        }
+        let apex = self.apex;
+        self.nodes.into_iter().filter_map(move |(hash, rdata)| {
+            let owner = hashed_owner(&hash, apex)?;
+            Some(Record::new(owner, ttl, RData::Unknown(50, rdata)))
+        })
+    }
 }
+
+fn hashed_owner(hash: &Nsec3Hash, apex: &Name) -> Option<Name> {
+    let mut wire = Vec::with_capacity(MAX_NAME_LEN);
+    wire.push(NSEC3_LABEL as u8);
+    wire.extend(onetdns_core::base32hex_digits(hash));
+    wire.extend_from_slice(apex.as_uncompressed_wire());
+    Name::from_uncompressed_wire(&wire)
+}
+
+const NSEC3_LABEL: usize = size_of::<Nsec3Hash>() * 8 / 5;
+
+pub fn nsec3_fits(apex: &Name) -> bool {
+    1 + NSEC3_LABEL + apex.as_uncompressed_wire().len() <= MAX_NAME_LEN
+}
+
+pub fn push_type_bitmap(types: &[u16], out: &mut Vec<u8>) {
+    for window in types.chunk_by(|left, right| left >> 8 == right >> 8) {
+        let [.., last] = window else { continue };
+        let len = usize::from(last % 256) / 8 + 1;
+        out.extend_from_slice(&[(last >> 8) as u8, len as u8]);
+        let bits = out.len();
+        out.resize(bits + len, 0);
+        for rtype in window {
+            out[bits + usize::from(rtype % 256) / 8] |= 0x80 >> (rtype % 8);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/sign/denial_chain.rs"]
+mod tests;

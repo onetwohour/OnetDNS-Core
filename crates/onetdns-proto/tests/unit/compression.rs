@@ -98,6 +98,18 @@ fn a_message_changed_by_its_caller_gets_no_wrong_pointer() {
 }
 
 #[test]
+fn a_reply_points_into_its_question() {
+    let asked = Name::from_str("www.example.com").unwrap();
+    for (name, pointer) in [(asked.clone(), 12), (asked.suffix(2), 16)] {
+        let mut writer = Writer::new();
+        writer.begin_reply(1, asked.as_uncompressed_wire(), 1, 1);
+        let end = writer.buf.len();
+        name.encode(&mut writer);
+        assert_eq!(writer.buf[end..], [0xC0, pointer], "{name}");
+    }
+}
+
+#[test]
 fn a_name_that_did_not_fit_is_not_pointed_to() {
     let name = Name::from_str("www.example.com").unwrap();
     let mut writer = Writer::with_limit(10);

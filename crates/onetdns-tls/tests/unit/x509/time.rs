@@ -1,16 +1,18 @@
 use super::*;
 
 #[test]
-fn days_from_civil_known() {
-    assert_eq!(days_from_civil(1970, 1, 1), 0);
-    assert_eq!(days_from_civil(2000, 1, 1), 10957);
-    assert_eq!(days_from_civil(2021, 1, 1) * 86400, 1609459200);
-}
-
-#[test]
 fn encoded_times_parse_back_on_both_sides_of_2050() {
-    let utc_end = days_from_civil(2049, 12, 31) * 86400 + 86399;
-    for unix in [0, 951_782_400, 1_609_459_199, utc_end, utc_end + 1] {
+    let utc_end = 2_524_607_999;
+    let utc_start = -631_152_000;
+    for unix in [
+        utc_start - 1,
+        utc_start,
+        0,
+        951_782_400,
+        1_609_459_199,
+        utc_end,
+        utc_end + 1,
+    ] {
         let der = encode_time(unix);
         let tlv = crate::der::Der::new(&der).next().unwrap();
         assert_eq!(parse_time(tlv), Ok(unix), "{unix}");

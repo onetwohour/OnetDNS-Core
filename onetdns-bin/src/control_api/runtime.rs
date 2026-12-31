@@ -218,7 +218,9 @@ fn resolve_probe(
             esc(&record.name.to_string()),
             esc(&record.rtype.text()),
             record.ttl,
-            esc(&onetdns_authority::rdata_text(&record.rdata))
+            esc(&onetdns_authority::rdata_text(
+                &record.on_wire(&mut Vec::new())
+            ))
         )
     };
     let answers: Vec<String> = response.answers.iter().map(record_json).collect();

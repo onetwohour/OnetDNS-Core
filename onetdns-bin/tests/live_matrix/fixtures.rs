@@ -69,7 +69,7 @@ fn anchor_record() -> String {
         key.flags,
         key.protocol,
         key.algorithm,
-        onetdns_dnssec::tsig::b64_encode(&key.public_key)
+        onetdns_core::to_base64(&key.public_key)
     )
 }
 
@@ -93,7 +93,8 @@ pub fn zone(origin: &str, records: &str) -> String {
         "{ZONE_TTL}$ORIGIN {origin}\n@ IN SOA ns1 hostmaster 1 3600 600 86400 300\n@ IN NS ns1\nns1 IN A 192.0.2.53\n{records}"
     );
     let parsed = onetdns_authority::parse_zone(&text, origin).expect("시험 영역을 읽지 못했습니다");
-    let digest = onetdns_dnssec::compute_zonemd_simple(&parsed.axfr_records(), parsed.origin(), 1)
+    let records: Vec<_> = parsed.all_records().collect();
+    let digest = onetdns_dnssec::compute_zonemd_simple(&records, parsed.origin(), 1)
         .expect("ZONEMD 를 계산하지 못했습니다");
     format!("{text}@ IN ZONEMD 1 1 1 {}\n", hex(&digest))
 }

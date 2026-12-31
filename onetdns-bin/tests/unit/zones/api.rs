@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use onetdns_authority::ZoneSource;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_dnssec::sign::ZoneSigner;
-use onetdns_proto::DnsClass;
+use onetdns_proto::{DnsClass, Record};
 
-use crate::zones::signing::ZoneSigningCtx;
+use crate::zones::signing::ZoneSigners;
 use crate::zones::testing::{master_text, serving, started, tiny_zone, tiny_zone_text};
 use crate::zones::CatalogSerials;
 
@@ -250,12 +249,6 @@ fn an_edit_waits_out_a_config_apply() {
     );
 }
 
-fn keys(origin: &str) -> (Name, ZoneSigningCtx) {
-    let name = Name::from_str(origin).unwrap();
-    let signer = ZoneSigner::generate(name.clone(), [5; 32]);
-    (name, ZoneSigningCtx::nsec(signer))
-}
-
 #[test]
 fn an_edit_that_changes_nothing_leaves_the_zone_as_it_is() {
     for signed in [false, true] {
@@ -264,7 +257,8 @@ fn an_edit_that_changes_nothing_leaves_the_zone_as_it_is() {
         let text = tiny_zone_text("same.test", 5);
         let zones = served_from([from_file(&file, "same.test", &text)]);
         if signed {
-            zones.signers.store(Arc::new(vec![keys("same.test")]));
+            let signers = ZoneSigners::generated(&["same.test"], 5);
+            zones.signers.store(Arc::new(signers));
         }
         let cfg = running("");
         zones
@@ -382,7 +376,8 @@ fn what_signing_makes_is_not_edited_in_a_zone_this_server_signs() {
             &tiny_zone_text(origin, 1),
         )
     }));
-    zones.signers.store(Arc::new(vec![keys("here.test")]));
+    let signers = ZoneSigners::generated(&["here.test"], 5);
+    zones.signers.store(Arc::new(signers));
     let cfg = running("");
     zones
         .add_records(&cfg, "here.test", "www IN A 192.0.2.9")
@@ -501,7 +496,8 @@ fn listed_zone_record_name_resolves_to_the_same_owner() {
             ttl: 300,
             rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, 77)),
         };
-        let json = onetdns_core::json::parse(&zone_record_json(&record)).unwrap();
+        let json =
+            onetdns_core::json::parse(&zone_record_json(&record.on_wire(&mut Vec::new()))).unwrap();
         let listed = json.get("name").and_then(|v| v.as_str()).unwrap();
         let resolved = onetdns_authority::parse_name(listed, &origin).unwrap();
         assert!(
@@ -521,7 +517,8 @@ fn a_listed_type_without_a_mnemonic_reads_back_as_itself() {
         ttl: 300,
         rdata: RData::Unknown(65280, vec![1, 2]),
     };
-    let json = onetdns_core::json::parse(&zone_record_json(&record)).unwrap();
+    let json =
+        onetdns_core::json::parse(&zone_record_json(&record.on_wire(&mut Vec::new()))).unwrap();
     let listed = json.get("type").and_then(|v| v.as_str()).unwrap();
     assert_eq!(
         record_type(listed),

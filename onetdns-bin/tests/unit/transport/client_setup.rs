@@ -8,9 +8,7 @@ fn decode(stamp: &str) -> Vec<u8> {
     let body = stamp
         .strip_prefix("sdns://")
         .expect("sdns:// 접두사가 없습니다");
-    crate::tls_material::acme::b64_decode(body)
-        .expect("base64url 해독")
-        .to_vec()
+    onetdns_core::from_base64url(body).expect("base64url 해독")
 }
 
 fn endpoints(dnssec: bool, address: Option<&str>) -> Endpoints {
@@ -354,10 +352,7 @@ fn profile_for_a_self_signed_certificate_carries_its_root() {
         .unwrap();
     assert!(profile.contains("<string>https://dns.example:8443/dns-query</string>"));
     assert!(profile.contains("<string>com.apple.security.root</string>"));
-    assert!(profile.contains(&format!(
-        "<data>{}</data>",
-        &*crate::tls_material::acme::b64_std(&leaf)
-    )));
+    assert!(profile.contains(&format!("<data>{}</data>", onetdns_core::to_base64(&leaf))));
     assert!(profile.contains("<string>192.0.2.1</string>"));
     assert!(profile.contains("<string>Home &amp; Co</string>"));
     assert!(profile.contains("<string>onetdns.dns.example.dns</string>"));

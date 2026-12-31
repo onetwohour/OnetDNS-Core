@@ -1,8 +1,11 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+use onetdns_core::fuzz::Rng;
+use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
+
 use crate::parse::parse_zone;
-use crate::testing::{n, zone};
+use crate::testing::{n, proven, random_name, random_zone, zone, Lacks};
 use crate::ZoneStore;
 
 #[test]
@@ -92,101 +95,414 @@ fn a_wildcard_that_is_an_empty_nonterminal_leaves_no_data() {
     assert_eq!(zone.query(&n("x.w.test"), RecordType::A).rcode, 3);
 }
 
-fn found_plainly(records: &[Record], origin: &Name, name: &Name) -> Option<Vec<Record>> {
-    let owned = |name: &Name| -> Option<Vec<Record>> {
+/// How many labels of the name the zone has, what is there, and whose records answer.
+fn found_plainly(
+    records: &[Record],
+    origin: &Name,
+    name: &Name,
+) -> (usize, &'static str, Option<Name>) {
+    let owned = |name: &Name| -> Option<Vec<&Record>> {
         let exists = |record: &Record| record.name.ends_with_ignore_case(name);
         records.iter().any(exists).then(|| {
             let at = |record: &&Record| record.name.eq_ignore_case(name);
-            records.iter().filter(at).cloned().collect()
+            records.iter().filter(at).collect()
         })
     };
-    if let Some(records) = owned(name) {
-        return Some(records);
+    let above = |labels| (labels, name.suffix(labels));
+    let cut = (origin.num_labels() + 1..=name.num_labels())
+        .map(above)
+        .find(|(_, above)| {
+            let is_ns = |record: &&Record| record.rtype == RecordType::NS;
+            owned(above).is_some_and(|records| records.iter().any(is_ns))
+        });
+    if let Some((labels, cut)) = cut {
+        return (labels, "cut", Some(cut));
     }
-    let above = (origin.num_labels()..name.num_labels())
+    if owned(name).is_some() {
+        return (name.num_labels(), "records", Some(name.clone()));
+    }
+    let (labels, encloser) = (origin.num_labels()..name.num_labels())
         .rev()
-        .map(|labels| name.suffix(labels))
-        .find(|above| owned(above).is_some())?;
-    let dname = owned(&above)?
-        .into_iter()
-        .find(|record| record.rtype == RecordType::DNAME);
-    if let Some(dname) = dname {
-        return Some(vec![dname]);
+        .map(above)
+        .find(|(_, above)| owned(above).is_some())
+        .unwrap();
+    let at_encloser = owned(&encloser).unwrap();
+    if at_encloser.iter().any(|r| r.rtype == RecordType::DNAME) {
+        return (labels, "dname", Some(encloser));
     }
-    let mut labels = vec![b"*".to_vec()];
-    labels.extend(above.labels().map(<[u8]>::to_vec));
-    owned(&Name::from_labels(labels).unwrap())
+    let wildcard = n(&format!("*.{}", encloser.to_ascii_lower()));
+    match owned(&wildcard) {
+        Some(_) => (labels, "records", Some(wildcard)),
+        None => (labels, "nothing", None),
+    }
 }
 
 #[test]
 fn a_random_zone_finds_what_its_records_say() {
-    const LABELS: [&str; 3] = ["a", "b", "*"];
-    let mut rng = onetdns_core::fuzz::Rng::new(0x5a4f_4e45_0000_0300);
-    let name = |rng: &mut onetdns_core::fuzz::Rng, longest: usize| {
-        let labels = (0..rng.below(longest + 1)).map(|_| LABELS[rng.below(3)]);
-        let labels: Vec<&str> = labels.chain(["m", "test"]).collect();
-        n(&labels.join("."))
-    };
+    let mut rng = Rng::new(0x5a4f_4e45_0000_0300);
     let origin = n("m.test");
-    let (mut built, mut wild, mut aliased) = (0, 0, 0);
-    while built < 2000 {
-        let mut records = vec![
-            Record::new(origin.clone(), 60, zone().soa_record().rdata),
-            Record::new(origin.clone(), 60, RData::Ns(n("ns.other.test"))),
-        ];
-        for index in 0..rng.below(7) {
-            let rdata = match rng.below(4) {
-                0 => RData::Dname(n("other.test")),
-                1 => RData::A(Ipv4Addr::from(index as u32)),
-                _ => RData::Txt(vec![vec![index as u8]]),
-            };
-            records.push(Record::new(name(&mut rng, 3), 60, rdata));
-        }
-        let Ok(zone) = Zone::from_records(records.clone()) else {
-            continue;
-        };
-        built += 1;
+    let mut seen = std::collections::BTreeMap::new();
+    for _ in 0..2000 {
+        let (records, zone) = random_zone(&mut rng);
         for _ in 0..40 {
-            let asked = name(&mut rng, 5);
-            let expected = found_plainly(&records, &origin, &asked);
-            let found = match zone.find_name(&asked) {
-                Found::Nothing => None,
-                Found::Dname(record) => {
-                    aliased += 1;
-                    Some(vec![record.clone()])
-                }
-                Found::Records(found) => Some(
-                    found
-                        .iter()
-                        .filter_map(|r| zone.at_name(r, &asked))
-                        .collect(),
-                ),
+            let asked = random_name(&mut rng, 6);
+            let key = asked.canonical_key();
+            let Found { at, what } = zone.find(&key).unwrap();
+            let (what, node) = match what {
+                What::Records(node) => ("records", Some(node)),
+                What::Dname(node) => ("dname", Some(node)),
+                What::Cut(node) => ("cut", Some(node)),
+                What::Nothing => ("nothing", None),
             };
-            let plain = |records: Option<Vec<Record>>| {
-                records.map(|records| {
-                    let mut values: Vec<_> = records.iter().map(|r| r.rdata.canonical()).collect();
-                    values.sort_unstable();
-                    values.dedup();
-                    values
-                })
-            };
-            let covered = expected.as_ref().is_some_and(|records| {
-                records
-                    .iter()
-                    .any(|record| record.name != asked && record.rtype != RecordType::DNAME)
-            });
-            wild += usize::from(covered);
+            let records_held = node.iter().flat_map(|node| node.records);
+            let held = records_held.map(|record| zone.at_name(record, &asked).unwrap());
+            let said = in_any_order(held.collect());
+            let labels = Name::from_uncompressed_wire(&key[at..])
+                .unwrap()
+                .num_labels();
+            let plainly = found_plainly(&records, &origin, &asked);
             assert_eq!(
-                plain(found),
-                plain(expected),
-                "{asked} 를 {records:?} 에서 찾았습니다"
+                (labels, what),
+                (plainly.0, plainly.1),
+                "{asked} {records:?}"
             );
+            let owner = plainly.2.as_ref();
+            let held = |record: &&Record| owner.is_some_and(|o| record.name.eq_ignore_case(o));
+            let mut held: Vec<Record> = records.iter().filter(held).cloned().collect();
+            held.iter_mut()
+                .for_each(|record| record.name = asked.clone());
+            let mut expected = in_any_order(held);
+            expected.dedup();
+            assert_eq!(said, expected, "{asked} {records:?}");
+            *seen.entry((what, at == 0)).or_insert(0) += 1;
         }
     }
     assert!(
-        wild > 1000 && aliased > 1000,
-        "와일드카드 {wild}번, DNAME {aliased}번"
+        seen.len() == 6 && seen.values().all(|&count| count > 500),
+        "{seen:?}"
     );
+}
+
+fn covered_type(record: &Record) -> Option<RecordType> {
+    let is_signature = record.rtype == RecordType::RRSIG;
+    let rdata = is_signature.then(|| record.rdata.canonical())?;
+    Some(RecordType(u16::from_be_bytes([rdata[0], rdata[1]])))
+}
+
+/// The answer read straight from a list of records, and what it must prove.
+struct Plain<'a> {
+    records: &'a [Record],
+    origin: Name,
+    signed: bool,
+    said: Response,
+    lacks: Vec<(Name, Lacks)>,
+}
+
+impl Plain<'_> {
+    fn rrset(&self, holder: &Name, rtype: RecordType, owner: &Name) -> Vec<Record> {
+        let wanted = |record: &&Record| {
+            record.name.eq_ignore_case(holder)
+                && (record.rtype == rtype || self.signed && covered_type(record) == Some(rtype))
+        };
+        let mut found: Vec<Record> = self.records.iter().filter(wanted).cloned().collect();
+        found.iter_mut().for_each(|r| r.name = owner.clone());
+        let mut seen = Vec::new();
+        found.retain(|record| {
+            let is_new = !seen.contains(&(record.rtype, record.rdata.canonical()));
+            seen.push((record.rtype, record.rdata.canonical()));
+            is_new
+        });
+        found
+    }
+
+    fn addresses(&self, of: &[Record], holder: &Name, owner: &Name, glue: bool) -> Vec<Record> {
+        let mut added = Vec::new();
+        let mut seen = Vec::new();
+        for record in of {
+            let is_binding = record.rtype == RecordType::HTTPS;
+            let target = match &record.rdata {
+                RData::Ns(target) => target,
+                RData::Mx { exchange, .. } => exchange,
+                RData::Srv { target, .. } => target,
+                RData::Https { target, .. } if target.is_root() => holder,
+                RData::Https { target, .. } => target,
+                _ => continue,
+            };
+            if seen.contains(target) || !target.ends_with_ignore_case(&self.origin) {
+                continue;
+            }
+            seen.push(target.clone());
+            let own = target == holder;
+            let below_cut = found_plainly(self.records, &self.origin, target).1 == "cut";
+            if below_cut && !glue && !own {
+                continue;
+            }
+            let owner = if own { owner } else { target };
+            let types = [RecordType::A, RecordType::AAAA, RecordType::HTTPS];
+            for rtype in &types[..if is_binding && !own { 3 } else { 2 }] {
+                added.extend(self.rrset(target, *rtype, owner));
+            }
+        }
+        added
+    }
+
+    fn deny(&mut self, rcode: u8) {
+        self.said.rcode = rcode;
+        let mut soa = self.rrset(&self.origin, RecordType::SOA, &self.origin);
+        let RData::Soa(fields) = &soa[0].rdata else {
+            unreachable!()
+        };
+        let ttl = soa[0].ttl.min(fields.minimum);
+        soa.iter_mut().for_each(|record| record.ttl = ttl);
+        self.said.authority.append(&mut soa);
+    }
+
+    fn answer(&mut self, mut name: Name, qtype: RecordType) {
+        self.said.authoritative = true;
+        for aliases in 0..=MAX_ALIASES {
+            if !name.ends_with_ignore_case(&self.origin) {
+                return;
+            }
+            let (labels, what, holder) = found_plainly(self.records, &self.origin, &name);
+            let above = name.suffix(labels);
+            let Some(holder) = holder else {
+                self.lacks.push((name, Lacks::Name));
+                return self.deny(3);
+            };
+            let at_parent = [RecordType::DS, RecordType::RRSIG, RecordType::NSEC];
+            if what == "cut" && !(labels == name.num_labels() && at_parent.contains(&qtype)) {
+                let mut servers = self.rrset(&holder, RecordType::NS, &above);
+                self.said.additional = self.addresses(&servers, &holder, &above, true);
+                self.said.authority.append(&mut servers);
+                if self.signed {
+                    let mut ds = self.rrset(&holder, RecordType::DS, &above);
+                    if ds.is_empty() {
+                        self.lacks.push((above, Lacks::Type(RecordType::DS)));
+                    }
+                    self.said.authority.append(&mut ds);
+                }
+                self.said.authoritative = aliases > 0;
+                return;
+            }
+            let rtype = if what == "dname" {
+                RecordType::DNAME
+            } else {
+                qtype
+            };
+            let held = |record: &&Record| record.name.eq_ignore_case(&holder);
+            let mut found = if rtype == RecordType::ANY {
+                let mut all: Vec<Record> = self.records.iter().filter(held).cloned().collect();
+                all.iter_mut().for_each(|record| record.name = name.clone());
+                all.sort_by_key(|record| (record.rtype.0, record.rdata.canonical()));
+                all.dedup();
+                all
+            } else {
+                self.rrset(&holder, rtype, &above)
+            };
+            let expanded = what == "records" && labels < name.num_labels();
+            if expanded {
+                found
+                    .iter_mut()
+                    .for_each(|record| record.name = name.clone());
+            }
+            let alias = match (what, &found[..]) {
+                ("dname", [dname, ..]) => Some(dname.clone()),
+                ("records", []) => self
+                    .rrset(&holder, RecordType::CNAME, &name)
+                    .pop_if(|_| true),
+                _ => None,
+            };
+            if alias.is_some() && aliases == MAX_ALIASES {
+                return;
+            }
+            if expanded && (alias.is_some() || !found.is_empty()) {
+                self.lacks.push((name.clone(), Lacks::Itself(labels)));
+            }
+            let Some(alias) = alias else {
+                if found.is_empty() {
+                    self.lacks.push((name, Lacks::Type(qtype)));
+                    return self.deny(0);
+                }
+                if qtype != RecordType::ANY {
+                    self.said.additional = self.addresses(&found, &holder, &name, false);
+                }
+                return self.said.answers.append(&mut found);
+            };
+            if what == "records" {
+                found = self.rrset(&holder, RecordType::CNAME, &name);
+            }
+            self.said.answers.append(&mut found);
+            let target = match &alias.rdata {
+                RData::Dname(suffix) => {
+                    let target = name.replace_suffix(labels, suffix).unwrap();
+                    let made = RData::Cname(target.clone());
+                    let made = Record::new(name.clone(), alias.ttl, made);
+                    self.said.answers.push(made);
+                    if matches!(qtype, RecordType::CNAME | RecordType::ANY) {
+                        return;
+                    }
+                    target
+                }
+                _ => {
+                    let cname = self.said.answers.iter().rev();
+                    let mut cname = cname.filter(|record| record.rtype == RecordType::CNAME);
+                    let Some(RData::Cname(target)) = cname.next().map(|r| &r.rdata) else {
+                        unreachable!()
+                    };
+                    target.clone()
+                }
+            };
+            name = target;
+        }
+    }
+}
+
+fn in_any_order(records: Vec<Record>) -> Vec<(Vec<u8>, u16, u32, Vec<u8>)> {
+    let line = |r: Record| {
+        (
+            r.name.canonical_key(),
+            r.rtype.0,
+            r.ttl,
+            r.rdata.canonical(),
+        )
+    };
+    let mut lines: Vec<_> = records.into_iter().map(line).collect();
+    lines.sort_unstable();
+    lines
+}
+
+fn signed_in_turn(records: &[Record], round: usize) -> Vec<Record> {
+    let signer = ZoneSigner::generate(n("m.test"), [7; 32]);
+    let nsec3 = Nsec3Params {
+        iterations: 0,
+        salt: vec![round as u8; round % 5],
+    };
+    let mode = [DenialMode::Nsec, DenialMode::Nsec3(nsec3)][round % 2].clone();
+    sign_zone_with(records, &signer, 1_700_000_000, &mode)
+}
+
+#[test]
+fn a_random_zone_answers_as_its_records_say_and_proves_what_it_lacks() {
+    const TYPES: [RecordType; 12] = [
+        RecordType::A,
+        RecordType::NS,
+        RecordType::CNAME,
+        RecordType::SOA,
+        RecordType::MX,
+        RecordType::SRV,
+        RecordType::DNAME,
+        RecordType::DS,
+        RecordType::RRSIG,
+        RecordType::NSEC,
+        RecordType::HTTPS,
+        RecordType::ANY,
+    ];
+    let mut rng = Rng::new(0x414e_5357_0000_0641);
+    let origin = n("m.test");
+    let mut proofs = 0;
+    for round in 0..300 {
+        let (mut records, mut zone) = random_zone(&mut rng);
+        let signed = round % 3 != 0;
+        if signed {
+            records = signed_in_turn(&records, round);
+            zone = Zone::from_records(records.clone()).unwrap();
+        }
+        let denial = zone.denial.rtype();
+        let is_link = |r: &Record| r.rtype == denial || covered_type(r) == Some(denial);
+        for _ in 0..40 {
+            let name = random_name(&mut rng, 5);
+            let qtype = TYPES[rng.below(TYPES.len())];
+            let mut plain = Plain {
+                records: &records,
+                origin: origin.clone(),
+                signed,
+                said: Response::default(),
+                lacks: Vec::new(),
+            };
+            plain.answer(name.clone(), qtype);
+            let extras = Extras {
+                signed,
+                minimal: false,
+            };
+            let mut said = zone.respond(&name, qtype, extras);
+            let sent = said
+                .authority
+                .extract_if(.., |r| is_link(r))
+                .collect::<Vec<_>>();
+            let context = || format!("{name} {qtype:?} {records:?}");
+            let expected = plain.said;
+            assert_eq!(
+                (said.rcode, said.authoritative),
+                (expected.rcode, expected.authoritative),
+                "{}",
+                context()
+            );
+            for (said, expected) in [
+                (said.answers, expected.answers),
+                (said.authority, expected.authority),
+                (said.additional, expected.additional),
+            ] {
+                assert_eq!(in_any_order(said), in_any_order(expected), "{}", context());
+            }
+            let (signatures, links): (Vec<_>, Vec<_>) =
+                sent.into_iter().partition(|r| r.rtype == RecordType::RRSIG);
+            assert_eq!(signatures.len(), links.len(), "{}", context());
+            if !signed {
+                assert!(links.is_empty());
+                continue;
+            }
+            // RFC 4592 leaves the meaning of a delegation at a wildcard undefined.
+            let is_undefined = |record: &Record| {
+                record.rtype == RecordType::NS && record.name.labels().next() == Some(b"*")
+            };
+            // RFC 4035: only the DS of a name is denied from above its cut.
+            let is_across_the_cut = |(name, lacks): &(Name, Lacks)| match lacks {
+                Lacks::Type(RecordType::DS) => *name == origin,
+                Lacks::Type(_) => found_plainly(&records, &origin, name).1 == "cut",
+                _ => false,
+            };
+            if records.iter().any(is_undefined) || plain.lacks.iter().any(is_across_the_cut) {
+                continue;
+            }
+            let mut used = Vec::new();
+            for (name, lacks) in &plain.lacks {
+                let proof = proven(&links, name, lacks);
+                used.extend(proof.unwrap_or_else(|| panic!("{name}: {}", context())));
+                proofs += 1;
+            }
+            let owners = |records: &[Record]| {
+                let mut owners: Vec<_> = records.iter().map(|r| r.name.canonical_key()).collect();
+                owners.sort_unstable();
+                owners.dedup();
+                owners
+            };
+            assert_eq!(owners(&used), owners(&links), "{}", context());
+        }
+    }
+    assert!(proofs > 1500, "{proofs}");
+}
+
+#[test]
+fn a_name_a_dname_makes_too_long_is_refused_as_such() {
+    let label = "a".repeat(63);
+    let zone = parse_zone(
+        &format!("$ORIGIN m.test.\n@ 60 SOA ns h 1 60 60 60 60\n@ 60 NS ns\nold 60 DNAME {label}.{label}.{label}.out.test.\n"),
+        "m.test",
+    )
+    .unwrap();
+    for (label, rcode, answers) in [("b".repeat(52), 0, 2), ("b".repeat(53), 6, 1)] {
+        let answer = zone.query(&n(&format!("{label}.old.m.test")), RecordType::A);
+        assert_eq!((answer.rcode, answer.answers.len()), (rcode, answers));
+        assert!(answer.authoritative && answer.authority.is_empty());
+    }
+}
+
+#[test]
+fn a_name_outside_the_zone_is_not_looked_up() {
+    let zone = zone();
+    for name in ["example.net", "aexample.com", "com", "."] {
+        assert!(zone.find(&n(name).canonical_key()).is_none(), "{name}");
+    }
 }
 
 #[test]
@@ -357,10 +673,10 @@ fn delegation_returns_referral_with_glue() {
         .authority
         .iter()
         .any(|a| matches!(&a.rdata, RData::Ns(t) if t.eq_ignore_case(&n("ns1.sub.example.com")))));
-    assert!(r
-        .authority
-        .iter()
-        .any(|record| record.rtype == RecordType::DS));
+    let ds = |r: &Response| r.authority.iter().any(|r| r.rtype == RecordType::DS);
+    assert!(!ds(&r));
+    let signed = zone().query_signed(&n("host.sub.example.com"), RecordType::A);
+    assert!(ds(&signed));
     assert!(
         r.additional
             .iter()
@@ -561,6 +877,19 @@ fn service_binding_includes_in_zone_target_records_and_addresses() {
         "TargetName '.'에서 answer RRset을 Additional에 중복하지 않음"
     );
     assert_eq!(service.additional.len(), 2, "A와 AAAA 주소 힌트 포함");
+}
+
+#[test]
+fn a_target_named_twice_adds_its_addresses_once() {
+    let zone = parse_zone(
+        "$ORIGIN example.\n@ 60 SOA ns h 1 60 60 60 60\n@ 60 NS ns\nns 60 A 192.0.2.1\nhost 60 A 192.0.2.2\ntwo 60 MX 10 host\ntwo 60 MX 20 HOST\nthree 60 SRV 1 0 1 host\nthree 60 SRV 2 0 2 Host\nthree 60 SRV 3 0 3 ns\n",
+        "example",
+    )
+    .unwrap();
+    for (name, qtype, added) in [("two", RecordType::MX, 1), ("three", RecordType::SRV, 2)] {
+        let answer = zone.query(&n(&format!("{name}.example")), qtype);
+        assert_eq!(answer.additional.len(), added, "{answer:?}");
+    }
 }
 
 #[test]

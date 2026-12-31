@@ -1,6 +1,7 @@
 use super::*;
 use crate::parse::parse_zone;
 use crate::testing::{n, zone};
+use crate::RData;
 
 fn written(zone: &Zone) -> String {
     let mut out = Vec::new();
@@ -12,6 +13,8 @@ fn written(zone: &Zone) -> String {
 fn master_file_roundtrip() {
     let z = zone();
     let text = written(&z);
+    let mut records = text.lines().skip_while(|line| line.starts_with(['$', ';']));
+    assert!(records.next().unwrap().contains(" IN SOA "), "{text}");
     let z2 = parse_zone(&text, "example.com").expect("재파싱");
     assert_eq!(z.soa(), z2.soa(), "SOA 보존");
     assert_eq!(
@@ -81,7 +84,7 @@ fn char_string_roundtrip_is_byte_exact_and_injection_safe() {
 fn record_data_text_names_every_part() {
     let text = |line: &str| {
         let records = crate::parse::parse_records(line, "example.test.").unwrap();
-        rdata_text(&records[0].rdata)
+        rdata_text(&records[0].on_wire(&mut Vec::new()))
     };
     for (line, expected) in [
         ("@ MX 0 .", "0 ."),

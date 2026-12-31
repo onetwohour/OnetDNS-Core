@@ -1,20 +1,24 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use onetdns_core::fs::{read_paid, FileStamp};
+use onetdns_core::fs::{open_regular, read_paid, FileStamp};
 use onetdns_core::memory::Paid;
 
 use crate::budget::{no_room, share};
 use crate::{parse_zone, Zone, ZoneStore};
 
-pub fn read_zone_file(path: &Path) -> Result<Option<Paid<Vec<u8>>>, String> {
+pub(crate) fn read_zone_file(path: &Path) -> Result<Option<Paid<Vec<u8>>>, String> {
+    unless_absent(path, read_paid(path, share()))
+}
+
+fn unless_absent<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>, String> {
     use std::io::ErrorKind;
     let absent = |error: &std::io::Error| error.kind() == ErrorKind::NotFound;
-    match read_paid(path, share()) {
-        Ok(bytes) => Ok(Some(bytes)),
+    match read {
+        Ok(read) => Ok(Some(read)),
         Err(error)
             if absent(&error) && std::fs::symlink_metadata(path).is_err_and(|e| absent(&e)) =>
         {
@@ -52,6 +56,15 @@ impl SourceDigest {
         Self(sha2::Sha256::digest(bytes).into())
     }
 
+    pub fn of_file(path: &Path) -> Result<Option<Self>, String> {
+        let read = open_regular(path).and_then(|mut file| {
+            let mut hasher = sha2::Sha256::default();
+            io::copy(&mut file, &mut hasher)?;
+            Ok(Self(sha2::Digest::finalize(hasher).into()))
+        });
+        unless_absent(path, read)
+    }
+
     pub fn of_marked(text: &str) -> (Self, bool) {
         use sha2::Digest;
         let body = text.strip_suffix('\n').unwrap_or(text);
@@ -76,32 +89,48 @@ impl SourceDigest {
 /// Ends each zone file this server signs and saves, before the SHA-256 of the text above it.
 const SIGNED_MARK: &str = ";; SHA-256 of the signed zone above, as OnetDNS saved it: ";
 
+/// As much as the standard library's `BufWriter` holds.
+const WRITE_BYTES: usize = 8 * 1024;
+
 pub(crate) struct ZoneText<W: Write> {
-    out: BufWriter<W>,
+    out: W,
     hasher: sha2::Sha256,
+    held: String,
 }
 
 impl<W: Write> ZoneText<W> {
     pub(crate) fn new(out: W) -> Self {
         Self {
-            out: BufWriter::new(out),
+            out,
             hasher: sha2::Digest::new(),
+            held: String::with_capacity(WRITE_BYTES),
         }
     }
 
-    pub(crate) fn push(&mut self, text: &str) -> io::Result<()> {
-        sha2::Digest::update(&mut self.hasher, text);
-        self.out.write_all(text.as_bytes())
+    pub(crate) fn push(&mut self, add: impl FnOnce(&mut String)) -> io::Result<()> {
+        add(&mut self.held);
+        if self.held.len() < WRITE_BYTES {
+            return Ok(());
+        }
+        self.write_held()
+    }
+
+    fn write_held(&mut self) -> io::Result<()> {
+        sha2::Digest::update(&mut self.hasher, &self.held);
+        self.out.write_all(self.held.as_bytes())?;
+        self.held.clear();
+        Ok(())
     }
 
     /// A start reuses signatures unverified, but only from a file that still ends with this line.
     pub(crate) fn finish(mut self, signed: bool) -> io::Result<SourceDigest> {
         use sha2::Digest;
+        self.write_held()?;
         if signed {
-            let mut mark = String::from(SIGNED_MARK);
-            onetdns_core::push_hex(&mut mark, &self.hasher.clone().finalize());
-            mark.push('\n');
-            self.push(&mark)?;
+            self.held.push_str(SIGNED_MARK);
+            onetdns_core::push_hex(&mut self.held, &self.hasher.clone().finalize());
+            self.held.push('\n');
+            self.write_held()?;
         }
         self.out.flush()?;
         Ok(SourceDigest(self.hasher.finalize().into()))

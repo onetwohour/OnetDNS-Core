@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::compression::POINTER;
+use crate::master_file::unescape;
 use crate::wire::{Reader, Writer};
 use crate::ProtoError;
 
@@ -57,6 +57,20 @@ impl Hash for Caseless {
     }
 }
 
+pub fn split_name(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut end = 0;
+    loop {
+        let len = usize::from(*bytes.get(end)?);
+        end += len + 1;
+        if len > 63 || end > MAX_NAME_LEN {
+            return None;
+        }
+        if len == 0 {
+            return Some(bytes.split_at(end));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Labels<'a> {
     wire: &'a [u8],
@@ -66,24 +80,23 @@ pub struct Labels<'a> {
 
 impl<'a> Labels<'a> {
     pub fn from_uncompressed_wire(bytes: &'a [u8]) -> Option<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_NAME_LEN {
-            return None;
+        let (wire, rest) = split_name(bytes)?;
+        rest.is_empty().then_some(Labels {
+            wire,
+            front: 0,
+            back: wire.len() - 1,
+        })
+    }
+
+    pub fn write_text(self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        if self.is_empty() {
+            return out.write_char('.');
         }
-        let mut pos = 0usize;
-        loop {
-            let len = *bytes.get(pos)? as usize;
-            if len == 0 {
-                return (pos + 1 == bytes.len()).then_some(Labels {
-                    wire: bytes,
-                    front: 0,
-                    back: pos,
-                });
-            }
-            if len & 0xC0 != 0 {
-                return None;
-            }
-            pos = pos.checked_add(1)?.checked_add(len)?;
+        for label in self {
+            write_label(out, label, false)?;
+            out.write_char('.')?;
         }
+        Ok(())
     }
 
     pub fn iter(&self) -> Self {
@@ -185,12 +198,58 @@ impl std::borrow::Borrow<[u8]> for Name {
     }
 }
 
+/// RFC 4034, for two names in uncompressed wire form.
+pub fn canonical_order(left: &[u8], right: &[u8]) -> Ordering {
+    fn split_label(name: &[u8]) -> (&[u8], &[u8]) {
+        name[1..].split_at(usize::from(name[0]))
+    }
+    fn labels(mut name: &[u8]) -> usize {
+        let mut count = 0;
+        while name[0] != 0 {
+            (count, name) = (count + 1, split_label(name).1);
+        }
+        count
+    }
+    fn above(mut name: &[u8], labels: usize) -> &[u8] {
+        for _ in 0..labels {
+            name = split_label(name).1;
+        }
+        name
+    }
+    fn folded(label: &[u8]) -> impl Iterator<Item = u8> + '_ {
+        label.iter().map(u8::to_ascii_lowercase)
+    }
+    let (left_count, right_count) = (labels(left), labels(right));
+    let mut left = above(left, left_count.saturating_sub(right_count));
+    let mut right = above(right, right_count.saturating_sub(left_count));
+    let mut order = left_count.cmp(&right_count);
+    // The label nearest the root that differs decides, and it is the last one met.
+    while left != right {
+        let ((a, above_left), (b, above_right)) = (split_label(left), split_label(right));
+        order = folded(a).cmp(folded(b)).then(order);
+        (left, right) = (above_left, above_right);
+    }
+    order
+}
+
 pub fn parent_canonical_key(key: &[u8]) -> Option<&[u8]> {
     let label_len = usize::from(*key.first()?);
     if label_len == 0 {
         return None;
     }
     key.get(label_len.checked_add(1)?..)
+}
+
+pub fn shared_suffix_len<'k>(mut left: &'k [u8], mut right: &'k [u8]) -> usize {
+    while left != right {
+        let longer = if left.len() >= right.len() {
+            &mut left
+        } else {
+            &mut right
+        };
+        *longer = parent_canonical_key(longer).unwrap_or_default();
+    }
+    left.len()
 }
 
 impl Name {
@@ -229,59 +288,16 @@ impl Name {
         self.labels().len()
     }
 
-    pub fn from_str(s: &str) -> Result<Self, ProtoError> {
-        let bytes = s.as_bytes();
-        let mut labels: Vec<Vec<u8>> = Vec::new();
-        let mut current: Vec<u8> = Vec::new();
-        let mut index = 0usize;
-        let mut ended_with_separator = false;
+    pub fn from_str(text: &str) -> Result<Self, ProtoError> {
+        Self::under(text, &[0])
+    }
 
-        while index < bytes.len() {
-            match bytes[index] {
-                b'\\' => {
-                    let digits = bytes
-                        .get(index + 1..index + 4)
-                        .filter(|triple| triple.iter().all(|byte| byte.is_ascii_digit()));
-                    if let Some(triple) = digits {
-                        let value = triple
-                            .iter()
-                            .fold(0u16, |acc, byte| acc * 10 + u16::from(byte - b'0'));
-                        if value > 255 {
-                            return Err(ProtoError::Name("Decimal escape exceeds 255".into()));
-                        }
-                        current.push(value as u8);
-                        index += 4;
-                    } else if let Some(byte) = bytes.get(index + 1) {
-                        current.push(*byte);
-                        index += 2;
-                    } else {
-                        return Err(ProtoError::Name("Unterminated escape".into()));
-                    }
-                    ended_with_separator = false;
-                }
-                b'.' => {
-                    labels.push(std::mem::take(&mut current));
-                    index += 1;
-                    ended_with_separator = true;
-                }
-                byte => {
-                    current.push(byte);
-                    index += 1;
-                    ended_with_separator = false;
-                }
-            }
-        }
-        if !ended_with_separator {
-            labels.push(current);
-        }
-
-        if labels.is_empty() || (labels.len() == 1 && labels[0].is_empty()) {
-            return Ok(Self::root());
-        }
-        if labels.iter().any(Vec::is_empty) {
-            return Err(ProtoError::Name("Root label appears more than once".into()));
-        }
-        Self::from_labels(labels)
+    pub fn under(text: &str, origin: &[u8]) -> Result<Self, ProtoError> {
+        let mut wire = [0; MAX_NAME_LEN];
+        let len = read_text(text, origin, &mut wire)?;
+        Ok(Self {
+            wire: Arc::from(&wire[..len]),
+        })
     }
 
     pub fn from_labels(labels: Vec<Vec<u8>>) -> Result<Self, ProtoError> {
@@ -404,7 +420,7 @@ impl Name {
     }
 
     pub fn eq_ignore_case(&self, other: &Name) -> bool {
-        eq_ignore_case(&self.wire, &other.wire)
+        Arc::ptr_eq(&self.wire, &other.wire) || eq_ignore_case(&self.wire, &other.wire)
     }
 
     pub fn ends_with_ignore_case(&self, suffix: &Name) -> bool {
@@ -418,32 +434,8 @@ impl Name {
         label == cut && eq_ignore_case(&self.wire[cut..], &suffix.wire)
     }
 
-    /// RFC 4034 canonical order.
     pub fn canonical_cmp(&self, other: &Name) -> Ordering {
-        fn starts(wire: &[u8]) -> ([u8; MAX_LABELS], usize) {
-            let (mut starts, mut count, mut at) = ([0; MAX_LABELS], 0, 0);
-            while wire[at] != 0 {
-                starts[count] = at as u8;
-                count += 1;
-                at += usize::from(wire[at]) + 1;
-            }
-            (starts, count)
-        }
-        fn label(wire: &[u8], start: u8) -> &[u8] {
-            let start = usize::from(start);
-            &wire[start + 1..][..usize::from(wire[start])]
-        }
-        fn folded(label: &[u8]) -> impl Iterator<Item = u8> + '_ {
-            label.iter().map(u8::to_ascii_lowercase)
-        }
-        let ((own, own_count), (theirs, their_count)) = (starts(&self.wire), starts(&other.wire));
-        let own = own[..own_count].iter().rev();
-        own.zip(theirs[..their_count].iter().rev())
-            .map(|(&a, &b)| (label(&self.wire, a), label(&other.wire, b)))
-            .find(|(a, b)| !eq_ignore_case(a, b))
-            .map_or(own_count.cmp(&their_count), |(a, b)| {
-                folded(a).cmp(folded(b))
-            })
+        canonical_order(&self.wire, &other.wire)
     }
 
     pub fn from_uncompressed_wire(bytes: &[u8]) -> Option<Self> {
@@ -586,55 +578,62 @@ impl Name {
     }
 
     pub fn encode(&self, w: &mut Writer) {
-        if self.is_root() {
-            return w.push_u8(0);
-        }
-        if let Some(pointer) = w.names.again(&self.wire, &w.buf) {
-            return w.push_u16(pointer);
-        }
-        let offset = w.buf.len();
-        if w.names.is_empty() {
-            w.push_bytes(&self.wire);
-            if !w.is_failed() {
-                w.names.add_first(offset);
-            }
-            return;
-        }
-        w.names.hash_first(&w.buf);
-        let suffixes = w.names.suffixes(&self.wire);
-        let held = w.names.find(&suffixes, &self.wire, &w.buf);
-        match held {
-            Some((at, pointer)) => {
-                w.push_bytes(&self.wire[..suffixes.start(at)]);
-                w.push_u16(pointer);
-            }
-            None => w.push_bytes(&self.wire),
-        }
-        if !w.is_failed() {
-            w.names.add(&suffixes, held, offset);
-        }
-    }
-
-    pub(crate) fn encode_uncompressed(&self, w: &mut Writer) {
-        w.push_bytes(&self.wire);
+        w.push_name(&self.wire);
     }
 }
 
 impl std::fmt::Display for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_root() {
-            return f.write_str(".");
-        }
         let mut text = Text {
             bytes: [0; SHOWN_MAX],
             len: 0,
         };
-        for label in self.labels() {
-            write_label(&mut text, label, false)?;
-            text.write_str(".")?;
-        }
+        self.labels().write_text(&mut text)?;
         f.write_str(std::str::from_utf8(&text.bytes[..text.len]).map_err(|_| std::fmt::Error)?)
     }
+}
+
+pub fn read_text(
+    text: &str,
+    origin: &[u8],
+    wire: &mut [u8; MAX_NAME_LEN],
+) -> Result<usize, ProtoError> {
+    let refused = |why: &str| ProtoError::Name(why.into());
+    let label_len = |len| match len {
+        0 => Err(refused("Root label appears more than once")),
+        1..=63 => Ok(len as u8),
+        _ => Err(refused("Invalid label length")),
+    };
+    let mut rest = if text == "." { &[] } else { text.as_bytes() };
+    let (mut label, mut at) = (0, 1);
+    while let Some((&byte, after)) = rest.split_first() {
+        let octet;
+        (octet, rest) = match byte {
+            b'\\' => unescape(after).ok_or_else(|| refused("Invalid escape"))?,
+            b'"' => return Err(refused("A name takes no quotes")),
+            b'.' => {
+                wire[label] = label_len(at - label - 1)?;
+                label = at;
+                (0, after)
+            }
+            _ => (byte, after),
+        };
+        *wire.get_mut(at).ok_or_else(|| refused("Name too long"))? = octet;
+        at += 1;
+    }
+    if text.is_empty() {
+        at = 0;
+    } else if at == label + 1 {
+        wire[label] = 0;
+        return Ok(at);
+    } else {
+        wire[label] = label_len(at - label - 1)?;
+    }
+    let end = at + origin.len();
+    let tail = wire.get_mut(at..end);
+    tail.ok_or_else(|| refused("Name too long"))?
+        .copy_from_slice(origin);
+    Ok(end)
 }
 
 /// Each octet becomes at most four characters, an escape or a label's dot.

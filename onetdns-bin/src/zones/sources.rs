@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -354,11 +354,43 @@ impl RunningSource {
     }
 }
 
+impl ZoneLedger {
+    fn news<'r>(
+        &self,
+        store: &ZoneStore,
+        source: &Arc<RunningSource>,
+        read: &'r ZoneStore,
+    ) -> Vec<&'r Zone> {
+        let Some(place) = self.place_of(source) else {
+            return Vec::new();
+        };
+        let is_new = |zone: &&Zone| {
+            self.given_at(store, place, zone.origin())
+                .is_none_or(|held| !held.same_content(zone) && !file_holds(held))
+        };
+        read.zones().filter(is_new).collect()
+    }
+}
+
 impl ZoneState {
     /// A source the config meanwhile dropped changes nothing.
     fn take_read(&self, source: &Arc<RunningSource>, read: &ZoneStore) -> (Vec<Name>, usize) {
-        let mut ledger = self.ledger.lock_recover();
-        let store = self.store.load();
+        // A digest covers a whole zone, so other changes do not wait for one.
+        let mut verdicts: HashMap<Name, bool> = HashMap::new();
+        let (mut ledger, store, news) = loop {
+            let ledger = self.ledger.lock_recover();
+            let store = self.store.load();
+            let news = ledger.news(&store, source, read);
+            let unchecked =
+                |zone: &&&Zone| source.zonemd.check && !verdicts.contains_key(zone.origin());
+            let unchecked: Vec<&Zone> = news.iter().filter(unchecked).copied().collect();
+            if unchecked.is_empty() {
+                break (ledger, store, news);
+            }
+            drop(ledger);
+            let check = |zone: &Zone| (zone.origin().clone(), zonemd_ok(zone, source.zonemd));
+            verdicts.extend(unchecked.into_iter().map(check));
+        };
         let Some(place) = ledger.place_of(source) else {
             return (Vec::new(), 0);
         };
@@ -367,14 +399,9 @@ impl ZoneState {
             .filter(|held| read.zone_exact(held.origin()).is_none() && !file_holds(held))
             .map(|held| held.origin().clone())
             .collect();
-        let given: Vec<Zone> = read
-            .zones()
-            .filter(|zone| {
-                ledger
-                    .given_at(&store, place, zone.origin())
-                    .is_none_or(|held| !held.same_content(zone) && !file_holds(held))
-            })
-            .filter(|zone| zonemd_ok(zone, source.zonemd))
+        let given: Vec<Zone> = news
+            .into_iter()
+            .filter(|zone| verdicts.get(zone.origin()) != Some(&false))
             .map(|zone| zone.clone().with_source_name(source.name.clone()))
             .collect();
         let changed = gone.len() + given.len();

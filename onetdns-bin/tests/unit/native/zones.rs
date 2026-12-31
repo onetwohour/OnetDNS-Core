@@ -1,6 +1,8 @@
 use super::*;
 use crate::resolver::testing::over;
 
+pub(super) mod wire;
+
 #[test]
 fn native_server_passes_authority_referral_to_client() {
     let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
@@ -196,23 +198,6 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     );
     assert!(echoed.options.is_empty());
 
-    let mut with_do = request.clone();
-    let mut do_edns = Edns::default();
-    do_edns.dnssec_ok = true;
-    with_do.additionals.push(do_edns.try_to_record().unwrap());
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &with_do.try_encode().unwrap(),
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "DO를 켠 질의는 구조적 경로가 맡아야 합니다"
-    );
-    assert!(output.buf.is_empty());
-
     let mut with_option = request.clone();
     let mut padded = Edns::default();
     padded
@@ -231,23 +216,6 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
         ),
         WireDisposition::Fallback,
         "옵션이 붙은 질의는 구조적 경로가 맡아야 합니다"
-    );
-    assert!(output.buf.is_empty());
-
-    let mut small_buffer = request;
-    let mut tiny = Edns::default();
-    tiny.udp_payload = 512;
-    small_buffer.additionals.push(tiny.try_to_record().unwrap());
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &small_buffer.try_encode().unwrap(),
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "이 서버의 상한보다 작게 알린 질의는 절단 사다리가 필요합니다"
     );
     assert!(output.buf.is_empty());
 
@@ -289,19 +257,25 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
         Arc::new(FixedAnswer),
         crate::resolver::layers::AuthorityLayer::new(store.clone()),
     );
+    let endpoint = crate::resolver::layers::DdrEndpoint {
+        priority: 1,
+        alpn: &["dot"],
+        port: 853,
+        dohpath: None,
+        ohttp: false,
+    };
+    let ddr = crate::resolver::layers::DdrLayer::new("dns.test", &[endpoint], Arc::default())
+        .unwrap()
+        .unwrap();
     let server = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        authority,
+        over(authority, ddr),
         60,
     )
-    .with_features(NativeFeatures {
-        ddr_enabled: true,
-        ..NativeFeatures::default()
-    })
     .with_authority_wire_path(Some(store));
 
     let special = Message::query(
@@ -443,23 +417,6 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
         .options
         .iter()
         .any(|(code, value)| *code == OPT_NSID && value == b"ns1"));
-
-    let challenge = Message::query(
-        5,
-        ApName::from_str("_acme-challenge.lan").unwrap(),
-        RecordType::TXT,
-    );
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &challenge.try_encode().unwrap(),
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "TXT 질의는 구조적 경로가 맡아야 합니다"
-    );
 }
 
 #[test]
@@ -646,75 +603,6 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
     );
 }
 
-struct ActivePermitLimiter;
-
-impl RateLimiter for ActivePermitLimiter {
-    fn check(&self, _client: &ClientInfo) -> RateDecision {
-        RateDecision::Permit
-    }
-
-    fn refund(&self, _client: &ClientInfo) {}
-}
-
-/// Mimics `DynamicRateLimiter::replace` installing a limiter mid-dispatch.
-struct LateActivatingLimiter {
-    asked: std::sync::atomic::AtomicUsize,
-}
-
-impl RateLimiter for LateActivatingLimiter {
-    fn check(&self, _client: &ClientInfo) -> RateDecision {
-        RateDecision::Permit
-    }
-
-    fn refund(&self, _client: &ClientInfo) {}
-
-    fn is_active(&self) -> bool {
-        self.asked.fetch_add(1, Ordering::Relaxed) != 0
-    }
-}
-
-#[test]
-fn authority_wire_survives_limiter_activating_mid_dispatch() {
-    let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        zone_text,
-        "fast.test",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        Arc::new(IpAcl::allow_all()),
-        vec![Arc::new(LateActivatingLimiter {
-            asked: std::sync::atomic::AtomicUsize::new(0),
-        })],
-        authority,
-        60,
-    )
-    .with_authority_wire_path(Some(store));
-    let request = Message::query(
-        0x4567,
-        ApName::from_str("www.fast.test").unwrap(),
-        RecordType::A,
-    );
-    let packet = request.try_encode().unwrap();
-    let mut output = onetdns_proto::Writer::with_limit(1232);
-    assert_eq!(
-        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        WireDisposition::Fallback
-    );
-    assert!(
-        output.buf.is_empty(),
-        "물러설 때 절반 쓴 응답을 남기면 안 됩니다"
-    );
-}
-
 #[test]
 /// RFC 8482 allows it only for a name that exists and holds no CNAME.
 fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
@@ -807,37 +695,34 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn axfr_large_zone_streams_multiple_envelopes() {
-    let store = big_zone_store(2000);
-    let mut srv = server("").with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()]);
+    let srv = server("").with_xfr(big_zone_store(2000), vec!["127.0.0.0/8".parse().unwrap()]);
     let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
+        ..ctx()
     };
     let axfr = Message::query(7, ApName::from_str("BiG.test").unwrap(), ApRt(252));
     let msgs = srv.handle_multi(&axfr, &tcp).expect("AXFR 응답");
     assert!(msgs.len() > 1, "다중 envelope이어야: {}", msgs.len());
 
     let mut all: Vec<ApRecord> = Vec::new();
-    for (i, m) in msgs.iter().enumerate() {
-        let wire = m.try_encode().unwrap();
-        assert!(
-            wire.len() <= 0xffff,
-            "각 envelope은 64KB 이하: {}",
-            wire.len()
+    for (index, message) in msgs.iter().enumerate() {
+        assert_eq!(message.header.id, axfr.header.id);
+        assert!(message.header.authoritative);
+        assert_eq!(
+            message.questions.len(),
+            usize::from(index == 0),
+            "질문은 첫 envelope에만 있습니다"
         );
-        assert!(m.header.authoritative);
-        if i == 0 {
-            assert_eq!(m.questions.len(), 1, "첫 envelope에만 질문");
-        } else {
-            assert!(m.questions.is_empty(), "후속 envelope은 질문 생략");
+        if let Some(question) = message.questions.first() {
+            assert_eq!(
+                question.name.as_uncompressed_wire(),
+                axfr.questions[0].name.as_uncompressed_wire(),
+                "질문의 글자가 요청과 다릅니다"
+            );
         }
-        all.extend(m.answers.iter().cloned());
+        all.extend(message.answers.iter().cloned());
     }
-
     assert_eq!(all.first().unwrap().rtype, RecordType::SOA);
     assert_eq!(all.last().unwrap().rtype, RecordType::SOA);
     assert_eq!(all.len(), 2000 + 2 + 2);
@@ -845,138 +730,75 @@ fn axfr_large_zone_streams_multiple_envelopes() {
     assert_eq!(rebuilt.soa().serial, 1);
 
     let mut offered = 0;
-    let completed = srv.build_transfer(&axfr, &tcp, &mut |_| {
+    let completed = srv.send_transfer(&axfr, &tcp, &mut |_| {
         offered += 1;
         false
     });
     assert!(!completed, "전송 중단을 즉시 전파");
     assert_eq!(offered, 1, "나머지 AXFR envelope을 미리 생성하지 않음");
 
-    let first = srv.handle(&axfr, &tcp).unwrap();
-    assert_eq!(first.answers.first().unwrap().rtype, RecordType::SOA);
-
-    let mut cached_writer = onetdns_proto::Writer::new();
-    let mut cached_wires = Vec::new();
-    assert_eq!(
-        srv.handle_preencoded_stream(&axfr, &tcp, &mut cached_writer, &mut |wire| {
-            cached_wires.push(wire.to_vec());
-            true
-        }),
-        Some(true)
-    );
-    assert!(cached_wires.len() > 1);
-    let mut cached_records = 0usize;
-    for (index, wire) in cached_wires.iter().enumerate() {
-        let message = Message::parse(wire).expect("cached AXFR wire parse");
-        assert_eq!(message.header.id, axfr.header.id);
-        assert!(message.header.authoritative);
-        assert_eq!(message.questions.len(), usize::from(index == 0));
-        if index == 0 {
-            assert_eq!(
-                message.questions[0].name.as_uncompressed_wire(),
-                axfr.questions[0].name.as_uncompressed_wire(),
-                "cached AXFR preserves question case"
-            );
-        }
-        cached_records += message.answers.len();
-    }
-    assert_eq!(cached_records, 2000 + 2 + 2);
-    let first_cached = cached_wires.clone();
-    cached_wires.clear();
-    assert_eq!(
-        srv.handle_preencoded_stream(&axfr, &tcp, &mut cached_writer, &mut |wire| {
-            cached_wires.push(wire.to_vec());
-            true
-        }),
-        Some(true)
-    );
-    assert_eq!(cached_wires, first_cached, "lazy AXFR wire cache is reused");
-
-    {
-        let (recorder, stats) = onetdns_control::channel(
-            8,
-            8,
-            60,
-            onetdns_control::RecorderOpts::default(),
-            onetdns_control::PersistOpts::default(),
-        );
-        srv.recorder = Some(recorder);
-        cached_wires.clear();
-        assert_eq!(
-            srv.handle_preencoded_stream(&axfr, &tcp, &mut cached_writer, &mut |wire| {
-                cached_wires.push(wire.to_vec());
-                true
-            }),
-            Some(true),
-            "기록기가 있다고 미리 만들어 둔 영역 전송 경로가 전부 죽었습니다"
-        );
-        assert_eq!(
-            cached_wires, first_cached,
-            "기록기가 응답 바이트를 바꿨습니다"
-        );
-        let whole = wait_for_event(&stats, "BiG.test.");
-        assert_eq!(whole.action, "resolved");
-        assert_eq!(
-            whole.flags & onetdns_control::flag::TRUNCATED,
-            0,
-            "끝까지 보낸 영역 전송을 잘렸다고 기록했습니다"
-        );
-
-        let mut frames = 0;
-        assert_eq!(
-            srv.handle_preencoded_stream(&axfr, &tcp, &mut cached_writer, &mut |_| {
-                frames += 1;
-                frames == 1
-            }),
-            Some(false)
-        );
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while stats.recent(8).len() < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "끊긴 영역 전송의 질의 기록이 없습니다"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let cut = stats
-            .recent(8)
-            .iter()
-            .filter(|event| event.flags & onetdns_control::flag::TRUNCATED != 0)
-            .count();
-        assert_eq!(
-            cut, 1,
-            "중간에 끊긴 영역 전송을 끝까지 보낸 것처럼 기록했습니다"
-        );
-    }
-
     let outside = RequestCtx {
         src: "192.0.2.9:5555".parse().unwrap(),
         ..tcp.clone()
     };
-    assert_eq!(
-        srv.handle_preencoded_stream(&axfr, &outside, &mut cached_writer, &mut |_| true),
-        None,
-        "허용하지 않은 주소에는 미리 만든 영역 전송을 보내지 않아야 합니다"
-    );
-    assert_eq!(
-        srv.handle(&axfr, &outside).unwrap().header.rcode,
-        ResponseCode::Refused.0,
-        "허용하지 않은 주소의 영역 전송은 거절해야 합니다"
-    );
-
-    srv.rate_limiters.push(Arc::new(ActivePermitLimiter));
-    assert_eq!(
-        srv.handle_preencoded_stream(&axfr, &tcp, &mut cached_writer, &mut |_| true),
-        None,
-        "an active limiter keeps AXFR on the policy-aware Message path"
-    );
-
     let doq = RequestCtx {
         transport: RtTransport::DoQ,
         ..tcp
     };
-    let refused = srv.handle(&axfr, &doq).unwrap();
-    assert_eq!(refused.header.rcode, ResponseCode::Refused.0);
+    for (refused, why) in [
+        (outside, "허용하지 않은 주소"),
+        (doq, "전송을 싣지 않는 DoQ"),
+    ] {
+        assert_eq!(
+            srv.handle(&axfr, &refused).unwrap().header.rcode,
+            ResponseCode::Refused.0,
+            "{why} 의 영역 전송은 거절해야 합니다"
+        );
+    }
+}
+
+#[test]
+fn a_transfer_is_recorded_once_as_whole_or_cut() {
+    let mut srv = server("").with_xfr(big_zone_store(2000), vec!["127.0.0.0/8".parse().unwrap()]);
+    let (recorder, stats) = onetdns_control::channel(
+        8,
+        8,
+        60,
+        onetdns_control::RecorderOpts::default(),
+        onetdns_control::PersistOpts::default(),
+    );
+    srv.recorder = Some(recorder);
+    let tcp = RequestCtx {
+        transport: RtTransport::Do53Tcp,
+        ..ctx()
+    };
+    let axfr = Message::query(7, ApName::from_str("big.test").unwrap(), ApRt(252));
+    assert!(srv.handle_multi(&axfr, &tcp).is_some());
+    let whole = wait_for_event(&stats, "big.test.");
+    assert_eq!(whole.action, "resolved");
+    assert_eq!(
+        whole.flags & onetdns_control::flag::TRUNCATED,
+        0,
+        "끝까지 보낸 영역 전송을 잘렸다고 기록했습니다"
+    );
+
+    let mut frames = 0;
+    let sent = srv.send_transfer(&axfr, &tcp, &mut |_| {
+        frames += 1;
+        frames == 1
+    });
+    assert!(!sent);
+    crate::testing::wait_until(
+        "끊긴 영역 전송의 질의 기록이 없습니다",
+        || stats.recent(8).len() == 2,
+    );
+    let recent = stats.recent(8);
+    let cut = (recent.iter()).filter(|event| event.flags & onetdns_control::flag::TRUNCATED != 0);
+    assert_eq!(
+        cut.count(),
+        1,
+        "중간에 끊긴 영역 전송을 끝까지 보낸 것처럼 기록했습니다"
+    );
 }
 
 #[test]
@@ -1367,17 +1189,6 @@ fn ra_follows_whether_the_server_offers_recursion() {
             WireDisposition::Respond,
             "대조군이 무효입니다: 권한 빠른 경로가 답해야 합니다"
         );
-        let mut preencoded = Vec::new();
-        srv.handle_preencoded_stream(
-            &axfr,
-            &tcp,
-            &mut onetdns_proto::Writer::new(),
-            &mut |wire| {
-                preencoded.push(wire[3] & 0x80 != 0);
-                true
-            },
-        )
-        .expect("대조군이 무효입니다: 미리 인코딩한 존 전송이 답해야 합니다");
         let header = |response: Option<Message>| response.unwrap().header.recursion_available;
         let paths = [
             ("권한 빠른 경로", header(Message::parse(&fast.buf).ok())),
@@ -1386,7 +1197,6 @@ fn ra_follows_whether_the_server_offers_recursion() {
                 "존 전송",
                 header(srv.handle_multi(&axfr, &tcp).unwrap().into_iter().next()),
             ),
-            ("미리 인코딩한 존 전송", preencoded[0]),
             ("TSIG 오류", header(srv.handle(&unknown_key, &ctx()))),
             (
                 "해석할 수 없는 질의",

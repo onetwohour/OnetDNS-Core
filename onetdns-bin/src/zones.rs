@@ -19,9 +19,7 @@ mod zonemd;
 pub(crate) use api::zone_record_json;
 pub(crate) use build::{check_zone_files, SavedZones, ZoneBuild};
 pub(crate) use catalog::{catalog_members, CatalogSerials};
-pub(crate) use edit::{
-    change_zone, has_apex_dnskey, zone_records_without_closing_soa, Replaced, ZoneApplyResult,
-};
+pub(crate) use edit::{change_zone, has_apex_dnskey, ZoneApplyResult};
 pub(crate) use keeper::Keeper;
 pub(crate) use ledger::{remove_zones, Basis, SharedLedger, ZoneLedger};
 pub(crate) use sources::{check_sources, read_sources, source_keys, SourceRead};
@@ -43,7 +41,7 @@ use build::{build_zone_store, Served};
 use catalog::{keep_catalog_current, served_catalog};
 use notify::{start_notify_dispatcher, NotifySender};
 use secondary::{ParkedRefresh, StagedRefresh};
-use signing::{load_zone_signer, SharedZoneSigners, ZoneSigningCtx};
+use signing::{SharedZoneSigners, ZoneSigners};
 
 /// RFC 1982: serials wrap, so a plain comparison is wrong.
 pub(crate) fn serial_gt(a: u32, b: u32) -> bool {
@@ -152,24 +150,16 @@ impl ZoneState {
         shutdown: &Arc<Signal>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {
-        let signers = cfg
-            .zones
-            .iter()
-            .filter(|zone| zone.dnssec_sign)
-            .map(|zone| {
-                let origin = onetdns_proto::Name::from_str(&zone.origin)
-                    .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
-                Ok((origin, load_zone_signer(zone)?))
-            })
-            .collect::<Result<Vec<_>, String>>()
-            .map_err(|error| crate::anyhow!(error))?;
+        let signers = ZoneSigners::load(&cfg.zones).map_err(|error| crate::anyhow!(error))?;
         let (notify, notify_thread) =
             start_notify_dispatcher(&cfg.notify, tsig_keys, shutdown.clone())
                 .with_context(|| "Could not start the DNS NOTIFY sender task")?;
         service_cleanup.track(notify_thread);
         let state = Self {
             store: Arc::new(onetdns_core::SnapshotCell::from_pointee(Default::default())),
-            signers: Arc::new(onetdns_core::SnapshotCell::from_pointee(Vec::new())),
+            signers: Arc::new(onetdns_core::SnapshotCell::from_pointee(
+                ZoneSigners::default(),
+            )),
             ledger: Arc::default(),
             notify,
             catalog_serials: Arc::new(CatalogSerials::beside(config_path)),
@@ -196,7 +186,8 @@ impl ZoneState {
         let hot_state = native_hot_state.clone();
         Arc::new(move |_held: &ConfigWriteGuard<'_>| -> Result<(), String> {
             let cfg = runtime.load();
-            let settings = build_authority_settings(&cfg)?;
+            let signers = Arc::new(ZoneSigners::load(&cfg.zones)?);
+            let settings = build_authority_settings(&cfg, signers)?;
             let native = hot_state.lock_recover().clone();
             let mut ledger = zones.ledger.lock_recover();
             let sources: Vec<SourceRead> =
@@ -205,7 +196,7 @@ impl ZoneState {
                 &mut ledger,
                 &cfg,
                 &settings.tsig_keys,
-                Arc::new(settings.zone_signers.clone()),
+                settings.zone_signers.clone(),
                 &sources,
             )?;
             if let Some(state) = native.as_ref() {
@@ -221,7 +212,7 @@ impl ZoneState {
         ledger: &ZoneLedger,
         cfg: &Config,
         tsig_keys: &tsig::TsigKeys,
-        signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
+        signers: &ZoneSigners,
         sources: &[SourceRead],
     ) -> Result<ZoneBuild, String> {
         let store = self.store.load();
@@ -246,7 +237,7 @@ impl ZoneState {
         &self,
         ledger: &mut ZoneLedger,
         saved: SavedZones,
-        signers: Arc<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>,
+        signers: Arc<ZoneSigners>,
     ) -> Vec<(onetdns_proto::Name, u32)> {
         if let Some((origin, issued)) = saved.catalog {
             self.catalog_serials.record(issued, &origin, &saved.store);
@@ -262,7 +253,7 @@ impl ZoneState {
         ledger: &mut ZoneLedger,
         cfg: &Config,
         tsig_keys: &tsig::TsigKeys,
-        signers: Arc<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>,
+        signers: Arc<ZoneSigners>,
         sources: &[SourceRead],
     ) -> Result<(), String> {
         let saved = self

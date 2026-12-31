@@ -312,7 +312,6 @@ impl NativeServer {
         ControlFlow::Continue(scope)
     }
 
-    #[expect(clippy::too_many_lines)]
     fn apply_request_policy(
         &self,
         cx: &Cx<'_, '_>,
@@ -338,19 +337,9 @@ impl NativeServer {
         }
 
         if qtype == ApRt(252) || qtype == ApRt(251) {
-            let mut first = None;
-            let _ = self.handle_axfr(
-                cx.log,
-                request,
-                ctx,
-                &scope.client,
-                scope.resp_edns.take(),
-                &mut |message| {
-                    first = Some(message);
-                    false
-                },
-            );
-            return ControlFlow::Break(first);
+            let edns = scope.resp_edns.take();
+            let refused = self.open_transfer(cx.log, request, ctx, &scope.client, edns);
+            return ControlFlow::Break(refused.err());
         }
 
         let qclass = request.questions[0].qclass;

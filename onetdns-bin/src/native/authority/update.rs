@@ -19,8 +19,7 @@ use crate::native::response::base_response;
 use crate::native::{AuthoritySettings, Cx, NativeFeatureSwap, NativeServer};
 use crate::zones::signing::ZoneSigningCtx;
 use crate::zones::{
-    change_zone, has_apex_dnskey, zone_records_without_closing_soa, Keeper, Replaced, SharedLedger,
-    ZoneJournalMap, ZoneLedger,
+    change_zone, has_apex_dnskey, Keeper, SharedLedger, ZoneJournalMap, ZoneLedger,
 };
 use named::NamedRecords;
 
@@ -288,14 +287,11 @@ impl Updater {
         let names = std::iter::once(zone.origin())
             .chain(request.answers.iter().map(|record| &record.name))
             .chain(request.authorities.iter().map(|record| &record.name));
-        let mut records = NamedRecords::split(zone_records_without_closing_soa(zone), names);
+        let mut records = NamedRecords::of(zone, names);
         check_prerequisites(zone, &records, &request.answers)?;
         let changes = read_changes(zone, &request.authorities)?;
         let apex = zone.origin();
-        let mut signers = authority.zone_signers.iter();
-        let signer = signers
-            .find(|(origin, _)| origin.eq_ignore_case(apex))
-            .map(|(_, ctx)| ctx);
+        let signer = authority.zone_signers.of(apex);
         let policy = &authority.update_policy;
         if let Some(refused) = refused_by_policy(policy, identity, &request.authorities)
             .or_else(|| signer.and_then(|_| made_by_signing(&request.authorities)))
@@ -306,11 +302,11 @@ impl Updater {
         if !apply_changes(&mut records, changes, apex, signer.is_some()) {
             return Ok(None);
         }
-        let old_recs = zone_records_without_closing_soa(zone);
         let recs = records.into_records();
         let refused = || Refusal::policy((zq.name.clone(), ApRt::SOA));
         // Only the zone's signer can make the signatures and proofs the change needs.
-        if signer.is_none() && (has_apex_dnskey(&old_recs) || has_apex_dnskey(&recs)) {
+        let held_key = || zone.rrset_ttl(apex, ApRt::DNSKEY).is_some();
+        if signer.is_none() && (held_key() || has_apex_dnskey(&recs)) {
             onetdns_core::warn!(event = "authority.ddns_signed_elsewhere", zone = %apex.to_ascii_lower(), src = %src, "Refused a dynamic DNS update to a zone this server does not sign but which publishes, or would publish, DNSKEY at its apex");
             return Err(refused());
         }
@@ -318,11 +314,7 @@ impl Updater {
             onetdns_core::warn!(event = "authority.ddns_zonemd_required", zone = %apex.to_ascii_lower(), src = %src, "Refused a dynamic DNS update that would leave the zone without the ZONEMD record the configuration requires");
             return Err(refused());
         }
-        let replaced = Replaced {
-            zone,
-            records: &old_recs,
-        };
-        let serial = commit(store_swap, &mut ledger.journals, replaced, recs, signer);
+        let serial = commit(store_swap, &mut ledger.journals, zone, recs, signer);
         let serial = serial.ok_or(Refusal::from(ResponseCode::ServFail.0))?;
         Ok(Some(serial))
     }
@@ -332,16 +324,16 @@ impl Updater {
 fn commit(
     store: &SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
-    replaced: Replaced<'_>,
+    replaced: &onetdns_authority::Zone,
     recs: Vec<ApRecord>,
     signer: Option<&ZoneSigningCtx>,
 ) -> Option<u32> {
-    let home = replaced.zone.home().clone();
+    let home = replaced.home().clone();
     let error = match change_zone(store, journals, recs, home, Some(replaced), signer) {
         Ok(applied) => return Some(applied.serial),
         Err(error) => error,
     };
-    let apex = replaced.zone.origin().to_ascii_lower();
+    let apex = replaced.origin().to_ascii_lower();
     if matches!(error, ChangeError::Invalid(_)) {
         onetdns_core::error!(event = "authority.ddns_zone_invalid", zone = %apex, %error, "Discarded a dynamic DNS update that would leave the zone inconsistent");
     } else {
@@ -529,7 +521,7 @@ impl Change<'_> {
                 } else if u.rtype == ApRt(11) {
                     owner.remove_matching(u.rtype, |r| wks_endpoint(r) == wks_endpoint(u));
                 }
-                owner.add(u);
+                owner.add(u.clone());
             }
             Change::DeleteName(name) => {
                 let at_apex = name.eq_ignore_case(apex);

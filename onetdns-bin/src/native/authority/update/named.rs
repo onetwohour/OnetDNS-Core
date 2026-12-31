@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
-use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_authority::Zone;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
-pub(super) struct NamedRecords {
-    rest: Vec<Record>,
+pub(super) struct NamedRecords<'z> {
+    zone: &'z Zone,
     owners: HashMap<Vec<u8>, Owner>,
 }
 
@@ -12,29 +12,18 @@ pub(super) struct NamedRecords {
 #[derive(Clone, Default)]
 pub(super) struct Owner(BTreeMap<u16, BTreeMap<Vec<u8>, Record>>);
 
-impl NamedRecords {
+impl<'z> NamedRecords<'z> {
     /// Later lookups must use one of `names`.
-    pub(super) fn split<'a>(
-        records: Vec<Record>,
-        names: impl IntoIterator<Item = &'a Name>,
-    ) -> Self {
-        let mut owners: HashMap<Vec<u8>, Owner> = names
-            .into_iter()
-            .map(|name| (name.canonical_key(), Owner::default()))
-            .collect();
-        let mut rest = Vec::with_capacity(records.len());
-        let mut key = [0; MAX_NAME_LEN];
-        for record in records {
-            match record
-                .name
-                .canonical_key_into(&mut key)
-                .and_then(|key| owners.get_mut(key))
-            {
-                Some(owner) => owner.add(&record),
-                None => rest.push(record),
-            }
+    pub(super) fn of<'a>(zone: &'z Zone, names: impl IntoIterator<Item = &'a Name>) -> Self {
+        let mut owners = HashMap::new();
+        for name in names {
+            owners.entry(name.canonical_key()).or_insert_with(|| {
+                let mut owner = Owner::default();
+                zone.records_at(name).for_each(|record| owner.add(record));
+                owner
+            });
         }
-        Self { rest, owners }
+        Self { zone, owners }
     }
 
     pub(super) fn get(&self, name: &[u8]) -> Option<&Owner> {
@@ -63,8 +52,11 @@ impl NamedRecords {
     }
 
     pub(super) fn into_records(self) -> Vec<Record> {
-        let mut records = self.rest;
-        for owner in self.owners.into_values() {
+        let Self { zone, owners } = self;
+        let untouched = zone.records_except(|owner| owners.contains_key(owner));
+        let mut records: Vec<Record> = Vec::with_capacity(zone.record_count());
+        records.extend(untouched);
+        for owner in owners.into_values() {
             records.extend(owner.0.into_values().flat_map(BTreeMap::into_values));
         }
         records
@@ -122,11 +114,9 @@ impl Owner {
             })
     }
 
-    pub(super) fn add(&mut self, record: &Record) {
-        self.0
-            .entry(record.rtype.0)
-            .or_default()
-            .insert(record.rdata.canonical(), record.clone());
+    pub(super) fn add(&mut self, record: Record) {
+        let set = self.0.entry(record.rtype.0).or_default();
+        set.insert(record.rdata.canonical(), record);
     }
 
     pub(super) fn remove(&mut self, record: &Record) {

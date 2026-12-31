@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use onetdns_core::json::{self, Json};
 use onetdns_core::memory::Paid;
 use onetdns_core::signal::Signal;
-use onetdns_core::MutexExt;
+use onetdns_core::{push_base64, read_base64, to_base64url, MutexExt};
 use onetdns_http::Resp;
 
 static DNS01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -37,29 +37,6 @@ pub(crate) fn clear_dns01(name: &str) {
     dns01_store()
         .lock_recover()
         .remove(&name.trim_end_matches('.').to_ascii_lowercase());
-}
-
-const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-pub fn b64url(data: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(B64URL[(n >> 18) as usize & 0x3f] as char);
-        out.push(B64URL[(n >> 12) as usize & 0x3f] as char);
-        if chunk.len() > 1 {
-            out.push(B64URL[(n >> 6) as usize & 0x3f] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64URL[n as usize & 0x3f] as char);
-        }
-    }
-    out
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -166,13 +143,13 @@ impl AccountKey {
         let (x, y) = self.coords();
         format!(
             "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",
-            b64url(&x),
-            b64url(&y)
+            to_base64url(&x),
+            to_base64url(&y)
         )
     }
 
     pub fn thumbprint(&self) -> String {
-        b64url(&sha256(self.jwk_json().as_bytes()))
+        to_base64url(&sha256(self.jwk_json().as_bytes()))
     }
 
     pub fn key_authorization(&self, token: &str) -> String {
@@ -180,7 +157,7 @@ impl AccountKey {
     }
 
     pub fn dns01_value(&self, token: &str) -> String {
-        b64url(&sha256(self.key_authorization(token).as_bytes()))
+        to_base64url(&sha256(self.key_authorization(token).as_bytes()))
     }
 
     /// r||s, as JWS ES256 expects.
@@ -210,14 +187,14 @@ impl AccountKey {
                 json::escape(url)
             ),
         };
-        let p_b64 = b64url(protected.as_bytes());
+        let p_b64 = to_base64url(protected.as_bytes());
         let payload_b64 = if payload.is_empty() {
             String::new()
         } else {
-            b64url(payload.as_bytes())
+            to_base64url(payload.as_bytes())
         };
         let signing_input = format!("{p_b64}.{payload_b64}");
-        let sig = b64url(&self.sign_raw(signing_input.as_bytes()));
+        let sig = to_base64url(&self.sign_raw(signing_input.as_bytes()));
         format!(
             "{{\"protected\":\"{p_b64}\",\"payload\":\"{payload_b64}\",\"signature\":\"{sig}\"}}"
         )
@@ -272,11 +249,14 @@ fn pem_block(pem: &str, label: &str) -> Option<Zeroizing<Vec<u8>>> {
     let end = format!("-----END {label}-----");
     let s = pem.find(&begin)? + begin.len();
     let e = pem[s..].find(&end)? + s;
-    b64_decode(&pem[s..e])
+    let mut der = Zeroizing::new(Vec::new());
+    read_base64(&[&pem[s..e]], &mut der)?;
+    Some(der)
 }
 
 fn der_to_pem(der: &[u8], label: &str) -> Zeroizing<String> {
-    let b64 = b64_std(der);
+    let mut b64 = Zeroizing::new(String::new());
+    push_base64(&mut b64, der);
     let mut body = Zeroizing::new(String::new());
     for line in b64.as_bytes().chunks(64) {
         body.push_str(&String::from_utf8_lossy(line));
@@ -286,65 +266,6 @@ fn der_to_pem(der: &[u8], label: &str) -> Zeroizing<String> {
         "-----BEGIN {label}-----\n{}-----END {label}-----\n",
         body.as_str()
     ))
-}
-
-const B64STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub(crate) fn b64_std(data: &[u8]) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::new());
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(B64STD[(n >> 18) as usize & 0x3f] as char);
-        out.push(B64STD[(n >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            B64STD[(n >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64STD[n as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-pub(crate) fn b64_decode(s: &str) -> Option<Zeroizing<Vec<u8>>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' | b'-' => Some(62),
-            b'/' | b'_' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Zeroizing::new(Vec::new());
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        if c == b'=' {
-            break;
-        }
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 pub struct Directory {
@@ -595,7 +516,7 @@ impl AcmeClient {
     }
 
     fn finalize(&mut self, finalize_url: &str, csr_der: &[u8]) -> Result<(), String> {
-        let payload = format!("{{\"csr\":{}}}", json::escape(&b64url(csr_der)));
+        let payload = format!("{{\"csr\":{}}}", json::escape(&to_base64url(csr_der)));
         let failed = "Could not finalize the ACME certificate order";
         self.post(finalize_url, &payload, false, failed)?;
         Ok(())

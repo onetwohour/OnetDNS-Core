@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 onetdns-proto.workspace = true
 onetdns-core.workspace = true
+onetdns-dnssec.workspace = true
 onetdns-tls.workspace = true
 onetdns-http.workspace = true
 sha1.workspace = true

@@ -269,7 +269,7 @@ impl RollingZone {
         store
             .load()
             .zone_exact(&self.origin)
-            .and_then(|zone| zone.all_records().map(|record| record.ttl).max())
+            .and_then(|zone| zone.wire_records().map(|record| record.ttl).max())
             .unwrap_or(0)
     }
 

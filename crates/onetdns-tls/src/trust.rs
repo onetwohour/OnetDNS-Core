@@ -85,7 +85,7 @@ impl TrustStore {
         while let Some(begin) = find(rest, BEGIN) {
             let after = &rest[begin + BEGIN.len()..];
             let end = find(after, END).ok_or(TlsError::Decode)?;
-            let der = base64_decode(&after[..end]).ok_or(TlsError::Decode)?;
+            let der = onetdns_core::from_base64(&after[..end]).ok_or(TlsError::Decode)?;
             certificates.push(X509::parse(&der)?);
             rest = &after[end + END.len()..];
         }
@@ -496,7 +496,7 @@ fn pem_certs(pem: &[u8]) -> Vec<Vec<u8>> {
     while let Some(b) = find(rest, BEGIN) {
         let after = &rest[b + BEGIN.len()..];
         let Some(e) = find(after, END) else { break };
-        if let Some(der) = base64_decode(&after[..e]) {
+        if let Some(der) = onetdns_core::from_base64(&after[..e]) {
             out.push(der);
         }
         rest = &after[e + END.len()..];
@@ -506,35 +506,6 @@ fn pem_certs(pem: &[u8]) -> Vec<Vec<u8>> {
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
-}
-
-pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in input {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

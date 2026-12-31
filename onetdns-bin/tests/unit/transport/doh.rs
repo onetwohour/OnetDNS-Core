@@ -556,7 +556,7 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
         "GET",
         format!(
             "/dns-query?dns={}",
-            crate::tls_material::acme::b64url(&query.try_encode().unwrap())
+            onetdns_core::to_base64url(&query.try_encode().unwrap())
         ),
         Vec::new(),
     );

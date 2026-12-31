@@ -43,7 +43,7 @@ fn dnscrypt_relay(text: &str) -> Option<SocketAddr> {
 }
 
 fn decode(text: &str, kind: u8) -> Option<Vec<u8>> {
-    let bytes = base64url(text.trim().strip_prefix("sdns://")?)?;
+    let bytes = onetdns_core::from_base64url(text.trim().strip_prefix("sdns://")?)?;
     (bytes.first() == Some(&kind)).then_some(bytes)
 }
 
@@ -67,31 +67,6 @@ fn address(raw: &[u8]) -> Option<SocketAddr> {
         None => IpAddr::V4(text.parse::<Ipv4Addr>().ok()?),
     };
     Some(SocketAddr::new(ip, DEFAULT_PORT))
-}
-
-fn base64url(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for byte in text.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    // One leftover character cannot hold a byte, and set leftover bits mean a different encoding.
-    (bits < 6 && acc == 0).then_some(out)
 }
 
 #[cfg(test)]

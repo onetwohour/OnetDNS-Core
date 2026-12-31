@@ -51,7 +51,7 @@ fn a_record_delete_does_not_widen_for_a_value_it_cannot_read() {
 
 fn signed(origin: &str, signer: &ZoneSigner, seconds_ago: u64) -> Zone {
     Zone::from_records(sign_zone_with(
-        &zone_records_without_closing_soa(&parsed(origin)),
+        &parsed(origin).all_records().collect::<Vec<_>>(),
         signer,
         onetdns_core::unix_now() - seconds_ago,
         &DenialMode::Nsec,

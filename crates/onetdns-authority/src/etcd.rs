@@ -7,6 +7,7 @@ use onetdns_core::json::Json;
 use onetdns_core::memory::Paid;
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::SUSPECT_AFTER;
+use onetdns_core::{read_base64, to_base64};
 use onetdns_tls::TrustStore;
 use sha2::{Digest, Sha256};
 
@@ -207,8 +208,8 @@ impl EtcdZoneSource {
     }
 
     fn range(&mut self, keys_only: bool) -> Result<Paid<Json>, String> {
-        let key = b64(self.prefix.as_bytes());
-        let range_end = b64(&prefix_end(self.prefix.as_bytes()));
+        let key = to_base64(self.prefix.as_bytes());
+        let range_end = to_base64(&prefix_end(self.prefix.as_bytes()));
         let keys_only = if keys_only { ",\"keys_only\":true" } else { "" };
         let query = format!("{{\"key\":\"{key}\",\"range_end\":\"{range_end}\"{keys_only}}}");
         self.request("/v3/kv/range", &query)
@@ -274,7 +275,7 @@ fn text_field(entry: &Json, key: &str) -> Result<Paid<String>, String> {
     if !share.reserve(&mut bytes, len, len) {
         return Err(no_room());
     }
-    b64_decode(field, &mut bytes).ok_or("not base64")?;
+    read_base64(&[field], &mut bytes).ok_or("not base64")?;
     let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8")?;
     Ok(Paid::new(text, share))
 }
@@ -354,61 +355,6 @@ fn endpoint_parts(endpoint: &str) -> Result<EndpointParts, String> {
         host,
         authority: authority.to_string(),
     })
-}
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// etcd's JSON carries keys and values in base64.
-fn b64(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(B64[(n >> 18) as usize & 0x3f] as char);
-        out.push(B64[(n >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(n >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[n as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn b64_decode(s: &str, out: &mut Vec<u8>) -> Option<()> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        acc = (acc << 6) | val(c)? as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(())
 }
 
 #[cfg(test)]

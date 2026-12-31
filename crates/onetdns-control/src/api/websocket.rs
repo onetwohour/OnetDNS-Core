@@ -59,7 +59,7 @@ fn websocket_accept(key: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
     hasher.update(WEBSOCKET_GUID);
-    base64_standard(&hasher.finalize())
+    onetdns_core::to_base64(&hasher.finalize())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,46 +160,11 @@ pub(super) fn is_close(message: &[u8]) -> bool {
     message.first() == Some(&(0x80 | CLOSE))
 }
 
-/// 16 bytes in base64: 24 characters ending in `==`, the last 4 data bits zero.
+/// RFC 6455: 16 bytes in base64.
 fn websocket_key_valid(key: &str) -> bool {
-    fn sextet(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes = key.as_bytes();
-    bytes.len() == 24
-        && bytes.ends_with(b"==")
-        && bytes[..22].iter().all(|&byte| sextet(byte).is_some())
-        && sextet(bytes[21]).is_some_and(|last| last & 0x0f == 0)
-}
-
-fn base64_standard(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = *chunk.get(1).unwrap_or(&0);
-        let c = *chunk.get(2).unwrap_or(&0);
-        output.push(TABLE[(a >> 2) as usize] as char);
-        output.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            output.push(TABLE[(((b & 0x0f) << 2) | (c >> 6)) as usize] as char);
-        } else {
-            output.push('=');
-        }
-        if chunk.len() > 2 {
-            output.push(TABLE[(c & 0x3f) as usize] as char);
-        } else {
-            output.push('=');
-        }
-    }
-    output
+    key.len() == 24
+        && key.ends_with("==")
+        && onetdns_core::from_base64(key).is_some_and(|bytes| bytes.len() == 16)
 }
 
 #[cfg(test)]

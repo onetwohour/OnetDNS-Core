@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use onetdns_core::Snapshot;
-use onetdns_proto::Message;
+use onetdns_proto::{Message, RecordType};
 
 use super::dnssecfwd::ForwardValidateLayer;
 use super::layers::{
@@ -223,6 +223,13 @@ impl Recursive {
     }
 }
 // layer-order:end
+
+impl Chain {
+    pub(crate) fn precedes_zones(&self, key: &[u8], qtype: RecordType) -> bool {
+        self.ddr.as_ref().is_some_and(|ddr| ddr.takes(key))
+            || self.acme.is_some() && AcmeChallengeLayer::takes(key, qtype)
+    }
+}
 
 pub(crate) struct Renewal {
     cached: Arc<Cached>,

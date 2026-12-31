@@ -187,7 +187,8 @@ impl Rrsig {
     }
 
     pub fn rdata_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::new();
+        let signer = self.signer.as_uncompressed_wire().len();
+        let mut v = Vec::with_capacity(18 + signer + self.signature.len());
         v.extend_from_slice(&self.type_covered.to_be_bytes());
         v.push(self.algorithm);
         v.push(self.labels);

@@ -22,9 +22,12 @@ fn a_signed_mark_holds_only_for_the_text_it_was_made_for() {
     let written = |signed: bool| {
         let mut out = Vec::new();
         let mut text = ZoneText::new(&mut out);
-        text.push("$ORIGIN mark.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n")
+        text.push(|line| {
+            line.push_str("$ORIGIN mark.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n");
+        })
+        .unwrap();
+        text.push(|line| line.push_str("@ IN NS ns\nns IN A 192.0.2.1\n"))
             .unwrap();
-        text.push("@ IN NS ns\nns IN A 192.0.2.1\n").unwrap();
         let digest = text.finish(signed).unwrap();
         assert_eq!(digest, SourceDigest::of(&out));
         String::from_utf8(out).unwrap()

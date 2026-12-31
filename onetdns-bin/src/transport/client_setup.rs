@@ -302,10 +302,7 @@ impl Endpoints {
                 }
             }
         }
-        Ok(Some(format!(
-            "sdns://{}",
-            crate::tls_material::acme::b64url(&out)
-        )))
+        Ok(Some(format!("sdns://{}", onetdns_core::to_base64url(&out))))
     }
 
     /// Pins the topmost certificate, for clients that cannot validate the chain.
@@ -399,7 +396,7 @@ impl Endpoints {
             )]));
             payloads.push_str(&format!(
                 "<key>PayloadContent</key>\n<data>{}</data>\n",
-                &*crate::tls_material::acme::b64_std(der)
+                onetdns_core::to_base64(der)
             ));
             payloads.push_str(&payload_header(
                 &name,

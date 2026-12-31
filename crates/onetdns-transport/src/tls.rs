@@ -191,65 +191,6 @@ fn generate_der(hostname: &str, purpose: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Tl
     Ok((cert_der, key_der))
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(B64[(n >> 18) as usize & 0x3f] as char);
-        out.push(B64[(n >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(n >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[n as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        if c == b'=' {
-            break;
-        }
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
@@ -258,7 +199,7 @@ fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     while let Some(b) = rest.find(&begin) {
         let after = &rest[b + begin.len()..];
         let Some(e) = after.find(&end) else { break };
-        if let Some(der) = b64_decode(&after[..e]) {
+        if let Some(der) = onetdns_core::from_base64(&after[..e]) {
             out.push(der);
         }
         rest = &after[e + end.len()..];
@@ -277,7 +218,7 @@ fn key_der_from_pem(pem: &str) -> Option<Vec<u8>> {
 }
 
 fn der_to_pem(der: &[u8], label: &str) -> String {
-    let b64 = b64_encode(der);
+    let b64 = onetdns_core::to_base64(der);
     let mut body = String::new();
     for line in b64.as_bytes().chunks(64) {
         body.push_str(&String::from_utf8_lossy(line));

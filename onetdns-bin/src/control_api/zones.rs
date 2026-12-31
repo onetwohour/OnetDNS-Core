@@ -5,7 +5,7 @@ use onetdns_dnssec::{validate_rrset_in_zone, Dnskey, Ds, Rrsig};
 use onetdns_proto::{Name, Record, RecordType};
 
 use super::ControlDeps;
-use crate::zones::{zone_record_json, zone_records_without_closing_soa, Keeper, ZoneApplyResult};
+use crate::zones::{zone_record_json, Keeper, ZoneApplyResult};
 
 /// By origin: the store keeps no order.
 fn zones_json(store: &ZoneStore) -> String {
@@ -32,9 +32,9 @@ fn zones_json(store: &ZoneStore) -> String {
 }
 
 fn record_items(zone: &Zone) -> Vec<String> {
-    zone_records_without_closing_soa(zone)
-        .iter()
-        .map(zone_record_json)
+    zone.axfr()
+        .take(zone.record_count())
+        .map(|record| zone_record_json(&record))
         .collect()
 }
 

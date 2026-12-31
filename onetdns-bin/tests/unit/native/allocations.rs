@@ -55,6 +55,19 @@ fn each_answer_path_allocates_as_often_as_pinned() {
 }
 
 #[test]
+fn a_signed_answer_of_a_zone_allocates_nothing() {
+    use super::zones::wire::{asking, serving, zone};
+
+    let signed = zone("nsec.test", Some(onetdns_dnssec::sign::DenialMode::Nsec));
+    let server = serving(&[signed], vec![], false);
+    for name in ["alias.nsec.test", "nx.nsec.test"] {
+        let request = asking(name, RecordType::A, Some((1232, true)));
+        let packet = request.try_encode().unwrap();
+        assert_eq!(fewest(&server, &vec![packet; RUN]), 0, "{name}");
+    }
+}
+
+#[test]
 fn a_miss_allocates_as_often_as_pinned() {
     let lane = |parity| {
         let (server, _stats) = parity_server_recording(spawn_parity_authority(), parity);

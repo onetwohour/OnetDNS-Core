@@ -11,14 +11,12 @@ fn signed_ddns_fixture() -> (
     let signer = crate::zones::signing::ZoneSigningCtx::nsec(
         onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [21; 32]),
     );
-    let signed = onetdns_dnssec::sign::sign_zone_reusing(
-        &crate::zones::zone_records_without_closing_soa(&unsigned),
+    let signed = onetdns_dnssec::sign::sign_zone_with(
+        &unsigned.all_records().collect::<Vec<_>>(),
         &signer.signer,
         onetdns_core::unix_now() - 86_400,
         &onetdns_dnssec::sign::DenialMode::Nsec,
-        &[],
-    )
-    .records;
+    );
     let zone = onetdns_authority::Zone::from_records(signed)
         .unwrap()
         .with_home(unsigned.home().clone())
@@ -29,7 +27,7 @@ fn signed_ddns_fixture() -> (
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
         .with_ddns(vec!["127.0.0.0/8".parse().unwrap()], false);
     let mut settings = (*srv.authority.load()).clone();
-    settings.zone_signers = vec![(origin, signer)];
+    settings.zone_signers = Arc::new([signer].into_iter().collect());
     srv.replace_authority(settings);
     (store, srv, file)
 }
@@ -228,7 +226,7 @@ fn ddns_refuses_to_change_a_zone_signed_elsewhere() {
     .unwrap();
     let elsewhere = onetdns_dnssec::sign::ZoneSigner::generate(unsigned.origin().clone(), [22; 32]);
     let signed = onetdns_dnssec::sign::sign_zone_with(
-        &crate::zones::zone_records_without_closing_soa(&unsigned),
+        &unsigned.all_records().collect::<Vec<_>>(),
         &elsewhere,
         onetdns_core::unix_now(),
         &onetdns_dnssec::sign::DenialMode::Nsec,

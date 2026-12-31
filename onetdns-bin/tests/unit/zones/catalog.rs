@@ -213,12 +213,13 @@ fn served(zones: &ZoneState) -> (Vec<Name>, u32) {
 #[test]
 fn the_publisher_follows_zones_that_come_and_go() {
     let serials = CatalogSerials::beside(None);
-    let only_a = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
-    let stale = catalog_zone(&only_a, &n("catalog.test"), &serials, 1_700_000_000).unwrap();
+    let before = ["a.test", "c.test"].map(|origin| tiny_zone(origin, 1));
+    let before = onetdns_authority::ZoneStore::from_iter(before);
+    let stale = catalog_zone(&before, &n("catalog.test"), &serials, 1_700_000_000).unwrap();
     let stale_serial = stale.soa().serial;
     let zones = serving(
-        [tiny_zone("a.test", 1), tiny_zone("b.test", 1), stale]
-            .into_iter()
+        (before.zones().cloned())
+            .chain([tiny_zone("b.test", 1), stale])
             .collect(),
         serials,
     );
@@ -226,7 +227,7 @@ fn the_publisher_follows_zones_that_come_and_go() {
 
     publisher.check();
     let (members, serial) = served(&zones);
-    assert_eq!(members, sorted(&["a.test", "b.test"]));
+    assert_eq!(members, sorted(&["a.test", "b.test", "c.test"]));
     assert!(
         serial_gt(serial, stale_serial),
         "serial 이 오르지 않았습니다"
@@ -242,10 +243,15 @@ fn the_publisher_follows_zones_that_come_and_go() {
         .lock_recover()
         .journals
         .get(&n("catalog.test").canonical_key())
-        .and_then(|journal| journal.ixfr_records(stale_serial, catalog.soa_record()));
+        .and_then(|journal| journal.changes_since(stale_serial, catalog));
     let node = format!("{}.zones.catalog.test", catalog_member_id(&n("b.test")));
+    let member = ptr(&node, "b.test");
+    let mut rdata = Vec::new();
+    let member = member.on_wire(&mut rdata);
+    let has_member =
+        |changes: &Arc<[u8]>| onetdns_proto::walk::records(changes).any(|record| record == member);
     assert!(
-        ixfr.is_some_and(|mut records| records.any(|record| record == ptr(&node, "b.test"))),
+        ixfr.is_some_and(|changes| changes.iter().any(has_member)),
         "옛 serial 에서 받을 IXFR 차분이 없습니다"
     );
 
@@ -257,7 +263,7 @@ fn the_publisher_follows_zones_that_come_and_go() {
     );
     publisher.check();
     let (members, after_removal) = served(&zones);
-    assert_eq!(members, sorted(&["a.test"]));
+    assert_eq!(members, sorted(&["a.test", "c.test"]));
     assert!(
         serial_gt(after_removal, serial),
         "serial 이 오르지 않았습니다"

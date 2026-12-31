@@ -205,7 +205,7 @@ pub(crate) fn rsa_certificate(
         }
     }
 
-    let private = crate::trust::base64_decode(include_bytes!(
+    let private = onetdns_core::from_base64(include_bytes!(
         "../../../../testdata/rsa_test_private_key_2048.pk8.b64"
     ))
     .unwrap();

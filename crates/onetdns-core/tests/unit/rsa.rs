@@ -5,30 +5,11 @@ fn unhex(s: &str) -> Vec<u8> {
     crate::from_hex(s).unwrap()
 }
 
-fn b64_decode(input: &str) -> Vec<u8> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in input.as_bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = ALPHABET.iter().position(|&a| a == c).unwrap() as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    out
-}
-
 fn test_key_2048() -> TestRsaKey {
-    let der = b64_decode(include_str!(
+    let der = crate::from_base64(include_str!(
         "../../../../testdata/rsa_test_private_key_2048.pk8.b64"
-    ));
+    ))
+    .unwrap();
     TestRsaKey::from_pkcs8(&der).unwrap()
 }
 

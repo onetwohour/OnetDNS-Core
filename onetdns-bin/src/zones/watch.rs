@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_authority::source::{read_zone_file, SourceDigest};
+use onetdns_authority::source::SourceDigest;
 use onetdns_authority::ZoneStore;
 use onetdns_config::Config;
 use onetdns_core::fs::FileStamp;
@@ -114,7 +114,7 @@ fn look(path: &Path, seen: Option<(FileStamp, SourceDigest)>) -> Option<(FileSta
     let stamp = FileStamp::of(path).ok()?;
     let digest = match seen {
         Some((earlier, digest)) if stamp.unchanged_since(&earlier) => digest,
-        _ => SourceDigest::of(&read_zone_file(path).ok()??),
+        _ => SourceDigest::of_file(path).ok()??,
     };
     Some((stamp, digest))
 }

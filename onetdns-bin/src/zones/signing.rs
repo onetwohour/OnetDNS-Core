@@ -2,17 +2,22 @@ mod rollover;
 
 pub(crate) use rollover::rollover_restart;
 
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_core::fs::read_regular_text;
+use onetdns_authority::Zone;
+use onetdns_config::ZoneConfig;
+use onetdns_core::fs::{read_regular_text, sync_folders, Staged};
 use onetdns_core::signal::Signal;
-use onetdns_core::MutexExt;
-use onetdns_dnssec::sign::SignAlgorithm;
+use onetdns_core::{parallel, MutexExt};
+use onetdns_dnssec::sign::{SignAlgorithm, SIGNATURES_PER_THREAD};
+use onetdns_proto::Name;
 use zeroize::Zeroizing;
 
-use super::{zone_records_without_closing_soa, ZoneState};
-use crate::atomic_file::atomic_write_private;
+use super::ZoneState;
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
     zc.dnssec_key.clone().unwrap_or_else(|| {
@@ -21,12 +26,15 @@ pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBu
     })
 }
 
-pub(crate) fn zone_is_split_key(zc: &onetdns_config::ZoneConfig) -> bool {
-    if zc.dnssec_ksk.is_some() {
-        return true;
-    }
-    let base = zc.file.clone().unwrap_or_default();
-    std::path::PathBuf::from(format!("{}.ksk", base.display())).exists()
+fn ksk_path_for(zc: &ZoneConfig) -> PathBuf {
+    zc.dnssec_ksk.clone().unwrap_or_else(|| {
+        let base = zc.file.clone().unwrap_or_default();
+        PathBuf::from(format!("{}.ksk", base.display()))
+    })
+}
+
+pub(crate) fn zone_is_split_key(zc: &ZoneConfig) -> bool {
+    zc.dnssec_ksk.is_some() || ksk_path_for(zc).exists()
 }
 
 /// An existing key file carries its own.
@@ -57,12 +65,7 @@ pub(crate) fn spawn_resign_timer(
 
 /// A zone with no signature due stays under the serial its secondaries hold.
 fn resign_zones(zones: &ZoneState) {
-    let origins: Vec<onetdns_proto::Name> = zones
-        .signers
-        .load()
-        .iter()
-        .map(|(origin, _)| origin.clone())
-        .collect();
+    let origins: Vec<Name> = zones.signers.load().zones().cloned().collect();
     for origin in origins {
         // Read before the lock, old content or keys could overwrite a change made meanwhile.
         let mut ledger = zones.ledger.lock_recover();
@@ -73,8 +76,8 @@ fn resign_zones(zones: &ZoneState) {
         let Some(ctx) = zones.signer_of(zone) else {
             continue;
         };
-        let records = zone_records_without_closing_soa(zone);
-        if ctx.sign_reusing(&records, &records).new_signatures == 0 {
+        let records = zone.all_records().collect();
+        if ctx.plan(records, Some(zone)).is_unchanged() {
             continue;
         }
         let resigned = zones.apply(&mut ledger.journals, zone, "dnssec resign");
@@ -88,8 +91,39 @@ fn resign_zones(zones: &ZoneState) {
 }
 
 /// Key rolls and config changes swap this one handle.
-pub(crate) type SharedZoneSigners =
-    Arc<onetdns_core::SnapshotCell<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>>;
+pub(crate) type SharedZoneSigners = Arc<onetdns_core::SnapshotCell<ZoneSigners>>;
+
+#[derive(Default)]
+pub(crate) struct ZoneSigners(HashMap<Box<[u8]>, ZoneSigningCtx>);
+
+impl ZoneSigners {
+    pub(crate) fn load(zones: &[ZoneConfig]) -> Result<Self, String> {
+        let signed: Vec<&ZoneConfig> = zones.iter().filter(|zone| zone.dnssec_sign).collect();
+        create_missing_keys(&signed)?;
+        // A key takes at least as long to read as the fastest signature to make.
+        parallel::map(signed.len(), SIGNATURES_PER_THREAD, |at| {
+            load_zone_signer(signed[at])
+        })
+        .into_iter()
+        .collect()
+    }
+
+    pub(crate) fn of(&self, zone: &Name) -> Option<&ZoneSigningCtx> {
+        let mut key = [0; 255];
+        self.0.get(zone.canonical_key_into(&mut key)?)
+    }
+
+    fn zones(&self) -> impl Iterator<Item = &Name> {
+        self.0.values().map(|ctx| &ctx.signer.owner)
+    }
+}
+
+impl FromIterator<ZoneSigningCtx> for ZoneSigners {
+    fn from_iter<I: IntoIterator<Item = ZoneSigningCtx>>(signers: I) -> Self {
+        let keyed = |ctx: ZoneSigningCtx| (ctx.signer.owner.canonical_key().into(), ctx);
+        Self(signers.into_iter().map(keyed).collect())
+    }
+}
 
 pub(crate) type ZoneStoreHandle = Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>;
 
@@ -124,18 +158,14 @@ impl ZoneSigningCtx {
     }
 
     /// `previous` must be signed by this server: other signatures would go out unverified.
-    pub(crate) fn sign_reusing(
+    pub(crate) fn plan(
         &self,
-        records: &[onetdns_proto::Record],
-        previous: &[onetdns_proto::Record],
-    ) -> onetdns_dnssec::sign::Signed {
-        onetdns_dnssec::sign::sign_zone_reusing(
-            records,
-            &self.signer,
-            onetdns_core::unix_now(),
-            &self.mode,
-            previous,
-        )
+        records: Vec<onetdns_proto::Record>,
+        previous: Option<&Zone>,
+    ) -> onetdns_dnssec::sign::Plan<'_> {
+        let now = onetdns_core::unix_now();
+        let previous = previous.into_iter().flat_map(Zone::all_records);
+        onetdns_dnssec::sign::Plan::new(records, &self.signer, now, &self.mode, previous)
     }
 }
 
@@ -153,38 +183,77 @@ fn new_key_pem(algorithm: SignAlgorithm) -> Result<Zeroizing<String>, String> {
         .ok_or_else(|| "Could not convert a new DNSSEC key to PKCS#8".to_string())
 }
 
-/// `algorithm` applies only to a new key; an existing file carries its own.
-fn load_or_create_key_pem(
-    path: &std::path::Path,
-    label: &str,
-    algorithm: SignAlgorithm,
-) -> Result<Zeroizing<String>, String> {
-    match read_regular_text(path) {
-        Ok(pem) => return Ok(Zeroizing::new(pem)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "Could not read {label} DNSSEC key '{}': {error}",
-                path.display()
-            ));
-        }
-    }
-    let pem = new_key_pem(algorithm)?;
-    if let Err(e) = atomic_write_private(path, pem.as_bytes()) {
-        return Err(format!(
-            "Could not save {label} DNSSEC key '{}': {e}",
-            path.display()
-        ));
-    }
-    onetdns_core::info!(event = "dnssec.key_created", key_role = label, path = %path.display(), key_algorithm = algorithm.number(), "Generated and saved DNSSEC signing keys");
-    Ok(pem)
+struct KeyFiles {
+    zsk: PathBuf,
+    ksk: Option<PathBuf>,
 }
 
-/// A new key only when no rollover key is there, as validators have not seen it.
-fn load_active_zsk(
-    path: &std::path::Path,
-    algorithm: SignAlgorithm,
-) -> Result<Zeroizing<String>, String> {
+impl KeyFiles {
+    fn of(zone: &ZoneConfig) -> Self {
+        Self {
+            zsk: zsk_path_for(zone),
+            ksk: zone_is_split_key(zone).then(|| ksk_path_for(zone)),
+        }
+    }
+
+    fn with_roles(self) -> impl Iterator<Item = (PathBuf, &'static str)> {
+        std::iter::once((self.zsk, "ZSK")).chain(self.ksk.map(|ksk| (ksk, "KSK")))
+    }
+}
+
+fn create_missing_keys(zones: &[&ZoneConfig]) -> Result<(), String> {
+    let mut missing = BTreeMap::new();
+    for zone in zones {
+        let (algorithm, files) = (key_algorithm(zone)?, KeyFiles::of(zone));
+        recover_active_zsk(&files.zsk)?;
+        for (path, role) in files.with_roles() {
+            let exists = path.try_exists();
+            if !exists.map_err(|error| unread_key(role, &path, &error))? {
+                missing.insert(path, (role, algorithm));
+            }
+        }
+    }
+    let missing: Vec<_> = missing.into_iter().collect();
+    let unsaved = |(path, (role, _)): &(PathBuf, (&str, _)), error: &dyn std::fmt::Display| {
+        let path = path.display();
+        format!("Could not save {role} DNSSEC key '{path}': {error}")
+    };
+    let staged = parallel::map(missing.len(), SIGNATURES_PER_THREAD, |at| {
+        let key @ (path, (_, algorithm)) = &missing[at];
+        let pem = new_key_pem(*algorithm)?;
+        Staged::write(path, true, |file| file.write_all(pem.as_bytes()))
+            .map(|(staged, ())| staged)
+            .map_err(|error| unsaved(key, &error))
+    });
+    let staged: Vec<Staged> = staged.into_iter().collect::<Result<_, _>>()?;
+    for (key, file) in missing.iter().zip(&staged) {
+        file.flush().map_err(|error| unsaved(key, &error))?;
+    }
+    for (key, file) in missing.iter().zip(staged) {
+        file.put().map_err(|error| unsaved(key, &error))?;
+    }
+    sync_folders(missing.iter().map(|(path, _)| path.as_path()))
+        .map_err(|error| format!("Could not save new DNSSEC keys: {error}"))?;
+    for (path, (role, algorithm)) in &missing {
+        onetdns_core::info!(event = "dnssec.key_created", key_role = role, path = %path.display(), key_algorithm = algorithm.number(), "Generated and saved DNSSEC signing keys");
+    }
+    Ok(())
+}
+
+fn unread_key(role: &str, path: &Path, error: &std::io::Error) -> String {
+    format!(
+        "Could not read {role} DNSSEC key '{}': {error}",
+        path.display()
+    )
+}
+
+fn read_key(role: &str, path: &Path) -> Result<Zeroizing<String>, String> {
+    let pem = read_regular_text(path).map(Zeroizing::new);
+    pem.map_err(|error| unread_key(role, path, &error))
+}
+
+/// No new key when a rollover key is there, as validators have not seen it.
+fn recover_active_zsk(path: &Path) -> Result<(), String> {
     if rollover::recover_promotion(path).map_err(|e| {
         format!(
             "Could not put back the active ZSK '{}' that a stopped rollover moved: {e}",
@@ -200,7 +269,7 @@ fn load_active_zsk(
             path.display()
         ));
     }
-    load_or_create_key_pem(path, "ZSK", algorithm)
+    Ok(())
 }
 
 /// Different keys can share a key tag, so only the same key is already there.
@@ -212,25 +281,15 @@ fn is_new_key(
     key != active && !published.contains(key)
 }
 
-pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSigningCtx, String> {
+fn load_zone_signer(zc: &ZoneConfig) -> Result<ZoneSigningCtx, String> {
     use onetdns_dnssec::sign::{DenialMode, Nsec3Params, ZoneSigner};
-    let origin = onetdns_proto::Name::from_str(&zc.origin)
-        .map_err(|_| format!("Invalid DNS zone name: {}", zc.origin))?;
-    let base = zc.file.clone().unwrap_or_default();
-    let zsk_path = zc
-        .dnssec_key
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from(format!("{}.key", base.display())));
+    let origin =
+        Name::from_str(&zc.origin).map_err(|_| format!("Invalid DNS zone name: {}", zc.origin))?;
     let algorithm = key_algorithm(zc)?;
-    let zsk_pem = load_active_zsk(&zsk_path, algorithm)?;
-
-    let ksk_path = zc
-        .dnssec_ksk
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from(format!("{}.ksk", base.display())));
-    let split = zc.dnssec_ksk.is_some() || ksk_path.exists();
-    let signer = if split {
-        let ksk_pem = load_or_create_key_pem(&ksk_path, "KSK", algorithm)?;
+    let KeyFiles { zsk, ksk } = KeyFiles::of(zc);
+    let zsk_pem = read_key("ZSK", &zsk)?;
+    let signer = if let Some(ksk) = ksk {
+        let ksk_pem = read_key("KSK", &ksk)?;
         ZoneSigner::from_pkcs8_pems(zsk_pem.as_str(), Some(ksk_pem.as_str()), origin.clone())
             .ok_or_else(|| format!("DNS zone '{}' has a malformed ZSK or KSK", zc.origin))?
     } else {
@@ -272,10 +331,7 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
         })?);
         add(pem.as_str(), "pre-published next ZSK (dnssec_key_next)")?;
     }
-    for slot in [
-        rollover::next_path(&zsk_path),
-        rollover::prev_path(&zsk_path),
-    ] {
+    for slot in [rollover::next_path(&zsk), rollover::prev_path(&zsk)] {
         match read_regular_text(&slot) {
             Ok(pem) => {
                 let pem = Zeroizing::new(pem);
@@ -295,6 +351,12 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
     } else {
         signer.with_published_keys(published)
     };
+    if zc.dnssec_nsec3 && !onetdns_dnssec::sign::nsec3_fits(&origin) {
+        return Err(format!(
+            "The name of DNS zone '{}' leaves no room for the hashed names of NSEC3; remove `dnssec_nsec3`",
+            zc.origin
+        ));
+    }
     let mode = if zc.dnssec_nsec3 {
         DenialMode::Nsec3(Nsec3Params {
             iterations: zc.dnssec_nsec3_iterations,

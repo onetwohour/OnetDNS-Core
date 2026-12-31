@@ -1,4 +1,5 @@
 use super::*;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
 use crate::parse::parse_zone;
@@ -14,27 +15,36 @@ fn authoritative_storage_layout_stays_compact() {
 #[test]
 fn stored_record_packs_tag_and_value_without_losing_either() {
     let owner = Name::from_str("h.bench.test.").unwrap();
-    let address = Ipv6Addr::LOCALHOST;
     let records = [
         Record::new(owner.clone(), 3600, RData::A(Ipv4Addr::new(192, 0, 2, 7))),
-        Record::new(owner.clone(), u32::MAX, RData::A(Ipv4Addr::LOCALHOST)),
+        Record::new(owner.clone(), 1 << 30, RData::A(Ipv4Addr::LOCALHOST)),
         Record::new(owner.clone(), 300, RData::Ns(owner.clone())),
         Record::new(owner.clone(), 60, RData::Aaaa(Ipv6Addr::UNSPECIFIED)),
-        Record::new(owner.clone(), 60, RData::Aaaa(address)),
+        Record::new(owner.clone(), 60, RData::Aaaa(Ipv6Addr::LOCALHOST)),
         Record::new(owner.clone(), 400, RData::Txt(vec![b"x".to_vec()])),
     ];
-    let stored = stored(&records);
-    let addresses = [Ipv6Addr::UNSPECIFIED, address];
-    let others = [records[2].clone(), records[5].clone()];
+    let (stored, data) = stored(&records, data_bytes(&records).unwrap());
     for (held, record) in stored.iter().zip(&records) {
-        assert_eq!(held.rtype(), record.rtype, "아레나 없이 타입이 나와야 한다");
-        let mut whole = record.clone();
-        whole.ttl = whole.ttl.min(STORED_TTL_MAX);
-        assert_eq!(held.materialize(&owner, &addresses, &others), Some(whole));
-        let compact = matches!(record.rtype, RecordType::A | RecordType::AAAA);
-        assert_eq!(held.full(&others), (!compact).then_some(record));
-        assert!(!compact || held.ttl() == record.ttl.min(STORED_TTL_MAX));
+        assert_eq!(held.rtype(), record.rtype);
+        let ttl = match record.rtype {
+            RecordType::A | RecordType::AAAA => record.ttl.min(STORED_TTL_MAX),
+            _ => record.ttl,
+        };
+        let mut rdata = Vec::new();
+        assert_eq!(held.read(&data), (ttl, record.on_wire(&mut rdata).rdata));
     }
+    assert_eq!(data.len(), 2 * 16 + (6 + 14) + (6 + 2));
+}
+
+#[test]
+fn data_fills_the_length_field_and_no_more() {
+    let record = |last: usize| {
+        let mut strings = vec![vec![0; 255]; 255];
+        strings.push(vec![0; last]);
+        [Record::new(n("txt.test"), 60, RData::Txt(strings))]
+    };
+    assert_eq!(data_bytes(&record(254)), Ok(6 + 65_535));
+    assert!(data_bytes(&record(255)).is_err());
 }
 
 #[test]
@@ -55,6 +65,7 @@ fn owner_records_are_type_sorted_for_single_pass_rrset_writes() {
         "order.test",
     )
     .unwrap();
+    assert_eq!(zone.names.deepest(), 1);
     let owner = n("mixed.order.test");
     let records = zone.owner(&owner).unwrap();
     let types: Vec<u16> = records.iter().map(|record| record.rtype().0).collect();
@@ -95,7 +106,9 @@ fn bench_sorted_rrset_slice() {
                 let checksum = records
                     .iter()
                     .filter(|record| record.rtype() == RecordType::A)
-                    .fold(0u32, |sum, record| sum.wrapping_add(record.payload));
+                    .fold(0u32, |sum, record| {
+                        sum.wrapping_add(u32::from_ne_bytes(record.payload))
+                    });
                 black_box((count, checksum));
             }
             started.elapsed()
@@ -104,9 +117,9 @@ fn bench_sorted_rrset_slice() {
             let started = Instant::now();
             for _ in 0..ITERATIONS {
                 let rrset = stored_rrset(black_box(records), RecordType::A);
-                let checksum = rrset
-                    .iter()
-                    .fold(0u32, |sum, record| sum.wrapping_add(record.payload));
+                let checksum = rrset.iter().fold(0u32, |sum, record| {
+                    sum.wrapping_add(u32::from_ne_bytes(record.payload))
+                });
                 black_box((rrset.len(), checksum));
             }
             started.elapsed()

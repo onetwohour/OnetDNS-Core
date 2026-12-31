@@ -3,8 +3,11 @@ use std::net::Ipv4Addr;
 use onetdns_proto::{RData, Soa};
 
 use super::*;
-use crate::sign::{pick_denial_nsecs, sign_zone, ZoneSigner};
+use crate::sign::{
+    pick_denial_nsecs, sign_zone, sign_zone_with, DenialMode, Nsec3Params, ZoneSigner,
+};
 use crate::testing::{p256_key, sign};
+use crate::{hash_covers, nsec3_hash, Nsec3};
 
 const NOW: u64 = 1_700_000_000;
 
@@ -36,6 +39,51 @@ fn of_type(records: &[Record], rtype: RecordType) -> Vec<Record> {
         .filter(|record| record.rtype == rtype)
         .cloned()
         .collect()
+}
+
+#[test]
+fn an_nsec3_wildcard_answer_needs_only_the_cover_of_the_name_asked_for() {
+    let apex = name("example.test");
+    let qname = name("a.host.wild.example.test");
+    let signer = ZoneSigner::generate(apex.clone(), [44u8; 32]);
+    let owners = [
+        "example.test",
+        "*.wild.example.test",
+        "b.example.test",
+        "c.example.test",
+    ];
+    let records =
+        owners.map(|owner| Record::new(name(owner), 300, RData::A(Ipv4Addr::new(192, 0, 2, 44))));
+    let mode = DenialMode::Nsec3(Nsec3Params {
+        iterations: 0,
+        salt: vec![7],
+    });
+    let signed = sign_zone_with(&records, &signer, NOW, &mode);
+    let chain = of_type(&signed, RecordType::NSEC3);
+    let next_closer = nsec3_hash(&name("host.wild.example.test"), &[7], 0);
+    let (cover, others): (Vec<Record>, Vec<Record>) = chain.into_iter().partition(|record| {
+        let owner = onetdns_core::from_base32hex(record.name.labels().first().unwrap()).unwrap();
+        hash_covers(
+            &owner,
+            &Nsec3::from_record(record).unwrap().next_hashed,
+            &next_closer,
+        )
+    });
+    assert_eq!((cover.len(), others.len()), (1, 4));
+    let keys = [signer.dnskey()];
+    let zone = ZoneKeys {
+        apex: &apex,
+        keys: &keys,
+        now: NOW as u32,
+        nsec3_max_iterations: 0,
+    };
+    let proven = |records: &[Record]| {
+        let authorities = with_signatures(&signed, records);
+        let budget = &mut VerificationBudget::new();
+        wildcard_expansion_proof(&authorities, &qname, 3, &zone, budget).is_some()
+    };
+    assert!(proven(&cover));
+    assert!(!proven(&others));
 }
 
 #[test]

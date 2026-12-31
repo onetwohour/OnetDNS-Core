@@ -52,7 +52,9 @@ impl TsigKey {
     }
 
     pub fn from_base64(name: &str, secret_b64: &str) -> Option<TsigKey> {
-        Self::new(Name::from_str(name).ok()?, b64_decode(secret_b64)?)
+        let mut secret = Zeroizing::new(Vec::new());
+        onetdns_core::read_base64(&[secret_b64], &mut secret)?;
+        Self::new(Name::from_str(name).ok()?, std::mem::take(&mut *secret))
     }
 
     pub fn signature_bytes(&self) -> usize {
@@ -304,37 +306,6 @@ pub fn sign_subsequent(
     Ok(mac)
 }
 
-pub fn sign_response_subsequent(
-    msg: &mut Message,
-    key: &TsigKey,
-    now: u64,
-    prior_mac: &[u8],
-    request: &VerifiedTsig,
-) -> Result<Vec<u8>, ProtoError> {
-    let mut wire = msg.try_encode()?;
-    wire[0..2].copy_from_slice(&request.0.original_id.to_be_bytes());
-    let mac = compute_mac_timers(&wire, key, now, 300, prior_mac);
-    msg.additionals
-        .push(tsig_record(key, now, 300, &mac, request.0.original_id, 0));
-    Ok(mac)
-}
-
-pub fn sign_wire(
-    writer: &mut Writer,
-    key: &TsigKey,
-    now: u64,
-    request_mac: Option<&[u8]>,
-) -> Result<Vec<u8>, ProtoError> {
-    let mac = compute_mac(&writer.buf, key, now, 300, 0, &[], request_mac);
-    let original_id = writer
-        .buf
-        .get(0..2)
-        .map(|id| u16::from_be_bytes([id[0], id[1]]))
-        .unwrap_or(0);
-    append_tsig_wire(writer, key, now, 300, &mac, original_id, 0, &[])?;
-    Ok(mac)
-}
-
 pub fn sign_response_wire(
     writer: &mut Writer,
     key: &TsigKey,
@@ -344,22 +315,6 @@ pub fn sign_response_wire(
     let digest_wire = original_id_wire(&writer.buf, request.0.original_id);
     let mac = compute_mac(&digest_wire, key, now, 300, 0, &[], Some(request.0.mac()));
     append_tsig_wire(writer, key, now, 300, &mac, request.0.original_id, 0, &[])?;
-    Ok(mac)
-}
-
-pub fn sign_wire_subsequent(
-    writer: &mut Writer,
-    key: &TsigKey,
-    now: u64,
-    prior_mac: &[u8],
-) -> Result<Vec<u8>, ProtoError> {
-    let mac = compute_mac_timers(&writer.buf, key, now, 300, prior_mac);
-    let original_id = writer
-        .buf
-        .get(0..2)
-        .map(|id| u16::from_be_bytes([id[0], id[1]]))
-        .unwrap_or(0);
-    append_tsig_wire(writer, key, now, 300, &mac, original_id, 0, &[])?;
     Ok(mac)
 }
 
@@ -1056,74 +1011,6 @@ fn skip_record(wire: &[u8], i: usize) -> Option<usize> {
     let i = skip_name(wire, i)?;
     let rdlen = u16::from_be_bytes([*wire.get(i + 8)?, *wire.get(i + 9)?]) as usize;
     Some(i + 10 + rdlen)
-}
-
-pub fn b64_encode(data: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        out.push(A[(n >> 18 & 63) as usize] as char);
-        out.push(A[(n >> 12 & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            A[(n >> 6 & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            A[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some((c - b'A') as u32),
-            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut out = Zeroizing::new(Vec::new());
-    let mut chunk = [0u32; 4];
-    let mut n = 0;
-    for &b in &bytes {
-        if b == b'=' {
-            break;
-        }
-        chunk[n] = val(b)?;
-        n += 1;
-        if n == 4 {
-            let v = (chunk[0] << 18) | (chunk[1] << 12) | (chunk[2] << 6) | chunk[3];
-            out.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8]);
-            n = 0;
-        }
-    }
-    match n {
-        0 => {}
-        2 => {
-            let v = (chunk[0] << 18) | (chunk[1] << 12);
-            out.push((v >> 16) as u8);
-        }
-        3 => {
-            let v = (chunk[0] << 18) | (chunk[1] << 12) | (chunk[2] << 6);
-            out.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8]);
-        }
-        _ => return None,
-    }
-    Some(std::mem::take(&mut *out))
 }
 
 #[cfg(test)]

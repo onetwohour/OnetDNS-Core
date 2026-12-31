@@ -6,6 +6,7 @@ use hmac::{Mac, SimpleHmac};
 use onetdns_core::memory::Share;
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::{DeadlineTcp, SUSPECT_AFTER};
+use onetdns_core::{from_base64, to_base64};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -265,7 +266,7 @@ impl PgConn {
         }
         let mut nonce = [0u8; 18];
         onetdns_tls::sys::fill_random(&mut nonce);
-        let client_nonce = b64_encode(&nonce);
+        let client_nonce = to_base64(&nonce);
         let client_first_bare = format!("n={},r={}", saslprep(user), client_nonce);
         let initial = format!("n,,{client_first_bare}");
 
@@ -285,7 +286,7 @@ impl PgConn {
         if !r.starts_with(&client_nonce) {
             return Err("The server nonce does not contain the client nonce".into());
         }
-        let salt = b64_decode(&s).ok_or("Invalid Base64 password salt")?;
+        let salt = from_base64(&s).ok_or("Invalid Base64 password salt")?;
         if salt.is_empty() {
             return Err("The SCRAM password salt is empty".into());
         }
@@ -301,7 +302,7 @@ impl PgConn {
             .zip(client_sig.iter())
             .map(|(a, b)| a ^ b)
             .collect();
-        let client_final = format!("{client_final_bare},p={}", b64_encode(&proof));
+        let client_final = format!("{client_final_bare},p={}", to_base64(&proof));
         self.send(b'p', client_final.as_bytes())?;
 
         let (code, data) = self.recv_auth()?;
@@ -325,7 +326,7 @@ impl PgConn {
         let verifier = verifier.ok_or("SASLFinal response has no server signature")?;
         let server_key = hmac_sha256(&salted[..], b"Server Key");
         let server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
-        if b64_decode(verifier).as_deref() != Some(&server_sig[..]) {
+        if from_base64(verifier).as_deref() != Some(&server_sig[..]) {
             return Err(
                 "The authentication signature sent by the PostgreSQL server does not match; closing the connection".into(),
             );
@@ -519,65 +520,6 @@ fn pbkdf2_sha256(
         }
     }
     Some(t)
-}
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(B64[(n >> 18) as usize & 0x3f] as char);
-        out.push(B64[(n >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(n >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[n as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        if c == b'=' {
-            break;
-        }
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

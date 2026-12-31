@@ -15,23 +15,30 @@ fn records_are_given_in_canonical_order_each_once() {
 }
 
 #[test]
-fn transfer_messages_are_full_and_leave_room_for_what_is_added() {
-    let mut records = zone().axfr_records();
-    let soa = records.pop().unwrap();
-    records.extend((0..300u16).map(|index| Record {
-        name: n(&format!("r{index}.example.com")),
-        rdata: onetdns_proto::RData::Unknown(65280, vec![0; 1000]),
-        rtype: RecordType(65280),
-        ..soa.clone()
-    }));
-    records.push(soa);
-    let zone = Zone::from_records(records).unwrap();
-    let templates = zone.axfr_wire_templates().unwrap();
-    let room = MAX_DNS_WIRE_LEN - OPT - TSIG_ROOM;
-    assert!(templates.len() > 2);
-    assert!(templates.iter().all(|message| message.len() <= room));
-    let full = &templates[..templates.len() - 1];
-    assert!(full.iter().all(|message| message.len() > room - 4000));
+fn records_on_the_wire_are_those_that_were_read() {
+    let zone = zone();
+    let mut rdata = Vec::new();
+    let records = zone.axfr_records();
+    let expected = records.iter().map(|record| {
+        let mut wire = Vec::new();
+        record.on_wire(&mut rdata).append_to(&mut wire);
+        wire
+    });
+    let sent = zone.axfr().map(|record| {
+        let mut wire = Vec::new();
+        record.append_to(&mut wire);
+        assert_eq!(record.wire_bytes(), wire.len());
+        wire
+    });
+    assert_eq!(
+        sent.collect::<Vec<_>>(),
+        expected.collect::<Vec<_>>(),
+        "저장한 바이트가 레코드와 다릅니다"
+    );
+    let soa = zone.wire_soa().unwrap().wire_bytes();
+    let all: usize = zone.axfr().map(|record| record.wire_bytes()).sum();
+    assert_eq!(zone.wire_bytes(), all - soa);
+    assert_eq!(zone.record_count(), zone.axfr().count() - 1);
 }
 
 #[test]

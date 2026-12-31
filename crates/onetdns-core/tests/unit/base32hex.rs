@@ -39,7 +39,9 @@ fn an_array_takes_exactly_its_length() {
     let text = to_base32hex(&hash);
     assert_eq!(text.len(), 32);
     assert_eq!(from_base32hex_array::<20>(text.as_bytes()), Some(hash));
-    assert_eq!(from_base32hex_array::<20>(&text.as_bytes()[..31]), None);
+    for short in [24, 31] {
+        assert_eq!(from_base32hex_array::<20>(&text.as_bytes()[..short]), None);
+    }
     assert_eq!(
         from_base32hex_array::<20>(format!("{text}0").as_bytes()),
         None

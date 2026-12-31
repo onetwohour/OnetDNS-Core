@@ -1,10 +1,15 @@
+use crate::ascii::push_ascii;
+
 pub(crate) const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub fn push_hex(out: &mut String, bytes: &[u8]) {
     out.reserve(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    for bytes in bytes.chunks(32) {
+        let mut text = [[0; 2]; 32];
+        for (text, byte) in text.iter_mut().zip(bytes) {
+            *text = [byte >> 4, byte & 0x0f].map(|digit| DIGITS[usize::from(digit)]);
+        }
+        push_ascii(out, text[..bytes.len()].as_flattened());
     }
 }
 
@@ -14,49 +19,63 @@ pub fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub fn from_hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
+const VALUES: [u8; 256] = {
+    let mut values = [u8::MAX; 256];
+    let mut value = 0;
+    while value < DIGITS.len() {
+        values[DIGITS[value] as usize] = value as u8;
+        values[DIGITS[value].to_ascii_uppercase() as usize] = value as u8;
+        value += 1;
     }
-    let mut out = vec![0; text.len() / 2];
-    decode(&mut out, text, nibble)?;
+    values
+};
+
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    read_hex(&[text], &mut out)?;
     Some(out)
+}
+
+pub fn read_hex(parts: &[&str], out: &mut Vec<u8>) -> Option<()> {
+    out.reserve(parts.iter().map(|part| part.len()).sum::<usize>() / 2);
+    let mut high = None;
+    for part in parts {
+        let mut digits = part.as_bytes();
+        if let (Some(first), Some((&second, rest))) = (high, digits.split_first()) {
+            out.push(byte([first, second])?);
+            (high, digits) = (None, rest);
+        }
+        let (pairs, odd) = digits.as_chunks();
+        for &pair in pairs {
+            out.push(byte(pair)?);
+        }
+        high = odd.first().copied().or(high);
+    }
+    high.is_none().then_some(())
+}
+
+fn byte([high, low]: [u8; 2]) -> Option<u8> {
+    let (high, low) = (VALUES[usize::from(high)], VALUES[usize::from(low)]);
+    (high | low < 16).then_some(high << 4 | low)
 }
 
 pub fn from_hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
-    array(text, nibble)
-}
-
-pub fn from_lower_hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
-    array(text, lower_nibble)
-}
-
-fn array<const N: usize>(text: &str, nibble: fn(u8) -> Option<u8>) -> Option<[u8; N]> {
-    if text.len() != N.saturating_mul(2) {
+    let (pairs, []) = text.as_bytes().as_chunks() else {
+        return None;
+    };
+    let mut out = [0; N];
+    if pairs.len() != N {
         return None;
     }
-    let mut out = [0; N];
-    decode(&mut out, text, nibble)?;
+    for (out, &pair) in out.iter_mut().zip(pairs) {
+        *out = byte(pair)?;
+    }
     Some(out)
 }
 
-fn decode(out: &mut [u8], text: &str, nibble: fn(u8) -> Option<u8>) -> Option<()> {
-    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
-    Some(())
-}
-
-fn lower_nibble(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn nibble(digit: u8) -> Option<u8> {
-    lower_nibble(digit.to_ascii_lowercase())
+pub fn from_lower_hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let upper = text.bytes().any(|digit| digit.is_ascii_uppercase());
+    from_hex_array(text).filter(|_| !upper)
 }
 
 #[cfg(test)]

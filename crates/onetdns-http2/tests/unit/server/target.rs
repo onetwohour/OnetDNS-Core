@@ -1,5 +1,4 @@
 use super::*;
-use crate::server::testing::base64url_encode;
 
 #[test]
 fn doh_path_takes_the_token() {
@@ -27,14 +26,9 @@ fn doh_path_takes_the_token() {
 }
 
 #[test]
-fn base64url_roundtrip() {
-    let data = vec![0u8, 1, 2, 250, 255, 128, 64];
-    let enc = base64url_encode(&data);
-    assert_eq!(base64url_decode(enc.as_bytes()).unwrap(), data);
-    assert_eq!(base64url_decode(b"YWJj").unwrap(), b"abc");
-    assert_eq!(base64url_decode(b"YQ").unwrap(), b"a");
-    assert_eq!(base64url_decode(b"-_8").unwrap(), [0xfb, 0xff]);
-    assert!(base64url_decode(b"YQ==").is_none());
-    assert!(base64url_decode(b"A").is_none());
-    assert!(base64url_decode(b"YR").is_none());
+fn a_get_carries_its_query_in_unpadded_base64url() {
+    assert_eq!(get_dns_param(b"/q?a=1&dns=-_8"), Some(vec![0xfb, 0xff]));
+    for path in ["/q", "/q?dns=", "/q?dns=-_8=", "/q?dns=+/8", "/q?other=-_8"] {
+        assert_eq!(get_dns_param(path.as_bytes()), None, "{path}");
+    }
 }

@@ -1,11 +1,14 @@
-use onetdns_authority::source::{read_zone_file, SourceDigest, ZoneHome};
+use std::path::Path;
+
+use onetdns_authority::source::{SourceDigest, ZoneHome};
 use onetdns_authority::{budget, Zone, ZoneStore};
 use onetdns_control::ChangeError;
-use onetdns_core::memory::{Paid, Share};
+use onetdns_core::fs::Staged;
+use onetdns_core::memory::Share;
 use onetdns_core::SnapshotCell;
 use onetdns_proto::{RData, Record, RecordType};
 
-use crate::atomic_file::write_over;
+use crate::atomic_file::{change_together, failed_at};
 
 use super::keeper::Keeper;
 use super::signing::ZoneSigningCtx;
@@ -19,12 +22,6 @@ pub(crate) struct ZoneApplyResult {
     pub(crate) changed: bool,
     pub(crate) persisted: bool,
     pub(crate) signed: bool,
-}
-
-pub(crate) fn zone_records_without_closing_soa(zone: &Zone) -> Vec<Record> {
-    let mut recs = zone.axfr_records();
-    recs.pop();
-    recs
 }
 
 /// Otherwise secondaries would not notice the change.
@@ -44,20 +41,12 @@ pub(super) fn bump_soa_serial_if_needed(recs: &mut [Record], old_serial: Option<
 
 /// Does not stop an outside write that lands between this check and the write.
 pub(super) fn ensure_zone_file_unchanged(
-    path: &std::path::Path,
+    path: &Path,
     base: Option<&Zone>,
 ) -> Result<(), ChangeError> {
-    read_unchanged(path, base).map(drop)
-}
-
-fn read_unchanged(
-    path: &std::path::Path,
-    base: Option<&Zone>,
-) -> Result<Option<Paid<Vec<u8>>>, ChangeError> {
-    let bytes = read_zone_file(path).map_err(ChangeError::Failed)?;
-    let digest = bytes.as_ref().map(|bytes| SourceDigest::of(bytes));
+    let digest = SourceDigest::of_file(path).map_err(ChangeError::Failed)?;
     if digest == base.and_then(Zone::source_digest) {
-        return Ok(bytes);
+        return Ok(());
     }
     Err(ChangeError::Refused(format!(
         "The DNS zone file was changed outside this server after it was last loaded, so the change was not saved. The file is reloaded shortly; retry after that: {}",
@@ -65,26 +54,32 @@ fn read_unchanged(
     )))
 }
 
-pub(super) fn persist_zone(
-    base: Option<&Zone>,
-    zone: Zone,
-    signed: bool,
-) -> Result<Zone, ChangeError> {
-    let Some(path) = zone.home().file.clone() else {
-        return Ok(zone);
-    };
-    let previous = read_unchanged(&path, base)?;
-    let previous = previous.as_ref().map(|previous| previous.as_slice());
-    let digest = write_over(&path, previous, |file| {
-        write_zone_text(&zone, signed, file, &budget::share())
+pub(super) struct ZoneSave<'a> {
+    pub(super) zone: &'a Zone,
+    pub(super) path: &'a Path,
+    pub(super) base: Option<&'a Zone>,
+    pub(super) signed: bool,
+}
+
+pub(super) fn save_zones(saves: &[ZoneSave]) -> Result<Vec<Zone>, ChangeError> {
+    let saved = change_together(
+        saves,
+        |save| {
+            let write =
+                |file: &mut _| write_zone_text(save.zone, save.signed, file, &budget::share());
+            let (staged, digest) = Staged::write(save.path, false, write)
+                .map_err(|error| failed_at(save.path, &error))?;
+            Ok((staged, save.zone.clone().with_source_digest(digest)))
+        },
+        |save| ensure_zone_file_unchanged(save.path, save.base),
+        |path, saved| ensure_zone_file_unchanged(path, Some(saved)).is_ok(),
+    );
+    saved.map_err(|error| match error {
+        ChangeError::Failed(error) => {
+            ChangeError::Failed(format!("Could not save the DNS zone file: {error}"))
+        }
+        refused => refused,
     })
-    .map_err(|error| {
-        ChangeError::Failed(format!(
-            "Could not save the DNS zone file: {}: {error}",
-            path.display()
-        ))
-    })?;
-    Ok(zone.with_source_digest(digest))
 }
 
 fn write_zone_text(
@@ -99,25 +94,16 @@ fn write_zone_text(
     Ok(digest)
 }
 
-/// `records` leaves out the closing SOA.
-#[derive(Clone, Copy)]
-pub(crate) struct Replaced<'a> {
-    pub(crate) zone: &'a Zone,
-    pub(crate) records: &'a [Record],
-}
-
 /// A zone signed elsewhere is taken as given: moving its serial would break its signature.
 fn rebuild_zone(
     mut recs: Vec<Record>,
-    replaced: Option<Replaced<'_>>,
+    replaced: Option<&Zone>,
     signer: Option<&ZoneSigningCtx>,
 ) -> Result<Zone, ChangeError> {
-    let old_serial = replaced.map(|old| old.zone.soa().serial);
+    let old_serial = replaced.map(|old| old.soa().serial);
     if let Some(ctx) = signer {
         bump_soa_serial_if_needed(&mut recs, old_serial);
-        recs = ctx
-            .sign_reusing(&recs, replaced.map(|old| old.records).unwrap_or_default())
-            .records;
+        recs = ctx.plan(recs, replaced).sign();
     } else if has_apex_dnskey(&recs) {
         if let (Some(new), Some(old)) = (soa_serial(&recs), old_serial) {
             if !serial_gt(new, old) {
@@ -158,14 +144,25 @@ pub(crate) fn change_zone(
     journals: &mut ZoneJournalMap,
     records: Vec<Record>,
     home: ZoneHome,
-    replaced: Option<Replaced<'_>>,
+    replaced: Option<&Zone>,
     signer: Option<&ZoneSigningCtx>,
 ) -> Result<ZoneApplyResult, ChangeError> {
-    let zone = rebuild_zone(records, replaced, signer)?.with_home(home);
-    let zone = persist_zone(replaced.map(|old| old.zone), zone, signer.is_some())?;
+    let mut zone = rebuild_zone(records, replaced, signer)?.with_home(home);
+    if let Some(path) = zone.home().file.clone() {
+        let save = ZoneSave {
+            zone: &zone,
+            path: &path,
+            base: replaced,
+            signed: signer.is_some(),
+        };
+        if let Some(saved) = save_zones(&[save])?.pop() {
+            zone = saved;
+        }
+    }
     let (origin, serial) = (zone.origin().to_ascii_lower(), zone.soa().serial);
     let persisted = zone.home().file.is_some();
-    let records = swap_zone_journaled(store, journals, zone, replaced);
+    let records = zone.record_count() - 1;
+    swap_zone_journaled(store, journals, zone, replaced);
     Ok(ZoneApplyResult {
         origin,
         serial,
@@ -180,18 +177,13 @@ pub(super) fn swap_zone_journaled(
     store: &SnapshotCell<ZoneStore>,
     journals: &mut ZoneJournalMap,
     zone: Zone,
-    replaced: Option<Replaced<'_>>,
-) -> usize {
-    let new_recs = zone_records_without_closing_soa(&zone);
-    let key = zone.origin().canonical_key();
-    swap_zone(store, journals, zone);
+    replaced: Option<&Zone>,
+) {
+    swap_zone(store, journals, zone.clone());
     if let Some(old) = replaced {
-        journals
-            .entry(key)
-            .or_default()
-            .record(old.records, &new_recs);
+        let journal = journals.entry(zone.origin().canonical_key()).or_default();
+        journal.record(old, &zone);
     }
-    new_recs.len().saturating_sub(1)
 }
 
 impl ZoneState {
@@ -200,11 +192,7 @@ impl ZoneState {
         if Keeper::of(zone) != Keeper::Config {
             return None;
         }
-        self.signers
-            .load()
-            .iter()
-            .find(|(origin, _)| origin.eq_ignore_case(zone.origin()))
-            .map(|(_, ctx)| ctx.clone())
+        self.signers.load().of(zone.origin()).cloned()
     }
 
     pub(super) fn apply(
@@ -214,17 +202,12 @@ impl ZoneState {
         change: &str,
     ) -> Result<ZoneApplyResult, ChangeError> {
         let store = self.store.load();
-        let old = store.zone_exact(zone.origin());
-        let old_records = old.map(zone_records_without_closing_soa);
-        let replaced = old
-            .zip(old_records.as_deref())
-            .map(|(zone, records)| Replaced { zone, records });
         let applied = change_zone(
             &self.store,
             journals,
-            zone_records_without_closing_soa(zone),
+            zone.all_records().collect(),
             zone.home().clone(),
-            replaced,
+            store.zone_exact(zone.origin()),
             self.signer_of(zone).as_ref(),
         )?;
         self.notify.enqueue(zone.origin(), applied.serial);

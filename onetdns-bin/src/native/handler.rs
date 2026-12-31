@@ -14,7 +14,7 @@ use onetdns_runtime::{answer_limit, encode_for, observe, Handler, Now, RequestCt
 
 use crate::cache::wire::{scan_query, ScannedQuery};
 use crate::cache::WireHit;
-use crate::native::authority::{write_signed, TsigContext};
+use crate::native::authority::{write_signed, Transfer, TsigContext};
 use crate::native::net::{aside, LaneNet};
 use crate::native::observe::{
     note_dropped, scanned_query_flags, tap, wire_rcode, wire_response_flags, wire_size, QueryLog,
@@ -57,28 +57,22 @@ impl Handler for NativeServer {
             return false;
         };
         let log = QueryLog::until_sent(self.events(), received);
+        let features = self.features.load();
         let mut send = |wire: &[u8]| {
             let sent = emit(wire);
             if sent {
                 log.sent(wire);
+                tap(&features, ctx, received, wire);
             } else {
                 log.cut();
             }
             sent
         };
-        if let Some(sent) = self.handle_cached_axfr_wire(&log, &request, ctx, out, &mut send) {
-            return sent;
+        match self.admit_transfer(&log, &features, &request, ctx) {
+            Some(Ok(transfer)) => transfer.send(&request, out, &mut send),
+            Some(Err(reply)) => send(encode_for(ctx.transport, &request, &reply, out)),
+            None => false,
         }
-        let features = self.features.load();
-        self.emit_transfer(&log, &features, &request, ctx, &mut |message| {
-            let wire = encode_for(ctx.transport, &request, &message, out);
-            let sent = send(wire);
-            if sent {
-                tap(&features, ctx, received, wire);
-            }
-            sent
-        })
-        .is_some()
     }
 
     fn lane<'a>(
@@ -465,14 +459,13 @@ impl NativeServer {
         ControlFlow::Break(true)
     }
 
-    pub(super) fn emit_transfer(
+    fn admit_transfer(
         &self,
         log: &QueryLog,
         features: &NativeFeatures,
         request: &Message,
         ctx: &RequestCtx,
-        emit: &mut dyn FnMut(Message) -> bool,
-    ) -> Option<()> {
+    ) -> Option<Result<Transfer, Message>> {
         let client = self.identify(ctx, Some(request));
         let acl = self.acl.check(&client);
         if let AclDecision::Drop(reason) = acl {
@@ -481,18 +474,17 @@ impl NativeServer {
         }
         let filter = self.filter.load();
         let client = filter.client(client);
-        // These skip `postprocess`, and the transfer is signed as it is built.
-        let recursion_available = features.recursion_available(request.header.opcode);
-        let mut reply = |mut response: Message| {
-            response.header.recursion_available = recursion_available;
-            emit(response).then_some(())
+        let refuse = |mut response: Message| {
+            response.header.recursion_available =
+                features.recursion_available(request.header.opcode);
+            Some(Err(response))
         };
         let edns = match negotiate_edns(request, features.edns_buffer) {
             Ok(edns) => edns,
-            Err(badvers) => return reply(badvers),
+            Err(badvers) => return refuse(badvers),
         };
         if request.questions[0].qclass != DnsClass::IN {
-            return reply(edns_error_resp(
+            return refuse(edns_error_resp(
                 request,
                 ResponseCode::FormErr,
                 features.edns_buffer,
@@ -508,7 +500,7 @@ impl NativeServer {
                 onetdns_proto::ede_code::PROHIBITED,
                 "access denied by ACL",
             );
-            return reply(finalize(error_resp(request, ResponseCode::Refused), edns));
+            return refuse(finalize(error_resp(request, ResponseCode::Refused), edns));
         }
         if self.rate_limiters.check(&client) == RateDecision::Throttle {
             log.rec_rc(
@@ -525,8 +517,8 @@ impl NativeServer {
                 onetdns_proto::ede_code::PROHIBITED,
                 "query rate limit exceeded",
             );
-            return reply(finalize(error_resp(request, ResponseCode::ServFail), edns));
+            return refuse(finalize(error_resp(request, ResponseCode::ServFail), edns));
         }
-        self.handle_axfr(log, request, ctx, &client, edns, emit)
+        Some(self.open_transfer(log, request, ctx, &client, edns))
     }
 }

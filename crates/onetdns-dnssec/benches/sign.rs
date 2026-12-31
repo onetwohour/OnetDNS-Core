@@ -4,7 +4,9 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, SignAlgorithm, ZoneSigner};
+use onetdns_dnssec::sign::{
+    sign_zone_with, DenialMode, Nsec3Params, Plan, SignAlgorithm, ZoneSigner,
+};
 use onetdns_proto::{Name, RData, Record, Soa};
 
 struct TrackingAllocator;
@@ -163,14 +165,8 @@ fn incremental(origin: &Name, signer: &ZoneSigner) {
 
     for round in 1..=3 {
         let started = Instant::now();
-        let out = onetdns_dnssec::sign::sign_zone_reusing(
-            &changed,
-            signer,
-            1_700_000_060,
-            &mode,
-            &signed,
-        )
-        .records;
+        let previous = signed.iter().cloned();
+        let out = Plan::new(changed.clone(), signer, 1_700_000_060, &mode, previous).sign();
         let secs = started.elapsed().as_secs_f64();
         println!(
             "resign_round{round}_secs,{secs:.3},records_out,{}",

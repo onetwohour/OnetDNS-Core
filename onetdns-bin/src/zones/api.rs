@@ -4,30 +4,28 @@ use onetdns_config::Config;
 use onetdns_control::ChangeError;
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_dnssec::sign::made_by_signing;
-use onetdns_proto::{Name, RData, Record, RecordType};
+use onetdns_proto::walk::WireRecord;
+use onetdns_proto::{Labels, Name, RData, RecordType};
 
 use super::edit::ensure_zone_file_unchanged;
 use super::keeper::{named_in_config, Keeper};
 use super::sources::dir_source_name;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
-use super::{
-    remove_zones, serial_gt, zone_records_without_closing_soa, ZoneApplyResult, ZoneLedger,
-    ZoneState,
-};
+use super::{remove_zones, serial_gt, ZoneApplyResult, ZoneLedger, ZoneState};
 use crate::config::config_write_lock;
 
-pub(crate) fn zone_record_value(record: &Record) -> String {
-    onetdns_authority::rdata_text(&record.rdata)
-}
-
-/// Absolute, as the record delete API reads a name without the dot as relative.
-pub(crate) fn zone_record_json(record: &Record) -> String {
+/// The name is absolute, as the record delete API reads one without the dot as relative.
+pub(crate) fn zone_record_json(record: &WireRecord) -> String {
+    let mut name = String::new();
+    if let Some(labels) = Labels::from_uncompressed_wire(record.owner) {
+        let _ = labels.write_text(&mut name);
+    }
     format!(
         "{{\"name\":{},\"type\":{},\"ttl\":{},\"value\":{}}}",
-        onetdns_core::json::escape(&format!("{}.", record.name.to_ascii_lower())),
+        onetdns_core::json::escape(&name),
         onetdns_core::json::escape(&record.rtype.text()),
         record.ttl,
-        onetdns_core::json::escape(&zone_record_value(record))
+        onetdns_core::json::escape(&onetdns_authority::rdata_text(record))
     )
 }
 
@@ -155,9 +153,7 @@ impl ZoneState {
             Some(served) => Ok(ZoneApplyResult {
                 origin: served.origin().to_ascii_lower(),
                 serial: served.soa().serial,
-                records: zone_records_without_closing_soa(served)
-                    .len()
-                    .saturating_sub(1),
+                records: served.record_count() - 1,
                 changed: false,
                 persisted: served.home().file.is_some(),
                 signed,
@@ -259,7 +255,7 @@ impl ZoneState {
             for record in added.iter() {
                 self.refuse_signing_type(served, record.rtype)?;
             }
-            let mut records = zone_records_without_closing_soa(served);
+            let mut records: Vec<_> = served.all_records().collect();
             records.extend(added.into_records());
             let given = Zone::from_records(records)
                 .map_err(invalid)?
@@ -287,14 +283,14 @@ impl ZoneState {
         let at = onetdns_authority::parse_name(owner, &name)
             .map_err(|_| format!("Invalid DNS name: {owner}"))?;
         let data = value
-            .map(|value| onetdns_authority::parse_rdata_text(&wanted.text(), value, &name))
+            .map(|value| onetdns_authority::parse_rdata_text(wanted, value, &name))
             .transpose()
             .map_err(|error| format!("Invalid DNS record: {error}"))?
             .map(|rdata| rdata.canonical());
         self.edit(runtime_cfg, |cfg, ledger, store| {
             let served = served(store, &name)?;
             self.refuse_signing_type(served, wanted)?;
-            let mut records = zone_records_without_closing_soa(served);
+            let mut records: Vec<_> = served.all_records().collect();
             let held = records.len();
             records.retain(|record| {
                 record.rtype != wanted

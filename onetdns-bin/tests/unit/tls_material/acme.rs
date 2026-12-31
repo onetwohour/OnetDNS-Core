@@ -1,15 +1,6 @@
 use super::*;
 
 #[test]
-fn b64url_no_padding() {
-    assert_eq!(b64url(b"abc"), "YWJj");
-    assert_eq!(b64url(b"a"), "YQ");
-    assert_eq!(b64url(b"ab"), "YWI");
-
-    assert_eq!(b64url(&[0xfb, 0xff]), "-_8");
-}
-
-#[test]
 fn jwk_is_canonical_and_thumbprint_stable() {
     let k = AccountKey::generate();
     let jwk = k.jwk_json();
@@ -75,12 +66,11 @@ fn jws_structure_and_signature_verifies() {
     use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
     let vk: VerifyingKey = *k.signing.verifying_key();
     let signing_input = format!("{protected}.{payload}");
-    let sig_bytes = b64_decode(&sig.replace('-', "+").replace('_', "/")).unwrap();
+    let sig_bytes = onetdns_core::from_base64url(sig).unwrap();
     let signature = Signature::from_slice(sig_bytes.as_slice()).unwrap();
     assert!(vk.verify(signing_input.as_bytes(), &signature).is_ok());
 
-    let mut hdr_bytes = b64_decode(protected).unwrap();
-    let hdr = String::from_utf8(std::mem::take(&mut *hdr_bytes)).unwrap();
+    let hdr = String::from_utf8(onetdns_core::from_base64url(protected).unwrap()).unwrap();
     assert!(hdr.contains("\"alg\":\"ES256\"") && hdr.contains("\"jwk\""));
 }
 
@@ -107,7 +97,7 @@ fn reply(status: &str, headers: &str, body: &str) -> String {
 
 fn signed_nonce(body: &[u8]) -> Option<String> {
     let jws = json::parse(std::str::from_utf8(body).ok()?).ok()?;
-    let protected = b64_decode(jws.get("protected")?.as_str()?)?;
+    let protected = onetdns_core::from_base64url(jws.get("protected")?.as_str()?)?;
     let header = json::parse(std::str::from_utf8(&protected).ok()?).ok()?;
     Some(header.get("nonce")?.as_str()?.to_string())
 }

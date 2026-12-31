@@ -5,21 +5,18 @@ use onetdns_authority::source::{SourceDigest, ZoneHome};
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::{Config, ZoneConfig};
 use onetdns_core::memory::Paid;
-use onetdns_proto::Name;
+use onetdns_dnssec::sign::{Batch, Plan};
+use onetdns_proto::{Name, Record};
 
 use super::catalog::{build_catalog, served_catalog, CatalogSerials, Issued};
-use super::edit::{
-    bump_soa_serial_if_needed, ensure_zone_file_unchanged, persist_zone,
-    zone_records_without_closing_soa,
-};
+use super::edit::{bump_soa_serial_if_needed, save_zones, ZoneSave};
 use super::keeper::{named_in_config, Keeper};
 use super::ledger::SourceEntry;
 use super::secondary::{is_member, is_transferred, load_secondary_cache};
-use super::signing::{ds_record_text, ZoneSigningCtx};
+use super::signing::{ds_record_text, ZoneSigners, ZoneSigningCtx};
 use super::sources::RunningSource;
 use super::tsig::TsigKeys;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
-use crate::atomic_file::change_together;
 
 /// Nothing outside it changed yet.
 pub(crate) struct ZoneBuild {
@@ -46,28 +43,20 @@ struct Unsaved {
 impl ZoneBuild {
     /// On failure, the files saved before the one that failed are put back.
     pub(crate) fn save(self) -> Result<SavedZones, String> {
-        let unsaved: Vec<(&Zone, &Path, bool)> = self
+        let unsaved: Vec<ZoneSave> = self
             .unsaved
             .iter()
             .filter_map(|unsaved| {
                 let zone = self.store.zone_exact(&unsaved.origin)?;
-                Some((zone, zone.home().file.as_deref()?, unsaved.signed))
+                Some(ZoneSave {
+                    zone,
+                    path: zone.home().file.as_deref()?,
+                    base: Some(zone),
+                    signed: unsaved.signed,
+                })
             })
             .collect();
-        // Checked first, so a file edited outside stops the save before any file changes.
-        for &(zone, path, signed) in &unsaved {
-            ensure_zone_file_unchanged(path, Some(zone))
-                .map_err(|error| not_saved(zone, signed, &error))?;
-        }
-        let saved = change_together(
-            &unsaved,
-            |&(_, path, _)| path,
-            |&(zone, _, signed)| {
-                persist_zone(Some(zone), zone.clone(), signed)
-                    .map_err(|error| not_saved(zone, signed, &error))
-            },
-            |path, saved| ensure_zone_file_unchanged(path, Some(saved)).is_ok(),
-        )?;
+        let saved = save_zones(&unsaved).map_err(|error| error.to_string())?;
         let store = if saved.is_empty() {
             self.store
         } else {
@@ -81,22 +70,10 @@ impl ZoneBuild {
     }
 }
 
-fn not_saved(zone: &Zone, signed: bool, error: &onetdns_control::ChangeError) -> String {
-    format!(
-        "Could not save DNS zone '{}' {}: {error}",
-        zone.origin().to_ascii_lower(),
-        if signed {
-            "signed again"
-        } else {
-            "without its DNSSEC records"
-        }
-    )
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Served<'a> {
     pub(crate) store: &'a ZoneStore,
-    pub(crate) signers: &'a [(Name, ZoneSigningCtx)],
+    pub(crate) signers: &'a ZoneSigners,
 }
 
 impl<'a> Served<'a> {
@@ -106,24 +83,18 @@ impl<'a> Served<'a> {
             .store
             .zone_exact(origin)
             .filter(|zone| zone.source_name().is_none())?;
-        let signer = self
-            .signers
-            .iter()
-            .find(|(signed, _)| signed.eq_ignore_case(origin))
-            .map(|(_, ctx)| ctx);
-        Some((zone, signer))
+        Some((zone, self.signers.of(origin)))
     }
 }
 
 pub(crate) fn build_zone_store(
     cfg: &Config,
     tsig_keys: &TsigKeys,
-    zone_signers: &[(Name, ZoneSigningCtx)],
+    zone_signers: &ZoneSigners,
     current: Served<'_>,
     sources: Vec<(Arc<RunningSource>, Vec<Zone>)>,
     catalog_serials: &CatalogSerials,
 ) -> Result<ZoneBuild, String> {
-    let zonemd = ZonemdPolicy::of(cfg);
     let (transferred, found): (Vec<&Zone>, Vec<&Zone>) = current
         .store
         .zones()
@@ -137,17 +108,12 @@ pub(crate) fn build_zone_store(
     let mut zones: Vec<Zone> = found.into_iter().cloned().collect();
     zones.extend(sources.iter().flat_map(|(_, given)| given).cloned());
     zones.extend(transferred.into_iter().cloned());
-    let mut unsaved = Vec::new();
+    let mut configured = ConfiguredZones::new(zone_signers, current, ZonemdPolicy::of(cfg));
     for config in &cfg.zones {
-        let (zone, saved) = configured_zone(config, zone_signers, zonemd, current)?;
-        if !saved {
-            unsaved.push(Unsaved {
-                origin: zone.origin().clone(),
-                signed: config.dnssec_sign,
-            });
-        }
-        zones.push(zone);
+        configured.add(config)?;
     }
+    configured.sign()?;
+    zones.extend(configured.zones);
     for secondary in &cfg.secondary {
         if let Some(zone) = saved_secondary_zone(secondary, cfg, tsig_keys, current.store) {
             zones.push(zone);
@@ -181,7 +147,7 @@ pub(crate) fn build_zone_store(
         store,
         sources,
         catalog,
-        unsaved,
+        unsaved: configured.unsaved,
     })
 }
 
@@ -270,115 +236,152 @@ impl<'c> ZoneFile<'c> {
     }
 }
 
-fn configured_signer<'s>(
+fn configured_signer<'a>(
     config: &ZoneConfig,
     origin: &Name,
-    zone_signers: &'s [(Name, ZoneSigningCtx)],
-) -> Result<Option<&'s ZoneSigningCtx>, String> {
+    signers: &'a ZoneSigners,
+) -> Result<Option<&'a ZoneSigningCtx>, String> {
     if !config.dnssec_sign {
         return Ok(None);
     }
-    zone_signers
-        .iter()
-        .find(|(signed, _)| signed.eq_ignore_case(origin))
-        .map(|(_, signer)| Some(signer))
-        .ok_or_else(|| {
-            format!(
-                "Could not prepare the signing keys for DNS zone '{}'",
-                config.origin
-            )
-        })
+    signers.of(origin).map(Some).ok_or_else(|| {
+        format!(
+            "Could not prepare the signing keys for DNS zone '{}'",
+            config.origin
+        )
+    })
 }
 
-/// False when the file does not hold the zone as it is returned.
-fn configured_zone(
-    config: &ZoneConfig,
-    zone_signers: &[(Name, ZoneSigningCtx)],
+struct ConfiguredZones<'a> {
+    signers: &'a ZoneSigners,
+    current: Served<'a>,
     zonemd: ZonemdPolicy,
-    current: Served<'_>,
-) -> Result<(Zone, bool), String> {
-    let file = ZoneFile::read(config)?;
-    let signer = configured_signer(config, &file.origin, zone_signers)?;
-    let held = current.configured(&file.origin);
-    let unchanged = held.filter(|(zone, signed_with)| {
-        zone.source_digest() == Some(file.digest)
-            && match (signed_with, signer) {
-                (None, None) => true,
-                (Some(before), Some(now)) => before.signs_like(now),
-                _ => false,
-            }
-    });
-    if let Some((zone, _)) = unchanged {
-        file.check(zone, zonemd)?;
-        return Ok((zone.clone().with_home(file.home()), true));
-    }
-    // Before signing computes the digest again.
-    let zone = file.parse(zonemd)?;
-    let (zone, saved) = match signer {
-        Some(ctx) => {
-            let signed = sign_configured(zone, ctx, held, file.marked)
-                .map_err(|error| format!("Could not sign DNS zone '{}': {error}", config.origin))?;
-            ctx.log_signed();
-            signed
-        }
-        // Any other file may hold a zone signed elsewhere, which is served as written.
-        None if file.marked => {
-            let served = held.map(|(held, _)| held.soa().serial);
-            let zone = unsign_configured(zone, served).map_err(|error| {
-                format!(
-                    "Could not remove the DNSSEC records from DNS zone '{}': {error}",
-                    config.origin
-                )
-            })?;
-            (zone, false)
-        }
-        None => (zone, true),
-    };
-    onetdns_core::info!(event = "authority.zones_loaded_config", origin = %zone.origin().to_ascii_lower(), "Loaded authoritative DNS zone from the configuration file");
-    let home = file.home();
-    Ok((zone.with_source_digest(file.digest).with_home(home), saved))
+    zones: Vec<Zone>,
+    unsaved: Vec<Unsaved>,
+    batch: Batch<'a>,
+    signing: Vec<(&'a ZoneSigningCtx, SourceDigest, ZoneHome)>,
 }
 
-/// False unless the file already holds the result.
-fn sign_configured(
-    zone: Zone,
-    ctx: &ZoneSigningCtx,
+impl<'a> ConfiguredZones<'a> {
+    fn new(signers: &'a ZoneSigners, current: Served<'a>, zonemd: ZonemdPolicy) -> Self {
+        Self {
+            signers,
+            current,
+            zonemd,
+            zones: Vec::new(),
+            unsaved: Vec::new(),
+            batch: Batch::default(),
+            signing: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, config: &ZoneConfig) -> Result<(), String> {
+        let file = ZoneFile::read(config)?;
+        let signer = configured_signer(config, &file.origin, self.signers)?;
+        let held = self.current.configured(&file.origin);
+        let unchanged = held.filter(|(zone, signed_with)| {
+            zone.source_digest() == Some(file.digest)
+                && match (signed_with, signer) {
+                    (None, None) => true,
+                    (Some(before), Some(now)) => before.signs_like(now),
+                    _ => false,
+                }
+        });
+        if let Some((zone, _)) = unchanged {
+            file.check(zone, self.zonemd)?;
+            self.zones.push(zone.clone().with_home(file.home()));
+            return Ok(());
+        }
+        // Before signing computes the digest again.
+        let zone = file.parse(self.zonemd)?;
+        let (zone, unsaved) = match signer {
+            Some(ctx) => match plan_configured(&zone, ctx, held, file.marked) {
+                Some(plan) => {
+                    self.batch.add(plan);
+                    self.signing.push((ctx, file.digest, file.home()));
+                    return if self.batch.is_full() {
+                        self.sign()
+                    } else {
+                        Ok(())
+                    };
+                }
+                None => {
+                    ctx.log_signed();
+                    (zone, false)
+                }
+            },
+            // Any other file may hold a zone signed elsewhere, which is served as written.
+            None if file.marked => {
+                let served = held.map(|(held, _)| held.soa().serial);
+                let zone = unsign_configured(zone, served).map_err(|error| {
+                    format!(
+                        "Could not remove the DNSSEC records from DNS zone '{}': {error}",
+                        config.origin
+                    )
+                })?;
+                (zone, true)
+            }
+            None => (zone, false),
+        };
+        if unsaved {
+            self.unsaved.push(Unsaved {
+                origin: zone.origin().clone(),
+                signed: false,
+            });
+        }
+        self.keep(zone, file.digest, file.home());
+        Ok(())
+    }
+
+    fn sign(&mut self) -> Result<(), String> {
+        let signed = self.batch.sign();
+        for (records, (ctx, digest, home)) in signed.zip(std::mem::take(&mut self.signing)) {
+            let origin = &ctx.signer.owner;
+            let zone = Zone::from_records(records).map_err(|error| {
+                let origin = origin.to_ascii_lower();
+                format!("Could not sign DNS zone '{origin}': {error}")
+            })?;
+            ctx.log_signed();
+            self.unsaved.push(Unsaved {
+                origin: origin.clone(),
+                signed: true,
+            });
+            self.keep(zone, digest, home);
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, zone: Zone, digest: SourceDigest, home: ZoneHome) {
+        onetdns_core::info!(event = "authority.zones_loaded_config", origin = %zone.origin().to_ascii_lower(), "Loaded authoritative DNS zone from the configuration file");
+        self.zones
+            .push(zone.with_source_digest(digest).with_home(home));
+    }
+}
+
+fn plan_configured<'a>(
+    zone: &Zone,
+    ctx: &'a ZoneSigningCtx,
     held: Option<(&Zone, Option<&ZoneSigningCtx>)>,
     marked: bool,
-) -> Result<(Zone, bool), String> {
-    let file_serial = zone.soa().serial;
-    let mut records = zone_records_without_closing_soa(&zone);
-    // Secondaries hold the served serial, or the file's when no zone is served.
+) -> Option<Plan<'a>> {
+    let mut records: Vec<Record> = zone.all_records().collect();
     let previous = match held {
-        Some((held, signed_with)) => {
-            bump_soa_serial_if_needed(&mut records, Some(held.soa().serial));
-            match signed_with {
-                Some(_) => zone_records_without_closing_soa(held),
-                None => Vec::new(),
-            }
-        }
-        None if marked => {
-            let kept = ctx.sign_reusing(&records, &records);
-            // Every signature came from the file and nothing in it was dropped.
-            if kept.new_signatures == 0 && kept.records.len() == records.len() {
-                return Ok((zone, true));
-            }
-            bump_soa_serial_if_needed(&mut records, Some(file_serial));
-            kept.records
-        }
-        None => {
-            bump_soa_serial_if_needed(&mut records, Some(file_serial));
-            Vec::new()
-        }
+        Some((held, signer)) => signer.map(|_| held),
+        None => marked.then_some(zone),
     };
-    let zone = Zone::from_records(ctx.sign_reusing(&records, &previous).records)?;
-    Ok((zone, false))
+    if held.is_none() && marked && ctx.plan(records.clone(), previous).is_unchanged() {
+        return None;
+    }
+    // Secondaries hold the served serial, or the file's when no zone is served.
+    let served = held.map_or(zone, |(held, _)| held).soa().serial;
+    bump_soa_serial_if_needed(&mut records, Some(served));
+    Some(ctx.plan(records, previous))
 }
 
 /// Validating resolvers reject the zone while the parent still publishes the DS.
 fn unsign_configured(zone: Zone, served: Option<u32>) -> Result<Zone, String> {
-    let (signing, mut records): (Vec<_>, Vec<_>) = zone_records_without_closing_soa(&zone)
-        .into_iter()
+    let (signing, mut records): (Vec<_>, Vec<_>) = zone
+        .all_records()
         .partition(|record| onetdns_dnssec::sign::made_by_signing(record.rtype));
     bump_soa_serial_if_needed(&mut records, Some(served.unwrap_or(zone.soa().serial)));
     onetdns_dnssec::refresh_zonemd(&mut records);

@@ -2,23 +2,34 @@
 
 use crate::RecordType;
 
+/// Its names may point into the message it was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireRecord<'a> {
+    pub owner: &'a [u8],
     pub rtype: RecordType,
     pub ttl: u32,
     pub rdata: &'a [u8],
-    pub end: usize,
 }
 
-pub fn record_at(wire: &[u8], pos: usize) -> Option<WireRecord<'_>> {
+pub fn record_at(wire: &[u8], pos: usize) -> Option<(WireRecord<'_>, usize)> {
     let fixed_at = skip_name(wire, pos)?;
     let (fixed, rest) = wire.get(fixed_at..)?.split_first_chunk()?;
     let [t0, t1, _, _, ttl @ .., l0, l1]: [u8; 10] = *fixed;
     let rdata = rest.get(..usize::from(u16::from_be_bytes([l0, l1])))?;
-    Some(WireRecord {
+    let record = WireRecord {
+        owner: &wire[pos..fixed_at],
         rtype: RecordType(u16::from_be_bytes([t0, t1])),
         ttl: u32::from_be_bytes(ttl),
         rdata,
-        end: fixed_at + fixed.len() + rdata.len(),
+    };
+    Some((record, fixed_at + fixed.len() + rdata.len()))
+}
+
+pub fn records(mut wire: &[u8]) -> impl Iterator<Item = WireRecord<'_>> {
+    std::iter::from_fn(move || {
+        let (record, end) = record_at(wire, 0)?;
+        wire = &wire[end..];
+        Some(record)
     })
 }
 

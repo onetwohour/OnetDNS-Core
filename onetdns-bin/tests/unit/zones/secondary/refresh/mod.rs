@@ -556,7 +556,7 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
             .load()
             .zone_exact(&name)
             .unwrap()
-            .axfr_records_iter()
+            .axfr()
             .next()
             .unwrap()
             .ttl,

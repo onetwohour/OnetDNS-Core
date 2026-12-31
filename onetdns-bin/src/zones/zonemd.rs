@@ -28,16 +28,9 @@ pub(crate) fn zonemd_ok(zone: &onetdns_authority::Zone, policy: ZonemdPolicy) ->
     if !policy.check {
         return true;
     }
-    let records = zone.axfr_records();
-    let serial = records
-        .iter()
-        .find_map(|r| match &r.rdata {
-            onetdns_proto::RData::Soa(s) => Some(s.serial),
-            _ => None,
-        })
-        .unwrap_or(0);
+    let records: Vec<Record> = zone.all_records().collect();
     let origin = zone.origin().to_ascii_lower();
-    match onetdns_dnssec::verify_zonemd(&records, zone.origin(), serial) {
+    match onetdns_dnssec::verify_zonemd(&records, zone.origin(), zone.soa().serial) {
         onetdns_dnssec::ZonemdResult::Verified => {
             onetdns_core::info!(event = "authority.zonemd_verified", origin = %origin, "ZONEMD verification passed");
             true

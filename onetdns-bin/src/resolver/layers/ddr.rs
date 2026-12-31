@@ -97,6 +97,10 @@ impl DdrLayer {
         }))
     }
 
+    pub(crate) fn takes(&self, key: &[u8]) -> bool {
+        self.owner.as_uncompressed_wire() == key
+    }
+
     /// resolver.arpa is special-use and must not leak upstream.
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
         let q = req.questions.first()?;

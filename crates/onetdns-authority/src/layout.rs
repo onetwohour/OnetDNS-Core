@@ -1,9 +1,11 @@
 use std::collections::hash_map::RandomState;
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use onetdns_proto::name::parent_canonical_key;
+use onetdns_proto::canonical::{same_owner, same_rrset};
+use onetdns_proto::name::{shared_suffix_len, split_name};
+use onetdns_proto::walk::WireRecord;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 use super::Zone;
@@ -13,8 +15,11 @@ pub(super) const MAX_OWNER_RECORDS: usize = onetdns_proto::message::MAX_RESPONSE
 
 pub(super) const WILDCARD_LABEL: [u8; 2] = [1, b'*'];
 
-const WILDCARD_BELOW: u16 = 1 << 15;
-const _: () = assert!(MAX_OWNER_RECORDS < WILDCARD_BELOW as usize);
+const SYNTHESIZES: u16 = 1 << 15;
+const DELEGATED: u16 = 1 << 14;
+const HASHED: u16 = 1 << 13;
+const COUNT: u16 = HASHED - 1;
+const _: () = assert!(MAX_OWNER_RECORDS <= COUNT as usize);
 
 const HEADER_LEN: usize = 3;
 
@@ -26,34 +31,23 @@ pub(super) fn shared<T: Copy>(empty: T, count: usize, items: impl Iterator<Item 
     shared
 }
 
-pub(super) fn same_owner(left: &Record, right: &Record) -> bool {
-    left.name.eq_ignore_case(&right.name)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Place {
+    name: u32,
+    records: u32,
 }
 
 /// 12 bytes, so several fit in a cache line.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct NameSlot {
     /// Upper hash bits with the low bit set, since 0 marks an empty slot.
     tag: u32,
-    metadata_start: u32,
-    record_start: u32,
+    place: Place,
 }
 
-#[derive(Clone, Copy)]
-struct NameEntry {
-    start: u32,
-    count: u16,
-}
-
-impl NameEntry {
-    fn len(self) -> usize {
-        usize::from(self.count & !WILDCARD_BELOW)
-    }
-
-    fn of<T>(self, records: &[T]) -> Option<&[T]> {
-        let start = self.start as usize;
-        records.get(start..start.checked_add(self.len())?)
-    }
+fn records_of<T>(place: Place, count: u16, records: &[T]) -> Option<&[T]> {
+    let start = place.records as usize;
+    records.get(start..start.checked_add(usize::from(count & COUNT))?)
 }
 
 #[derive(Clone)]
@@ -61,29 +55,30 @@ pub(super) struct NameIndex {
     slots: Arc<[NameSlot]>,
     metadata: Arc<[u8]>,
     hash_builder: RandomState,
+    deepest: usize,
 }
 
 #[derive(Default)]
 pub(super) struct IndexSize {
     names: usize,
     metadata: usize,
-    pub(super) flat: bool,
+    deepest: usize,
 }
 
 impl IndexSize {
     pub(super) fn of(records: &[Record], apex: &[u8]) -> Result<Self, String> {
-        let mut size = Self {
-            flat: true,
-            ..Self::default()
-        };
+        let mut size = Self::default();
         each_name(records, apex, |key, _| {
             size.names += 1;
             size.metadata += HEADER_LEN + key.len();
-            size.flat &= !key.starts_with(&WILDCARD_LABEL);
+            let (mut at, mut depth) = (0, 0);
+            while key.len() - at > apex.len() {
+                at += usize::from(key[at]) + 1;
+                depth += 1;
+            }
+            size.deepest = size.deepest.max(depth);
         })?;
-        if u32::try_from(size.metadata.max(records.len())).is_err() {
-            return Err("The zone has more records than its index can address".into());
-        }
+        addressable(size.metadata.max(records.len()))?;
         Ok(size)
     }
 
@@ -97,6 +92,12 @@ impl IndexSize {
     }
 }
 
+fn addressable(bytes: usize) -> Result<(), String> {
+    let place = u32::try_from(bytes);
+    place.map_err(|_| "The zone has more records than its index can address")?;
+    Ok(())
+}
+
 fn each_name(
     records: &[Record],
     apex: &[u8],
@@ -105,7 +106,9 @@ fn each_name(
     let (mut previous, mut current) = (&mut [0u8; 255], &mut [0u8; 255]);
     previous[..apex.len()].copy_from_slice(apex);
     let mut previous_len = apex.len();
-    for owned in records.chunk_by(same_owner) {
+    let mut cut: Option<usize> = None;
+    let mut owners = records.chunk_by(same_owner).peekable();
+    while let Some(owned) = owners.next() {
         let name = &owned[0].name;
         if owned.len() > MAX_OWNER_RECORDS {
             return Err(format!(
@@ -124,26 +127,40 @@ fn each_name(
             count += 1;
             at += usize::from(key[at]) + 1;
         }
+        cut = cut.filter(|&cut| known >= cut);
+        let delegated = |cut: Option<usize>| cut.map_or(0, |_| DELEGATED);
         for &at in above[..count].iter().rev() {
-            each(&key[usize::from(at)..], 0);
+            each(&key[usize::from(at)..], delegated(cut));
         }
-        each(key, owned.len() as u16);
+        let has = |rtype| !full_rrset(owned, rtype).is_empty();
+        if cut.is_none() && key.len() > apex.len() && has(RecordType::NS) {
+            cut = Some(key.len());
+        }
+        let synthesizes = if has(RecordType::DNAME) {
+            SYNTHESIZES
+        } else {
+            0
+        };
+        let is_above = |next: &&[Record]| next[0].name.ends_with_ignore_case(name);
+        let hashed = if is_hashed(owned) && !owners.peek().is_some_and(is_above) {
+            HASHED
+        } else {
+            0
+        };
+        each(
+            key,
+            owned.len() as u16 | synthesizes | delegated(cut) | hashed,
+        );
         previous_len = key.len();
         std::mem::swap(&mut previous, &mut current);
     }
     Ok(())
 }
 
-fn shared_suffix_len<'k>(mut left: &'k [u8], mut right: &'k [u8]) -> usize {
-    while left != right {
-        let longer = if left.len() >= right.len() {
-            &mut left
-        } else {
-            &mut right
-        };
-        *longer = parent_canonical_key(longer).unwrap_or_default();
-    }
-    left.len()
+/// RFC 5155: a name that holds nothing else answers as if it did not exist.
+pub(super) fn is_hashed(owned: &[Record]) -> bool {
+    let of_chain = |record: &Record| matches!(record.rtype, RecordType::NSEC3 | RecordType::RRSIG);
+    !full_rrset(owned, RecordType::NSEC3).is_empty() && owned.iter().all(of_chain)
 }
 
 fn metadata_at(metadata: &[u8], at: usize) -> Option<(&[u8], u16)> {
@@ -160,31 +177,27 @@ pub(super) fn owner_hash(hash_builder: &RandomState, key: &[u8]) -> u64 {
 
 impl NameIndex {
     pub(super) fn build(records: &[Record], apex: &[u8], size: &IndexSize) -> Result<Self, String> {
-        let empty = NameSlot {
-            tag: 0,
-            metadata_start: 0,
-            record_start: 0,
-        };
         let mut index = Self {
-            slots: std::iter::repeat_n(empty, size.slots()).collect(),
+            slots: std::iter::repeat_n(NameSlot::default(), size.slots()).collect(),
             metadata: std::iter::repeat_n(0, size.metadata).collect(),
             hash_builder: RandomState::new(),
+            deepest: size.deepest,
         };
         let slots = Arc::make_mut(&mut index.slots);
         let metadata = Arc::make_mut(&mut index.metadata);
         let hash_builder = &index.hash_builder;
         let mask = slots.len() - 1;
-        let (mut written, mut record_start) = (0, 0);
+        let mut place = Place::default();
         each_name(records, apex, |key, count| {
             if key.starts_with(&WILDCARD_LABEL) {
                 let parent = &key[WILDCARD_LABEL.len()..];
                 let hash = owner_hash(hash_builder, parent);
-                if let Some((slot, _)) = find(slots, metadata, hash, parent) {
-                    let high = slot.metadata_start as usize + HEADER_LEN - 1;
-                    metadata[high] |= (WILDCARD_BELOW >> 8) as u8;
+                if let Some((parent, _)) = find(slots, metadata, hash, parent) {
+                    let high = parent.name as usize + HEADER_LEN - 1;
+                    metadata[high] |= (SYNTHESIZES >> 8) as u8;
                 }
             }
-            let entry = &mut metadata[written..written + HEADER_LEN + key.len()];
+            let entry = &mut metadata[place.name as usize..][..HEADER_LEN + key.len()];
             entry[0] = key.len() as u8;
             entry[1..HEADER_LEN].copy_from_slice(&count.to_le_bytes());
             entry[HEADER_LEN..].copy_from_slice(key);
@@ -196,22 +209,28 @@ impl NameIndex {
             }
             slots[at] = NameSlot {
                 tag: tag_of(hash),
-                metadata_start: written as u32,
-                record_start,
+                place,
             };
-            written += HEADER_LEN + key.len();
-            record_start += u32::from(count);
+            place = after(place, key, count);
         })?;
         Ok(index)
     }
 
-    fn get(&self, key: &[u8]) -> Option<NameEntry> {
+    fn get(&self, key: &[u8]) -> Option<(Place, u16)> {
         let hash = owner_hash(&self.hash_builder, key);
-        let (slot, count) = find(&self.slots, &self.metadata, hash, key)?;
-        Some(NameEntry {
-            start: slot.record_start,
-            count,
-        })
+        find(&self.slots, &self.metadata, hash, key)
+    }
+
+    pub(super) fn key(&self, place: Place) -> &[u8] {
+        metadata_at(&self.metadata, place.name as usize).map_or(&[], |(key, _)| key)
+    }
+
+    pub(super) fn deepest(&self) -> usize {
+        self.deepest
+    }
+
+    pub(super) fn apex(&self) -> &[u8] {
+        self.key(Place::default())
     }
 
     pub(super) fn records_at<'a>(
@@ -220,19 +239,30 @@ impl NameIndex {
         name: &Name,
     ) -> Option<(usize, &'a [Record])> {
         let mut key = [0u8; 255];
-        let entry = self.get(name.canonical_key_into(&mut key)?)?;
-        Some((entry.start as usize, entry.of(records)?))
+        let (place, count) = self.get(name.canonical_key_into(&mut key)?)?;
+        let records = records_of(place, count, records)?;
+        Some((place.records as usize, records))
     }
 
-    fn names(&self) -> impl Iterator<Item = (&[u8], NameEntry)> {
-        let (mut at, mut start) = (0, 0);
+    pub(super) fn owners<'a, T>(
+        &'a self,
+        records: &'a [T],
+    ) -> impl Iterator<Item = (Place, &'a [u8], &'a [T])> {
+        let mut next = Place::default();
         std::iter::from_fn(move || {
-            let (key, count) = metadata_at(&self.metadata, at)?;
-            let entry = NameEntry { start, count };
-            at += HEADER_LEN + key.len();
-            start += entry.len() as u32;
-            Some((key, entry))
+            let place = next;
+            let (key, count) = metadata_at(&self.metadata, place.name as usize)?;
+            next = after(place, key, count);
+            Some((place, key, records_of(place, count, records)?))
         })
+        .filter(|(_, _, records)| !records.is_empty())
+    }
+}
+
+fn after(place: Place, key: &[u8], count: u16) -> Place {
+    Place {
+        name: place.name + (HEADER_LEN + key.len()) as u32,
+        records: place.records + u32::from(count & COUNT),
     }
 }
 
@@ -240,12 +270,7 @@ fn tag_of(hash: u64) -> u32 {
     ((hash >> 32) as u32) | 1
 }
 
-fn find<'a>(
-    slots: &'a [NameSlot],
-    metadata: &[u8],
-    hash: u64,
-    key: &[u8],
-) -> Option<(&'a NameSlot, u16)> {
+fn find(slots: &[NameSlot], metadata: &[u8], hash: u64, key: &[u8]) -> Option<(Place, u16)> {
     let tag = tag_of(hash);
     let mask = slots.len() - 1;
     let mut index = hash as usize & mask;
@@ -255,21 +280,20 @@ fn find<'a>(
             return None;
         }
         if slot.tag == tag {
-            let (held, count) = metadata_at(metadata, slot.metadata_start as usize)?;
+            let (held, count) = metadata_at(metadata, slot.place.name as usize)?;
             if held == key {
-                return Some((slot, count));
+                return Some((slot.place, count));
             }
         }
         index = (index + 1) & mask;
     }
 }
 
-/// A few words instead of the largest RData, so more of a zone fits in cache.
-#[derive(Clone)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct StoredRecord {
     /// Top 2 bits are the kind, the rest the TTL, or the record type for Other.
     tagged: u32,
-    pub(super) payload: u32,
+    payload: [u8; 4],
 }
 
 const STORED_TAG_SHIFT: u32 = 30;
@@ -281,31 +305,112 @@ const STORED_VALUE_MASK: u32 = (1 << STORED_TAG_SHIFT) - 1;
 /// RFC 2181 leaves TTLs 31 bits, and the kind takes one of them.
 const STORED_TTL_MAX: u32 = STORED_VALUE_MASK;
 
-pub(super) fn stored(records: &[Record]) -> Arc<[StoredRecord]> {
-    let (mut addresses, mut others) = (0, 0);
-    let next = |count: &mut u32| {
-        *count += 1;
-        *count - 1
-    };
-    records
-        .iter()
-        .map(|record| {
-            let ttl = record.ttl.min(STORED_TTL_MAX);
-            let (tag, value, payload) = match &record.rdata {
-                RData::A(address) => (STORED_TAG_A, ttl, u32::from(*address)),
-                RData::Aaaa(_) => (STORED_TAG_AAAA, ttl, next(&mut addresses)),
-                _ => (
-                    STORED_TAG_OTHER,
-                    u32::from(record.rtype.0),
-                    next(&mut others),
-                ),
+const REPEATS_TARGET: u32 = 1 << 16;
+
+const DATA_HEAD: usize = 6;
+
+pub(super) fn target_offset(rtype: RecordType) -> Option<usize> {
+    match rtype {
+        RecordType::NS => Some(0),
+        RecordType::MX | RecordType::SVCB | RecordType::HTTPS => Some(2),
+        RecordType::SRV => Some(6),
+        _ => None,
+    }
+}
+
+pub(super) fn additional_target<'a>(
+    rtype: RecordType,
+    owner: &'a [u8],
+    rdata: &'a [u8],
+) -> Option<&'a [u8]> {
+    let (target, _) = split_name(rdata.get(target_offset(rtype)?..)?)?;
+    // RFC 9460: the root stands for the owner.
+    let own = matches!(rtype, RecordType::SVCB | RecordType::HTTPS) && target.len() == 1;
+    Some(if own { owner } else { target })
+}
+
+fn mark_repeated_targets(records: &[Record], stored: &mut [StoredRecord], data: &[u8]) {
+    let mut seen = HashSet::new();
+    let mut at = 0;
+    for rrset in records.chunk_by(same_rrset) {
+        let stored = &mut stored[at..at + rrset.len()];
+        at += rrset.len();
+        // Two NS records with one target would be the same record.
+        if rrset.len() == 1 || rrset[0].rtype == RecordType::NS {
+            continue;
+        }
+        seen.clear();
+        let owner = rrset[0].name.as_uncompressed_wire();
+        for record in stored {
+            let (_, rdata) = record.read(data);
+            let Some(target) = additional_target(record.rtype(), owner, rdata) else {
+                break;
             };
-            StoredRecord {
-                tagged: (tag << STORED_TAG_SHIFT) | value,
-                payload,
+            if !seen.insert(target.to_ascii_lowercase()) {
+                record.tagged |= REPEATS_TARGET;
             }
-        })
-        .collect()
+        }
+    }
+}
+
+pub(super) fn data_bytes(records: &[Record]) -> Result<usize, String> {
+    let mut total = 0;
+    for record in records {
+        let mut len = 0;
+        record.rdata.for_each_part(|part| len += part.len());
+        if len > usize::from(u16::MAX) {
+            let owner = record.name.to_ascii_lower();
+            return Err(format!("Record data exceeds 65,535 bytes: {owner}"));
+        }
+        total += match record.rdata {
+            RData::A(_) => 0,
+            RData::Aaaa(_) => len,
+            _ => DATA_HEAD + len,
+        };
+    }
+    addressable(total)?;
+    Ok(total)
+}
+
+pub(super) fn stored(records: &[Record], bytes: usize) -> (Arc<[StoredRecord]>, Arc<[u8]>) {
+    let mut data: Arc<[u8]> = std::iter::repeat_n(0, bytes).collect();
+    let block = Arc::make_mut(&mut data);
+    let mut end = 0;
+    let mut push = |bytes: &[u8]| {
+        block[end..end + bytes.len()].copy_from_slice(bytes);
+        end += bytes.len();
+        end
+    };
+    let entries = records.iter().map(|record| {
+        let ttl = record.ttl.min(STORED_TTL_MAX);
+        let (tag, value, payload) = match &record.rdata {
+            RData::A(address) => (STORED_TAG_A, ttl, address.octets()),
+            RData::Aaaa(address) => {
+                let start = push(&[]) as u32;
+                push(&address.octets());
+                (STORED_TAG_AAAA, ttl, start.to_ne_bytes())
+            }
+            rdata => {
+                let start = push(&[]) as u32;
+                let mut len = 0;
+                rdata.for_each_part(|part| len += part.len());
+                push(&record.ttl.to_be_bytes());
+                push(&(len as u16).to_be_bytes());
+                rdata.for_each_part(|part| {
+                    push(part);
+                });
+                let rtype = u32::from(record.rtype.0);
+                (STORED_TAG_OTHER, rtype, start.to_ne_bytes())
+            }
+        };
+        StoredRecord {
+            tagged: tag << STORED_TAG_SHIFT | value,
+            payload,
+        }
+    });
+    let mut stored = shared(StoredRecord::default(), records.len(), entries);
+    mark_repeated_targets(records, Arc::make_mut(&mut stored), &data);
+    (stored, data)
 }
 
 impl StoredRecord {
@@ -313,40 +418,32 @@ impl StoredRecord {
         self.tagged >> STORED_TAG_SHIFT
     }
 
-    pub(super) fn ttl(&self) -> u32 {
-        self.tagged & STORED_VALUE_MASK
-    }
-
     pub(super) fn rtype(&self) -> RecordType {
         match self.tag() {
             STORED_TAG_A => RecordType::A,
             STORED_TAG_AAAA => RecordType::AAAA,
-            _ => RecordType((self.tagged & STORED_VALUE_MASK) as u16),
+            _ => RecordType(self.tagged as u16),
         }
     }
 
-    pub(super) fn full<'a>(&self, others: &'a [Record]) -> Option<&'a Record> {
-        (self.tag() == STORED_TAG_OTHER).then(|| others.get(self.payload as usize))?
+    pub(super) fn repeats_target(&self) -> bool {
+        self.tag() == STORED_TAG_OTHER && self.tagged & REPEATS_TARGET != 0
     }
 
-    fn materialize(
-        &self,
-        owner: &Name,
-        addresses: &[Ipv6Addr],
-        others: &[Record],
-    ) -> Option<Record> {
-        let (ttl, rdata) = match self.tag() {
-            STORED_TAG_A => (self.ttl(), RData::A(Ipv4Addr::from(self.payload))),
-            STORED_TAG_AAAA => (
-                self.ttl(),
-                RData::Aaaa(*addresses.get(self.payload as usize)?),
-            ),
+    pub(super) fn read<'a>(&'a self, data: &'a [u8]) -> (u32, &'a [u8]) {
+        let ttl = self.tagged & STORED_VALUE_MASK;
+        let rest = || &data[u32::from_ne_bytes(self.payload) as usize..];
+        match self.tag() {
+            STORED_TAG_A => (ttl, &self.payload),
+            STORED_TAG_AAAA => (ttl, &rest()[..16]),
             _ => {
-                let record = others.get(self.payload as usize)?;
-                (record.ttl, record.rdata.clone())
+                let (&[t0, t1, t2, t3, l0, l1], rest) = rest()
+                    .split_first_chunk::<DATA_HEAD>()
+                    .expect("every record's data follows its TTL and length");
+                let len = usize::from(u16::from_be_bytes([l0, l1]));
+                (u32::from_be_bytes([t0, t1, t2, t3]), &rest[..len])
             }
-        };
-        Some(Record::new(owner.clone(), ttl, rdata))
+        }
     }
 }
 
@@ -371,16 +468,45 @@ fn rrset_by<T>(records: &[T], rtype: RecordType, type_of: impl Fn(&T) -> RecordT
 
 #[derive(Clone, Copy)]
 pub(super) struct Node<'a> {
+    pub(super) place: Place,
     pub(super) records: &'a [StoredRecord],
-    pub(super) wildcard_below: bool,
+    count: u16,
+}
+
+impl Node<'_> {
+    pub(super) fn synthesizes(&self) -> bool {
+        self.count & SYNTHESIZES != 0
+    }
+
+    pub(super) fn is_delegated(&self) -> bool {
+        self.count & DELEGATED != 0
+    }
+
+    pub(super) fn is_hashed(&self) -> bool {
+        self.count & HASHED != 0
+    }
+
+    pub(super) fn has(&self, rtype: RecordType) -> bool {
+        !stored_rrset(self.records, rtype).is_empty()
+    }
 }
 
 impl Zone {
     pub(super) fn node(&self, key: &[u8]) -> Option<Node<'_>> {
-        let entry = self.names.get(key)?;
+        let (place, count) = self.names.get(key)?;
+        self.node_of(place, count)
+    }
+
+    pub(super) fn node_at(&self, place: Place) -> Option<Node<'_>> {
+        let (_, count) = metadata_at(&self.names.metadata, place.name as usize)?;
+        self.node_of(place, count)
+    }
+
+    fn node_of(&self, place: Place, count: u16) -> Option<Node<'_>> {
         Some(Node {
-            records: entry.of(&self.records)?,
-            wildcard_below: entry.count & WILDCARD_BELOW != 0,
+            place,
+            records: records_of(place, count, &self.records)?,
+            count,
         })
     }
 
@@ -391,25 +517,32 @@ impl Zone {
 
     pub(super) fn owners(&self) -> impl Iterator<Item = (&[u8], &[StoredRecord])> {
         self.names
-            .names()
-            .filter_map(|(key, entry)| Some((key, entry.of(&self.records)?)))
-            .filter(|(_, records)| !records.is_empty())
+            .owners(&self.records)
+            .map(|(_, key, records)| (key, records))
+    }
+
+    pub(super) fn on_wire<'a>(
+        &'a self,
+        owner: &'a [u8],
+        record: &'a StoredRecord,
+    ) -> WireRecord<'a> {
+        let (ttl, rdata) = record.read(&self.data);
+        WireRecord {
+            owner,
+            rtype: record.rtype(),
+            ttl,
+            rdata,
+        }
     }
 
     pub(super) fn at_name(&self, record: &StoredRecord, owner: &Name) -> Option<Record> {
-        record.materialize(owner, &self.addresses, &self.others)
-    }
-
-    pub(super) fn of_type(
-        &self,
-        records: &[StoredRecord],
-        rtype: RecordType,
-        owner: &Name,
-    ) -> Vec<Record> {
-        stored_rrset(records, rtype)
-            .iter()
-            .filter_map(|record| self.at_name(record, owner))
-            .collect()
+        let (ttl, rdata) = record.read(&self.data);
+        let rdata = match record.rtype() {
+            // The zone also holds it in parts, whose names a copy shares.
+            RecordType::SOA => RData::soa(self.soa.clone()),
+            rtype => RData::from_uncompressed_wire(rtype, rdata).ok()?,
+        };
+        Some(Record::new(owner.clone(), ttl, rdata))
     }
 }
 

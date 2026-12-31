@@ -2,7 +2,8 @@ pub(crate) use onetdns_core::fs::{
     atomic_write, atomic_write_private, atomic_write_with, replace_file,
 };
 
-use onetdns_core::fs::{read_regular, replaced_before_error};
+use onetdns_control::ChangeError;
+use onetdns_core::fs::{read_regular, sync_folders, Staged};
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -30,39 +31,13 @@ impl FileBackup {
     pub(crate) fn restore(&self, path: &std::path::Path) -> std::io::Result<()> {
         match &self.data {
             Some(data) if self.secret => atomic_write_private(path, data),
-            data => put_back(path, data.as_ref().map(|data| data.as_slice())),
+            Some(data) => atomic_write(path, data),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
         }
     }
-}
-
-fn put_back(path: &std::path::Path, previous: Option<&[u8]>) -> std::io::Result<()> {
-    match previous {
-        Some(previous) => atomic_write(path, previous),
-        None => match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        },
-    }
-}
-
-/// A failure puts `previous` back, so no restart applies what was reported as not saved.
-pub(crate) fn write_over<T>(
-    path: &std::path::Path,
-    previous: Option<&[u8]>,
-    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
-) -> Result<T, String> {
-    let error = match atomic_write_with(path, false, write) {
-        Ok(written) => return Ok(written),
-        Err(error) => error,
-    };
-    if !replaced_before_error(&error) {
-        return Err(error.to_string());
-    }
-    Err(match put_back(path, previous) {
-        Ok(()) => format!("{error}; the previous file was put back"),
-        Err(put_back) => format!("{error}; putting the previous file back also failed: {put_back}"),
-    })
 }
 
 #[derive(Clone)]
@@ -127,51 +102,78 @@ pub(crate) fn commit_cert_key(
     Ok(backup)
 }
 
-/// A file edited since its change is not put back; the error names it.
 pub(crate) fn change_together<C, T>(
     changes: &[C],
-    path: impl Fn(&C) -> &std::path::Path,
-    mut change: impl FnMut(&C) -> Result<T, String>,
+    mut stage: impl FnMut(&C) -> Result<(Staged, T), ChangeError>,
+    may_replace: impl Fn(&C) -> Result<(), ChangeError>,
     kept: impl Fn(&std::path::Path, &T) -> bool,
-) -> Result<Vec<T>, String> {
-    let mut changed = Vec::with_capacity(changes.len());
-    let mut done = Vec::with_capacity(changes.len());
-    for item in changes {
-        let path = path(item);
-        let backup = FileBackup::capture(path, false)
-            .map_err(|e| format!("Could not read the file ({}): {e}", path.display()));
-        match backup.and_then(|backup| Ok((backup, change(item)?))) {
-            Ok((backup, value)) => {
-                changed.push((path, backup));
-                done.push(value);
+) -> Result<Vec<T>, ChangeError> {
+    let staged: Vec<(Staged, T)> = changes.iter().map(&mut stage).collect::<Result<_, _>>()?;
+    for (file, _) in &staged {
+        file.flush().map_err(|e| failed_at(file.path(), &e))?;
+    }
+    let mut replaced = Vec::with_capacity(changes.len());
+    let mut values = Vec::with_capacity(changes.len());
+    for (change, (file, value)) in changes.iter().zip(staged) {
+        let path = file.path().to_owned();
+        let held = may_replace(change).and_then(|()| file.swap().map_err(|e| failed_at(&path, &e)));
+        match held {
+            Ok(held) => {
+                replaced.push(held);
+                values.push(value);
             }
-            Err(error) => {
-                let (mut failed, mut edited) = (Vec::new(), Vec::new());
-                for ((path, backup), value) in changed.iter().zip(&done).rev() {
-                    if !kept(path, value) {
-                        edited.push(path.display().to_string());
-                    } else if let Err(e) = backup.restore(path) {
-                        failed.push(format!("{}: {e}", path.display()));
-                    }
-                }
-                let mut message = error;
-                if !failed.is_empty() {
-                    message = format!(
-                        "{message}; putting back the files changed before it also failed: {}",
-                        failed.join("; ")
-                    );
-                }
-                if !edited.is_empty() {
-                    message = format!(
-                        "{message}; files edited since this save were left as they are: {}",
-                        edited.join(", ")
-                    );
-                }
-                return Err(message);
-            }
+            Err(error) => return Err(put_all_back(error, replaced, &values, kept)),
         }
     }
-    Ok(done)
+    match sync_folders(replaced.iter().map(Staged::path)) {
+        Ok(()) => Ok(values),
+        Err(error) => {
+            let error = ChangeError::Failed(error.to_string());
+            Err(put_all_back(error, replaced, &values, kept))
+        }
+    }
+}
+
+pub(crate) fn failed_at(path: &std::path::Path, error: &std::io::Error) -> ChangeError {
+    ChangeError::Failed(format!("{}: {error}", path.display()))
+}
+
+fn put_all_back<T>(
+    error: ChangeError,
+    replaced: Vec<Staged>,
+    values: &[T],
+    kept: impl Fn(&std::path::Path, &T) -> bool,
+) -> ChangeError {
+    if replaced.is_empty() {
+        return error;
+    }
+    let (mut failed, mut edited, mut restored) = (Vec::new(), Vec::new(), Vec::new());
+    for (held, value) in replaced.into_iter().zip(values).rev() {
+        let path = held.path().to_owned();
+        if !kept(&path, value) {
+            edited.push(path.display().to_string());
+        } else if let Err(error) = held.put() {
+            failed.push(format!("{}: {error}", path.display()));
+        } else {
+            restored.push(path);
+        }
+    }
+    if let Err(error) = sync_folders(restored.iter().map(|path| path.as_path())) {
+        failed.push(error.to_string());
+    }
+    let mut message = error.to_string();
+    if failed.is_empty() && edited.is_empty() {
+        message.push_str("; what was there before was put back");
+    }
+    for (what, files) in [
+        ("putting back what was there before also failed", failed),
+        ("files edited since this save were left as they are", edited),
+    ] {
+        if !files.is_empty() {
+            message = format!("{message}; {what}: {}", files.join("; "));
+        }
+    }
+    ChangeError::Failed(message)
 }
 
 #[cfg(test)]

@@ -35,44 +35,6 @@ fn authority_layer_refers_below_root_delegation_without_hitting_backend() {
 }
 
 #[test]
-fn indexed_denial_lookup_handles_ten_thousand_node_chain() {
-    const NODES: usize = 10_000;
-    let unsigned = onetdns_authority::parse_zone(
-        "$ORIGIN sec.test.\n@ 60 IN SOA ns.sec.test. hostmaster.sec.test. 1 60 60 3600 60\n@ 60 IN NS ns.sec.test.\nns 60 IN A 192.0.2.1\n",
-        "sec.test",
-    )
-    .unwrap();
-    let mut records = unsigned.axfr_records();
-    records.pop();
-
-    let owners: Vec<String> = std::iter::once("sec.test".to_string())
-        .chain((0..NODES).map(|index| format!("n{index:05}.sec.test")))
-        .collect();
-    for index in 0..owners.len() {
-        records.push(nsec_record(
-            &owners[index],
-            &owners[(index + 1) % owners.len()],
-            &[RecordType::NSEC.0],
-        ));
-    }
-    let zone = onetdns_authority::Zone::from_records(records).unwrap();
-
-    let missing = Name::from_str("n05000a.sec.test").unwrap();
-    let proof = indexed_nsec_proof(&zone, &missing, true);
-    assert!(proof.iter().any(|record| {
-        record
-            .name
-            .eq_ignore_case(&Name::from_str("n05000.sec.test").unwrap())
-    }));
-    assert!(proof.len() <= missing.num_labels(), "proof={}", proof.len());
-
-    let existing = Name::from_str("n05000.sec.test").unwrap();
-    let nodata = indexed_nsec_proof(&zone, &existing, false);
-    assert_eq!(nodata.len(), 1);
-    assert!(nodata[0].name.eq_ignore_case(&existing));
-}
-
-#[test]
 #[expect(clippy::too_many_lines)]
 fn signed_authority_serves_validatable_dnssec() {
     use onetdns_dnssec::sign::{sign_zone, ZoneSigner};

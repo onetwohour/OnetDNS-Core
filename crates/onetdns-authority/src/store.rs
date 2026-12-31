@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use onetdns_core::memory::Share;
 use onetdns_proto::name::parent_canonical_key;
-use onetdns_proto::{Name, RecordType};
+use onetdns_proto::{Name, RecordType, Soa};
 
 use super::layout::owner_hash;
 use super::query::Response;
@@ -33,13 +34,15 @@ struct Entry {
     zone: Arc<Zone>,
 }
 
-/// A shard keeps at most four slots an entry; an `Arc` counts owners in two words.
-pub(super) fn entry_bytes(origin: &Name) -> usize {
+/// A shard keeps at most four slots an entry; the zone, its share and five blocks are `Arc`s.
+pub(super) fn entry_bytes(origin: &Name, soa: &Soa) -> usize {
+    let names = [origin, &soa.mname, &soa.rname].map(Name::heap_bytes);
     size_of::<Entry>()
         + 4 * size_of::<Slot>()
-        + 4 * size_of::<usize>()
-        + origin.canonical_key().len()
+        + 7 * 2 * size_of::<usize>()
+        + names.iter().sum::<usize>()
         + size_of::<Zone>()
+        + size_of::<Share>()
 }
 
 /// 8 bytes, so several fit in a cache line.
@@ -322,11 +325,9 @@ impl ZoneStore {
     }
 
     /// RFC 4035: the DS at an apex belongs to the parent zone.
-    pub fn zone_answering(&self, qname: &Name, qtype: RecordType) -> Option<&Zone> {
-        let mut storage = [0u8; 255];
-        let key = qname.canonical_key_into(&mut storage)?;
+    pub(super) fn zone_answering_key(&self, key: &[u8], qtype: RecordType) -> Option<&Zone> {
         let zone = self.zone_for_key(key)?;
-        if qtype != RecordType::DS || !zone.origin().eq_ignore_case(qname) {
+        if qtype != RecordType::DS || zone.names.apex() != key {
             return Some(zone);
         }
         parent_canonical_key(key)
@@ -334,9 +335,19 @@ impl ZoneStore {
             .or(Some(zone))
     }
 
+    pub fn zone_answering(&self, qname: &Name, qtype: RecordType) -> Option<&Zone> {
+        let mut storage = [0u8; 255];
+        self.zone_answering_key(qname.canonical_key_into(&mut storage)?, qtype)
+    }
+
     pub fn query(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
         self.zone_answering(qname, qtype)
             .map(|z| z.query(qname, qtype))
+    }
+
+    pub fn query_signed(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
+        self.zone_answering(qname, qtype)
+            .map(|z| z.query_signed(qname, qtype))
     }
 
     pub fn query_minimal_any(&self, qname: &Name) -> Option<Response> {

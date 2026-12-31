@@ -7,7 +7,7 @@ use std::thread;
 use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_core::test_sockets::deadline_accept;
 
-use crate::server::testing::{answer, base64url_encode, h1_request};
+use crate::server::testing::{answer, h1_request};
 use crate::server::{DohAnswer, HttpReply, Request, TestServer, Web, MAX_DNS_MESSAGE};
 
 fn run_h1(get: bool) {
@@ -26,7 +26,7 @@ fn run_h1(get: bool) {
 
     let query = vec![0xABu8, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00];
     let raw = if get {
-        let b64 = base64url_encode(&query);
+        let b64 = onetdns_core::to_base64url(&query);
         format!("GET /dns-query?dns={b64} HTTP/1.1\r\nHost: dns.test\r\nAccept: application/dns-message\r\n\r\n")
             .into_bytes()
     } else {

@@ -87,11 +87,11 @@ impl FakeEtcd {
             .zones
             .iter()
             .map(|(origin, value, revision)| {
-                let key = b64(format!("/onetdns/zones/{origin}").as_bytes());
+                let key = to_base64(format!("/onetdns/zones/{origin}").as_bytes());
                 let value = if keys_only || value.is_empty() {
                     String::new()
                 } else {
-                    format!("\"value\":\"{}\",", b64(value))
+                    format!("\"value\":\"{}\",", to_base64(value))
                 };
                 format!("{{\"key\":\"{key}\",{value}\"mod_revision\":\"{revision}\"}}")
             })
@@ -230,13 +230,13 @@ fn fake_etcd_auth(
                 let kvs: Vec<String> = zones
                     .iter()
                     .map(|(origin, text)| {
-                        let key = b64(format!("/onetdns/zones/{origin}").as_bytes());
+                        let key = to_base64(format!("/onetdns/zones/{origin}").as_bytes());
                         if keys_only {
                             format!("{{\"key\":\"{key}\",\"mod_revision\":\"{r}\"}}")
                         } else {
                             format!(
                                 "{{\"key\":\"{key}\",\"value\":\"{}\",\"mod_revision\":\"{r}\"}}",
-                                b64(text.as_bytes())
+                                to_base64(text.as_bytes())
                             )
                         }
                     })
@@ -500,8 +500,8 @@ fn https_etcd_self_tls() {
         let port = listener.local_addr().unwrap().port();
         let body = format!(
             "{{\"kvs\":[{{\"key\":\"{}\",\"value\":\"{}\",\"mod_revision\":\"1\"}}],\"count\":\"1\"}}",
-            b64(b"/onetdns/zones/tls.test"),
-            b64(zone_text("tls.test").as_bytes())
+            to_base64(b"/onetdns/zones/tls.test"),
+            to_base64(zone_text("tls.test").as_bytes())
         );
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
@@ -525,14 +525,7 @@ fn https_etcd_self_tls() {
 }
 
 #[test]
-fn b64_roundtrip_and_prefix_end() {
-    assert_eq!(b64(b"abc"), "YWJj");
-    for plain in [&b""[..], b"a", b"ab", b"abc", b"/onetdns/zones/x.test"] {
-        let mut decoded = Vec::new();
-        b64_decode(&b64(plain), &mut decoded).unwrap();
-        assert_eq!(decoded, plain);
-    }
-    assert!(b64_decode("a-b", &mut Vec::new()).is_none());
+fn a_prefix_ends_where_no_key_can_start_with_it() {
     assert_eq!(prefix_end(b"/a/"), b"/a0".to_vec());
     assert_eq!(prefix_end(&[0x2f, 0xff]), vec![0x30]);
     assert_eq!(prefix_end(&[0xff, 0xff]), vec![0]);

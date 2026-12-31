@@ -1,3 +1,4 @@
+use super::signing::ZoneSigners;
 use std::sync::Arc;
 
 use onetdns_config::Config;
@@ -38,7 +39,9 @@ pub(super) fn serving(
 ) -> ZoneState {
     ZoneState {
         store: Arc::new(onetdns_core::SnapshotCell::from_pointee(store)),
-        signers: Arc::new(onetdns_core::SnapshotCell::from_pointee(Vec::new())),
+        signers: Arc::new(onetdns_core::SnapshotCell::from_pointee(
+            ZoneSigners::default(),
+        )),
         ledger: Arc::default(),
         notify: super::notify::NotifySender::queue_only(),
         catalog_serials: Arc::new(catalog_serials),
@@ -63,8 +66,8 @@ pub(super) fn built_from(
     cfg: &Config,
     sources: &[SourceRead],
 ) -> Result<(), String> {
-    let settings = build_authority_settings(cfg)?;
-    let signers = Arc::new(settings.zone_signers.clone());
+    let signers = Arc::new(ZoneSigners::load(&cfg.zones)?);
+    let settings = build_authority_settings(cfg, signers.clone())?;
     let mut ledger = zones.ledger.lock_recover();
     zones.rebuild(&mut ledger, cfg, &settings.tsig_keys, signers, sources)
 }

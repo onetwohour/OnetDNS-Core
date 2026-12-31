@@ -11,9 +11,9 @@ use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use crate::frame;
 use crate::hpack;
 use crate::server::testing::{
-    answer, answered_on, barrier, base64url_encode, doh_post_header_block, fixed_web, get_block,
-    h2_connect, h2_connect_with, h2_exchange_on, initial_window, open_stream, request_block,
-    resets, response_headers, spawn_shared, FixedWeb,
+    answer, answered_on, barrier, doh_post_header_block, fixed_web, get_block, h2_connect,
+    h2_connect_with, h2_exchange_on, initial_window, open_stream, request_block, resets,
+    response_headers, spawn_shared, FixedWeb,
 };
 use crate::server::web::relayed;
 use crate::server::{DohAnswer, Request, TestServer, Web};
@@ -31,7 +31,7 @@ fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) ->
 
     let path_str;
     let headers: Vec<(&str, &str)> = if use_get {
-        let b64 = base64url_encode(dns_query);
+        let b64 = onetdns_core::to_base64url(dns_query);
         path_str = format!("/dns-query?dns={b64}");
         vec![
             (":method", "GET"),

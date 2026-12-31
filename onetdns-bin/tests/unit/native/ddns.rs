@@ -422,7 +422,11 @@ fn ddns_keeps_the_zone_digest_the_next_load_checks() {
             store.load().zones().next().unwrap().clone(),
         ] {
             assert_eq!(
-                onetdns_dnssec::verify_zonemd(&zone.axfr_records(), zone.origin(), 11),
+                onetdns_dnssec::verify_zonemd(
+                    &zone.all_records().collect::<Vec<_>>(),
+                    zone.origin(),
+                    11
+                ),
                 onetdns_dnssec::ZonemdResult::Verified,
                 "갱신한 영역의 다이제스트가 영역과 맞지 않습니다"
             );

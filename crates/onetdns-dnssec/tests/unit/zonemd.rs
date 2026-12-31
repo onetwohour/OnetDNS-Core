@@ -1,5 +1,6 @@
 use super::*;
-use onetdns_proto::Soa;
+use crate::Rrsig;
+use onetdns_proto::{RecordType, Soa};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -23,6 +24,16 @@ fn rfc_zone() -> (Vec<Record>, Name) {
         Record::new(
             apex.clone(),
             86400,
+            RData::Ns(Name::from_str("ns1.example").unwrap()),
+        ),
+        Record::new(
+            apex.clone(),
+            86400,
+            RData::Ns(Name::from_str("ns2.example").unwrap()),
+        ),
+        Record::new(
+            apex.clone(),
+            86400,
             RData::soa(Soa {
                 mname: Name::from_str("ns1.example").unwrap(),
                 rname: Name::from_str("admin.example").unwrap(),
@@ -32,16 +43,6 @@ fn rfc_zone() -> (Vec<Record>, Name) {
                 expire: 604800,
                 minimum: 86400,
             }),
-        ),
-        Record::new(
-            apex.clone(),
-            86400,
-            RData::Ns(Name::from_str("ns1.example").unwrap()),
-        ),
-        Record::new(
-            apex.clone(),
-            86400,
-            RData::Ns(Name::from_str("ns2.example").unwrap()),
         ),
         Record::new(
             Name::from_str("ns1.example").unwrap(),
@@ -70,7 +71,11 @@ fn rfc8976_a1_simple_vector() {
 #[test]
 fn a_digest_is_of_the_set_of_records_without_the_digest_and_its_signature() {
     let (zone, apex) = rfc_zone();
-    let digest = |records: &[Record]| compute_zonemd_simple(records, &apex, SHA384).unwrap();
+    let digest = |records: &[Record]| {
+        let mut records = records.to_vec();
+        canonicalize(&mut records);
+        compute_zonemd_simple(&records, &apex, SHA384).unwrap()
+    };
     let expected = digest(&zone);
     let twice_in_reverse: Vec<Record> = zone.iter().chain(&zone).rev().cloned().collect();
     assert_eq!(digest(&twice_in_reverse), expected);
@@ -156,7 +161,9 @@ fn a_refreshed_digest_covers_the_ttls_the_zone_is_served_with() {
         stale_digest(&apex, SIMPLE, SHA384, 48),
     ]);
     refresh_zonemd(&mut zone);
+    let served = zone.clone();
     onetdns_proto::normalize_ttls(&mut zone);
+    assert_eq!(zone, served);
     assert_eq!(
         verify_zonemd(&zone, &apex, 2018031900),
         ZonemdResult::Verified
@@ -199,6 +206,7 @@ fn verify_roundtrip_and_tamper() {
         86400,
         RData::Unknown(ZONEMD_TYPE, rd),
     ));
+    canonicalize(&mut zone);
 
     assert_eq!(
         verify_zonemd(&zone, &apex, 2018031900),
@@ -213,6 +221,7 @@ fn verify_roundtrip_and_tamper() {
         3600,
         RData::A("203.0.113.66".parse().unwrap()),
     ));
+    canonicalize(&mut tampered);
     assert_eq!(
         verify_zonemd(&tampered, &apex, 2018031900),
         ZonemdResult::Mismatch

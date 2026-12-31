@@ -371,13 +371,6 @@ fn a_signature_takes_the_room_its_key_says() {
 }
 
 #[test]
-fn b64_roundtrip() {
-    assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
-    assert_eq!(b64_decode("aGVsbG8h").unwrap(), b"hello!");
-    assert!(b64_decode("!!!").is_none());
-}
-
-#[test]
 fn multi_envelope_chain_sign_verify() {
     let key = TsigKey::new(
         Name::from_str("xfer-key").unwrap(),

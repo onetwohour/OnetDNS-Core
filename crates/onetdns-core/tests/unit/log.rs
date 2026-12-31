@@ -1,6 +1,6 @@
 use super::{
-    civil_from_days, event_code, fallback_event_code, field_text, fields, format_utc, human_line,
-    json_line, split_body, Level,
+    event_code, fallback_event_code, field_text, fields, format_utc, human_line, json_line,
+    split_body, Level,
 };
 use std::sync::atomic::AtomicU64;
 
@@ -236,15 +236,6 @@ fn outside_input_cannot_forge_a_line_or_move_fields_into_the_message() {
     let escaped = "a\\x0a2026-08-02T00:00:00.000Z ERROR  forged\\x01x\\x1b[2J\\x9b.";
     assert_eq!(message, format!("Refused {escaped}"));
     assert_eq!(fields, format!("zone={escaped}"));
-}
-
-#[test]
-fn civil_from_days_matches_known_dates() {
-    assert_eq!(civil_from_days(0), (1970, 1, 1));
-    assert_eq!(civil_from_days(10_957), (2000, 1, 1));
-    assert_eq!(civil_from_days(10_957 + 59), (2000, 2, 29), "윤년 2/29");
-    assert_eq!(civil_from_days(20_652), (2026, 7, 18));
-    assert_eq!(civil_from_days(20_653), (2026, 7, 19));
 }
 
 #[test]

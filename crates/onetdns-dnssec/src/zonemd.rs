@@ -1,6 +1,7 @@
-use onetdns_proto::{Name, RData, Record, RecordType};
+use std::ops::Range;
 
-use crate::records::Rrsig;
+use onetdns_proto::canonical::{canonicalize, order, push_rrset, same_rrset};
+use onetdns_proto::{Name, RData, Record};
 
 pub const ZONEMD_TYPE: u16 = 63;
 
@@ -68,7 +69,7 @@ pub enum ZonemdResult {
     Unsupported,
 }
 
-/// RFC 8976 allows several; one that matches is enough.
+/// RFC 8976 allows several digests; one that matches is enough.
 pub fn verify_zonemd(records: &[Record], apex: &Name, soa_serial: u32) -> ZonemdResult {
     let zonemds: Vec<&Record> = records.iter().filter(|r| at_apex(r, apex)).collect();
     if zonemds.is_empty() {
@@ -115,27 +116,30 @@ pub fn has_zonemd(records: &[Record], apex: &Name) -> bool {
 
 /// One this server cannot compute is dropped: a validator that can would refuse the zone.
 pub fn refresh_zonemd(records: &mut Vec<Record>) {
-    let soa = records.iter().find_map(|record| match &record.rdata {
-        RData::Soa(soa) => Some((record.name.clone(), soa.serial)),
-        _ => None,
-    });
-    let Some((apex, serial)) = soa else {
+    canonicalize(records);
+    let Some(apex) = soa(records).map(|(apex, _)| apex.clone()) else {
         return;
     };
     keep_computed(records, &apex);
-    if !has_zonemd(records, &apex) {
-        return;
-    }
-    onetdns_proto::normalize_ttls(records);
-    for hash_alg in [SHA384, SHA512] {
-        let held = records
+    if let Some(first) = records.iter().position(|record| at_apex(record, &apex)) {
+        let held = records[first..]
             .iter()
-            .position(|record| computed(record, &apex) == Some(hash_alg));
-        let Some(position) = held else {
+            .take_while(|record| at_apex(record, &apex));
+        let digests = first..first + held.count();
+        write_digests(records, digests);
+    }
+}
+
+pub(crate) fn write_digests(records: &mut [Record], digests: Range<usize>) {
+    let Some((apex, serial)) = soa(records).map(|(apex, serial)| (apex.clone(), serial)) else {
+        return;
+    };
+    for at in digests {
+        let Some(hash_alg) = computed(&records[at], &apex) else {
             continue;
         };
         if let Some(digest) = compute_zonemd_simple(records, &apex, hash_alg) {
-            records[position].rdata = Zonemd {
+            records[at].rdata = Zonemd {
                 serial,
                 scheme: SIMPLE,
                 hash_alg,
@@ -144,6 +148,13 @@ pub fn refresh_zonemd(records: &mut Vec<Record>) {
             .rdata();
         }
     }
+}
+
+fn soa(records: &[Record]) -> Option<(&Name, u32)> {
+    records.iter().find_map(|record| match &record.rdata {
+        RData::Soa(soa) => Some((&record.name, soa.serial)),
+        _ => None,
+    })
 }
 
 pub(crate) fn keep_computed(records: &mut Vec<Record>, apex: &Name) {
@@ -166,44 +177,24 @@ pub fn compute_zonemd_simple(records: &[Record], apex: &Name, hash_alg: u8) -> O
     }
 }
 
-/// RFC 8976 leaves out the apex ZONEMD and its RRSIG and hashes duplicates once.
+/// RFC 8976 leaves out the apex ZONEMD and its RRSIG.
 fn digest_simple<D: sha2::Digest>(records: &[Record], apex: &Name) -> Vec<u8> {
-    let signs_zonemd = |record: &Record| {
-        record.rtype == RecordType::RRSIG
+    debug_assert!(records.is_sorted_by(|left, right| order(left, right).is_le()));
+    let signs_digest = |record: &Record| {
+        let covers = |raw: &[u8]| raw.starts_with(&ZONEMD_TYPE.to_be_bytes());
+        matches!(&record.rdata, RData::Unknown(46, raw) if covers(raw))
             && record.name.eq_ignore_case(apex)
-            && Rrsig::from_record(record).is_some_and(|sig| sig.type_covered == ZONEMD_TYPE)
     };
-    let mut included: Vec<&Record> = records
-        .iter()
-        .filter(|record| !at_apex(record, apex) && !signs_zonemd(record))
-        .collect();
-    included.sort_by(|a, b| {
-        a.name
-            .canonical_cmp(&b.name)
-            .then(a.rtype.0.cmp(&b.rtype.0))
-            .then_with(|| a.rdata.canonical().cmp(&b.rdata.canonical()))
-    });
-
     let mut hasher = D::new();
-    let (mut last, mut next) = (Vec::new(), Vec::new());
-    for record in included {
-        let rdata = record.rdata.canonical();
-        let mut head = [0; 10];
-        head[..2].copy_from_slice(&record.rtype.0.to_be_bytes());
-        head[2..4].copy_from_slice(&record.class.0.to_be_bytes());
-        head[4..8].copy_from_slice(&record.ttl.to_be_bytes());
-        head[8..].copy_from_slice(&(rdata.len() as u16).to_be_bytes());
-        next.clear();
-        next.extend_from_slice(&record.name.canonical_key());
-        let owner = next.len();
-        next.extend_from_slice(&head[..4]);
-        next.extend_from_slice(&rdata);
-        if next != last {
-            hasher.update(&next[..owner]);
-            hasher.update(head);
-            hasher.update(&rdata);
-            std::mem::swap(&mut last, &mut next);
+    let mut wire = Vec::new();
+    for rrset in records.chunk_by(same_rrset) {
+        if at_apex(&rrset[0], apex) {
+            continue;
         }
+        let covered = rrset.iter().filter(|record| !signs_digest(record));
+        wire.clear();
+        push_rrset(&mut wire, &rrset[0].name, |record| record.ttl, covered);
+        hasher.update(&wire);
     }
     hasher.finalize().to_vec()
 }

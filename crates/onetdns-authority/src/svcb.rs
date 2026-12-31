@@ -1,7 +1,10 @@
+use std::fmt::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::parse::{base64_decode, unescape_char_string};
-use crate::text::{base64_encode, escape_char_string};
+use onetdns_core::{from_base64, to_base64};
+use onetdns_proto::master_file::read_string;
+
+use super::fields::push_quoted;
 
 /// A name's place is its key.
 const NAMES: [&str; 9] = [
@@ -26,29 +29,74 @@ const IPV6HINT: u16 = 6;
 const DOHPATH: u16 = 7;
 const OHTTP: u16 = 8;
 
-pub(super) fn parse_param(name: &str, value: Option<&str>) -> Result<(u16, Vec<u8>), String> {
-    let text = value.map(unescape_char_string).unwrap_or_default();
+pub(super) fn read_params(fields: &[&str], out: &mut Vec<u8>) -> Result<(), String> {
+    let params = fields.iter().map(|field| read_param(field));
+    let mut params = params.collect::<Result<Vec<_>, _>>()?;
+    params.sort_unstable_by_key(|(key, _)| *key);
+    for (key, value) in params {
+        let len = u16::try_from(value.len())
+            .map_err(|_| format!("The value of SVCB key {key} is too long"))?;
+        out.extend(key.to_be_bytes());
+        out.extend(len.to_be_bytes());
+        out.extend(value);
+    }
+    Ok(())
+}
+
+fn read_param(field: &str) -> Result<(u16, Vec<u8>), String> {
+    let (name, value) = field.split_once('=').unwrap_or((field, ""));
+    let mut text = Vec::new();
+    read_string(value, &mut text).ok_or_else(|| format!("Invalid SVCB parameter: {field}"))?;
     match registered(name) {
         Some(key) => Ok((key, named_value(key, text)?)),
         None => Ok((numbered(name)?, text)),
     }
 }
 
-pub(super) fn param_text(key: u16, wire: &[u8]) -> String {
-    if let Some((name, text)) = name_of(key).zip(named_text(key, wire)) {
-        if named_value(key, text.clone()).is_ok_and(|read| read == wire) {
-            return join(name, &text);
+pub(super) fn write_params(mut wire: &[u8], out: &mut String) -> Option<()> {
+    let mut previous = None;
+    while !wire.is_empty() {
+        let (&[key_high, key_low, len_high, len_low], rest) = wire.split_first_chunk()?;
+        let key = u16::from_be_bytes([key_high, key_low]);
+        let len = u16::from_be_bytes([len_high, len_low]);
+        let (value, rest) = rest.split_at_checked(usize::from(len))?;
+        if previous >= Some(key) {
+            return None;
         }
+        previous = Some(key);
+        wire = rest;
+        write_param(key, value, out);
     }
-    join(&format!("key{key}"), wire)
+    Some(())
 }
 
-fn join(name: &str, text: &[u8]) -> String {
+fn write_param(key: u16, wire: &[u8], out: &mut String) {
+    let named = name_of(key).zip(named_text(key, wire));
+    let named =
+        named.filter(|(_, text)| named_value(key, text.clone()).is_ok_and(|read| read == wire));
+    out.push(' ');
+    let text = match named {
+        Some((name, text)) => {
+            out.push_str(name);
+            text
+        }
+        None => {
+            let _ = write!(out, "key{key}");
+            wire.to_vec()
+        }
+    };
     if text.is_empty() {
-        name.to_string()
-    } else {
-        format!("{name}={}", string_text(text))
+        return;
     }
+    out.push('=');
+    match std::str::from_utf8(&text) {
+        Ok(plain) if text.iter().all(needs_no_quotes) => out.push_str(plain),
+        _ => push_quoted(&text, out),
+    }
+}
+
+fn needs_no_quotes(byte: &u8) -> bool {
+    byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b';' | b'(' | b')')
 }
 
 fn registered(name: &str) -> Option<u16> {
@@ -109,8 +157,7 @@ fn named_value(key: u16, text: Vec<u8>) -> Result<Vec<u8>, String> {
         }
         IPV4HINT => addresses(&text, name, |ip: Ipv4Addr| ip.octets()),
         IPV6HINT => addresses(&text, name, |ip: Ipv6Addr| ip.octets()),
-        ECH => base64_decode(&String::from_utf8(text).map_err(invalid)?)
-            .ok_or_else(|| "SVCB ech value is not valid base64".to_string()),
+        ECH => from_base64(text).ok_or_else(|| "SVCB ech value is not valid base64".to_string()),
         _ => Ok(text),
     }
 }
@@ -142,7 +189,7 @@ fn named_text(key: u16, wire: &[u8]) -> Option<Vec<u8>> {
         PORT => fixed_list(wire, |port| u16::from_be_bytes(port).to_string()),
         IPV4HINT => fixed_list(wire, |ip: [u8; 4]| Ipv4Addr::from(ip).to_string()),
         IPV6HINT => fixed_list(wire, |ip: [u8; 16]| Ipv6Addr::from(ip).to_string()),
-        ECH => Some(base64_encode(wire).into_bytes()),
+        ECH => Some(to_base64(wire).into_bytes()),
         DOHPATH => Some(wire.to_vec()),
         _ => None,
     }
@@ -188,16 +235,6 @@ fn split_list(value: &[u8]) -> Vec<Vec<u8>> {
     }
     items.push(item);
     items
-}
-
-fn string_text(bytes: &[u8]) -> String {
-    let plain = bytes
-        .iter()
-        .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b';' | b'(' | b')'));
-    match std::str::from_utf8(bytes) {
-        Ok(text) if plain => text.to_string(),
-        _ => escape_char_string(bytes),
-    }
 }
 
 #[cfg(test)]

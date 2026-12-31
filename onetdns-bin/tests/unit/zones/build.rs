@@ -6,13 +6,11 @@ use std::time::Duration;
 use crate::zones::read_sources;
 use crate::zones::testing::{kept_in, master_text, tiny_zone, tiny_zone_text};
 
-type Keys = [(onetdns_proto::Name, ZoneSigningCtx)];
-
 fn build_over(
     config: &Config,
-    signers: &Keys,
+    signers: &ZoneSigners,
     store: &ZoneStore,
-    signed_with: &Keys,
+    signed_with: &ZoneSigners,
 ) -> Result<ZoneBuild, String> {
     let sources = read_sources(config, &[], &Arc::default())?
         .iter()
@@ -36,8 +34,8 @@ fn build_over(
     )
 }
 
-fn start(config: &Config, signers: &Keys) -> ZoneBuild {
-    build_over(config, signers, &ZoneStore::default(), &[]).unwrap()
+fn start(config: &Config, signers: &ZoneSigners) -> ZoneBuild {
+    build_over(config, signers, &ZoneStore::default(), &Default::default()).unwrap()
 }
 
 #[test]
@@ -48,10 +46,11 @@ fn configured_authority_zone_cannot_disappear_silently() {
         origin: "example.test".to_string(),
         ..Default::default()
     });
+    let none = ZoneSigners::default();
     let fails = |config: &Config| {
         let refused = check_zone_files(config).is_err();
         assert_eq!(
-            build_over(config, &[], &ZoneStore::default(), &[]).is_err(),
+            build_over(config, &none, &ZoneStore::default(), &none).is_err(),
             refused,
             "설정 검사와 실제 구성의 판단이 다릅니다"
         );
@@ -118,7 +117,7 @@ fn missing_secondary_cache_never_blocks_service_startup_on_network() {
     });
 
     let started = std::time::Instant::now();
-    let store = start(&config, &[]).store;
+    let store = start(&config, &ZoneSigners::default()).store;
     assert!(started.elapsed() < Duration::from_millis(500));
     assert!(store.is_empty());
     let mut wire = [0u8; 512];
@@ -161,7 +160,13 @@ fn a_store_build_keeps_what_transfers_gave() {
     ]);
     assert!(running.zones().all(is_transferred));
     let running = running.with_changes(&[], vec![tiny_zone("reread.test", 9)]);
-    let build = build_over(&config, &[], &running, &[]).unwrap();
+    let build = build_over(
+        &config,
+        &ZoneSigners::default(),
+        &running,
+        &ZoneSigners::default(),
+    )
+    .unwrap();
     let serial = |origin: &str| {
         build
             .store
@@ -206,7 +211,13 @@ fn a_store_build_keeps_the_zones_held_in_memory() {
         }],
         ..Config::default()
     };
-    let build = build_over(&config, &[], &running, &[]).unwrap();
+    let build = build_over(
+        &config,
+        &ZoneSigners::default(),
+        &running,
+        &ZoneSigners::default(),
+    )
+    .unwrap();
     let origins: Vec<String> = build
         .store
         .zones()
@@ -222,7 +233,13 @@ fn a_configured_zone_file_holds_the_zone_it_is_configured_for() {
     std::fs::write(&file, tiny_zone_text("other.test", 1)).unwrap();
     let build = |origin: &str| {
         let config = unsigned_zone(origin, &file);
-        build_over(&config, &[], &ZoneStore::default(), &[]).map(|build| build.store.len())
+        build_over(
+            &config,
+            &ZoneSigners::default(),
+            &ZoneStore::default(),
+            &ZoneSigners::default(),
+        )
+        .map(|build| build.store.len())
     };
     assert!(build("configured.test").is_err());
     assert_eq!(build("Other.Test."), Ok(1));
@@ -258,10 +275,10 @@ fn a_zone_this_server_signs_passes_the_zonemd_check_at_each_start() {
         ..signed_zone("digest.test", &file)
     });
     for (config, signers, serial) in [
-        (&signed, signers.as_slice(), 8),
-        (&signed, signers.as_slice(), 8),
-        (&unsigned, &[], 9),
-        (&unsigned, &[], 9),
+        (&signed, &signers, 8),
+        (&signed, &signers, 8),
+        (&unsigned, &ZoneSigners::default(), 9),
+        (&unsigned, &ZoneSigners::default(), 9),
     ] {
         let store = start(config, signers).save().unwrap().store;
         assert_eq!(store.zones().next().unwrap().soa().serial, serial);
@@ -277,10 +294,8 @@ fn signed_zone(origin: &str, file: &std::path::Path) -> onetdns_config::ZoneConf
     }
 }
 
-fn keys(origin: &str, seed: u8) -> Vec<(onetdns_proto::Name, ZoneSigningCtx)> {
-    let origin = onetdns_proto::Name::from_str(origin).unwrap();
-    let signer = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [seed; 32]);
-    vec![(origin, ZoneSigningCtx::nsec(signer))]
+fn keys(origin: &str, seed: u8) -> ZoneSigners {
+    ZoneSigners::generated(&[origin], seed)
 }
 
 #[test]
@@ -308,7 +323,7 @@ fn a_store_build_serves_a_zone_whose_file_and_keys_did_not_change_as_it_is() {
     .unwrap()
     .with_source_digest(SourceDigest::of(text.as_bytes()))]);
     let before = keys("kept.test", 1);
-    let marked = |config: &Config, signers: &Keys, signed_with: &Keys| {
+    let marked = |config: &Config, signers: &ZoneSigners, signed_with: &ZoneSigners| {
         let build = build_over(config, signers, &served, signed_with).unwrap();
         build
             .store
@@ -327,7 +342,7 @@ fn a_store_build_serves_a_zone_whose_file_and_keys_did_not_change_as_it_is() {
         "파일과 키가 그대로인 서명 영역을 다시 만들었습니다"
     );
     assert!(
-        marked(&unsigned, &[], &[]),
+        marked(&unsigned, &ZoneSigners::default(), &ZoneSigners::default()),
         "파일이 그대로인 영역을 다시 만들었습니다"
     );
     assert!(
@@ -335,12 +350,22 @@ fn a_store_build_serves_a_zone_whose_file_and_keys_did_not_change_as_it_is() {
         "키가 바뀐 영역을 그대로 두었습니다"
     );
     assert!(
-        !marked(&unsigned, &[], &before),
+        !marked(&unsigned, &ZoneSigners::default(), &before),
         "서명을 끈 영역을 서명한 채로 두었습니다"
     );
     assert!(
-        !marked(&signed, &before, &[]),
+        !marked(&signed, &before, &ZoneSigners::default()),
         "서명을 켠 영역을 서명하지 않은 채로 두었습니다"
+    );
+    let checked = Config {
+        zonemd_check: true,
+        zonemd_reject_absence: true,
+        ..unsigned
+    };
+    let none = ZoneSigners::default();
+    assert!(
+        build_over(&checked, &none, &served, &none).is_err(),
+        "새로 켠 ZONEMD 검사를 답하던 영역에는 하지 않았습니다"
     );
     std::fs::write(&file, tiny_zone_text("kept.test", 2)).unwrap();
     assert!(
@@ -371,7 +396,7 @@ fn a_store_build_signs_a_zone_whose_keys_changed_under_a_new_serial_it_saves() {
     );
     assert_eq!(
         zone.records_of_type(onetdns_proto::RecordType(48)),
-        after[0].1.signer.dnskey_records(zone.soa_record().ttl)
+        after.only().signer.dnskey_records(zone.soa_record().ttl)
     );
     assert!(signed_only_with(zone, &after), "옛 키의 서명이 남았습니다");
     assert_eq!(rolled.unsaved, [unsaved(&origin, true)]);
@@ -448,21 +473,9 @@ fn an_edit_to_a_signed_zone_file_keeps_the_signatures_of_what_it_did_not_change(
     let signers = keys("reused.test", 1);
     let origin = onetdns_proto::Name::from_str("reused.test").unwrap();
     // Signed a minute ago, so a signature made again differs from the one held.
-    let records = zone_records_without_closing_soa(
-        &onetdns_authority::parse_zone(&text, "reused.test").unwrap(),
-    );
-    let held = onetdns_authority::Zone::from_records(
-        onetdns_dnssec::sign::sign_zone_reusing(
-            &records,
-            &signers[0].1.signer,
-            onetdns_core::unix_now() - 60,
-            &onetdns_dnssec::sign::DenialMode::Nsec,
-            &[],
-        )
-        .records,
-    )
-    .unwrap()
-    .with_source_digest(SourceDigest::of(text.as_bytes()));
+    let held = onetdns_authority::Zone::from_records(signed_records(&text, &signers, 60))
+        .unwrap()
+        .with_source_digest(SourceDigest::of(text.as_bytes()));
     let served = onetdns_authority::ZoneStore::from_iter([held]);
     std::fs::write(&file, format!("{text}www IN A 192.0.2.80\n")).unwrap();
     let rebuilt = build_over(&config, &signers, &served, &signers)
@@ -528,13 +541,7 @@ fn zones_signed_again_are_saved_all_or_none() {
             .collect(),
         ..Config::default()
     };
-    let both = |seed| -> Vec<_> {
-        origins
-            .iter()
-            .flat_map(|origin| keys(origin, seed))
-            .collect()
-    };
-    let (before, after) = (both(1), both(2));
+    let [before, after] = [1, 2].map(|seed| ZoneSigners::generated(&origins, seed));
     let first = start(&config, &before).store;
     let rolled = build_over(&config, &after, &first, &before).unwrap();
     assert_eq!(rolled.unsaved.len(), 2);
@@ -549,17 +556,20 @@ fn zones_signed_again_are_saved_all_or_none() {
     assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), edited);
 }
 
-fn signed_records(text: &str, signers: &Keys, seconds_ago: u64) -> Vec<onetdns_proto::Record> {
-    let (origin, ctx) = &signers[0];
+fn signed_records(
+    text: &str,
+    signers: &ZoneSigners,
+    seconds_ago: u64,
+) -> Vec<onetdns_proto::Record> {
+    let ctx = signers.only();
+    let origin = &ctx.signer.owner;
     let zone = onetdns_authority::parse_zone(text, &origin.to_ascii_lower()).unwrap();
-    onetdns_dnssec::sign::sign_zone_reusing(
-        &zone_records_without_closing_soa(&zone),
+    onetdns_dnssec::sign::sign_zone_with(
+        &zone.all_records().collect::<Vec<_>>(),
         &ctx.signer,
         onetdns_core::unix_now() - seconds_ago,
         &onetdns_dnssec::sign::DenialMode::Nsec,
-        &[],
     )
-    .records
 }
 
 fn save_signed(
@@ -567,7 +577,13 @@ fn save_signed(
     records: Vec<onetdns_proto::Record>,
 ) -> onetdns_authority::Zone {
     let zone = onetdns_authority::Zone::from_records(records).unwrap();
-    persist_zone(None, kept_in(zone, file), true).unwrap()
+    let save = ZoneSave {
+        zone: &kept_in(zone, file),
+        path: file,
+        base: None,
+        signed: true,
+    };
+    save_zones(&[save]).unwrap().remove(0)
 }
 
 fn unsaved(origin: &onetdns_proto::Name, signed: bool) -> Unsaved {
@@ -590,8 +606,8 @@ fn signatures(zone: &onetdns_authority::Zone) -> Vec<Vec<u8>> {
     signatures
 }
 
-fn signed_only_with(zone: &onetdns_authority::Zone, signers: &Keys) -> bool {
-    let key_tag = signers[0].1.signer.dnskey().key_tag();
+fn signed_only_with(zone: &onetdns_authority::Zone, signers: &ZoneSigners) -> bool {
+    let key_tag = signers.only().signer.dnskey().key_tag();
     signatures(zone)
         .iter()
         .all(|raw| u16::from_be_bytes([raw[16], raw[17]]) == key_tag)
@@ -822,12 +838,12 @@ fn turning_signing_off_removes_what_signing_added_under_a_new_serial() {
         requested_ds(&parsed.axfr_records(), &origin),
         [ds_record_text(
             "unsigned.test",
-            &signers[0].1.signer.ds().unwrap()
+            &signers.only().signer.ds().unwrap()
         )],
         "경고가 이 서버가 등록하라고 한 DS 를 적지 않습니다"
     );
 
-    let build = start(&config, &[]);
+    let build = start(&config, &ZoneSigners::default());
     let zone = build.store.zone_exact(&origin).unwrap();
     assert_eq!(
         master_text(zone),
@@ -841,11 +857,30 @@ fn turning_signing_off_removes_what_signing_added_under_a_new_serial() {
         "서명하지 않은 영역의 파일에 서명 표시를 남겼습니다"
     );
 
-    let again = start(&config, &[]);
+    let again = start(&config, &ZoneSigners::default());
     assert_eq!(again.store.zone_exact(&origin).unwrap().soa().serial, 8);
     assert!(
         again.unsaved.is_empty(),
         "서명을 지워 저장한 파일을 다시 고쳤습니다"
+    );
+}
+
+#[test]
+fn a_zone_file_a_folder_gave_is_read_again_once_it_is_configured() {
+    let dir = ScratchDir::new();
+    let file = dir.join("moved.test.zone");
+    let text = tiny_zone_text("moved.test", 7);
+    let saved = save_signed(&file, signed_records(&text, &keys("moved.test", 1), 60));
+    let origin = saved.origin().clone();
+    let served = saved.with_source_name(Arc::from("folder"));
+    let served = onetdns_authority::ZoneStore::from_iter([served]);
+
+    let (config, none) = (unsigned_zone("moved.test", &file), ZoneSigners::default());
+    let build = build_over(&config, &none, &served, &none).unwrap();
+    assert_eq!(
+        master_text(build.store.zone_exact(&origin).unwrap()),
+        master_text(&tiny_zone("moved.test", 8)),
+        "서명하지 않는 설정 영역이 폴더에서 읽은 서명을 그대로 답합니다"
     );
 }
 
@@ -865,7 +900,7 @@ fn turning_signing_off_moves_past_the_served_serial() {
     .unwrap()]);
 
     let unsigned = unsigned_zone("served.test", &file);
-    let build = build_over(&unsigned, &[], &served, &signers).unwrap();
+    let build = build_over(&unsigned, &ZoneSigners::default(), &served, &signers).unwrap();
     assert_eq!(
         build.store.zone_exact(saved.origin()).unwrap().soa().serial,
         21,
@@ -888,7 +923,10 @@ fn a_zone_file_not_as_this_server_signed_it_keeps_its_dnssec_records() {
 
     for file in [presigned, edited] {
         let before = std::fs::read_to_string(&file).unwrap();
-        let build = start(&unsigned_zone("presigned.test", &file), &[]);
+        let build = start(
+            &unsigned_zone("presigned.test", &file),
+            &ZoneSigners::default(),
+        );
         let zone = build.store.zone_exact(signed.origin()).unwrap();
         assert_eq!(zone.soa().serial, 7, "{}", file.display());
         assert_eq!(
@@ -918,7 +956,7 @@ fn a_store_build_publishes_a_catalog_of_the_zones_it_holds() {
         catalog_serve: Some("catalog.test".to_string()),
         ..Config::default()
     };
-    let build = start(&config, &[]);
+    let build = start(&config, &ZoneSigners::default());
     let catalog = build
         .store
         .zone_exact(&onetdns_proto::Name::from_str("catalog.test").unwrap())

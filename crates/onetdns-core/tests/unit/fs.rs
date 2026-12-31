@@ -35,11 +35,50 @@ fn a_failed_streaming_write_keeps_the_previous_file_and_no_temporary() {
 fn a_failed_replace_reports_failure_and_leaves_no_temporary() {
     let target = ScratchDir::new();
 
-    let error = atomic_write(&target, b"data").unwrap_err();
-    assert!(!replaced_before_error(&error));
+    atomic_write(&target, b"data").unwrap_err();
     assert!(target.is_dir());
     let leftovers = temporaries_of(&target);
     assert_eq!(leftovers, 0, "교체에 실패한 임시 파일이 남으면 안 됩니다");
+}
+
+#[test]
+fn a_staged_file_changes_nothing_until_it_is_put() {
+    let dir = ScratchDir::new();
+    let path = dir.join("staged");
+    std::fs::write(&path, b"before").unwrap();
+    let stage = |text: &[u8]| Staged::write(&path, false, |file| file.write_all(text)).unwrap();
+    let held = |expected: &[u8], temporaries| {
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert_eq!(temporaries_of(&path), temporaries);
+    };
+    let (staged, ()) = stage(b"after");
+    staged.flush().unwrap();
+    held(b"before", 1);
+    drop(staged);
+    held(b"before", 0);
+    let previous = stage(b"after").0.swap().unwrap();
+    held(b"after", 1);
+    previous.put().unwrap();
+    held(b"before", 0);
+    drop(stage(b"after").0.swap().unwrap());
+    held(b"after", 0);
+}
+
+#[test]
+fn what_a_new_file_replaced_is_no_file() {
+    let dir = ScratchDir::new();
+    let path = dir.join("new");
+    let (staged, ()) = Staged::write(&path, false, |file| file.write_all(b"text")).unwrap();
+    let previous = staged.swap().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"text");
+    previous.put().unwrap();
+    assert!(!path.exists());
+
+    let (staged, ()) = Staged::write(&path, false, |file| file.write_all(b"text")).unwrap();
+    let previous = staged.swap().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    previous.put().unwrap();
+    assert!(!path.exists());
 }
 
 #[test]
@@ -60,19 +99,16 @@ fn checking_a_replacement_writes_nothing() {
 
 #[cfg(unix)]
 #[test]
-fn a_failed_directory_flush_says_the_file_was_already_replaced() {
+fn a_failed_directory_flush_names_the_folder_and_leaves_the_new_file() {
     let dir = ScratchDir::new();
     let path = dir.join("directory-sync");
     atomic_write(&path, b"previous").unwrap();
     FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
     let result = atomic_write(&path, b"next");
     FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
-    let on_disk = std::fs::read(&path).unwrap();
-    assert!(
-        replaced_before_error(&result.unwrap_err()),
-        "새 파일이 이미 보인다는 것을 호출자가 알 수 있어야 합니다"
-    );
-    assert_eq!(on_disk, b"next");
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(&dir.display().to_string()), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"next");
 }
 
 #[cfg(unix)]

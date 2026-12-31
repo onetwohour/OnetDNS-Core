@@ -91,7 +91,7 @@ fn a_row_value_that_is_not_utf8_is_refused() {
 /// The RFC 7677 vector.
 #[test]
 fn pbkdf2_rfc7677_vector() {
-    let salt = b64_decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
+    let salt = from_base64("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
     let salted = pbkdf2_sha256(b"pencil", &salt, 4096, || true).unwrap();
     let client_key = hmac_sha256(&salted[..], b"Client Key");
     let stored_key = sha256(&client_key);
@@ -104,14 +104,14 @@ fn pbkdf2_rfc7677_vector() {
         .collect();
 
     assert_eq!(
-        b64_encode(&proof),
+        to_base64(&proof),
         "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
     );
 
     let server_key = hmac_sha256(&salted[..], b"Server Key");
     let server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
     assert_eq!(
-        b64_encode(&server_sig),
+        to_base64(&server_sig),
         "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
     );
 }

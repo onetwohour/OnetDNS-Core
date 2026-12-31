@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::error::BoxResult;
-use crate::zones::signing::load_zone_signer;
+use crate::zones::signing::ZoneSigners;
 use crate::{config::keys, native, resolver::layers, zones::tsig, PRODUCT_NAME};
 
 pub(crate) fn build_views(cfg: &Config) -> Result<native::Views, String> {
@@ -243,18 +243,11 @@ pub(crate) fn runtime_access_control(cfg: &Config) -> Arc<dyn AccessControl> {
 }
 
 /// One zone list yields both the storage paths and the editable zones.
-pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::AuthoritySettings, String> {
+pub(crate) fn build_authority_settings(
+    cfg: &Config,
+    zone_signers: Arc<ZoneSigners>,
+) -> Result<native::AuthoritySettings, String> {
     let tsig_keys = tsig::keys(cfg)?;
-    let zone_signers = cfg
-        .zones
-        .iter()
-        .filter(|zone| zone.dnssec_sign)
-        .map(|zone| {
-            let origin = onetdns_proto::Name::from_str(&zone.origin)
-                .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
-            Ok((origin, load_zone_signer(zone)?))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
     let key_name = |name: Option<&str>| tsig_keys.find(name).map(|key| key.name.clone());
     let notify = native::NotifySources::new(
         cfg.secondary.iter().chain(&cfg.catalog).filter_map(|zone| {
@@ -591,7 +584,6 @@ pub(crate) fn build_native_features(
         ecs_in_use: cfg.ecs_mode == EcsMode::Send && cfg.ecs_custom_ip.is_some(),
         harden_large_queries: cfg.harden_large_queries,
         recursion_offered: recursion_offered_by(cfg),
-        ddr_enabled: !cfg.ddr_name.is_empty(),
         lease_names: lease_name_scope(cfg),
         ipset_names: ipset_layer_active(cfg)
             .then(|| crate::resolver::layers::TrackedDomains::new(&cfg.ipset_domains).ok())

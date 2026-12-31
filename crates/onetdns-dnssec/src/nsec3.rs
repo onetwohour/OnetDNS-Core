@@ -18,10 +18,10 @@ pub type Nsec3Hash = [u8; 20];
 pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Nsec3Hash {
     let mut wire = Vec::with_capacity(MAX_NAME_LEN);
     name.push_canonical_key(&mut wire);
-    hash_wire(&[], &wire, salt, iterations)
+    nsec3_hash_wire(&[], &wire, salt, iterations)
 }
 
-fn hash_wire(label: &[u8], name: &[u8], salt: &[u8], iterations: u16) -> Nsec3Hash {
+pub fn nsec3_hash_wire(label: &[u8], name: &[u8], salt: &[u8], iterations: u16) -> Nsec3Hash {
     #[cfg(test)]
     tests::HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
     use sha1::{Digest, Sha1};
@@ -77,7 +77,7 @@ impl<'a> Nsec3Hashes<'a> {
         let spent = blocks(label.len() + name.len())
             + usize::from(self.iterations) * blocks(size_of::<Nsec3Hash>());
         self.blocks_left = self.blocks_left.checked_sub(spent)?;
-        let hash = hash_wire(label, name, self.salt, self.iterations);
+        let hash = nsec3_hash_wire(label, name, self.salt, self.iterations);
         self.kept.push((label, ancestor, hash));
         Some(hash)
     }
@@ -419,6 +419,7 @@ pub fn prove_wildcard_expansion_nsec3(
     nsec3_wildcard_expansion_proof(nsec3_records, qname, closest_encloser_labels).is_some()
 }
 
+/// RFC 5155: the wildcard itself proves the name above it, so an answer need not.
 pub fn nsec3_wildcard_expansion_proof(
     nsec3_records: &[Record],
     qname: &Name,
@@ -428,10 +429,11 @@ pub fn nsec3_wildcard_expansion_proof(
         return None;
     }
     let prepared = ValidatedNsec3Set::new(nsec3_records, qname)?;
-    let mut hashes = prepared.hashes(qname);
-    let encloser = prepared.encloser(&hashes.ancestor(closest_encloser_labels)?)?;
-    let (next_closer, _) = prepared.covering(&hashes.ancestor(closest_encloser_labels + 1)?)?;
-    Some(unique_records([encloser, next_closer]))
+    let next_closer = prepared
+        .hashes(qname)
+        .ancestor(closest_encloser_labels + 1)?;
+    let (cover, _) = prepared.covering(&next_closer)?;
+    Some(vec![cover.clone()])
 }
 
 #[cfg(test)]

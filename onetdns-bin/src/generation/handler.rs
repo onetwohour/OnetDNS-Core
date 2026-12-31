@@ -155,8 +155,8 @@ pub(super) fn build_native_server(
     .with_ledger(zones.ledger.clone())
     .with_views(views)
     .with_authority_wire_path(authority_wire_path);
-    native_server
-        .replace_authority(build_authority_settings(cfg).map_err(|error| crate::anyhow!(error))?);
+    let authority = build_authority_settings(cfg, zones.signers.load_full());
+    native_server.replace_authority(authority.map_err(|error| crate::anyhow!(error))?);
     {
         let notify = zones.notify.clone();
         native_server = native_server.with_update_notify(Arc::new(move |origin, serial| {

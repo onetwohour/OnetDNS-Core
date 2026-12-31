@@ -24,11 +24,11 @@ pub use nsec::{
     prove_name_nonexistent, prove_nodata, prove_wildcard_expansion, Nsec,
 };
 pub use nsec3::{
-    hash_covers, nsec3_denial, nsec3_ds_absence_proof, nsec3_hash, nsec3_max_iterations,
-    nsec3_name_nonexistent_proof, nsec3_name_nonexistent_proof_status, nsec3_nodata_proof,
-    nsec3_wildcard_expansion_proof, prove_ds_absence_nsec3, prove_name_nonexistent_nsec3,
-    prove_nodata_nsec3, prove_wildcard_expansion_nsec3, Nsec3, Nsec3Hash, Nsec3Hashes,
-    MAX_NSEC3_ITERATIONS,
+    hash_covers, nsec3_denial, nsec3_ds_absence_proof, nsec3_hash, nsec3_hash_wire,
+    nsec3_max_iterations, nsec3_name_nonexistent_proof, nsec3_name_nonexistent_proof_status,
+    nsec3_nodata_proof, nsec3_wildcard_expansion_proof, prove_ds_absence_nsec3,
+    prove_name_nonexistent_nsec3, prove_nodata_nsec3, prove_wildcard_expansion_nsec3, Nsec3,
+    Nsec3Hash, Nsec3Hashes, MAX_NSEC3_ITERATIONS,
 };
 pub use records::{Dnskey, Ds, Rrsig};
 pub use response::{

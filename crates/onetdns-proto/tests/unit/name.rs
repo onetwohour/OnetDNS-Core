@@ -44,6 +44,10 @@ fn escapes_in_names_are_decoded_and_written_back() {
         Name::from_str(r"a\999").is_err(),
         "255를 넘는 십진값은 거부한다"
     );
+    assert!(
+        Name::from_str("a\"b\"").is_err(),
+        "따옴표로 감싼 이름은 거부한다"
+    );
 
     assert_eq!(
         Name::from_str("www.example.com").unwrap().to_ascii_lower(),
@@ -583,4 +587,44 @@ fn names_compare_like_the_standard_library_does() {
             assert!(!eq_ignore_case(name, &other), "{len} {at}");
         }
     }
+}
+
+#[test]
+fn two_names_share_the_longest_name_they_are_both_at_or_below() {
+    for (left, right, shared) in [
+        ("a.b.example", "a.b.example", "a.b.example"),
+        ("x.a.b.example", "b.example", "b.example"),
+        ("ab.example", "b.example", "example"),
+        ("a.b.example", "a.c.example", "example"),
+        ("example", "test", "."),
+    ] {
+        let key = |name: &str| Name::from_str(name).unwrap().canonical_key();
+        let (left, right, shared) = (key(left), key(right), key(shared));
+        assert_eq!(shared_suffix_len(&left, &right), shared.len());
+        assert_eq!(shared_suffix_len(&right, &left), shared.len());
+    }
+}
+
+#[test]
+fn text_is_read_under_its_origin_unless_it_ends_in_a_dot() {
+    let origin = Name::from_str("zone.test").unwrap();
+    let under = |text: &str| {
+        let name = Name::under(text, origin.as_uncompressed_wire());
+        name.map(|name| name.to_string()).ok()
+    };
+    assert_eq!(under("a.b").as_deref(), Some("a.b.zone.test."));
+    assert_eq!(under("a.b.").as_deref(), Some("a.b."));
+    assert_eq!(under(r"a\.").as_deref(), Some(r"a\..zone.test."));
+    assert_eq!(under("").as_deref(), Some("zone.test."));
+    assert_eq!(under(".").as_deref(), Some("."));
+    assert_eq!(under("a..b"), None);
+    assert_eq!(under(&"x".repeat(64)), None);
+    let longest = |last: usize| {
+        let label = "x".repeat(63);
+        [&label, &label, &label, &"x".repeat(last)[..]].join(".")
+    };
+    assert!(under(&longest(51)).is_some());
+    assert_eq!(under(&longest(52)), None);
+    assert!(Name::from_str(&longest(61)).is_ok());
+    assert!(Name::from_str(&longest(62)).is_err());
 }

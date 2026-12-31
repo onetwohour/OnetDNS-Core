@@ -10,9 +10,11 @@ pub(crate) use status::{
 };
 pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 
+use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::{BackendKind, Config};
+use onetdns_core::fs::Staged;
 use onetdns_core::signal::Signal;
 
 use crate::atomic_file::atomic_write;
@@ -275,7 +277,7 @@ pub(crate) fn apply_config_edit_smart_locked(
             runtime_preflight(cfg)
                 .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
         }
-        write_config_text(p, &new_text, &current)?;
+        write_config_text(p, &new_text)?;
     }
     let (mode, effective_changed) = match new_cfg.and_then(|cfg| hot_apply(&cfg, &changed)) {
         Ok((true, effective_changed)) if !edited && effective_changed.is_empty() => {
@@ -345,21 +347,26 @@ pub(crate) fn apply_config_edit_locked(
     let new_text = onetdns_core::SecretString::from(edit(&current)?);
     onetdns_config::Config::from_toml_str(&new_text)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
-    write_config_text(p, &new_text, &current)?;
+    write_config_text(p, &new_text)?;
     *prev.lock_recover() = Some(current);
     reload.raise();
     Ok(())
 }
 
 /// On failure restores the file, so no restart applies what was reported as failed.
-pub(crate) fn write_config_text(
-    p: &std::path::Path,
-    new_text: &str,
-    current: &str,
-) -> Result<(), String> {
-    crate::atomic_file::write_over(p, Some(current.as_bytes()), |file| {
-        std::io::Write::write_all(file, new_text.as_bytes())
-    })
+pub(crate) fn write_config_text(p: &std::path::Path, new_text: &str) -> Result<(), String> {
+    use crate::atomic_file::{change_together, failed_at};
+    change_together(
+        &[p],
+        |p| {
+            Staged::write(p, false, |file| file.write_all(new_text.as_bytes()))
+                .map_err(|error| failed_at(p, &error))
+        },
+        |_| Ok(()),
+        |p, ()| Config::read_text(p).is_ok_and(|held| held == new_text),
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn runtime_config_update_lock() -> &'static Mutex<()> {

@@ -55,7 +55,7 @@ fn configured_trust_anchor_loads_synchronously_and_fails_closed() {
 #[test]
 fn trust_anchor_file_takes_root_ds_and_dnskey_records() {
     let dir = ScratchDir::new();
-    use onetdns_dnssec::tsig::b64_encode;
+    use onetdns_core::to_base64;
     let root = Name::root();
     let path = dir.join("record-anchor-test.txt");
     let load = |text: String| {
@@ -85,7 +85,7 @@ fn trust_anchor_file_takes_root_ds_and_dnskey_records() {
             ".\t172800\tIN\tDNSKEY\t{flags} {} {} {} ;{{id = {}}} ;;state=2\n",
             key.protocol,
             key.algorithm,
-            b64_encode(&key.public_key),
+            to_base64(&key.public_key),
             key.key_tag()
         )
     };

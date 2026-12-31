@@ -3,7 +3,8 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{unix_now, MutexExt};
 use std::sync::Arc;
 
-use crate::zones::testing::{kept_in, serving, tiny_zone};
+use crate::zones::signing::ZoneSigners;
+use crate::zones::testing::{kept_in, serving, tiny_zone, tiny_zone_text};
 use crate::zones::CatalogSerials;
 
 fn served_from(zones: impl IntoIterator<Item = Zone>) -> ZoneState {
@@ -28,6 +29,24 @@ fn failed_zone_persistence_keeps_store_and_ixfr_journal_unchanged() {
         zones.notify.queued().is_empty(),
         "저장하지 못한 변경을 세컨더리에 알렸습니다"
     );
+}
+
+#[test]
+fn a_change_to_a_zone_from_anywhere_is_kept_for_incremental_transfers() {
+    let zone = |serial| {
+        let hosts: String = (0..32)
+            .map(|at| format!("h{at} IN A 192.0.2.{at}\n"))
+            .collect();
+        let text = tiny_zone_text("step.test", serial) + &hosts;
+        onetdns_authority::parse_zone(&text, "step.test").unwrap()
+    };
+    for old in [zone(1), zone(1).with_source_name(Arc::from("folder"))] {
+        let (zones, new) = (served_from([old]), zone(2));
+        apply(&zones, &new).unwrap();
+        let ledger = zones.ledger.lock_recover();
+        let journal = &ledger.journals[&new.origin().canonical_key()];
+        assert_eq!(journal.changes_since(1, &new).unwrap().len(), 1);
+    }
 }
 
 #[test]
@@ -113,20 +132,14 @@ fn zone_mutation_refuses_to_overwrite_an_externally_edited_file() {
 #[test]
 fn a_zone_change_marks_only_a_zone_this_server_signed() {
     let dir = ScratchDir::new();
-    let name = onetdns_proto::Name::from_str("signed.test").unwrap();
-    let signer = ZoneSigningCtx::nsec(onetdns_dnssec::sign::ZoneSigner::generate(
-        name.clone(),
-        [3; 32],
-    ));
+    let signers = Arc::new(ZoneSigners::generated(&["signed.test"], 3));
     for (origin, source, signed) in [
         ("plain.test", None, false),
         ("signed.test", None, true),
         ("signed.test", Some("dir:zones"), false),
     ] {
         let zones = served_from([]);
-        zones
-            .signers
-            .store(Arc::new(vec![(name.clone(), signer.clone())]));
+        zones.signers.store(signers.clone());
         let path = dir.join(format!("{origin}-{signed}.zone"));
         let mut zone = kept_in(tiny_zone(origin, 1), &path);
         if let Some(source) = source {
@@ -152,7 +165,7 @@ fn a_zone_signed_elsewhere_changes_only_whole_and_as_given() {
         .unwrap();
         let signer = onetdns_dnssec::sign::ZoneSigner::generate(unsigned.origin().clone(), [4; 32]);
         Zone::from_records(onetdns_dnssec::sign::sign_zone_with(
-            &zone_records_without_closing_soa(&unsigned),
+            &unsigned.all_records().collect::<Vec<_>>(),
             &signer,
             unix_now(),
             &onetdns_dnssec::sign::DenialMode::Nsec,
@@ -162,7 +175,7 @@ fn a_zone_signed_elsewhere_changes_only_whole_and_as_given() {
     let zones = served_from([signed(10, "")]);
     let served = || zones.store.load().zones().next().unwrap().clone();
 
-    let mut added = zone_records_without_closing_soa(&served());
+    let mut added: Vec<_> = served().all_records().collect();
     let new = onetdns_authority::parse_records("new IN A 192.0.2.2\n", "ext.test").unwrap();
     added.extend(new.into_records());
     assert!(matches!(

@@ -8,7 +8,7 @@ use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use onetdns_proto::{Name, RData, Record};
 use sha2::{Digest, Sha256};
 
-use super::edit::{swap_zone_journaled, zone_records_without_closing_soa, Replaced};
+use super::edit::swap_zone_journaled;
 use super::{serial_gt, ZoneState};
 
 /// RFC 9432 forbids using a broken catalog.
@@ -180,7 +180,6 @@ impl CatalogPublisher {
         if issued.serial == held.soa().serial {
             return;
         }
-        let records = zone_records_without_closing_soa(held);
         let mut ledger = self.zones.ledger.lock_recover();
         let served = self.zones.store.load();
         if !served
@@ -190,12 +189,8 @@ impl CatalogPublisher {
             return;
         }
         serials.record(issued, &self.origin, store);
-        let replaced = Replaced {
-            zone: held,
-            records: &records,
-        };
         let journals = &mut ledger.journals;
-        swap_zone_journaled(&self.zones.store, journals, catalog, Some(replaced));
+        swap_zone_journaled(&self.zones.store, journals, catalog, Some(held));
         self.zones.notify.enqueue(&self.origin, issued.serial);
     }
 }

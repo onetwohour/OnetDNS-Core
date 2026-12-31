@@ -3,29 +3,28 @@
 const DIGITS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
 
 pub fn to_base32hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() / 5 * 8 + 8);
-    let mut acc = 0u16;
-    let mut bits = 0u32;
-    for &byte in bytes {
-        acc = (acc << 8) | u16::from(byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(char::from(DIGITS[usize::from((acc >> bits) & 0x1f)]));
-        }
-        acc &= (1 << bits) - 1;
-    }
-    if bits > 0 {
-        out.push(char::from(DIGITS[usize::from((acc << (5 - bits)) & 0x1f)]));
-    }
-    out
+    base32hex_digits(bytes).map(char::from).collect()
+}
+
+pub fn base32hex_digits(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    (0..bytes.len() * 8).step_by(5).map(|bit| {
+        let next = bytes.get(bit / 8 + 1).copied().unwrap_or_default();
+        let pair = u16::from_be_bytes([bytes[bit / 8], next]);
+        DIGITS[usize::from(pair >> (11 - bit % 8)) & 31]
+    })
 }
 
 /// Every byte has one spelling, or two of one hash could compare as different owners.
 pub fn from_base32hex(text: &[u8]) -> Option<Vec<u8>> {
-    let mut out = vec![0; text.len() / 8 * 5 + text.len() % 8 * 5 / 8];
-    decode(text, &mut out)?;
+    let mut out = Vec::new();
+    read_base32hex(text, &mut out)?;
     Some(out)
+}
+
+pub fn read_base32hex(text: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let start = out.len();
+    out.resize(start + text.len() / 8 * 5 + text.len() % 8 * 5 / 8, 0);
+    decode(text, &mut out[start..])
 }
 
 pub fn from_base32hex_array<const N: usize>(text: &[u8]) -> Option<[u8; N]> {

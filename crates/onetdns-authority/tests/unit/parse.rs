@@ -1,6 +1,12 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+fn rdata(origin: &str, line: &str) -> Result<RData, String> {
+    let (rtype, text) = line.split_once(' ').unwrap();
+    let origin = Name::from_str(origin).unwrap();
+    parse_rdata_text(RecordType::from_name(rtype).unwrap(), text, &origin)
+}
+
 #[test]
 fn utf8_bom_prefixed_zone_parses() {
     let body = "$ORIGIN bom.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.2\n";
@@ -24,6 +30,36 @@ fn a_first_record_without_an_owner_belongs_to_the_current_origin() {
     .unwrap();
     let owners: Vec<String> = records.iter().map(|r| r.name.to_string()).collect();
     assert_eq!(owners, ["given.test.", "b.given.test.", "b.given.test."]);
+}
+
+#[test]
+fn a_new_origin_moves_the_same_name_but_not_an_omitted_one() {
+    let text = "www A 192.0.2.1\n$ORIGIN sub.old.test.\n  TXT kept\nwww A 192.0.2.2\n";
+    let records = parse_records(text, "old.test").unwrap();
+    let owners: Vec<String> = records.iter().map(|r| r.name.to_string()).collect();
+    assert_eq!(
+        owners,
+        ["www.old.test.", "www.old.test.", "www.sub.old.test."]
+    );
+}
+
+#[test]
+fn a_line_that_says_too_much_is_refused() {
+    let reads = |line: &str| parse_records(line, "one.test").is_ok();
+    for line in ["www 60 IN A 192.0.2.1", "www IN 60 A 192.0.2.1", "$TTL 60"] {
+        assert!(reads(line), "{line}");
+    }
+    for line in [
+        "www 60 120 A 192.0.2.1",
+        "www 60 IN 120 A 192.0.2.1",
+        "www IN IN A 192.0.2.1",
+        "www IN 60 IN A 192.0.2.1",
+        "$TTL 60 120",
+        "$TTL",
+        "$ORIGIN a.test. b.test.",
+    ] {
+        assert!(!reads(line), "{line}");
+    }
 }
 
 #[test]
@@ -93,18 +129,12 @@ fn an_escaped_space_at_the_end_of_a_record_stays() {
 }
 
 #[test]
-fn parse_ttl_suffixes() {
-    assert_eq!(parse_ttl("3600").unwrap(), 3600);
-    assert_eq!(parse_ttl("1h").unwrap(), 3600);
-    assert_eq!(parse_ttl("1d").unwrap(), 86_400);
-    assert_eq!(parse_ttl("1h30m").unwrap(), 5400);
-    assert!(parse_ttl("xx").is_err());
-}
-
-#[test]
-fn tokenize_quoted_txt() {
-    let t = tokenize(r#"@ IN TXT "hello world" "more""#);
-    assert_eq!(t, vec!["@", "IN", "TXT", "hello world", "more"]);
+fn quoted_txt_strings_keep_their_spaces() {
+    let records = parse_records(r#"@ IN TXT "hello world" "more""#, "zone.test").unwrap();
+    assert_eq!(
+        records[0].rdata,
+        RData::Txt(vec![b"hello world".to_vec(), b"more".to_vec()])
+    );
 }
 
 #[test]
@@ -117,26 +147,16 @@ fn txt_keeps_quoted_and_escaped_parentheses() {
 }
 
 #[test]
-fn unescape_roundtrips_decimal_and_char_escapes() {
-    assert_eq!(unescape_char_string(r"a\010b"), vec![b'a', 10, b'b']);
-    assert_eq!(unescape_char_string(r#"\"\\"#), vec![b'"', b'\\']);
-    assert_eq!(unescape_char_string(r"\255"), vec![0xff]);
-    assert_eq!(unescape_char_string("plain"), b"plain".to_vec());
-}
-
-#[test]
 fn zonemd_presentation_parses_to_wire() {
-    let origin = Name::from_str("example").unwrap();
     let digest = "c68090d90a7aed716bc459f9340e3d7c1370d4d24b7e2fc3a1ddc0b9a87153b9a9713b3c9ae5cc27777f98b8e730044c";
     let line = format!("ZONEMD 2018031900 1 1 {} {}", &digest[..48], &digest[48..]);
-    let RData::Unknown(63, wire) = parse_rdata("ZONEMD", &tokenize(&line)[1..], &origin).unwrap()
-    else {
+    let RData::Unknown(63, wire) = rdata("example", &line).unwrap() else {
         panic!("ZONEMD는 타입 번호와 원래 바이트로 담긴다");
     };
     assert_eq!(&wire[..4], &2018031900u32.to_be_bytes());
     assert_eq!(&wire[4..6], &[1, 1]);
     assert_eq!(wire.len(), 6 + 48);
-    assert!(parse_rdata("ZONEMD", &tokenize("ZONEMD 1 1 1 00ff")[1..], &origin).is_err());
+    assert!(rdata("example", "ZONEMD 1 1 1 00ff").is_err());
 
     let text = format!(
         "$ORIGIN example.\n@ 86400 IN SOA ns1 admin 2018031900 1800 900 604800 86400\n@ 86400 IN NS ns1\nns1 3600 IN A 203.0.113.63\n@ 86400 IN ZONEMD 2018031900 1 1 (\n {}\n {} )\n",
@@ -172,14 +192,7 @@ fn presigned_zone_with_an_empty_non_terminal_loads() {
 
 #[test]
 fn signatures_and_bitmaps_read_every_registered_type() {
-    let origin = Name::from_str("example").unwrap();
-    let pr = |line: &str| {
-        parse_rdata(
-            line.split(' ').next().unwrap(),
-            &tokenize(line)[1..],
-            &origin,
-        )
-    };
+    let pr = |line: &str| rdata("example", line);
     for covered in ["NSEC3PARAM", "TLSA", "SSHFP", "URI", "ZONEMD", "HINFO"] {
         let line = format!(
             "RRSIG {covered} 13 1 3600 20260901000000 20260801000000 12345 example. AQIDBA=="
@@ -196,10 +209,8 @@ fn signatures_and_bitmaps_read_every_registered_type() {
 
 #[test]
 fn hex_rdata_multibyte_token_does_not_panic() {
-    let origin = Name::from_str("example.com").unwrap();
     for line in ["TLSA 3 1 1 €a", "SSHFP 4 2 €a", "TYPE99 \\# 2 €a"] {
-        let toks = tokenize(line);
-        let _ = parse_rdata(line.split(' ').next().unwrap(), &toks[1..], &origin);
+        assert!(rdata("example.com", line).is_err(), "{line}");
     }
 }
 
@@ -235,7 +246,6 @@ fn known_types_in_the_generic_form_read_as_their_type() {
 
 #[test]
 fn the_generic_form_refuses_what_its_type_cannot_hold() {
-    let origin = Name::from_str("example.test").unwrap();
     for line in [
         "A \\# 3 C00002",
         "A \\# 5 C000020100",
@@ -243,8 +253,7 @@ fn the_generic_form_refuses_what_its_type_cannot_hold() {
         "MX \\# 4 000A C000",
         "TYPE17 \\# 3 C00000",
     ] {
-        let toks = tokenize(line);
-        let parsed = parse_rdata(line.split(' ').next().unwrap(), &toks[1..], &origin);
+        let parsed = rdata("example.test", line);
         assert!(parsed.is_err(), "{line} 을 거절해야 합니다: {parsed:?}");
     }
 }
@@ -291,14 +300,7 @@ fn a_quoted_generic_token_is_text() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn typed_rdata_zone_parse() {
-    let origin = Name::from_str("example.com").unwrap();
-    let pr = |line: &str| {
-        parse_rdata(
-            line.split(' ').next().unwrap(),
-            &tokenize(line)[1..],
-            &origin,
-        )
-    };
+    let pr = |line: &str| rdata("example.com", line);
 
     assert!(matches!(
         pr("TLSA 3 1 1 abcdef").unwrap(),

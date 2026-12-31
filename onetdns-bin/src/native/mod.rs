@@ -56,9 +56,6 @@ impl Default for EdnsBuffer {
 
 const OPT_NSID: u16 = 3;
 
-/// Lowercase.
-const DDR_OWNER_WIRE: &[u8] = b"\x04_dns\x08resolver\x04arpa\x00";
-
 /// Anything longer carries bytes no answer depends on.
 pub(crate) const MAX_LARGE_QUERY_BYTES: usize = {
     use onetdns_proto::name::MAX_NAME_LEN as NAME;
@@ -185,7 +182,6 @@ pub struct NativeFeatures {
     pub harden_large_queries: bool,
     pub(crate) recursion_offered: bool,
 
-    pub ddr_enabled: bool,
     pub(crate) lease_names: Option<crate::resolver::layers::LeaseNameScope>,
     pub(crate) ipset_names: Option<Arc<crate::resolver::layers::TrackedDomains>>,
 
@@ -529,7 +525,7 @@ pub struct AuthoritySettings {
     pub update_tsig_required: bool,
     pub zonemd: crate::zones::ZonemdPolicy,
     pub notify: NotifySources,
-    pub zone_signers: Vec<(ApName, crate::zones::signing::ZoneSigningCtx)>,
+    pub zone_signers: Arc<crate::zones::signing::ZoneSigners>,
 }
 
 impl NativeServer {

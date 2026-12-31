@@ -176,7 +176,7 @@ fn ecdsa_p384_roundtrip_verifies_and_tamper_fails() {
 }
 
 fn rsa_test_key_pair() -> onetdns_core::rsa::testsign::TestRsaKey {
-    let private_der = crate::tsig::b64_decode(include_str!(
+    let private_der = onetdns_core::from_base64(include_str!(
         "../../../../testdata/rsa_test_private_key_2048.pk8.b64"
     ))
     .unwrap();
@@ -374,7 +374,7 @@ fn ds_supported_matches_verifier_algorithms() {
 #[test]
 fn ml_dsa_44_example_from_the_draft_verifies() {
     let mut fixture = include_str!("../../../../testdata/mldsa44_dnssec_example.b64").lines();
-    let mut next = || crate::tsig::b64_decode(fixture.next().unwrap()).unwrap();
+    let mut next = || onetdns_core::from_base64(fixture.next().unwrap()).unwrap();
     let (public_key, signature) = (next(), next());
     let owner = Name::from_str("example.com.").unwrap();
     let key = Dnskey {

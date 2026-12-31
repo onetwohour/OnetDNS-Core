@@ -2,6 +2,7 @@ use crate::compression::Compression;
 use crate::ProtoError;
 
 pub const MAX_DNS_WIRE_LEN: usize = u16::MAX as usize;
+pub const HEADER_LEN: usize = 12;
 
 pub struct Reader<'a> {
     pub buf: &'a [u8],
@@ -146,7 +147,7 @@ impl Writer {
         self.push_array(v.to_be_bytes());
     }
 
-    pub(crate) fn push_array<const N: usize>(&mut self, bytes: [u8; N]) {
+    pub fn push_array<const N: usize>(&mut self, bytes: [u8; N]) {
         if self.reserve_append(N) {
             self.buf.extend_from_slice(&bytes);
         }
@@ -155,6 +156,67 @@ impl Writer {
     pub fn push_bytes(&mut self, b: &[u8]) {
         if self.reserve_append(b.len()) {
             self.buf.extend_from_slice(b);
+        }
+    }
+
+    pub fn begin_reply(&mut self, id: u16, name: &[u8], qtype: u16, qclass: u16) {
+        let end = HEADER_LEN + name.len();
+        let Some(head) = self.reserve_block(end + 4) else {
+            return;
+        };
+        head[..2].copy_from_slice(&id.to_be_bytes());
+        head[4..6].copy_from_slice(&1u16.to_be_bytes());
+        head[HEADER_LEN..end].copy_from_slice(name);
+        head[end..end + 2].copy_from_slice(&qtype.to_be_bytes());
+        head[end + 2..].copy_from_slice(&qclass.to_be_bytes());
+        if name.len() > 1 {
+            self.names.add_first(HEADER_LEN);
+        }
+    }
+
+    pub fn begin_message(&mut self, id: u16) {
+        if let Some(head) = self.reserve_block(HEADER_LEN) {
+            head[..2].copy_from_slice(&id.to_be_bytes());
+        }
+    }
+
+    pub fn end_reply(&mut self, flags: u16, counts: [u16; 3]) {
+        if self.is_failed() {
+            return;
+        }
+        self.buf[2..4].copy_from_slice(&flags.to_be_bytes());
+        for (at, count) in (6..).step_by(2).zip(counts) {
+            self.buf[at..at + 2].copy_from_slice(&count.to_be_bytes());
+        }
+    }
+
+    pub fn push_name(&mut self, name: &[u8]) {
+        if name.len() <= 1 {
+            return self.push_u8(0);
+        }
+        if let Some(pointer) = self.names.again(name, &self.buf) {
+            return self.push_u16(pointer);
+        }
+        let offset = self.buf.len();
+        if self.names.is_empty() {
+            self.push_bytes(name);
+            if !self.is_failed() {
+                self.names.add_first(offset);
+            }
+            return;
+        }
+        self.names.hash_first(&self.buf);
+        let suffixes = self.names.suffixes(name);
+        let held = self.names.find(&suffixes, name, &self.buf);
+        match held {
+            Some((at, pointer)) => {
+                self.push_bytes(&name[..suffixes.start(at)]);
+                self.push_u16(pointer);
+            }
+            None => self.push_bytes(name),
+        }
+        if !self.is_failed() {
+            self.names.add(&suffixes, held, offset);
         }
     }
 

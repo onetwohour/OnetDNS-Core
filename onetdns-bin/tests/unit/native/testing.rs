@@ -125,7 +125,15 @@ pub(crate) enum WireDisposition {
 
 impl NativeServer {
     pub(crate) fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        self.ask(request, ctx).unwrap()
+        if !ctx.transport.supports_xfr() || !asks_transfer(request) {
+            return self.ask(request, ctx).unwrap();
+        }
+        let mut first = None;
+        self.send_transfer(request, ctx, &mut |wire| {
+            first = Message::parse(wire).ok();
+            false
+        });
+        first
     }
 
     pub(crate) fn handle_wire_local(
@@ -170,47 +178,27 @@ impl NativeServer {
         WireDisposition::Respond
     }
 
-    pub(super) fn build_transfer(
+    pub(super) fn send_transfer(
         &self,
         request: &Message,
         ctx: &RequestCtx,
-        emit: &mut dyn FnMut(Message) -> bool,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> bool {
-        let log = QueryLog::new(self.events(), Instant::now());
-        let features = self.features.load();
-        self.emit_transfer(&log, &features, request, ctx, emit)
-            .is_some()
+        let packet = request.try_encode().unwrap();
+        let mut out = Writer::new();
+        onetdns_runtime::Handler::transfer(self, &packet, ctx, Instant::now(), &mut out, emit)
     }
 
     pub(super) fn handle_multi(&self, request: &Message, ctx: &RequestCtx) -> Option<Vec<Message>> {
         if !asks_transfer(request) {
             return Some(vec![self.handle(request, ctx)?]);
         }
-        let mut built = Vec::new();
-        let whole = self.build_transfer(request, ctx, &mut |message| {
-            built.push(message);
+        let mut sent = Vec::new();
+        let whole = self.send_transfer(request, ctx, &mut |wire| {
+            sent.push(Message::parse(wire).unwrap());
             true
         });
-        whole.then_some(built)
-    }
-
-    pub(super) fn handle_preencoded_stream(
-        &self,
-        request: &Message,
-        ctx: &RequestCtx,
-        out: &mut Writer,
-        emit: &mut dyn FnMut(&[u8]) -> bool,
-    ) -> Option<bool> {
-        let log = QueryLog::until_sent(self.events(), Instant::now());
-        self.handle_cached_axfr_wire(&log, request, ctx, out, &mut |wire| {
-            let sent = emit(wire);
-            if sent {
-                log.sent(wire);
-            } else {
-                log.cut();
-            }
-            sent
-        })
+        whole.then_some(sent)
     }
 
     pub(super) fn handle_unparsable(&self, packet: &[u8], ctx: &RequestCtx) -> Option<Message> {

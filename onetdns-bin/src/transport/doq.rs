@@ -66,8 +66,8 @@ fn carries_keepalive(query: &[u8]) -> Option<bool> {
     let count = |at| usize::from(u16::from_be_bytes([query[at], query[at + 1]]));
     let mut pos = skip_questions(query)?;
     for _ in 0..count(6) + count(8) + count(10) {
-        let record = record_at(query, pos)?;
-        pos = record.end;
+        let (record, end) = record_at(query, pos)?;
+        pos = end;
         if record.rtype != RecordType::OPT {
             continue;
         }

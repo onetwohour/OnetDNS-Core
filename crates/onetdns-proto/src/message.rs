@@ -1,9 +1,8 @@
 use crate::name::Name;
 use crate::rdata::{DnsClass, Record, RecordType};
-use crate::wire::{Reader, Writer, MAX_DNS_WIRE_LEN};
+use crate::wire::{Reader, Writer, HEADER_LEN, MAX_DNS_WIRE_LEN};
 use crate::ProtoError;
 
-const HEADER_LEN: usize = 12;
 /// The root name, type, and class.
 const MIN_QUESTION_LEN: usize = 5;
 /// The root owner, type, class, TTL, and the length of an empty RDATA.
@@ -337,7 +336,6 @@ impl Message {
                     record.rdata.record_type().0
                 )));
             }
-            record.rdata.validate()?;
         }
         if let Some(opt) = self
             .additionals

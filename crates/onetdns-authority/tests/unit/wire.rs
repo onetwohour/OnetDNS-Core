@@ -1,391 +1,200 @@
 use super::*;
-use std::time::{Duration, Instant};
-
-use onetdns_proto::Message;
+use onetdns_core::fuzz::Rng;
+use onetdns_core::test_alloc::allocations;
+use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
+use onetdns_proto::alias::{answers_question, MAX_ALIASES};
+use onetdns_proto::{Message, Name, Record};
 
 use crate::parse::parse_zone;
-use crate::testing::{n, zone};
+use crate::testing::{n, random_name, random_zone};
+use crate::Response;
 
-#[test]
-fn question_prologue_is_byte_exact_and_fails_atomically() {
-    let qname = [
-        3, b'W', b'W', b'W', 4, b'f', b'a', b's', b't', 4, b't', b'e', b's', b't', 0,
-    ];
-    let request = SimpleRequest {
-        original_qname: &qname,
-        qtype: RecordType::AAAA,
+const TYPES: [RecordType; 14] = [
+    RecordType::A,
+    RecordType::NS,
+    RecordType::CNAME,
+    RecordType::SOA,
+    RecordType::MX,
+    RecordType::TXT,
+    RecordType::AAAA,
+    RecordType::SRV,
+    RecordType::DNAME,
+    RecordType::DS,
+    RecordType::RRSIG,
+    RecordType::NSEC,
+    RecordType::HTTPS,
+    RecordType::ANY,
+];
+
+fn asking<'a>(name: &'a Name, key: &'a [u8], qtype: RecordType, signed: bool) -> WireRequest<'a> {
+    WireRequest {
         id: 0x1234,
-        request_flags: 0,
-        edns: Some(1232),
+        flags: 0x0110,
+        name: name.as_uncompressed_wire(),
+        key,
+        qtype,
+        edns: signed.then_some(WireEdns {
+            udp_payload: 1232,
+            dnssec_ok: true,
+        }),
+        minimal: false,
+    }
+}
+
+fn written(store: &ZoneStore, request: &WireRequest, limit: usize) -> Option<Vec<u8>> {
+    let mut out = Writer::with_limit(limit);
+    out.push_bytes(b"left over");
+    let answered = store.write_answer(request, &mut out);
+    assert_eq!(answered, !out.buf.is_empty());
+    answered.then_some(out.buf)
+}
+
+fn structured(store: &ZoneStore, name: &Name, qtype: RecordType, signed: bool) -> Response {
+    let response = if signed {
+        store.query_signed(name, qtype)
+    } else {
+        store.query(name, qtype)
     };
-    let flags = 0x8590;
-    let total = 12 + qname.len() + 4;
-    let mut writer = Writer::with_limit(total);
-    ZoneStore::write_question_prologue(&mut writer, &request, flags, 2, 3);
-
-    let mut expected = vec![0x12, 0x34, 0x85, 0x90, 0, 1, 0, 2, 0, 3, 0, 1];
-    expected.extend_from_slice(&qname);
-    expected.extend_from_slice(&RecordType::AAAA.0.to_be_bytes());
-    expected.extend_from_slice(&DnsClass::IN.0.to_be_bytes());
-    assert_eq!(writer.buf, expected);
-    assert!(!writer.is_failed());
-
-    let mut too_small = Writer::with_limit(total - 1);
-    ZoneStore::write_question_prologue(&mut too_small, &request, flags, 2, 3);
-    assert!(too_small.is_failed());
-    assert!(too_small.buf.is_empty(), "부분 질문 헤더가 남으면 안 된다");
+    response.unwrap()
 }
 
 #[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns-authority --release bench_question_prologue_single_reserve -- --ignored --nocapture"]
-fn bench_question_prologue_single_reserve() {
-    use std::hint::black_box;
-
-    fn old_prologue(
-        out: &mut Writer,
-        request: &SimpleRequest<'_>,
-        flags: u16,
-        answer_count: u16,
-        authority_count: u16,
-    ) {
-        let mut header = [0u8; 12];
-        header[0..2].copy_from_slice(&request.id.to_be_bytes());
-        header[2..4].copy_from_slice(&flags.to_be_bytes());
-        header[4..6].copy_from_slice(&1u16.to_be_bytes());
-        header[6..8].copy_from_slice(&answer_count.to_be_bytes());
-        header[8..10].copy_from_slice(&authority_count.to_be_bytes());
-        header[10..12].copy_from_slice(&u16::from(request.edns.is_some()).to_be_bytes());
-        out.push_bytes(&header);
-        out.push_bytes(request.original_qname);
-        let mut tail = [0u8; 4];
-        tail[0..2].copy_from_slice(&request.qtype.0.to_be_bytes());
-        tail[2..4].copy_from_slice(&DnsClass::IN.0.to_be_bytes());
-        out.push_bytes(&tail);
-    }
-
-    fn run(request: &SimpleRequest<'_>, iterations: usize, candidate: bool) -> Duration {
-        let mut out = Writer::with_limit(1232);
-        out.buf.reserve(64);
-        let started = Instant::now();
-        for _ in 0..iterations {
-            out.buf.clear();
-            if candidate {
-                ZoneStore::write_question_prologue(&mut out, request, 0x8500, 16, 0);
-            } else {
-                old_prologue(&mut out, request, 0x8500, 16, 0);
-            }
-            black_box(out.buf.as_slice());
-        }
-        started.elapsed()
-    }
-
-    let qname = [
-        3, b'w', b'w', b'w', 4, b'f', b'a', b's', b't', 4, b't', b'e', b's', b't', 0,
-    ];
-    let request = SimpleRequest {
-        original_qname: &qname,
-        qtype: RecordType::A,
-        id: 0x1234,
-        request_flags: 0,
-        edns: None,
-    };
-    const ITERATIONS: usize = 4_000_000;
-    black_box(run(&request, 100_000, false));
-    black_box(run(&request, 100_000, true));
-    for round in 0..6 {
-        let (old, new) = if round % 2 == 0 {
-            (
-                run(&request, ITERATIONS, false),
-                run(&request, ITERATIONS, true),
-            )
+fn a_written_answer_says_what_the_structured_one_does() {
+    let mut rng = Rng::new(0x5749_5245_0000_0641);
+    let signer = ZoneSigner::generate(n("m.test"), [7; 32]);
+    let (mut longest, mut shortened) = (0, 0);
+    for round in 0..600 {
+        let (records, zone) = random_zone(&mut rng);
+        let signed = round % 3 == 0;
+        let zone = if signed {
+            Zone::from_records(sign_zone(&records, &signer, 1_700_000_000)).unwrap()
         } else {
-            let new = run(&request, ITERATIONS, true);
-            (run(&request, ITERATIONS, false), new)
+            zone
         };
-        println!(
-            "question-prologue round={} old={:.2} ns/query new={:.2} ns/query ratio={:.2}x",
-            round + 1,
-            old.as_nanos() as f64 / ITERATIONS as f64,
-            new.as_nanos() as f64 / ITERATIONS as f64,
-            old.as_nanos() as f64 / new.as_nanos() as f64,
-        );
-    }
-}
-
-#[test]
-#[expect(clippy::too_many_lines)]
-fn simple_wire_matches_structured_answers_and_shaped_responses() {
-    let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.1\nwww IN A 192.0.2.2\nwww IN AAAA 2001:db8::1\n";
-    let store = ZoneStore::from_iter([parse_zone(zone_text, "fast.test").unwrap()]);
-    let qname = n("www.fast.test");
-    let canonical = qname.canonical_key();
-    let original = [
-        3, b'W', b'W', b'W', 4, b'f', b'a', b's', b't', 4, b't', b'e', b's', b't', 0,
-    ];
-    let mut writer = Writer::with_limit(1232);
-    assert!(store.write_simple_response(
-        &canonical,
-        &SimpleRequest {
-            original_qname: &original,
-            qtype: RecordType::A,
-            id: 0x1234,
-            request_flags: 0x0100,
-            edns: None,
-        },
-        &mut writer,
-    ));
-    let direct = onetdns_proto::Message::parse(&writer.buf).unwrap();
-    let structured = store.query(&qname, RecordType::A).unwrap();
-    assert_eq!(direct.header.id, 0x1234);
-    assert!(direct.header.authoritative);
-    assert!(direct.header.recursion_desired);
-    assert!(!direct.header.recursion_available);
-    assert_eq!(direct.answers.len(), structured.answers.len());
-    for (direct, structured) in direct.answers.iter().zip(&structured.answers) {
-        assert_eq!(direct.rtype, structured.rtype);
-        assert_eq!(direct.class, structured.class);
-        assert_eq!(direct.ttl, structured.ttl);
-        assert_eq!(direct.rdata, structured.rdata);
-    }
-    assert_eq!(direct.questions[0].name.to_ascii_lower(), "www.fast.test");
-
-    let missing = n("Missing.fast.test");
-    writer.clear();
-    assert!(store.write_simple_response(
-        &missing.canonical_key(),
-        &SimpleRequest {
-            original_qname: missing.as_uncompressed_wire(),
-            qtype: RecordType::A,
-            id: 0x2345,
-            request_flags: 0x0190,
-            edns: None,
-        },
-        &mut writer,
-    ));
-    let direct = onetdns_proto::Message::parse(&writer.buf).unwrap();
-    let structured = store.query(&missing, RecordType::A).unwrap();
-    assert_eq!(direct.header.rcode, 3);
-    assert!(direct.header.authoritative);
-    assert!(direct.header.recursion_desired);
-    assert!(direct.header.recursion_available);
-    assert!(direct.header.checking_disabled);
-    assert!(direct.answers.is_empty());
-    assert_eq!(direct.authorities.len(), 1);
-    assert!(direct.authorities[0]
-        .name
-        .eq_ignore_case(&structured.authority[0].name));
-    assert_eq!(direct.authorities[0].rtype, RecordType::SOA);
-    assert_eq!(direct.authorities[0].ttl, structured.authority[0].ttl);
-    assert_eq!(direct.authorities[0].rdata, structured.authority[0].rdata);
-
-    let mut too_small = Writer::with_limit(40);
-    assert!(!store.write_simple_response(
-        &missing.canonical_key(),
-        &SimpleRequest {
-            original_qname: missing.as_uncompressed_wire(),
-            qtype: RecordType::A,
-            id: 1,
-            request_flags: 0,
-            edns: None,
-        },
-        &mut too_small,
-    ));
-    assert!(too_small.buf.is_empty());
-
-    writer.clear();
-    assert!(!store.write_simple_response(
-        &canonical,
-        &SimpleRequest {
-            original_qname: &original,
-            qtype: RecordType::MX,
-            id: 1,
-            request_flags: 0x0080,
-            edns: None,
-        },
-        &mut writer,
-    ));
-    assert!(writer.buf.is_empty());
-
-    let mut wide_text =
-        String::from("$ORIGIN wide.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n");
-    for index in 0..64 {
-        use std::fmt::Write as _;
-        writeln!(wide_text, "many IN A 192.0.2.{}", index + 1).unwrap();
-    }
-    let wide = ZoneStore::from_iter([parse_zone(&wide_text, "wide.test").unwrap()]);
-    let wide_name = n("many.wide.test");
-    let mut roomy = Writer::with_limit(1232);
-    assert!(wide.write_simple_response(
-        &wide_name.canonical_key(),
-        &SimpleRequest {
-            original_qname: wide_name.as_uncompressed_wire(),
-            qtype: RecordType::A,
-            id: 7,
-            request_flags: 0,
-            edns: None,
-        },
-        &mut roomy,
-    ));
-    let parsed = onetdns_proto::Message::parse(&roomy.buf).unwrap();
-    assert_eq!(parsed.answers.len(), 64);
-    let structured = wide.query(&wide_name, RecordType::A).unwrap();
-    for (direct, structured) in parsed.answers.iter().zip(&structured.answers) {
-        assert_eq!(direct.ttl, structured.ttl);
-        assert_eq!(direct.rdata, structured.rdata);
-    }
-
-    let mut cramped = Writer::with_limit(512);
-    assert!(!wide.write_simple_response(
-        &wide_name.canonical_key(),
-        &SimpleRequest {
-            original_qname: wide_name.as_uncompressed_wire(),
-            qtype: RecordType::A,
-            id: 8,
-            request_flags: 0,
-            edns: None,
-        },
-        &mut cramped,
-    ));
-    assert!(cramped.buf.is_empty());
-
-    let delegated = ZoneStore::from_iter([zone()]);
-    let delegated_name = n("www.example.com");
-    assert!(!delegated.write_simple_response(
-        &delegated_name.canonical_key(),
-        &SimpleRequest {
-            original_qname: &delegated_name.canonical_key(),
-            qtype: RecordType::A,
-            id: 1,
-            request_flags: 0x0080,
-            edns: None,
-        },
-        &mut writer,
-    ));
-    assert!(writer.buf.is_empty());
-
-    let shaped_zones = [
-        (
-            "$ORIGIN wild.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n*.branch IN A 192.0.2.1\n",
-            "wild.test",
-            "missing.branch.wild.test",
-        ),
-        (
-            "$ORIGIN dname.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nold IN DNAME target.example.\n",
-            "dname.test",
-            "missing.old.dname.test",
-        ),
-        (
-            "$ORIGIN ent.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nleaf.branch IN A 192.0.2.1\n",
-            "ent.test",
-            "branch.ent.test",
-        ),
-    ];
-    for (zone_text, origin, query) in shaped_zones {
-        let shaped = ZoneStore::from_iter([parse_zone(zone_text, origin).unwrap()]);
-        let query = n(query);
-        writer.clear();
-        assert!(shaped.write_simple_response(
-            &query.canonical_key(),
-            &SimpleRequest {
-                original_qname: query.as_uncompressed_wire(),
-                qtype: RecordType::A,
-                id: 1,
-                request_flags: 0,
-                edns: None,
-            },
-            &mut writer,
-        ));
-        let direct = Message::parse(&writer.buf).unwrap();
-        let structured = shaped.query(&query, RecordType::A).unwrap();
-        assert_eq!(direct.header.rcode, u16::from(structured.rcode));
-        assert_eq!(direct.answers, structured.answers);
-        assert_eq!(direct.authorities, structured.authority);
-    }
-}
-
-#[test]
-fn shaped_zone_direct_wire_is_query_local() {
-    let zone_text = "$ORIGIN mixed.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n*.wild IN A 192.0.2.1\nleaf.empty IN A 192.0.2.2\nold IN DNAME target.example.\n";
-    let store = ZoneStore::from_iter([parse_zone(zone_text, "mixed.test").unwrap()]);
-
-    for query in ["OuTsIdE.mixed.test", "missing.empty.mixed.test"] {
-        let qname = n(query);
-        let mut writer = Writer::with_limit(1232);
-        assert!(store.write_simple_response(
-            &qname.canonical_key(),
-            &SimpleRequest {
-                original_qname: qname.as_uncompressed_wire(),
-                qtype: RecordType::A,
-                id: 0x3456,
-                request_flags: 0x0190,
-                edns: None,
-            },
-            &mut writer,
-        ));
-        let direct = Message::parse(&writer.buf).unwrap();
-        let structured = store.query(&qname, RecordType::A).unwrap();
-        assert_eq!(direct.header.rcode, 3, "{query}");
-        assert_eq!(direct.header.rcode, u16::from(structured.rcode), "{query}");
-        assert_eq!(direct.answers, structured.answers, "{query}");
-        assert_eq!(direct.authorities.len(), 1, "{query}");
-        assert_eq!(direct.authorities[0], structured.authority[0], "{query}");
-        assert_eq!(direct.authorities[0].ttl, 60, "{query}");
-    }
-
-    for query in [
-        "hit.wild.mixed.test",
-        "empty.mixed.test",
-        "BeLoW.old.mixed.test",
-    ] {
-        let qname = n(query);
-        let mut writer = Writer::with_limit(1232);
-        assert!(store.write_simple_response(
-            &qname.canonical_key(),
-            &SimpleRequest {
-                original_qname: qname.as_uncompressed_wire(),
-                qtype: RecordType::A,
-                id: 1,
-                request_flags: 0,
-                edns: None,
-            },
-            &mut writer,
-        ));
-        let direct = Message::parse(&writer.buf).unwrap();
-        let structured = store.query(&qname, RecordType::A).unwrap();
-        assert_eq!(direct.header.rcode, u16::from(structured.rcode), "{query}");
-        assert_eq!(direct.answers, structured.answers, "{query}");
-        assert_eq!(direct.authorities, structured.authority, "{query}");
-        if direct.answers.is_empty() {
-            assert_eq!(direct.authorities[0].ttl, 60, "{query}");
-        } else {
-            assert!(direct.answers.iter().all(|record| record.ttl == 300));
+        let store = ZoneStore::from_iter([zone]);
+        for _ in 0..40 {
+            let name = random_name(&mut rng, 5);
+            let qtype = TYPES[rng.below(TYPES.len())];
+            let key = name.canonical_key();
+            let request = WireRequest {
+                minimal: rng.below(2) == 0,
+                ..asking(&name, &key, qtype, signed)
+            };
+            let written = written(&store, &request, usize::MAX);
+            if qtype == RecordType::ANY {
+                assert_eq!(written, None);
+                continue;
+            }
+            let written = written.unwrap();
+            longest = longest.max(written.len());
+            let mut message = Message::parse(&written).unwrap();
+            let mut expected = structured(&store, &name, qtype, signed);
+            let answers = &expected.answers;
+            if request.minimal && expected.rcode == 0 && answers_question(&message, answers) {
+                shortened += usize::from(!expected.additional.is_empty());
+                expected.additional.clear();
+            }
+            assert_eq!(message.dnssec_ok(), signed);
+            let opt = message.additionals.pop_if(|r| r.rtype == RecordType::OPT);
+            assert_eq!(opt.is_some(), signed);
+            let header = &message.header;
+            assert_eq!(header.id, 0x1234);
+            assert!(header.response && header.recursion_desired && header.checking_disabled);
+            assert!(!header.recursion_available && !header.truncated);
+            let said = Response {
+                rcode: header.rcode as u8,
+                authoritative: header.authoritative,
+                answers: message.answers,
+                authority: message.authorities,
+                additional: message.additionals,
+            };
+            assert_eq!(said, expected, "{name} {qtype:?} {records:?}");
         }
     }
+    assert!(longest > 1000, "가장 긴 답이 {longest}바이트입니다");
+    assert!(shortened > 0);
+}
 
-    for (zone_text, query) in [
-        (
-            "$ORIGIN mixed.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n*.alias IN CNAME outside.example.\n",
-            "hit.alias.mixed.test",
-        ),
-        (
-            "$ORIGIN mixed.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nold IN DNAME target.mixed.test.\nhost.target IN A 192.0.2.9\n",
-            "host.old.mixed.test",
-        ),
-    ] {
-        let store = ZoneStore::from_iter([parse_zone(zone_text, "mixed.test").unwrap()]);
-        let qname = n(query);
-        let mut writer = Writer::with_limit(1232);
-        assert!(!store.write_simple_response(
-        &qname.canonical_key(),
-        &SimpleRequest {
-            original_qname: qname.as_uncompressed_wire(),
-            qtype: RecordType::A,
-            id: 1,
-            request_flags: 0,
-            edns: None,
-        },
-        &mut writer,
-    ));
-        assert!(writer.buf.is_empty(), "{query}");
+#[test]
+fn a_question_comes_back_as_it_was_asked() {
+    let zone = parse_zone(
+        "$ORIGIN fast.test.\n$TTL 300\n@ SOA ns admin 1 300 60 3600 60\n@ NS ns\nns A 192.0.2.53\n",
+        "fast.test",
+    );
+    let store = ZoneStore::from_iter([zone.unwrap()]);
+    for (name, rcode) in [("nS.fAsT.tEsT", 0), ("mISSing.FAST.test", 3)] {
+        let name = n(name);
+        let key = name.canonical_key();
+        let wire = written(&store, &asking(&name, &key, RecordType::A, false), 512).unwrap();
+        let message = Message::parse(&wire).unwrap();
+        assert_eq!(message.questions[0].name, name);
+        assert_eq!(message.questions[0].qtype, RecordType::A);
+        assert_eq!(message.header.rcode, rcode);
+        let owners = message.answers.iter().chain(&message.authorities);
+        for owner in owners.map(|record| record.name.to_string()) {
+            assert!(name.to_string().ends_with(&owner), "{owner}");
+        }
+    }
+    let root = Name::root();
+    assert_eq!(
+        written(&store, &asking(&root, &[0], RecordType::A, false), 512),
+        None
+    );
+}
+
+#[test]
+fn the_root_owns_a_record_in_one_byte() {
+    let text = "@ 60 SOA ns admin 1 300 60 3600 60\n@ 60 NS ns\n";
+    let store = ZoneStore::from_iter([parse_zone(text, ".").unwrap()]);
+    let root = Name::root();
+    let wire = written(&store, &asking(&root, &[0], RecordType::NS, false), 512).unwrap();
+    assert_eq!(wire.len(), 12 + 5 + 1 + 10 + 4);
+}
+
+#[test]
+fn an_answer_over_the_limit_leaves_nothing() {
+    let mut text = String::from(
+        "$ORIGIN wide.test.\n$TTL 300\n@ SOA ns admin 1 300 60 3600 60\n@ NS ns\nns A 192.0.2.53\n",
+    );
+    for last in 1..=64 {
+        text.push_str(&format!("many A 192.0.2.{last}\n"));
+    }
+    let store = ZoneStore::from_iter([parse_zone(&text, "wide.test").unwrap()]);
+    let name = n("many.wide.test");
+    let key = name.canonical_key();
+    let request = asking(&name, &key, RecordType::A, true);
+    let len = 12 + key.len() + 4 + 64 * 16 + 11;
+    assert_eq!(written(&store, &request, len).unwrap().len(), len);
+    for limit in [0, 11, 12, 40, 512, len - 11, len - 1] {
+        assert_eq!(written(&store, &request, limit), None, "{limit}");
+    }
+}
+
+#[test]
+fn an_answer_takes_no_memory() {
+    let mut rng = Rng::new(0x5749_5245_0000_0642);
+    let signer = ZoneSigner::generate(n("m.test"), [7; 32]);
+    let mut out = Writer::with_limit(usize::MAX);
+    out.buf.reserve(usize::from(u16::MAX));
+    for _ in 0..60 {
+        let (records, _) = random_zone(&mut rng);
+        let signed = sign_zone(&records, &signer, 1_700_000_000);
+        let store = ZoneStore::from_iter([Zone::from_records(signed).unwrap()]);
+        for _ in 0..40 {
+            let name = random_name(&mut rng, 5);
+            let qtype = TYPES[rng.below(TYPES.len() - 1)];
+            let key = name.canonical_key();
+            let request = asking(&name, &key, qtype, true);
+            assert!(store.write_answer(&request, &mut out));
+            let answers = Message::parse(&out.buf).unwrap().answers;
+            let is_alias = |record: &&Record| record.rtype == RecordType::CNAME;
+            // A loop of growing names outgrows what the writer keeps between messages.
+            if answers.iter().filter(is_alias).count() == MAX_ALIASES {
+                continue;
+            }
+            let before = allocations();
+            assert!(store.write_answer(&request, &mut out));
+            assert_eq!(allocations(), before, "{name} {qtype:?} {records:?}");
+        }
     }
 }

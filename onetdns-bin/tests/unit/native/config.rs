@@ -162,7 +162,7 @@ fn authority_settings_find_what_the_config_names() {
     cfg.xfr_allow = vec!["198.51.100.0/24".parse().unwrap()];
     cfg.update_allow = vec!["203.0.113.0/24".parse().unwrap()];
 
-    let settings = build_authority_settings(&cfg).unwrap();
+    let settings = build_authority_settings(&cfg, Arc::default()).unwrap();
     let name = |text: &str| onetdns_proto::Name::from_str(text).unwrap();
     let notify = |zone: &str, source: &str| {
         settings

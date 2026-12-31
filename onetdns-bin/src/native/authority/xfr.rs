@@ -1,186 +1,68 @@
+use std::iter::once;
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
-use onetdns_authority::{TSIG_ROOM, XFR_CHUNK_BUDGET};
+use onetdns_authority::Zone;
 use onetdns_control::Action;
 use onetdns_core::log::sampled;
-use onetdns_core::{unix_now, AclDecision, MutexExt, RateLimiter};
+use onetdns_core::{unix_now, MutexExt};
 use onetdns_dnssec::tsig;
 use onetdns_filter::FilterClient;
+use onetdns_proto::walk::{self, WireRecord};
 use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
-    RecordType as ApRt, ResponseCode,
+    RecordType as ApRt, ResponseCode, Writer,
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use super::tsig::TsigContext;
 use crate::native::observe::QueryLog;
-use crate::native::query::negotiate_edns;
 use crate::native::response::{base_response, error_resp, finalize};
 use crate::native::NativeServer;
-
-const _: () = assert!(TSIG_ROOM == tsig::MAX_REQUEST_TSIG_LEN);
-
-fn note_unsigned(zone: &ApName, error: &ProtoError) {
-    static UNSIGNED: AtomicU64 = AtomicU64::new(0);
-    if let Some(count) = sampled(&UNSIGNED) {
-        onetdns_core::warn!(event = "xfr.record_too_long", zone = %zone.to_ascii_lower(), %error, count = count, "Ended a zone transfer at a record that leaves no room for the TSIG signature");
-    }
-}
+use crate::zones::serial_gt;
 
 impl NativeServer {
-    pub(crate) fn handle_cached_axfr_wire(
-        &self,
-        log: &QueryLog,
-        request: &Message,
-        ctx: &RequestCtx,
-        out: &mut onetdns_proto::Writer,
-        emit: &mut dyn FnMut(&[u8]) -> bool,
-    ) -> Option<bool> {
-        let authority = self.authority.load();
-        if request.header.opcode != 0
-            || request.questions.len() != 1
-            || !request.authorities.is_empty()
-            || request.questions[0].qtype != ApRt(252)
-            || request.questions[0].qclass != DnsClass::IN
-            || !ctx.transport.supports_xfr()
-            || self.rate_limiters.is_active()
-        {
-            return None;
-        }
-        let features = self.features.load();
-        // dnstap needs one entry per envelope.
-        if features.dnstap.is_some() {
-            return None;
-        }
-        let client = self.identify(ctx, Some(request));
-        if self.acl.check(&client) != AclDecision::Allow
-            || !authority.xfr_allow.contains(&ctx.src.ip())
-        {
-            return None;
-        }
-        let opt = negotiate_edns(request, features.edns_buffer)
-            .ok()?
-            .map(|edns| {
-                edns.try_to_record()
-                    .expect("Response EDNS limited internally can always be encoded")
-            });
-
-        let tsig_ctx = if tsig::contains_tsig(request) {
-            match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required) {
-                Ok(Some(context)) => Some(context),
-                Ok(None) | Err(_) => return None,
-            }
-        } else if authority.xfr_tsig_required {
-            return None;
-        } else {
-            None
-        };
-
-        let store = self.xfr_store.as_ref()?.load();
-        let question = &request.questions[0];
-        let zone = store.zone_exact(&question.name)?;
-        let templates = zone.axfr_wire_templates()?;
-        let question_wire = question.name.as_uncompressed_wire();
-        let recursion_available = features.recursion_available(request.header.opcode);
-        let filter = self.filter.load();
-        let mut previous_mac: Option<Vec<u8>> = None;
-        for (index, template) in templates.iter().enumerate() {
-            out.clear();
-            out.push_bytes(template);
-            out.buf[0..2].copy_from_slice(&request.header.id.to_be_bytes());
-            if request.header.recursion_desired {
-                out.buf[2] |= 0x01;
-            } else {
-                out.buf[2] &= !0x01;
-            }
-            out.buf[3] = (out.buf[3] & !0x80) | (u8::from(recursion_available) << 7);
-            if index == 0 {
-                let name_end = 12 + question_wire.len();
-                let target = out.buf.get_mut(12..name_end)?;
-                if target.len() != question_wire.len() {
-                    return None;
-                }
-                target.copy_from_slice(question_wire);
-                // RFC 5936: the first message answers the request's OPT.
-                if let Some(opt) = &opt {
-                    opt.encode(out);
-                    let additionals = u16::from_be_bytes([out.buf[10], out.buf[11]]) + 1;
-                    out.buf[10..12].copy_from_slice(&additionals.to_be_bytes());
-                }
-                log.rec(
-                    &filter.client(client),
-                    Action::Resolved,
-                    Some(&question.name),
-                    Some(question.qtype),
-                );
-            }
-            // As each goes out: a time set at the start would be too old for the last ones.
-            if let Some((key, request_tsig)) = &tsig_ctx {
-                let mac = match &previous_mac {
-                    None => tsig::sign_response_wire(out, key, unix_now(), request_tsig),
-                    Some(mac) => {
-                        tsig::sign_response_wire_subsequent(out, key, unix_now(), mac, request_tsig)
-                    }
-                };
-                match mac {
-                    Ok(mac) => previous_mac = Some(mac),
-                    Err(error) => {
-                        note_unsigned(&question.name, &error);
-                        return Some(false);
-                    }
-                }
-            }
-            if !emit(&out.buf) {
-                return Some(false);
-            }
-        }
-        Some(true)
-    }
-
-    pub(crate) fn handle_axfr(
+    pub(crate) fn open_transfer(
         &self,
         log: &QueryLog,
         request: &Message,
         ctx: &RequestCtx,
         client: &FilterClient,
         edns: Option<Edns>,
-        emit: &mut dyn FnMut(Message) -> bool,
-    ) -> Option<()> {
+    ) -> Result<Transfer, Message> {
         let authority = self.authority.load();
-        let recursion_available = self
-            .features
-            .load()
-            .recursion_available(request.header.opcode);
-        let question = request.questions.first()?;
+        let features = self.features.load();
+        let recursion_available = features.recursion_available(request.header.opcode);
+        let question = &request.questions[0];
         let (qname, qtype) = (&question.name, question.qtype);
+        let record = |action| log.rec(client, action, Some(qname), Some(qtype));
 
         if !authority.xfr_allow.contains(&ctx.src.ip()) {
             static NOT_ALLOWED: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&NOT_ALLOWED) {
                 onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "not_in_xfr_allow", count = count, "Refused zone transfer from an address that is not allowed");
             }
-            log.rec(client, Action::Refused, Some(qname), Some(qtype));
+            record(Action::Refused);
             let mut refused = finalize(error_resp(request, ResponseCode::Refused), edns);
             refused.header.recursion_available = recursion_available;
-            return emit(refused).then_some(());
+            return Err(refused);
         }
 
-        let tsig_ctx = match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required) {
-            Ok(t) => t,
+        let tsig = match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required) {
+            Ok(tsig) => tsig,
             Err(response) => {
                 static TSIG_FAILED: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&TSIG_FAILED) {
                     onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "tsig", count = count, "Refused zone transfer because TSIG verification failed");
                 }
-                log.rec(client, Action::Refused, Some(qname), Some(qtype));
-                return emit(response).then_some(());
+                record(Action::Refused);
+                return Err(response);
             }
         };
-        let reply = XfrReply {
-            request,
+        let reply = Reply {
             recursion_available,
             edns,
-            tsig: tsig_ctx,
+            tsig,
         };
         let store = self.xfr_store.as_ref().map(|store| store.load());
         let zone = store.as_ref().and_then(|store| store.zone_exact(qname));
@@ -189,55 +71,36 @@ impl NativeServer {
             if let Some(count) = sampled(&UNKNOWN_ZONE) {
                 onetdns_core::warn!(event = "xfr.unknown_zone", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), count = count, "Refused transfer of a zone this server is not authoritative for");
             }
-            return emit(reply.single(ResponseCode(9), None, false)).then_some(());
+            return Err(reply.whole(request, ResponseCode(9), None, false));
         };
 
-        let ixfr_serial = if qtype == ApRt(251) {
+        let streams = ctx.transport.supports_xfr();
+        let mut changes = None;
+        if qtype == ApRt(251) {
             let Some(serial) = ixfr_client_serial(request, qname) else {
-                return emit(reply.single(ResponseCode::FormErr, None, false)).then_some(());
+                return Err(reply.whole(request, ResponseCode::FormErr, None, false));
             };
-            Some(serial)
-        } else {
-            None
-        };
-
-        // RFC 1995: a client at or past the serial gets the SOA alone.
-        let behind = |serial: u32| crate::zones::serial_gt(zone.soa().serial, serial);
-
-        if !ctx.transport.supports_xfr() {
-            if let Some(serial) = ixfr_serial.filter(|_| ctx.transport == RtTransport::Do53Udp) {
-                let m = reply.single(
-                    ResponseCode::NoError,
-                    Some(zone.soa_record()),
-                    behind(serial),
-                );
-                log.rec(client, Action::Resolved, Some(qname), Some(qtype));
-                return emit(m).then_some(());
+            // RFC 1995: a client at or past the serial gets the SOA alone, as any does over UDP.
+            let behind = serial_gt(zone.soa().serial, serial);
+            if ctx.transport == RtTransport::Do53Udp || streams && !behind {
+                record(Action::Resolved);
+                let soa = Some(zone.soa_record());
+                return Err(reply.whole(request, ResponseCode::NoError, soa, behind));
             }
-            log.rec(client, Action::Refused, Some(qname), Some(qtype));
-            return emit(reply.single(ResponseCode::Refused, None, false)).then_some(());
+            let ledger = self.ledger.lock_recover();
+            let journal = ledger.journals.get(&qname.canonical_key());
+            changes = journal.and_then(|journal| journal.changes_since(serial, zone));
         }
-
-        if let Some(serial) = ixfr_serial {
-            let soa = zone.soa_record();
-            if !behind(serial) {
-                log.rec(client, Action::Resolved, Some(qname), Some(qtype));
-                return reply.stream([soa], emit).then_some(());
-            }
-            let changes = self
-                .ledger
-                .lock_recover()
-                .journals
-                .get(&qname.canonical_key())
-                .and_then(|journal| journal.ixfr_records(serial, soa));
-            if let Some(records) = changes {
-                log.rec(client, Action::Resolved, Some(qname), Some(qtype));
-                return reply.stream(records, emit).then_some(());
-            }
+        if !streams {
+            record(Action::Refused);
+            return Err(reply.whole(request, ResponseCode::Refused, None, false));
         }
-
-        log.rec(client, Action::Resolved, Some(qname), Some(qtype));
-        reply.stream(zone.axfr_records_iter(), emit).then_some(())
+        record(Action::Resolved);
+        Ok(Transfer {
+            zone: zone.clone(),
+            changes,
+            reply,
+        })
     }
 }
 
@@ -258,89 +121,136 @@ fn ixfr_client_serial(request: &Message, qname: &ApName) -> Option<u32> {
     }
 }
 
-/// RFC 5936: only the first message carries the OPT.
-struct XfrReply<'a> {
-    request: &'a Message,
+struct Reply {
     recursion_available: bool,
     edns: Option<Edns>,
     tsig: Option<TsigContext>,
 }
 
-impl XfrReply<'_> {
-    fn message(&self, answers: Vec<ApRecord>, first: bool) -> Message {
-        let mut message = base_response(self.request);
+impl Reply {
+    fn whole(
+        &self,
+        request: &Message,
+        rcode: ResponseCode,
+        answer: Option<ApRecord>,
+        truncated: bool,
+    ) -> Message {
+        let mut message = base_response(request);
         message.header.authoritative = true;
         message.header.recursion_available = self.recursion_available;
-        message.answers = answers;
-        if !first {
-            message.questions.clear();
-            return message;
-        }
-        finalize(message, self.edns.clone())
-    }
-
-    fn single(&self, rcode: ResponseCode, answer: Option<ApRecord>, truncated: bool) -> Message {
-        let mut response = self.message(answer.into_iter().collect(), true);
-        response.header.rcode = rcode.0;
-        response.header.truncated = truncated;
+        message.header.rcode = rcode.0;
+        message.header.truncated = truncated;
+        message.answers = answer.into_iter().collect();
+        let mut message = finalize(message, self.edns.clone());
         if let Some((key, request_tsig)) = &self.tsig {
-            tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
+            tsig::sign_response_message(&mut message, key, unix_now(), request_tsig)
                 .expect("A size-limited single XFR response can be encoded before TSIG signing");
         }
-        response
+        message
     }
 
-    /// False when `emit` stops taking them.
-    fn stream<I>(&self, records: I, emit: &mut dyn FnMut(Message) -> bool) -> bool
-    where
-        I: IntoIterator<Item = ApRecord>,
-    {
-        let mut chunk = Vec::new();
-        let mut size = 0usize;
-        let mut first = true;
-        let mut mac = None;
-        let mut send = |answers| {
-            let sent = self.envelope(answers, std::mem::take(&mut first), &mut mac);
-            match sent {
-                Ok(message) => emit(message),
-                Err(error) => {
-                    note_unsigned(&self.request.questions[0].name, &error);
-                    false
-                }
-            }
-        };
-
-        let mut estimate_writer = onetdns_proto::Writer::new();
-        for r in records {
-            estimate_writer.clear();
-            r.encode(&mut estimate_writer);
-            let est = estimate_writer.buf.len();
-            if size + est > XFR_CHUNK_BUDGET && !chunk.is_empty() {
-                if !send(std::mem::take(&mut chunk)) {
-                    return false;
-                }
-                size = 0;
-            }
-            size += est;
-            chunk.push(r);
+    fn sign(&self, out: &mut Writer, last: &mut Option<Vec<u8>>) -> Result<(), ProtoError> {
+        if let Some(error) = out.error() {
+            return Err(error.clone());
         }
-        send(chunk)
-    }
-
-    fn envelope(
-        &self,
-        answers: Vec<ApRecord>,
-        first: bool,
-        last_mac: &mut Option<Vec<u8>>,
-    ) -> Result<Message, ProtoError> {
-        let mut message = self.message(answers, first);
+        // As each goes out: a time set at the start would be too old for the last ones.
+        let now = unix_now();
         if let Some((key, request)) = &self.tsig {
-            let now = unix_now();
-            *last_mac = Some(match last_mac.as_deref() {
-                None => tsig::sign_response_message(&mut message, key, now, request)?,
-                Some(mac) => tsig::sign_response_subsequent(&mut message, key, now, mac, request)?,
+            *last = Some(match last {
+                None => tsig::sign_response_wire(out, key, now, request)?,
+                Some(mac) => tsig::sign_response_wire_subsequent(out, key, now, mac, request)?,
             });
         }
-        Ok(message)
+        Ok(())
+    }
+}
+
+pub(crate) struct Transfer {
+    zone: Zone,
+    changes: Option<Vec<Arc<[u8]>>>,
+    reply: Reply,
+}
+
+impl Transfer {
+    pub(crate) fn send(
+        &self,
+        request: &Message,
+        out: &mut Writer,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let Some(soa) = self.zone.wire_soa() else {
+            return false;
+        };
+        match &self.changes {
+            Some(changes) => {
+                let changes = changes.iter().flat_map(|records| walk::records(records));
+                let records = once(soa).chain(changes).chain(once(soa));
+                self.stream(records, request, out, emit)
+            }
+            None => self.stream(self.zone.axfr(), request, out, emit),
+        }
+    }
+
+    fn stream<'r>(
+        &self,
+        records: impl Iterator<Item = WireRecord<'r>>,
+        request: &Message,
+        out: &mut Writer,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let question = &request.questions[0];
+        let mut header = base_response(request).header;
+        header.authoritative = true;
+        header.recursion_available = self.reply.recursion_available;
+        let mut opt = Writer::new();
+        if let Some(edns) = &self.reply.edns {
+            edns.try_to_record()
+                .expect("Response EDNS limited internally can always be encoded")
+                .encode(&mut opt);
+        }
+        let mut opt = opt.buf;
+        let signature = match self.reply.tsig {
+            Some(_) => tsig::MAX_REQUEST_TSIG_LEN,
+            None => 0,
+        };
+        let mut records = records.peekable();
+        let mut mac = None;
+        let mut first = true;
+        while first || records.peek().is_some() {
+            out.clear();
+            // RFC 5936: only the first message repeats the question and answers the request's OPT.
+            if std::mem::take(&mut first) {
+                let name = question.name.as_uncompressed_wire();
+                out.begin_reply(header.id, name, question.qtype.0, question.qclass.0);
+            } else {
+                out.begin_message(header.id);
+            }
+            let opt = std::mem::take(&mut opt);
+            let end = out.limit() - signature - opt.len();
+            let mut count = 0;
+            while let Some(record) =
+                records.next_if(|record| count == 0 || out.buf.len() + record.wire_bytes() <= end)
+            {
+                record.encode(out);
+                count += 1;
+            }
+            out.push_bytes(&opt);
+            out.end_reply(header.flags(), [count, 0, u16::from(!opt.is_empty())]);
+            if let Err(error) = self.reply.sign(out, &mut mac) {
+                note_too_long(&question.name, &error);
+                return false;
+            }
+            if !emit(&out.buf) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn note_too_long(zone: &ApName, error: &ProtoError) {
+    static TOO_LONG: AtomicU64 = AtomicU64::new(0);
+    if let Some(count) = sampled(&TOO_LONG) {
+        onetdns_core::warn!(event = "xfr.record_too_long", zone = %zone.to_ascii_lower(), %error, count = count, "Ended a zone transfer at a record that does not fit in a message");
     }
 }

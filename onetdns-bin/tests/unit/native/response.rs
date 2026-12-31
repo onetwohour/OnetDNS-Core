@@ -547,33 +547,12 @@ fn axfr_multi_envelope_tsig_chain_verifies() {
         raw: Some(wire.as_slice()),
         auth_identity: None,
     };
-    let msgs = srv.handle_multi(&signed, &tcp_raw).expect("AXFR 응답");
-    assert!(msgs.len() > 1, "다중 envelope: {}", msgs.len());
-
-    let mut prev = req_mac.clone();
-    for (i, m) in msgs.iter().enumerate() {
-        let w = m.try_encode().unwrap();
-        let res = if i == 0 {
-            tsig::verify_wire(&w, &key, onetdns_core::unix_now(), Some(&prev))
-        } else {
-            tsig::verify_wire_subsequent(&w, &key, onetdns_core::unix_now(), &prev)
-        };
-        let (_, mac) =
-            res.unwrap_or_else(|e| panic!("{i}번째 전송 메시지의 TSIG 검증에 실패했습니다: {e:?}"));
-        prev = mac;
-    }
-
-    let mut writer = onetdns_proto::Writer::new();
     let mut wires = Vec::new();
-    assert_eq!(
-        srv.handle_preencoded_stream(&signed, &tcp_raw, &mut writer, &mut |wire| {
-            wires.push(wire.to_vec());
-            true
-        }),
-        Some(true),
-        "TSIG AXFR도 캐시된 wire template을 사용합니다"
-    );
-    assert_eq!(wires.len(), msgs.len());
+    assert!(srv.send_transfer(&signed, &tcp_raw, &mut |wire| {
+        wires.push(wire.to_vec());
+        true
+    }));
+    assert!(wires.len() > 1, "다중 envelope: {}", wires.len());
     let mut prev = req_mac;
     for (index, wire) in wires.iter().enumerate() {
         let (stripped, mac) = if index == 0 {
@@ -581,7 +560,9 @@ fn axfr_multi_envelope_tsig_chain_verifies() {
         } else {
             tsig::verify_wire_subsequent(wire, &key, onetdns_core::unix_now(), &prev)
         }
-        .unwrap_or_else(|error| panic!("{index}번째 fast TSIG envelope: {error:?}"));
+        .unwrap_or_else(|error| {
+            panic!("{index}번째 전송 메시지의 TSIG 검증에 실패했습니다: {error:?}")
+        });
         let message = Message::parse(&stripped).unwrap();
         assert_eq!(message.questions.len(), usize::from(index == 0));
         prev = mac;

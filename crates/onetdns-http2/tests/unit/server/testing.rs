@@ -13,26 +13,6 @@ use crate::testing::{read_frame, send_frame};
 use crate::wire::{strip_headers, strip_padding};
 use crate::{Fields, H2Error};
 
-pub(super) fn base64url_encode(data: &[u8]) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut s = String::new();
-    for chunk in data.chunks(3) {
-        let n = chunk.len();
-        let b0 = chunk[0] as usize;
-        let b1 = if n > 1 { chunk[1] as usize } else { 0 };
-        let b2 = if n > 2 { chunk[2] as usize } else { 0 };
-        s.push(T[b0 >> 2] as char);
-        s.push(T[((b0 & 3) << 4) | (b1 >> 4)] as char);
-        if n > 1 {
-            s.push(T[((b1 & 15) << 2) | (b2 >> 6)] as char);
-        }
-        if n > 2 {
-            s.push(T[b2 & 63] as char);
-        }
-    }
-    s
-}
-
 pub(super) fn answer(body: Vec<u8>) -> Result<Option<DohAnswer>, &'static str> {
     Ok(Some(DohAnswer { body, max_age: 0 }))
 }

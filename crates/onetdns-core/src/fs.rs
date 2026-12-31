@@ -8,7 +8,7 @@ pub use stamp::FileStamp;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory::{Paid, Share};
@@ -134,40 +134,119 @@ pub fn atomic_write_with<T>(
     private: bool,
     write: impl FnOnce(&mut File) -> io::Result<T>,
 ) -> io::Result<T> {
-    let tmp = replacement_path(path)?;
-    let replaced = (|| -> io::Result<T> {
-        let written = {
-            let mut file = create_replacement(&tmp, path, private)?;
-            let written = write(&mut file)?;
-            file.sync_all()?;
-            written
+    let (staged, written) = Staged::write(path, private, write)?;
+    staged.flush()?;
+    staged.put()?;
+    sync_folders([path])?;
+    Ok(written)
+}
+
+pub struct Staged {
+    beside: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl Staged {
+    pub fn write<T>(
+        path: &Path,
+        private: bool,
+        write: impl FnOnce(&mut File) -> io::Result<T>,
+    ) -> io::Result<(Self, T)> {
+        let beside = replacement_path(path)?;
+        let mut file = create_replacement(&beside, path, private)?;
+        let staged = Self {
+            beside: Some(beside),
+            path: path.to_owned(),
         };
+        let written = write(&mut file)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if private {
-                Some(0o600)
-            } else {
-                std::fs::metadata(path)
-                    .ok()
-                    .map(|m| m.permissions().mode() & 0o7777)
-            };
-            if let Some(mode) = mode {
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        if !private {
+            if let Ok(replaced) = std::fs::metadata(path) {
+                file.set_permissions(replaced.permissions())?;
             }
         }
-        replace_file(&tmp, path)?;
-        Ok(written)
-    })();
-    if replaced.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return replaced;
+        // Files whose blocks are allocated by their first flush share its journal commit.
+        #[cfg(target_os = "linux")]
+        // SAFETY: the call takes an open descriptor and no pointers.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+        }
+        #[cfg(not(target_os = "linux"))]
+        file.sync_all()?;
+        Ok((staged, written))
     }
 
+    pub fn flush(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(beside) = &self.beside {
+            File::open(beside)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn put(mut self) -> io::Result<()> {
+        match &self.beside {
+            Some(beside) => replace_file(beside, &self.path)?,
+            None => std::fs::remove_file(&self.path).or_else(unless_absent)?,
+        }
+        self.beside = None;
+        Ok(())
+    }
+
+    pub fn swap(self) -> io::Result<Self> {
+        let mut held = Self {
+            beside: None,
+            path: self.path.clone(),
+        };
+        let beside = held.beside.insert(replacement_path(&self.path)?);
+        match std::fs::hard_link(&self.path, &beside) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => held.beside = None,
+            // Some filesystems have no hard links.
+            Err(_) => {
+                std::fs::copy(&self.path, beside)?;
+            }
+        }
+        self.put()?;
+        Ok(held)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(beside) = &self.beside {
+            let _ = std::fs::remove_file(beside);
+        }
+    }
+}
+
+fn unless_absent(error: io::Error) -> io::Result<()> {
+    match error.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    }
+}
+
+pub fn sync_folders<'a>(replaced: impl IntoIterator<Item = &'a Path>) -> io::Result<()> {
     #[cfg(unix)]
-    sync_directory(folder_of(path))
-        .map_err(|error| io::Error::new(error.kind(), Replaced(error)))?;
-    replaced
+    {
+        let folders: std::collections::BTreeSet<&Path> =
+            replaced.into_iter().map(folder_of).collect();
+        for folder in folders {
+            sync_directory(folder).map_err(|error| {
+                let what = format!("Could not flush {} to disk, so the files replaced in it may not survive a power loss: {error}", folder.display());
+                io::Error::new(error.kind(), what)
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    drop(replaced);
+    Ok(())
 }
 
 pub fn check_replaceable(path: &Path) -> io::Result<()> {
@@ -188,7 +267,7 @@ fn folder_of(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn replacement_path(path: &Path) -> io::Result<std::path::PathBuf> {
+fn replacement_path(path: &Path) -> io::Result<PathBuf> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let fname = path
         .file_name()
@@ -219,29 +298,6 @@ fn create_replacement(tmp: &Path, target: &Path, private: bool) -> io::Result<Fi
             .create_new(true)
             .open(tmp)
     }
-}
-
-#[derive(Debug)]
-struct Replaced(io::Error);
-
-impl std::fmt::Display for Replaced {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "The file was replaced, but flushing its folder to disk failed, so the change may not survive a power loss: {}",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for Replaced {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-pub fn replaced_before_error(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<Replaced>())
 }
 
 pub fn read_bytes_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {

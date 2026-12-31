@@ -1,8 +1,10 @@
 pub mod budget;
 mod build;
 mod denial;
+mod diff;
 mod endpoint;
 pub mod etcd;
+mod fields;
 mod layout;
 pub mod lmdb;
 pub mod mysql;
@@ -31,15 +33,14 @@ pub use source::{DirZoneSource, ZoneSource};
 pub use sqlite::SqliteZoneSource;
 pub use store::ZoneStore;
 pub use text::{rdata_text, record_to_master_line};
-pub use transfer::{TSIG_ROOM, XFR_CHUNK_BUDGET};
-pub use wire::SimpleRequest;
+pub use wire::{WireEdns, WireRequest};
 
-use std::net::Ipv6Addr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use onetdns_core::memory::Share;
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
+use denial::Denial;
 use layout::{stored_rrset, NameIndex, StoredRecord};
 
 #[derive(Clone)]
@@ -50,18 +51,12 @@ pub struct Zone {
 
     names: NameIndex,
     records: Arc<[StoredRecord]>,
-    addresses: Arc<[Ipv6Addr]>,
-    others: Arc<[Record]>,
-    nsec: Arc<[u32]>,
-    nsec3: Arc<[u32]>,
+    data: Arc<[u8]>,
+    denial: Denial,
 
-    has_delegations: bool,
-    flat: bool,
-
-    axfr_wire: Arc<OnceLock<Option<Box<[Box<[u8]>]>>>>,
     digest: Option<source::SourceDigest>,
     home: source::ZoneHome,
-    share: Arc<Share>,
+    _share: Arc<Share>,
 }
 
 impl Zone {
@@ -103,26 +98,6 @@ impl Zone {
                 && self.home.origin == other.home.origin)
     }
 
-    pub fn same_records(&self, other: &Zone, counted: impl Fn(RecordType) -> bool) -> bool {
-        fn owners<'a>(
-            zone: &'a Zone,
-            counted: &'a impl Fn(RecordType) -> bool,
-        ) -> impl Iterator<Item = (&'a [u8], Vec<(u16, u32, Vec<u8>)>)> {
-            zone.owners().filter_map(|(owner, records)| {
-                let name = Name::from_uncompressed_wire(owner)?;
-                let mut held: Vec<_> = records
-                    .iter()
-                    .filter(|record| counted(record.rtype()))
-                    .filter_map(|record| zone.at_name(record, &name))
-                    .map(|record| (record.rtype.0, record.ttl, record.rdata.canonical()))
-                    .collect();
-                held.sort_unstable();
-                (!held.is_empty()).then_some((owner, held))
-            })
-        }
-        owners(self, &counted).eq(owners(other, &counted))
-    }
-
     pub fn origin(&self) -> &Name {
         &self.origin
     }
@@ -141,8 +116,7 @@ impl Zone {
 
     pub fn rrset_ttl(&self, owner: &Name, rtype: RecordType) -> Option<u32> {
         let record = stored_rrset(self.owner(owner)?, rtype).first()?;
-        let full = record.full(&self.others);
-        Some(full.map_or_else(|| record.ttl(), |full| full.ttl))
+        Some(record.read(&self.data).0)
     }
 
     pub fn contains(&self, qname: &Name) -> bool {

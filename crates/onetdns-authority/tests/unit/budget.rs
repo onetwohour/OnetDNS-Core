@@ -2,7 +2,7 @@ use super::*;
 use onetdns_core::test_alloc::{kept, peak};
 use onetdns_proto::{Name, RData};
 
-use crate::testing::{n, zone};
+use crate::testing::n;
 use crate::{parse_records, Zone, ZoneStore};
 
 fn mixed(hosts: usize) -> Vec<Record> {
@@ -60,9 +60,9 @@ fn a_zone_pays_for_what_it_holds_and_little_more() {
         ZoneStore::from_iter(zones)
     };
     let held = kept(build);
-    let paid: usize = build().zones().map(|zone| zone.share.held()).sum();
+    let paid: usize = build().zones().map(|zone| zone._share.held()).sum();
     assert!(
-        held <= paid && paid <= held + held / 4,
+        held <= paid && paid <= held + held / 20,
         "실제로 쥔 것은 {held}바이트인데 {paid}바이트를 치렀습니다"
     );
 }
@@ -78,7 +78,7 @@ fn a_zone_that_does_not_fit_is_refused_before_it_is_built_and_leaves_nothing() {
         match build(&budget) {
             Ok(zone) => {
                 assert!(budget.used() <= limit);
-                assert_eq!(budget.used(), zone.share.held());
+                assert_eq!(budget.used(), zone._share.held());
                 drop(zone);
                 fits = limit;
             }
@@ -95,46 +95,4 @@ fn a_zone_that_does_not_fit_is_refused_before_it_is_built_and_leaves_nothing() {
         used <= fits,
         "{fits}바이트 예산으로 짓는 동안 {used}바이트를 썼습니다"
     );
-}
-
-#[test]
-fn transfer_messages_are_paid_for_by_the_zone_that_keeps_them() {
-    let records = zone().axfr_records();
-    let built = |limit: usize| {
-        let budget = Arc::new(Budget::new(limit));
-        let zone = Zone::from_transfer(paid(&records, &budget).unwrap()).unwrap();
-        (zone, budget)
-    };
-    let (zone, budget) = built(1 << 20);
-    let alone = budget.used();
-    let clone = zone.clone();
-    let messages = zone.axfr_wire_templates().unwrap();
-    let bytes: usize = messages.iter().map(|m| m.len() + size_of_val(m)).sum();
-    assert_eq!(budget.used(), alone + bytes);
-    drop(zone);
-    assert!(clone.axfr_wire_templates().is_some());
-    assert_eq!(budget.used(), alone + bytes);
-    drop(clone);
-    assert_eq!(budget.used(), 0);
-
-    let records = mixed(600);
-    let limit = 1 << 24;
-    let budget = Arc::new(Budget::new(limit));
-    let zone = || Zone::from_transfer(paid(&records, &budget).unwrap()).unwrap();
-    let whole = zone();
-    let messages = whole.axfr_wire_templates().unwrap();
-    assert!(messages.len() > 1);
-    let bytes: usize = messages.iter().map(|m| m.len() + size_of_val(m)).sum();
-    drop(whole);
-
-    let zone = zone();
-    let other = Share::new(budget.clone());
-    assert!(zone.share.resize(0, limit / 2 - budget.used()));
-    assert!(other.resize(0, budget.unused() - bytes + 1));
-    let before = budget.used();
-    assert!(
-        zone.axfr_wire_templates().is_none(),
-        "예산 밖에서 전송 메시지를 만들었습니다"
-    );
-    assert_eq!(budget.used(), before);
 }

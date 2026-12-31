@@ -1,5 +1,4 @@
-use crate::parse::parse_records;
-use crate::text::record_to_master_line;
+use crate::{parse_records, record_to_master_line};
 use onetdns_proto::{Name, RData, Record};
 
 fn record(priority: u16, params: &[(u16, &[u8])]) -> Record {
@@ -67,6 +66,7 @@ fn a_value_its_named_form_cannot_hold_is_written_by_number() {
         (0, &[0], r#"key0="\000""#),
         (1, b"", "key1"),
         (1, b"\x05h2", r#"key1="\005h2""#),
+        (1, b"\x02h2\0", r#"key1="\002h2\000""#),
         (2, b"x", "key2=x"),
         (3, &[1], r#"key3="\001""#),
         (4, &[192, 0, 2], r#"key4="\192\000\002""#),
@@ -77,6 +77,14 @@ fn a_value_its_named_form_cannot_hold_is_written_by_number() {
     ] {
         assert_eq!(round_trip(&record(0, &[(key, wire)])), text);
     }
+}
+
+#[test]
+fn keys_that_do_not_rise_have_no_text() {
+    let written = |wire: &[u8]| crate::svcb::write_params(wire, &mut String::new());
+    assert_eq!(written(&[0, 2, 0, 0, 0, 8, 0, 0]), Some(()));
+    assert_eq!(written(&[0, 8, 0, 0, 0, 8, 0, 0]), None);
+    assert_eq!(written(&[0, 8, 0, 0, 0, 2, 0, 0]), None);
 }
 
 #[test]

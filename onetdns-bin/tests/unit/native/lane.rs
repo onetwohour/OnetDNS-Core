@@ -156,7 +156,6 @@ fn a_query_kept_whole_is_counted_whole() {
 fn server_with_local_names() -> NativeServer {
     let (server, _) = lane_server(SILENT, no_rules());
     update_features(&server, |features| {
-        features.ddr_enabled = true;
         features.harden_large_queries = true;
         features.lease_names = Some(lan_lease_scope());
         features.ipset_names = Some(video_names());

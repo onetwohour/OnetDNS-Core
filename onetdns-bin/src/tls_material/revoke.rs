@@ -209,44 +209,12 @@ pub fn pem_chain_to_ders(pem: &str) -> Vec<Vec<u8>> {
     while let Some(b) = rest.find(begin) {
         let after = &rest[b + begin.len()..];
         let Some(e) = after.find(end) else { break };
-        if let Some(der) = b64_decode(&after[..e]) {
+        if let Some(der) = onetdns_core::from_base64(&after[..e]) {
             out.push(der);
         }
         rest = &after[e + end.len()..];
     }
     out
-}
-
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        if c == b'=' {
-            break;
-        }
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 pub fn check_pem_chain_json(

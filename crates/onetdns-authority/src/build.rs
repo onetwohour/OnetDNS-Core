@@ -1,84 +1,17 @@
-use std::collections::HashSet;
-use std::net::Ipv6Addr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use onetdns_core::memory::Share;
+use onetdns_proto::canonical::{canonicalize, same_owner};
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
 
 use super::budget::{pay, Records};
-use super::layout::{full_rrset, same_owner, shared, stored, IndexSize, NameIndex, StoredRecord};
+use super::denial::Denial;
+use super::fields::type_windows;
+use super::layout::{
+    data_bytes, full_rrset, is_hashed, stored, IndexSize, NameIndex, StoredRecord,
+};
 use super::store::entry_bytes;
 use super::Zone;
-
-fn same_rrset(left: &Record, right: &Record) -> bool {
-    left.rtype == right.rtype && same_owner(left, right)
-}
-
-fn normalize(records: &mut Vec<Record>, origin: &Name) {
-    records.sort_unstable_by(|left, right| {
-        left.name
-            .canonical_cmp(&right.name)
-            .then_with(|| left.rtype.0.cmp(&right.rtype.0))
-    });
-    // RFC 2181: the TTLs of an RRset are equal, so duplicates show only after this.
-    records
-        .chunk_by_mut(same_rrset)
-        .for_each(onetdns_proto::normalize_ttls);
-    let duplicates = drop_duplicate_records(records);
-    if duplicates > 0 {
-        onetdns_core::info!(
-            event = "zone.duplicate_records_dropped",
-            zone = %origin.to_ascii_lower(),
-            count = duplicates,
-            "Kept only one of several identical records"
-        );
-    }
-}
-
-/// RFC 2181: servers suppress duplicates; one kept would break the RRset's signature.
-fn drop_duplicate_records(records: &mut Vec<Record>) -> usize {
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut repeated = Vec::new();
-    let mut at = 0;
-    for rrset in records.chunk_by(same_rrset) {
-        if rrset.len() > 1 {
-            seen.clear();
-            for (offset, record) in rrset.iter().enumerate() {
-                if !seen.insert(record.rdata.canonical()) {
-                    repeated.push(at + offset);
-                }
-            }
-        }
-        at += rrset.len();
-    }
-    let dropped = repeated.len();
-    if dropped > 0 {
-        let mut repeated = repeated.into_iter().peekable();
-        let mut at = 0;
-        records.retain(|_| {
-            let kept = repeated.next_if_eq(&at).is_none();
-            at += 1;
-            kept
-        });
-    }
-    dropped
-}
-
-fn is_address(record: &Record) -> bool {
-    matches!(record.rdata, RData::A(_) | RData::Aaaa(_))
-}
-
-fn positions(records: &[Record], rtype: RecordType) -> Arc<[u32]> {
-    let others = || {
-        records
-            .iter()
-            .filter(|record| !is_address(record))
-            .zip(0..)
-            .filter(|(record, _)| record.rtype == rtype)
-            .map(|(_, at)| at)
-    };
-    shared(0, others().count(), others())
-}
 
 impl Zone {
     pub(super) fn build(mut records: Records) -> Result<Zone, String> {
@@ -99,7 +32,15 @@ impl Zone {
         records
             .iter()
             .try_for_each(|record| storable(record, &origin))?;
-        normalize(&mut records, &origin);
+        let duplicates = canonicalize(&mut records);
+        if duplicates > 0 {
+            onetdns_core::info!(
+                event = "zone.duplicate_records_dropped",
+                zone = %origin.to_ascii_lower(),
+                count = duplicates,
+                "Kept only one of several identical records"
+            );
+        }
         let at_apex = records.chunk_by(same_owner).next().unwrap_or_default();
         if full_rrset(at_apex, RecordType::NS).is_empty() {
             return Err("The zone apex has no NS record".into());
@@ -112,61 +53,34 @@ impl Zone {
             }] => (soa.as_ref().clone(), *ttl),
             _ => return Err("Malformed SOA RDATA".into()),
         };
-        let has_delegations = records[at_apex.len()..]
-            .iter()
-            .any(|record| record.rtype == RecordType::NS);
         check_owners(&records, &origin)?;
 
         let size = IndexSize::of(&records, apex)?;
-        let count = |rtype| {
-            records
-                .iter()
-                .filter(|record| record.rtype == rtype)
-                .count()
-        };
-        let flat = size.flat && count(RecordType::DNAME) == 0;
-        let denials = count(RecordType::NSEC) + count(RecordType::NSEC3);
-        let addresses = || {
-            records.iter().filter_map(|record| match &record.rdata {
-                RData::Aaaa(address) => Some(*address),
-                _ => None,
-            })
-        };
-        let address_count = addresses().count();
-        let others = records.iter().filter(|record| !is_address(record)).count();
-        let arenas = entry_bytes(&origin)
+        let data_bytes = data_bytes(&records)?;
+        let blocks = entry_bytes(&origin, &soa)
             + size.bytes()
             + records.len() * size_of::<StoredRecord>()
-            + address_count * size_of::<Ipv6Addr>()
-            + denials * size_of::<u32>();
-        pay(&share, arenas + others * size_of::<Record>())?;
+            + data_bytes;
+        pay(&share, blocks)?;
         let names = NameIndex::build(&records, apex, &size)?;
         check_cname_loops(&records, &names, &share)?;
 
-        let nsec = positions(&records, RecordType::NSEC);
-        let nsec3 = positions(&records, RecordType::NSEC3);
-        let stored = stored(&records);
-        let addresses = shared(Ipv6Addr::UNSPECIFIED, address_count, addresses());
-        records.retain(|record| !is_address(record));
-        let others: Arc<[Record]> = records.into();
-        let kept = others.iter().map(Record::footprint).sum::<usize>();
-        share.resize(share.held(), arenas + kept);
+        let denial = Denial::of(&records, &names);
+        pay(&share, denial.bytes())?;
+        let (stored, data) = stored(&records, data_bytes);
+        drop(records);
+        share.resize(share.held(), blocks + denial.bytes());
         Ok(Zone {
             origin,
             soa,
             soa_ttl,
             names,
             records: stored,
-            addresses,
-            others,
-            has_delegations,
-            flat,
-            nsec,
-            nsec3,
-            axfr_wire: Arc::new(OnceLock::new()),
+            data,
+            denial,
             digest: None,
             home: super::source::ZoneHome::default(),
-            share: Arc::new(share),
+            _share: Arc::new(share),
         })
     }
 
@@ -207,16 +121,24 @@ fn storable(record: &Record, origin: &Name) -> Result<(), String> {
     if !record.name.ends_with_ignore_case(origin) {
         return refused("Owner outside the zone".into());
     }
+    let sound = match &record.rdata {
+        held @ RData::Unknown(_, raw) => {
+            RData::from_uncompressed_wire(record.rtype, raw).is_ok_and(|read| read == *held)
+        }
+        held => held.record_type() == record.rtype && held.validate().is_ok(),
+    };
+    if !sound {
+        return refused(format!("Malformed {} RDATA", record.rtype.text()));
+    }
     Ok(())
 }
 
 fn check_owners(records: &[Record], origin: &Name) -> Result<(), String> {
-    let mut chain: Option<&[u8]> = None;
     let mut dname: Option<&Name> = None;
     for owned in records.chunk_by(same_owner) {
         let name = &owned[0].name;
         let broken = |what: &str| Err(format!("{what}: {}", name.to_ascii_lower()));
-        if dname.is_some_and(|above| name.ends_with_ignore_case(above)) {
+        if dname.is_some_and(|above| name.ends_with_ignore_case(above)) && !is_hashed(owned) {
             return broken("Data exists below a DNAME");
         }
         let cnames = full_rrset(owned, RecordType::CNAME);
@@ -243,10 +165,7 @@ fn check_owners(records: &[Record], origin: &Name) -> Result<(), String> {
             dname = Some(name);
         }
         for record in full_rrset(owned, RecordType::NSEC3) {
-            let salt = nsec3_salt(record, origin)?;
-            if *chain.get_or_insert(salt) != salt {
-                return Err("NSEC3 salts differ within one zone".into());
-            }
+            check_nsec3(record, origin)?;
         }
     }
     Ok(())
@@ -281,7 +200,7 @@ fn check_cname_loops(records: &[Record], names: &NameIndex, share: &Share) -> Re
     Ok(())
 }
 
-fn nsec3_salt<'a>(record: &'a Record, origin: &Name) -> Result<&'a [u8], String> {
+fn check_nsec3(record: &Record, origin: &Name) -> Result<(), String> {
     let refused = |why: &str| Err(format!("{why}: {}", record.name.to_ascii_lower()));
     let RData::Unknown(50, raw) = &record.rdata else {
         return refused("Malformed NSEC3 RDATA");
@@ -298,7 +217,7 @@ fn nsec3_salt<'a>(record: &'a Record, origin: &Name) -> Result<&'a [u8], String>
     if [high, low] != [0, 0] {
         return refused("NSEC3 iterations must be 0 per RFC 9276");
     }
-    let Some((salt, rest)) = rest.split_at_checked(usize::from(salt_len)) else {
+    let Some(rest) = rest.get(usize::from(salt_len)..) else {
         return refused("Truncated NSEC3 salt");
     };
     let [20, rest @ ..] = rest else {
@@ -307,33 +226,15 @@ fn nsec3_salt<'a>(record: &'a Record, origin: &Name) -> Result<&'a [u8], String>
     let Some(bitmap) = rest.get(20..) else {
         return refused("Truncated NSEC3 next hash");
     };
-    if !valid_type_bitmaps(bitmap) {
+    // A second encoding of one type set would not match its signature.
+    if type_windows(bitmap).is_none() {
         return refused("Invalid NSEC3 type bitmap");
     }
     let labels = record.name.labels();
     if labels.len() != origin.num_labels() + 1 || !labels.first().is_some_and(is_sha1_nsec3_owner) {
         return refused("Invalid NSEC3 owner name");
     }
-    Ok(salt)
-}
-
-/// A second encoding of one type set would not match its signature.
-fn valid_type_bitmaps(mut raw: &[u8]) -> bool {
-    let mut previous = None;
-    while let [window, len, rest @ ..] = raw {
-        let Some((block, rest)) = rest.split_at_checked(usize::from(*len)) else {
-            return false;
-        };
-        if block.len() > 32
-            || block.last().is_none_or(|&last| last == 0)
-            || previous >= Some(window)
-        {
-            return false;
-        }
-        previous = Some(window);
-        raw = rest;
-    }
-    raw.is_empty()
+    Ok(())
 }
 
 fn is_sha1_nsec3_owner(label: &[u8]) -> bool {

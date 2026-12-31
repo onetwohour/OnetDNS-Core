@@ -2,13 +2,19 @@ use onetdns_proto::{Message, RData, Record, RecordType};
 
 use super::answer_message;
 
+const LABEL: &[u8] = b"\x0f_acme-challenge";
+
 pub struct AcmeChallengeLayer;
 
 impl AcmeChallengeLayer {
+    pub(crate) fn takes(qname: &[u8], qtype: RecordType) -> bool {
+        let label = qname.get(..LABEL.len());
+        qtype == RecordType::TXT && label.is_some_and(|label| label.eq_ignore_ascii_case(LABEL))
+    }
+
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
         let q = req.questions.first()?;
-        let label = q.name.labels().next()?;
-        if q.qtype != RecordType::TXT || !label.eq_ignore_ascii_case(b"_acme-challenge") {
+        if !Self::takes(q.name.as_uncompressed_wire(), q.qtype) {
             return None;
         }
         let txt = crate::tls_material::acme::dns01_txt(&q.name.to_string())?;

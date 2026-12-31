@@ -10,6 +10,25 @@ impl ZoneSigningCtx {
     }
 }
 
+impl ZoneSigners {
+    pub(crate) fn generated(origins: &[&str], seed: u8) -> Self {
+        let signer = |origin: &&str| {
+            let origin = Name::from_str(origin).unwrap();
+            onetdns_dnssec::sign::ZoneSigner::generate(origin, [seed; 32])
+        };
+        origins
+            .iter()
+            .map(signer)
+            .map(ZoneSigningCtx::nsec)
+            .collect()
+    }
+
+    pub(crate) fn only(&self) -> &ZoneSigningCtx {
+        assert_eq!(self.0.len(), 1);
+        self.0.values().next().unwrap()
+    }
+}
+
 #[test]
 fn signing_alike_needs_the_same_keys_in_the_same_roles_and_the_same_denial() {
     use onetdns_dnssec::sign::{DenialMode, ZoneSigner};
@@ -47,11 +66,12 @@ fn resigning_renews_and_saves_only_a_zone_with_signatures_due() {
         let text = crate::zones::testing::tiny_zone_text(origin, 1);
         std::fs::write(&file, &text).unwrap();
         let name = onetdns_proto::Name::from_str(origin).unwrap();
-        let signer = onetdns_dnssec::sign::ZoneSigner::generate(name.clone(), [5; 32]);
+        let signer = onetdns_dnssec::sign::ZoneSigner::generate(name, [5; 32]);
         let records = onetdns_dnssec::sign::sign_zone_with(
-            &zone_records_without_closing_soa(
-                &onetdns_authority::parse_zone(&text, origin).unwrap(),
-            ),
+            &onetdns_authority::parse_zone(&text, origin)
+                .unwrap()
+                .all_records()
+                .collect::<Vec<_>>(),
             &signer,
             onetdns_core::unix_now() - seconds_ago,
             &onetdns_dnssec::sign::DenialMode::Nsec,
@@ -61,7 +81,7 @@ fn resigning_renews_and_saves_only_a_zone_with_signatures_due() {
             &file,
         )
         .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
-        (zone, (name, ZoneSigningCtx::nsec(signer)), file)
+        (zone, ZoneSigningCtx::nsec(signer), file)
     };
     // A signature is valid 14 days and renewed in its last quarter.
     let (due, due_keys, due_file) = signed("due.test", 13 * 86_400);
@@ -70,7 +90,8 @@ fn resigning_renews_and_saves_only_a_zone_with_signatures_due() {
         onetdns_authority::ZoneStore::from_iter([due, fresh]),
         crate::zones::CatalogSerials::beside(None),
     );
-    zones.signers.store(Arc::new(vec![due_keys, fresh_keys]));
+    let signers = [due_keys, fresh_keys].into_iter().collect();
+    zones.signers.store(Arc::new(signers));
 
     resign_zones(&zones);
     let serial = |origin: &str, file: &std::path::Path| {
@@ -96,11 +117,8 @@ fn resigning_leaves_a_zone_the_keys_are_not_for() {
         .with_source_name("dir:zones".into())]),
         crate::zones::CatalogSerials::beside(None),
     );
-    let signer = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [5; 32]);
-    zones.signers.store(Arc::new(vec![(
-        origin.clone(),
-        ZoneSigningCtx::nsec(signer),
-    )]));
+    let signers = ZoneSigners::generated(&["taken.test"], 5);
+    zones.signers.store(Arc::new(signers));
     resign_zones(&zones);
     let store = zones.store.load();
     let zone = store.zone_exact(&origin).unwrap();
@@ -145,11 +163,80 @@ fn the_logged_ds_names_the_algorithm_of_the_key() {
 #[test]
 fn unreadable_dnssec_key_is_not_silently_replaced() {
     let dir = ScratchDir::new();
-    let path = dir.join("binary-key");
-    std::fs::write(&path, [0xff; 64]).unwrap();
+    let (config, zsk) = rolled_zone(&dir);
+    std::fs::write(&zsk, [0xff; 64]).unwrap();
 
-    assert!(load_or_create_key_pem(&path, "test key", Default::default()).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), [0xff; 64]);
+    assert!(ZoneSigners::load(&[config]).is_err());
+    assert_eq!(std::fs::read(&zsk).unwrap(), [0xff; 64]);
+}
+
+#[test]
+fn zones_get_a_key_each_unless_they_share_a_file_and_keep_it() {
+    let dir = ScratchDir::new();
+    let zone = |origin: &str, key: Option<&str>, ksk: Option<&str>| ZoneConfig {
+        origin: origin.to_string(),
+        file: Some(dir.join(format!("{origin}.zone"))),
+        dnssec_sign: true,
+        dnssec_key: key.map(|name| dir.join(name)),
+        dnssec_ksk: ksk.map(|name| dir.join(name)),
+        ..Default::default()
+    };
+    let zones = [
+        zone("alone.test", None, None),
+        zone("split.test", None, Some("split.ksk")),
+        zone("shared.test", Some("shared.key"), None),
+        zone("sharing.test", Some("shared.key"), None),
+        ZoneConfig {
+            dnssec_sign: false,
+            ..zone("unsigned.test", None, None)
+        },
+    ];
+    let keys = |signers: &ZoneSigners| {
+        zones.each_ref().map(|zone| {
+            let ctx = signers.of(&Name::from_str(&zone.origin).unwrap())?;
+            Some(ctx.signer.dnskeys())
+        })
+    };
+    let created = keys(&ZoneSigners::load(&zones).unwrap());
+    let [alone, split, shared, sharing, unsigned] = &created;
+    assert_eq!(
+        split.as_ref().unwrap().len(),
+        2,
+        "KSK 를 따로 두지 않았습니다"
+    );
+    assert_eq!(shared, sharing, "같은 키 파일을 쓰는 영역의 키가 다릅니다");
+    assert!(shared.is_some() && alone != shared && unsigned.is_none());
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "alone.test.zone.key",
+            "shared.key",
+            "split.ksk",
+            "split.test.zone.key"
+        ]
+    );
+    assert_eq!(
+        keys(&ZoneSigners::load(&zones).unwrap()),
+        created,
+        "저장한 키 대신 새 키를 만들었습니다"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_key_is_readable_only_by_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = ScratchDir::new();
+    let (config, zsk) = rolled_zone(&dir);
+    ZoneSigners::load(&[config]).unwrap();
+    let mode = std::fs::metadata(&zsk).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 fn rolled_zone(dir: &ScratchDir) -> (onetdns_config::ZoneConfig, std::path::PathBuf) {
@@ -191,7 +278,7 @@ fn a_promotion_stopped_between_its_moves_resumes_with_the_key_it_had() {
     std::fs::write(rollover::prev_path(&zsk), &active).unwrap();
     std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
     save_phase(&zsk, rollover::Phase::Publish);
-    load_zone_signer(&config).unwrap();
+    ZoneSigners::load(&[config]).unwrap();
     assert_eq!(
         std::fs::read_to_string(&zsk).unwrap(),
         active,
@@ -220,7 +307,7 @@ fn a_lost_active_zsk_is_refused_unless_a_promotion_stopped_between_its_moves() {
             save_phase(&zsk, phase);
         }
         assert!(
-            load_active_zsk(&zsk, algorithm).is_err(),
+            ZoneSigners::load(std::slice::from_ref(&config)).is_err(),
             "활성 ZSK 를 잃은 영역을 그대로 시작했습니다: .next {next}, 단계 {phase:?}"
         );
         assert!(
@@ -240,7 +327,7 @@ fn a_missing_active_zsk_beside_a_rollover_key_is_not_replaced() {
     let (config, zsk) = rolled_zone(&dir);
     let algorithm = key_algorithm(&config).unwrap();
     std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
-    assert!(load_zone_signer(&config).is_err());
+    assert!(ZoneSigners::load(&[config]).is_err());
     assert!(
         !zsk.exists(),
         "교체 중인 영역에 활성 ZSK 를 새로 만들었습니다"

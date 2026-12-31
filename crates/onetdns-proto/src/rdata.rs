@@ -1,4 +1,4 @@
-mod canonical;
+mod encode;
 pub mod obsolete;
 mod ttl;
 
@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::name::Name;
 use crate::wire::{Reader, Writer};
 use crate::ProtoError;
+pub(crate) use ttl::give_one_ttl;
 pub use ttl::{normalize_ttls, MAX_TTL};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,8 +35,10 @@ impl RecordType {
     pub const NSEC: RecordType = RecordType(47);
     pub const DNSKEY: RecordType = RecordType(48);
     pub const NSEC3: RecordType = RecordType(50);
+    pub const NSEC3PARAM: RecordType = RecordType(51);
     pub const CDS: RecordType = RecordType(59);
     pub const CDNSKEY: RecordType = RecordType(60);
+    pub const ZONEMD: RecordType = RecordType(63);
     pub const SVCB: RecordType = RecordType(64);
     pub const HTTPS: RecordType = RecordType(65);
     pub const CAA: RecordType = RecordType(257);
@@ -276,15 +279,6 @@ fn read_char_string(r: &mut Reader) -> Result<Vec<u8>, ProtoError> {
     Ok(r.bytes(n)?.to_vec())
 }
 
-fn write_char_string(w: &mut Writer, s: &[u8]) {
-    let Ok(n) = u8::try_from(s.len()) else {
-        w.fail("DNS character string exceeds 255 bytes");
-        return;
-    };
-    w.push_u8(n);
-    w.push_bytes(s);
-}
-
 /// RFC 9460: keys strictly increase, 65535 is reserved, and AliasMode ignores parameters.
 fn validate_svcb_params(priority: u16, params: &[(u16, Box<[u8]>)]) -> Result<(), ProtoError> {
     if params.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
@@ -427,18 +421,6 @@ impl RData {
             RData::Svcb { .. } => RecordType::SVCB,
             RData::Https { .. } => RecordType::HTTPS,
             RData::Unknown(t, _) => RecordType(*t),
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), ProtoError> {
-        match self {
-            RData::Svcb {
-                priority, params, ..
-            }
-            | RData::Https {
-                priority, params, ..
-            } => validate_svcb_params(*priority, params),
-            _ => Ok(()),
         }
     }
 
@@ -592,128 +574,6 @@ impl RData {
             },
         })
     }
-
-    /// RFC 3597: only the types of RFC 1035 may compress names in their RDATA.
-    #[expect(clippy::too_many_lines)]
-    pub fn encode(&self, w: &mut Writer) {
-        match self {
-            RData::A(ip) => w.push_bytes(&ip.octets()),
-            RData::Aaaa(ip) => w.push_bytes(&ip.octets()),
-            RData::Ns(n) | RData::Cname(n) | RData::Ptr(n) => n.encode(w),
-            RData::Dname(n) => n.encode_uncompressed(w),
-            RData::Mx {
-                preference,
-                exchange,
-            } => {
-                w.push_u16(*preference);
-                exchange.encode(w);
-            }
-            RData::Txt(chunks) => {
-                for c in chunks {
-                    let Ok(len) = u8::try_from(c.len()) else {
-                        w.fail("TXT string exceeds 255 bytes");
-                        return;
-                    };
-                    w.push_u8(len);
-                    w.push_bytes(c);
-                }
-            }
-            RData::Soa(s) => {
-                s.mname.encode(w);
-                s.rname.encode(w);
-                w.push_u32(s.serial);
-                w.push_u32(s.refresh);
-                w.push_u32(s.retry);
-                w.push_u32(s.expire);
-                w.push_u32(s.minimum);
-            }
-            RData::Srv {
-                priority,
-                weight,
-                port,
-                target,
-            } => {
-                w.push_u16(*priority);
-                w.push_u16(*weight);
-                w.push_u16(*port);
-                target.encode_uncompressed(w);
-            }
-            RData::Caa { flags, tag, value } => {
-                w.push_u8(*flags);
-                let Ok(tag_len) = u8::try_from(tag.len()) else {
-                    w.fail("CAA tag exceeds 255 bytes");
-                    return;
-                };
-                w.push_u8(tag_len);
-                w.push_bytes(tag);
-                w.push_bytes(value);
-            }
-            RData::Tlsa {
-                usage,
-                selector,
-                matching,
-                data,
-            } => {
-                w.push_u8(*usage);
-                w.push_u8(*selector);
-                w.push_u8(*matching);
-                w.push_bytes(data);
-            }
-            RData::Sshfp {
-                algorithm,
-                fp_type,
-                fingerprint,
-            } => {
-                w.push_u8(*algorithm);
-                w.push_u8(*fp_type);
-                w.push_bytes(fingerprint);
-            }
-            RData::Naptr(naptr) => {
-                w.push_u16(naptr.order);
-                w.push_u16(naptr.preference);
-                write_char_string(w, &naptr.flags);
-                write_char_string(w, &naptr.services);
-                write_char_string(w, &naptr.regexp);
-                naptr.replacement.encode_uncompressed(w);
-            }
-            RData::Uri {
-                priority,
-                weight,
-                target,
-            } => {
-                w.push_u16(*priority);
-                w.push_u16(*weight);
-                w.push_bytes(target);
-            }
-            RData::Svcb {
-                priority,
-                target,
-                params,
-            }
-            | RData::Https {
-                priority,
-                target,
-                params,
-            } => {
-                if let Err(error) = validate_svcb_params(*priority, params) {
-                    w.fail(error.to_string());
-                    return;
-                }
-                w.push_u16(*priority);
-                target.encode_uncompressed(w);
-                for (key, val) in params {
-                    w.push_u16(*key);
-                    let Ok(len) = u16::try_from(val.len()) else {
-                        w.fail("SVCB parameter exceeds 65,535 bytes");
-                        return;
-                    };
-                    w.push_u16(len);
-                    w.push_bytes(val);
-                }
-            }
-            RData::Unknown(_, bytes) => w.push_bytes(bytes),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -819,14 +679,7 @@ impl Record {
     /// OPT keeps the UDP size in its class and the extended rcode in its TTL.
     pub(crate) fn encode_as(&self, w: &mut Writer, class: u16, ttl: u32) {
         self.name.encode(w);
-        let mut fixed = [0; 10];
-        fixed[..2].copy_from_slice(&self.rtype.0.to_be_bytes());
-        fixed[2..4].copy_from_slice(&class.to_be_bytes());
-        fixed[4..8].copy_from_slice(&ttl.to_be_bytes());
-        let length_at = w.buf.len() + 8;
-        w.push_array(fixed);
-        self.rdata.encode(w);
-        w.backpatch_len(length_at);
+        self.rdata.encode_after_owner(w, self.rtype, class, ttl);
     }
 }
 

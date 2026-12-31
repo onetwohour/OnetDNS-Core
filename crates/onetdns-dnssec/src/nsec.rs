@@ -44,19 +44,26 @@ pub fn prove_nodata(nsec_records: &[Record], qname: &Name, qtype: u16) -> bool {
 }
 
 pub fn nsec_nodata_proof(nsec_records: &[Record], qname: &Name, qtype: u16) -> Option<Vec<Record>> {
-    if let Some((record, nsec)) = nsec_at(nsec_records, qname) {
-        return lacks_type(|rtype| nsec.has_type(rtype), qname, qtype)
-            .then(|| vec![record.clone()]);
+    if let Some(record) = lacking(nsec_records, qname, qtype) {
+        return Some(vec![record.clone()]);
+    }
+    if nsec_at(nsec_records, qname).is_some() {
+        return None;
     }
     let (cover, nsec) = covering(nsec_records, qname)?;
     let encloser = encloser_labels(qname, &cover.name, &nsec.next);
-    if encloser == qname.num_labels() {
-        return Some(vec![cover.clone()]);
-    }
     let wildcard = wildcard_name(&qname.suffix(encloser))?;
-    let (wildcard_record, wildcard_nsec) = nsec_at(nsec_records, &wildcard)?;
-    lacks_type(|rtype| wildcard_nsec.has_type(rtype), &wildcard, qtype)
-        .then(|| unique_records([cover, wildcard_record]))
+    let at_wildcard = lacking(nsec_records, &wildcard, qtype)?;
+    Some(unique_records([cover, at_wildcard]))
+}
+
+fn lacking<'a>(nsec_records: &'a [Record], name: &Name, qtype: u16) -> Option<&'a Record> {
+    if let Some((record, nsec)) = nsec_at(nsec_records, name) {
+        return lacks_type(|rtype| nsec.has_type(rtype), name, qtype).then_some(record);
+    }
+    // The chain goes on below a name that has no records.
+    let (cover, nsec) = covering(nsec_records, name)?;
+    (encloser_labels(name, &cover.name, &nsec.next) == name.num_labels()).then_some(cover)
 }
 
 pub fn prove_name_nonexistent(nsec_records: &[Record], qname: &Name) -> bool {

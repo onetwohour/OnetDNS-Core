@@ -198,7 +198,7 @@ fn a_query_without_room_is_asked_again_before_what_follows_it() {
 
 #[test]
 fn a_query_without_room_is_kept_whole_however_it_came() {
-    let path = format!("/dns-query?dns={}", base64url_encode(QUERY));
+    let path = format!("/dns-query?dns={}", onetdns_core::to_base64url(QUERY));
     let (get, post) = (get_block(&path, &[]), doh_post_header_block());
     let trailers = hpack::encode_response(&[("x-checksum", "done")]);
     let (first, rest) = QUERY.split_at(5);

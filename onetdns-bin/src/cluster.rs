@@ -131,7 +131,7 @@ impl RaftApplyContext {
         let current = Config::read_text(path).map_err(|error| error.to_string())?;
         let reverted = self.reverted(&before, &current, &current)?;
         if reverted != current {
-            write_config_text(path, &reverted, &current)?;
+            write_config_text(path, &reverted)?;
         }
         std::fs::remove_file(&record).map_err(|error| format!("{}: {error}", record.display()))
     }

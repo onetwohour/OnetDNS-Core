@@ -290,14 +290,6 @@ fn outside_validity_rejected() {
 }
 
 #[test]
-fn base64_roundtrip_known() {
-    assert_eq!(base64_decode(b"aGVsbG8=").unwrap(), b"hello");
-    assert_eq!(base64_decode(b"Zm9vYmFy").unwrap(), b"foobar");
-
-    assert_eq!(base64_decode(b"aGVs\nbG8=").unwrap(), b"hello");
-}
-
-#[test]
 fn ip_name_constraints_enforced() {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let nc = NameConstraints {
@@ -820,22 +812,7 @@ fn intermediate_path_keeps_the_intermediate_and_ends_at_the_stored_root() {
 }
 
 fn rcgen_pem(der: &[u8]) -> String {
-    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut b = String::new();
-    for chunk in der.chunks(3) {
-        let n = chunk.len();
-        let b0 = chunk[0] as usize;
-        let b1 = if n > 1 { chunk[1] as usize } else { 0 };
-        let b2 = if n > 2 { chunk[2] as usize } else { 0 };
-        b.push(B64[b0 >> 2] as char);
-        b.push(B64[((b0 & 3) << 4) | (b1 >> 4)] as char);
-        b.push(if n > 1 {
-            B64[((b1 & 15) << 2) | (b2 >> 6)] as char
-        } else {
-            '='
-        });
-        b.push(if n > 2 { B64[b2 & 63] as char } else { '=' });
-    }
+    let b = onetdns_core::to_base64(der);
     format!("-----BEGIN CERTIFICATE-----\n{b}\n-----END CERTIFICATE-----\n")
 }
 
