@@ -17,7 +17,6 @@ use super::marks::Marks;
 use super::stale::StaleRules;
 use super::table::{Found, Table};
 use super::ttl::{cache_dnssec_ttl_cap, negative_soa_minimum, FAILURE_CACHE_MAX_TTL};
-use super::wire::push_opt;
 use crate::answer::{error_resp, minimize};
 use crate::cache::failure_ttl;
 use crate::cache::key::TYPE_AND_CLASS_LEN;
@@ -408,7 +407,7 @@ fn draft<T>(
         asked[..question.len() - TYPE_AND_CLASS_LEN].make_ascii_lowercase();
         debug_assert_eq!(asked, question);
         let wire_len = wire.len();
-        for (code, data) in answer.edns.iter().flat_map(|edns| edns.options.iter()) {
+        for (code, data) in answer.options() {
             if code == EDE_OPTION {
                 wire.extend_from_slice(&code.to_be_bytes());
                 wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -426,7 +425,9 @@ fn parse(entry: &Entry, request: &Message, age: u32) -> Option<Message> {
         let id = request.header.id.to_be_bytes();
         entry.copy_to(id, name.as_uncompressed_wire(), age, out);
         if !entry.ede().is_empty() {
-            push_opt(&mut out.buf, 0, false, entry.ede());
+            let mut opt = out.append_opt(0, false);
+            opt.push_encoded(entry.ede());
+            opt.finish(0);
         }
         Message::parse_about(&out.buf, Some(name)).ok()
     })

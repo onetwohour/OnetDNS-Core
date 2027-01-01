@@ -9,7 +9,7 @@ use onetdns_proto::{ede_code, Edns, RData, RecordType, ResponseCode};
 
 use crate::cache::entry::Entry;
 use crate::cache::testing::{address, query, reply, rrsig, soa, NEW, OLD};
-use crate::cache::wire::scan_query;
+use crate::cache::wire::{scan_query, KeyBuffer};
 use crate::outcome::ResolveFailure;
 
 const FAILED: ResolveOutcome = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
@@ -38,12 +38,17 @@ impl CacheHandle {
         after: Duration,
     ) -> Option<Message> {
         let packet = request.try_encode().unwrap();
-        let scanned = scan_query(&packet).unwrap();
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(&packet, &mut key).unwrap();
         let now = Uptime::now() + after;
-        let hit = self.wire_get(self.hashed(scanned.key()), tag, now)?;
+        let hit = self.wire_get(self.hashed(scanned.key), tag, now)?;
         let mut out = Writer::new();
-        hit.write(&scanned, recursive, 1232, &mut out);
-        assert_eq!(out.buf.len(), hit.wire_len(scanned.edns.as_ref()));
+        assert!(hit.write(&scanned, recursive, &mut out));
+        if let Some(edns) = scanned.edns {
+            let mut opt = out.append_opt(1232, edns.dnssec_ok);
+            opt.push_encoded(hit.ede());
+            opt.finish(0);
+        }
         Some(Message::parse(&out.buf).unwrap())
     }
 }
@@ -123,6 +128,25 @@ fn an_answer_too_long_for_one_client_is_vouched_for_to_the_rest() {
     let reply = kept.into_response().unwrap();
     assert!(!handle.write_kept(ticket, &reply, 20, 7, &mut Writer::new()));
     assert!(handle.sent(&request, 7, Duration::ZERO).is_some());
+}
+
+#[test]
+fn a_hit_longer_than_the_writer_takes_is_not_begun() {
+    let handle = handle();
+    let request = query("long.example.test");
+    let kept = handle.keep(handle.epoch(), &request, answered(&request, 300));
+    handle.vouch(&kept, 7);
+    let packet = request.try_encode().unwrap();
+    let mut key = KeyBuffer::default();
+    let scanned = scan_query(&packet, &mut key).unwrap();
+    let key = handle.hashed(scanned.key);
+    let hit = handle.wire_get(key, 7, Uptime::now()).unwrap();
+    let len = kept.into_response().unwrap().try_encode().unwrap().len();
+    for (limit, written) in [(len - 1, 0), (len, len)] {
+        let mut out = Writer::with_limit(limit);
+        assert_eq!(hit.write(&scanned, true, &mut out), written > 0);
+        assert_eq!(out.buf.len(), written);
+    }
 }
 
 #[test]

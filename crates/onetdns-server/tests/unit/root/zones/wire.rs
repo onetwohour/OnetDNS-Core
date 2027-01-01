@@ -3,9 +3,7 @@ use super::*;
 use onetdns_authority::{parse_zone, Zone, ZoneStore};
 use onetdns_core::RateLimiter;
 use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
-use onetdns_proto::{Name, Writer};
-
-use crate::edns::OPT_NSID;
+use onetdns_proto::{Name, Writer, EDNS_NSID};
 
 const HOSTS: &str = "\
 @ 300 IN NS ns
@@ -225,19 +223,13 @@ fn a_zones_answer_passes_the_filter_and_safe_search() {
 }
 
 #[test]
-fn the_lane_leaves_acme_challenges_and_options_to_the_structured_path() {
+fn the_lane_leaves_acme_challenges_to_the_structured_path() {
     let server = serving(&[zone("plain.test", None)], vec![], false);
     let takes = |request: &Message| on_lane(&server, request, &ctx()).is_some();
     let challenge = "_ACME-challenge.mail.plain.test";
     assert!(!takes(&asking(challenge, RecordType::TXT, None)));
     assert!(takes(&asking(challenge, RecordType::A, None)));
     assert!(takes(&asking("mail.plain.test", RecordType::TXT, None)));
-
-    let mut asks_nsid = asking("mail.plain.test", RecordType::A, None);
-    let mut edns = Edns::default();
-    edns.options.push(OPT_NSID, &[]);
-    asks_nsid.edns = Some(edns);
-    assert!(!takes(&asks_nsid));
 }
 
 #[test]
@@ -302,11 +294,11 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
 
     let mut asks_nsid = asking("lan", RecordType::A, None);
     let mut edns = Edns::default();
-    edns.options.push(OPT_NSID, &[]);
+    edns.options.push(EDNS_NSID, &[]);
     asks_nsid.edns = Some(edns);
-    assert!(on_lane(&server, &asks_nsid, &ctx()).is_none());
-    let answer = server.handle(&asks_nsid, &ctx()).unwrap();
-    assert_eq!(answer.option(OPT_NSID), Some(&b"ns1"[..]));
+    assert!(on_lane(&server, &asks_nsid, &ctx()).is_some());
+    let answer = answers_alike(&server, &asks_nsid);
+    assert_eq!(answer.option(EDNS_NSID), Some(&b"ns1"[..]));
 }
 
 #[test]

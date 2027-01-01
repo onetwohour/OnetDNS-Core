@@ -7,6 +7,6 @@ pub mod siphash;
 pub mod subnet;
 
 pub use acl::IpAcl;
-pub use cookie::{CookieCheck, CookieKeeper};
+pub use cookie::{Cookie, CookieKeeper};
 pub use rate::KeyedRateLimiter;
 pub use subnet::SubnetRateLimiter;

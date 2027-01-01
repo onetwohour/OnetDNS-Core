@@ -1,11 +1,13 @@
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::siphash::SipHasher24;
 use zeroize::Zeroize;
 
+const CLIENT_COOKIE_LEN: usize = 8;
+
 /// RFC 9018 layout: version 1, reserved 3, timestamp 4, hash 8.
 pub const SERVER_COOKIE_LEN: usize = 16;
-const RESPONSE_COOKIE_LEN: usize = 8 + SERVER_COOKIE_LEN;
 
 /// A client cookie and the longest server cookie RFC 7873 allows.
 pub const MAX_COOKIE_LEN: usize = 40;
@@ -23,16 +25,47 @@ const SECRET_EPOCH_SECS: u32 = 30 * 24 * 60 * 60;
 
 const EPOCH_KEY_CONTEXT: &[u8] = b"OnetDNS DNS Cookie epoch key v1";
 
+type Keys = [u64; 2];
+
 pub struct CookieKeeper {
-    k0: u64,
-    k1: u64,
-    rotating: bool,
+    root: Keys,
+    rotating: Option<[EpochKeys; 2]>,
 }
 
-pub struct CookieCheck {
-    pub client: [u8; 8],
+struct EpochKeys([AtomicU64; 3]);
 
-    pub valid: bool,
+impl EpochKeys {
+    fn unset() -> Self {
+        const NO_EPOCH: u64 = u64::MAX;
+        Self([0, 0, NO_EPOCH].map(AtomicU64::new))
+    }
+
+    fn get(&self, epoch: u32) -> Option<Keys> {
+        let words = self.0.each_ref().map(|word| word.load(Ordering::Relaxed));
+        let [k0, k1, epoch_xor_keys] = words;
+        (k0 ^ k1 ^ epoch_xor_keys == u64::from(epoch)).then_some([k0, k1])
+    }
+
+    fn set(&self, epoch: u32, [k0, k1]: Keys) {
+        let epoch_xor_keys = k0 ^ k1 ^ u64::from(epoch);
+        for (word, value) in self.0.iter().zip([k0, k1, epoch_xor_keys]) {
+            word.store(value, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Cookie<'a> {
+    pub client: &'a [u8; CLIENT_COOKIE_LEN],
+    server: &'a [u8],
+}
+
+impl<'a> Cookie<'a> {
+    pub fn parse(option: &'a [u8]) -> Option<Self> {
+        let (client, server) = option.split_first_chunk()?;
+        let allowed = matches!(option.len(), CLIENT_COOKIE_LEN | 16..=MAX_COOKIE_LEN);
+        allowed.then_some(Self { client, server })
+    }
 }
 
 impl CookieKeeper {
@@ -44,47 +77,55 @@ impl CookieKeeper {
     }
 
     pub fn from_secret(secret: &[u8; 16]) -> Self {
+        let root = u128::from_le_bytes(*secret);
         Self {
-            k0: u64::from_le_bytes([
-                secret[0], secret[1], secret[2], secret[3], secret[4], secret[5], secret[6],
-                secret[7],
-            ]),
-            k1: u64::from_le_bytes([
-                secret[8], secret[9], secret[10], secret[11], secret[12], secret[13], secret[14],
-                secret[15],
-            ]),
-            rotating: false,
+            root: [root as u64, (root >> 64) as u64],
+            rotating: None,
         }
     }
 
     pub fn from_master_secret(secret: &[u8; 16]) -> Self {
         let mut keeper = Self::from_secret(secret);
-        keeper.rotating = true;
+        keeper.rotating = Some([EpochKeys::unset(), EpochKeys::unset()]);
         keeper
     }
 
-    #[inline]
-    fn keys_at(&self, stamp: u32) -> (u64, u64) {
-        if !self.rotating {
-            return (self.k0, self.k1);
-        }
+    fn keys_at(&self, stamp: u32) -> Keys {
+        let Some(slots) = &self.rotating else {
+            return self.root;
+        };
         let epoch = stamp / SECRET_EPOCH_SECS;
-        let derive = |domain: u8| {
-            let mut h = SipHasher24::new_with_keys(self.k0, self.k1);
+        let slot = &slots[epoch as usize % slots.len()];
+        slot.get(epoch).unwrap_or_else(|| {
+            let keys = self.derive(epoch);
+            slot.set(epoch, keys);
+            keys
+        })
+    }
+
+    #[cold]
+    fn derive(&self, epoch: u32) -> Keys {
+        [0, 1].map(|domain| {
+            let [k0, k1] = self.root;
+            let mut h = SipHasher24::new_with_keys(k0, k1);
             h.write(EPOCH_KEY_CONTEXT);
             h.write(&epoch.to_be_bytes());
             h.write(&[domain]);
             h.finish()
-        };
-        (derive(0), derive(1))
+        })
     }
 
-    pub fn server_cookie_at(&self, client_cookie: &[u8], ip: IpAddr, stamp: u32) -> [u8; 16] {
-        let mut out = [0u8; 16];
+    pub fn server_cookie_at(
+        &self,
+        client_cookie: &[u8; CLIENT_COOKIE_LEN],
+        ip: IpAddr,
+        stamp: u32,
+    ) -> [u8; SERVER_COOKIE_LEN] {
+        let mut out = [0; SERVER_COOKIE_LEN];
         out[0] = COOKIE_VERSION;
         out[4..8].copy_from_slice(&stamp.to_be_bytes());
 
-        let (k0, k1) = self.keys_at(stamp);
+        let [k0, k1] = self.keys_at(stamp);
         let mut h = SipHasher24::new_with_keys(k0, k1);
         h.write(client_cookie);
         h.write(&out[0..8]);
@@ -96,60 +137,36 @@ impl CookieKeeper {
         out
     }
 
-    pub fn server_cookie(&self, client_cookie: &[u8], ip: IpAddr) -> [u8; 16] {
+    pub fn server_cookie(
+        &self,
+        client_cookie: &[u8; CLIENT_COOKIE_LEN],
+        ip: IpAddr,
+    ) -> [u8; SERVER_COOKIE_LEN] {
         self.server_cookie_at(client_cookie, ip, unix_now())
     }
 
-    pub fn response_cookie(
-        &self,
-        client_cookie: &[u8; 8],
-        ip: IpAddr,
-    ) -> [u8; RESPONSE_COOKIE_LEN] {
-        let mut out = [0; RESPONSE_COOKIE_LEN];
-        let (client, server) = out.split_at_mut(8);
-        client.copy_from_slice(client_cookie);
-        server.copy_from_slice(&self.server_cookie(client_cookie, ip));
-        out
+    pub fn issued(&self, cookie: &Cookie<'_>, ip: IpAddr) -> bool {
+        self.issued_by(cookie, ip, unix_now())
     }
 
-    pub fn parse_and_validate(&self, cookie: &[u8], ip: IpAddr) -> Option<CookieCheck> {
-        self.parse_and_validate_at(cookie, ip, unix_now())
-    }
-
-    fn parse_and_validate_at(&self, cookie: &[u8], ip: IpAddr, now: u32) -> Option<CookieCheck> {
-        if cookie.len() != 8 && !(16..=MAX_COOKIE_LEN).contains(&cookie.len()) {
-            return None;
-        }
-        let mut client = [0u8; 8];
-        client.copy_from_slice(&cookie[0..8]);
-
-        let valid = self.server_part_is_ours_at(&cookie[8..], &client, ip, now);
-        Some(CookieCheck { client, valid })
-    }
-
-    fn server_part_is_ours_at(
-        &self,
-        server: &[u8],
-        client: &[u8; 8],
-        ip: IpAddr,
-        now: u32,
-    ) -> bool {
-        if server.len() != SERVER_COOKIE_LEN || server[0] != COOKIE_VERSION {
+    fn issued_by(&self, cookie: &Cookie<'_>, ip: IpAddr, now: u32) -> bool {
+        let Ok(server) = <&[u8; SERVER_COOKIE_LEN]>::try_from(cookie.server) else {
             return false;
-        }
-        let stamp = u32::from_be_bytes([server[4], server[5], server[6], server[7]]);
+        };
+        let [_, _, _, _, s0, s1, s2, s3, ..] = *server;
+        let stamp = u32::from_be_bytes([s0, s1, s2, s3]);
         let age = i64::from(now.wrapping_sub(stamp) as i32);
-        if !(-ACCEPT_FUTURE_SECS..=ACCEPT_PAST_SECS).contains(&age) {
-            return false;
-        }
-        onetdns_core::ct_eq(server, &self.server_cookie_at(client, ip, stamp))
+        (-ACCEPT_FUTURE_SECS..=ACCEPT_PAST_SECS).contains(&age)
+            && onetdns_core::ct_eq(server, &self.server_cookie_at(cookie.client, ip, stamp))
     }
 }
 
 impl Drop for CookieKeeper {
     fn drop(&mut self) {
-        self.k0.zeroize();
-        self.k1.zeroize();
+        self.root.zeroize();
+        for EpochKeys(words) in self.rotating.iter_mut().flatten() {
+            words.iter_mut().for_each(|word| word.get_mut().zeroize());
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 
 use onetdns_core::Uptime;
-use onetdns_proto::{Edns, Message, Name, Writer, EDE_OPTION};
+use onetdns_proto::{Edns, Message, Name, Writer, EDNS_CLIENT_SUBNET, EDNS_COOKIE};
 
 use crate::cache::testing::{address, query, OLD};
 use crate::cache::{CacheHandle, CacheLayer};
@@ -21,67 +21,45 @@ fn query_wire(name: &str, qtype: RecordType, edns: bool) -> Vec<u8> {
 #[test]
 fn scan_accepts_plain_and_edns_queries() {
     let plain = query_wire("host.example", RecordType::A, false);
-    let scanned = scan_query(&plain).expect("일반 질의 스캔");
-    assert_eq!(scanned.qtype, RecordType::A.0);
+    let [mut bare, mut optioned] = [(); 2].map(|()| KeyBuffer::default());
+    let scanned = scan_query(&plain, &mut bare).expect("일반 질의 스캔");
+    assert_eq!(scanned.qtype, RecordType::A);
     assert_eq!(scanned.id, [0x12, 0x34]);
 
     let edns = query_wire("host.example", RecordType::A, true);
-    let scanned_edns = scan_query(&edns).expect("EDNS 질의 스캔");
+    let scanned_edns = scan_query(&edns, &mut optioned).expect("EDNS 질의 스캔");
     assert_eq!(
-        scanned.key(),
-        scanned_edns.key(),
+        scanned.key, scanned_edns.key,
         "OPT는 내보낼 때 붙이므로 EDNS 유무는 키를 나누지 않습니다"
     );
-}
-
-#[test]
-fn an_opt_is_written_as_the_encoder_writes_it() {
-    let request = query("opt.example");
-    let reasons: [&[&[u8]]; 2] = [&[], &[&[0, 3, b'x'], &[0, 7]]];
-    for (glues, options) in reasons.into_iter().enumerate() {
-        for dnssec_ok in [false, true] {
-            let mut edns = Edns {
-                dnssec_ok,
-                ..Default::default()
-            };
-            for option in options {
-                edns.options.push(EDE_OPTION, option);
-            }
-            let encoded = edns.options.as_bytes().to_vec();
-            let mut answer = address(&request, 300, OLD);
-            let glue = answer.answers[0].clone();
-            answer.additionals.extend(vec![glue; glues]);
-            let mut wire = answer.try_encode().unwrap();
-            answer.edns = Some(edns);
-            push_opt(&mut wire, 1232, dnssec_ok, &encoded);
-            assert_eq!(wire, answer.try_encode().unwrap());
-        }
-    }
 }
 
 #[test]
 fn scan_normalizes_case_but_preserves_original_span() {
     let lower = query_wire("host.example", RecordType::A, false);
     let upper = query_wire("HOST.EXAMPLE", RecordType::A, false);
-    let a = scan_query(&lower).unwrap();
-    let b = scan_query(&upper).unwrap();
-    assert_eq!(a.key(), b.key(), "케이스는 키에서 정규화");
-    assert_ne!(a.qname(), b.qname(), "원본 케이스는 패치용으로 유지");
+    let [mut of_lower, mut of_upper] = [(); 2].map(|()| KeyBuffer::default());
+    let a = scan_query(&lower, &mut of_lower).unwrap();
+    let b = scan_query(&upper, &mut of_upper).unwrap();
+    assert_eq!(a.key, b.key, "케이스는 키에서 정규화");
+    assert_ne!(a.name.wire, b.name.wire, "원본 케이스는 패치용으로 유지");
 
     // The type is `A` in ASCII.
     let https = query_wire("host.example", RecordType::HTTPS, false);
     let request = Message::parse(&https).unwrap();
     let key = crate::cache::RequestKey::from_request(&request).unwrap();
-    assert_eq!(scan_query(&https).unwrap().key(), key.as_slice());
+    let scanned = scan_query(&https, &mut of_lower).unwrap();
+    assert_eq!(scanned.key, key.as_slice());
 }
 
 #[test]
 fn scan_inline_key_boundary_falls_back_without_rejecting_dns() {
     for edns in [false, true] {
         let edge = query_wire(&"a".repeat(57), RecordType::A, edns);
-        let scanned = scan_query(&edge).expect("64바이트 키");
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(&edge, &mut key).expect("64바이트 키");
         assert_eq!(
-            scanned.key().len(),
+            scanned.key.len(),
             INLINE_REQUEST_KEY_CAPACITY,
             "EDNS {edns}"
         );
@@ -89,30 +67,61 @@ fn scan_inline_key_boundary_falls_back_without_rejecting_dns() {
         let long = query_wire(&"a".repeat(58), RecordType::A, edns);
         assert!(Message::parse(&long).is_ok(), "정상 DNS 질의, EDNS {edns}");
         assert!(
-            scan_query(&long).is_none(),
+            scan_query(&long, &mut key).is_none(),
             "인라인 상한을 넘으면 구조화 경로, EDNS {edns}"
         );
     }
 }
 
-#[test]
-fn scan_rejects_semantic_edns_and_multi_question() {
+fn with_options(options: &[(u16, &[u8])]) -> Vec<u8> {
     let mut message = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-    let mut edns = Edns::default();
-    edns.options.push(10, &[1, 2, 3, 4, 5, 6, 7, 8]);
-    message.edns = Some(edns);
-    assert!(
-        scan_query(&message.try_encode().unwrap()).is_none(),
-        "쿠키 옵션은 슬로우패스"
-    );
+    let held = &mut message.edns.get_or_insert_default().options;
+    for (code, data) in options {
+        assert!(held.push(*code, data));
+    }
+    message.try_encode().unwrap()
+}
 
+#[test]
+fn an_option_kept_in_the_key_takes_room_in_it_and_the_others_take_none() {
+    let subnet = [0, 1, 24, 0, 192, 0, 2];
+    let cookie = [7; 40];
+    let bare = with_options(&[]);
+    let [mut of_bare, mut of_asked] = [(); 2].map(|()| KeyBuffer::default());
+    let bare = scan_query(&bare, &mut of_bare).unwrap();
+    let asked = with_options(&[
+        (EDNS_COOKIE, &cookie),
+        (EDNS_CLIENT_SUBNET, &subnet),
+        (EDNS_COOKIE, &cookie),
+    ]);
+    let scanned = scan_query(&asked, &mut of_asked).unwrap();
+    let encoded_subnet = [&[0, 8, 0, 7][..], &subnet].concat();
+    assert_eq!(scanned.key, [bare.key, &encoded_subnet].concat());
+    assert_eq!(scanned.canonical_name(), bare.canonical_name());
+
+    let room = INLINE_REQUEST_KEY_CAPACITY - bare.key.len() - 4;
+    let zeros = [0; INLINE_REQUEST_KEY_CAPACITY];
+    let fullest = with_options(&[(EDNS_CLIENT_SUBNET, &zeros[..room])]);
+    let fullest = scan_query(&fullest, &mut of_asked).unwrap();
+    assert_eq!(fullest.key.len(), INLINE_REQUEST_KEY_CAPACITY);
+    let over = with_options(&[(EDNS_CLIENT_SUBNET, &zeros[..room + 1])]);
+    assert!(Message::parse(&over).is_ok());
+    assert!(scan_query(&over, &mut of_asked).is_none());
+}
+
+#[test]
+fn scan_rejects_multi_question_and_any() {
     let mut multi = query_wire("x.test", RecordType::A, false);
     multi.extend_from_within(HEADER_LEN..);
     multi[4..6].copy_from_slice(&2u16.to_be_bytes());
-    assert!(scan_query(&multi).is_none(), "다중 질의는 슬로우패스");
+    let mut key = KeyBuffer::default();
+    assert!(
+        scan_query(&multi, &mut key).is_none(),
+        "다중 질의는 슬로우패스"
+    );
 
     let any = query_wire("x.test", RecordType(255), false);
-    assert!(scan_query(&any).is_none(), "ANY는 슬로우패스");
+    assert!(scan_query(&any, &mut key).is_none(), "ANY는 슬로우패스");
 }
 
 fn cached(request: &Message, vouched: bool) -> CacheHandle {
@@ -138,9 +147,10 @@ fn bench_wire_fast_path_hit() {
     let now = Uptime::now();
     let mut out = Writer::with_limit(1232);
     let hit = |out: &mut Writer| {
-        let scanned = scan_query(black_box(&request_wire)).unwrap();
-        let hit = cache.wire_get(cache.hashed(scanned.key()), 1, now).unwrap();
-        hit.write(&scanned, true, 1232, out);
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(black_box(&request_wire), &mut key).unwrap();
+        let hit = cache.wire_get(cache.hashed(scanned.key), 1, now).unwrap();
+        hit.write(&scanned, true, out);
         black_box(&out.buf);
     };
     let iters = 3_000_000u32;
@@ -154,12 +164,14 @@ fn bench_wire_fast_path_hit() {
     per_run(&mut || hit(&mut out));
     let full = per_run(&mut || hit(&mut out));
     let scan = per_run(&mut || {
-        black_box(scan_query(black_box(&request_wire)).unwrap().key().len());
+        let mut key = KeyBuffer::default();
+        black_box(scan_query(black_box(&request_wire), &mut key).unwrap().key);
     });
     let scan_get = per_run(&mut || {
-        let scanned = scan_query(black_box(&request_wire)).unwrap();
-        let hit = cache.wire_get(cache.hashed(scanned.key()), 1, now).unwrap();
-        black_box(hit.wire_len(None));
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(black_box(&request_wire), &mut key).unwrap();
+        let hit = cache.wire_get(cache.hashed(scanned.key), 1, now).unwrap();
+        black_box(hit.ede().len());
     });
     let clock = per_run(&mut || {
         black_box(onetdns_runtime::Now::read());
@@ -211,9 +223,10 @@ fn bench_hits_on_one_name_from_many_threads() {
     let now = Uptime::now();
     run("wire hit", || {
         |out: &mut Writer| {
-            let scanned = scan_query(black_box(&request_wire)).unwrap();
-            let hit = wire.wire_get(wire.hashed(scanned.key()), 1, now).unwrap();
-            hit.write(&scanned, true, 1232, out);
+            let mut key = KeyBuffer::default();
+            let scanned = scan_query(black_box(&request_wire), &mut key).unwrap();
+            let hit = wire.wire_get(wire.hashed(scanned.key), 1, now).unwrap();
+            hit.write(&scanned, true, out);
             black_box(&out.buf);
         }
     });
@@ -229,7 +242,7 @@ fn bench_hits_on_one_name_from_many_threads() {
 fn scan_never_panics_on_malformed_bytes() {
     use onetdns_core::fuzz::{havoc, Rng};
 
-    let query_seed = query_wire("host.example", RecordType::A, true);
+    let query_seed = with_options(&[(EDNS_COOKIE, &[1; 8]), (EDNS_CLIENT_SUBNET, &[0, 1, 0, 0])]);
     let request = query("host.example");
     let response_seed = address(&request, 300, OLD).try_encode().unwrap();
     let mut rng = Rng::new(0x0BAD_F00D_1234_5678);
@@ -239,8 +252,6 @@ fn scan_never_panics_on_malformed_bytes() {
             1 => havoc(&mut rng, &query_seed),
             _ => havoc(&mut rng, &response_seed),
         };
-        if let Some(scanned) = scan_query(&packet) {
-            let _ = scanned.key();
-        }
+        let _ = scan_query(&packet, &mut KeyBuffer::default());
     }
 }

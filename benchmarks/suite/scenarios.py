@@ -23,6 +23,7 @@ class Scenario:
     warm: str | None = None  # hot or mix: asked once before the measured load
     transports: tuple[str, ...] = ("udp",)
     per_connection: bool = False
+    options: tuple[str, ...] = ()  # EDNS options of each query, as CODE:HEX
     cores: tuple[int, ...] = (1,)
     # Queries a second; None asks as fast as answers come back, 0 sends nothing.
     rates: tuple[int | None, ...] = (None,)
@@ -47,6 +48,7 @@ SCENARIOS = (
     Scenario("hit", HIT, warm="hot", cores=(1, 4)),
     Scenario("hit-defaults", HIT, warm="hot", rates=(None, OFFICE, BUSY), defaults=True),
     Scenario("hit-latency", HIT, warm="hot", rates=(HOME, OFFICE, BUSY)),
+    Scenario("hit-cookie", HIT, warm="hot", options=("10:0102030405060708",)),
     Scenario("hit-stream", HIT, warm="hot", transports=CONNECTED),
     Scenario("hit-newconn", HIT, warm="hot", transports=CONNECTED, per_connection=True),
     Scenario("miss", MISS, queries="unique", cores=(1, 4)),

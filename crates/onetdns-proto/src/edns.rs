@@ -1,8 +1,12 @@
 use crate::rdata::RecordType;
-use crate::wire::{Reader, Writer};
+use crate::wire::{Reader, Writer, HEADER_LEN};
 use crate::ProtoError;
 
+pub const EDNS_NSID: u16 = 3;
+
 pub const EDNS_CLIENT_SUBNET: u16 = 8;
+
+pub const EDNS_COOKIE: u16 = 10;
 
 pub const EDNS_TCP_KEEPALIVE: u16 = 11;
 
@@ -12,6 +16,13 @@ pub const EDE_OPTION: u16 = 15;
 
 /// What dnsmasq `--add-mac` sends, under a code RFC 6891 leaves for local use.
 pub const EDNS_CLIENT_MAC: u16 = 65001;
+
+pub fn is_hop_by_hop(code: u16) -> bool {
+    matches!(
+        code,
+        EDNS_NSID | EDNS_COOKIE | EDNS_TCP_KEEPALIVE | EDNS_PADDING | EDNS_CLIENT_MAC
+    )
+}
 
 pub mod ede_code {
 
@@ -42,18 +53,84 @@ pub const UNFRAGMENTED_UDP_PAYLOAD: u16 = 1280 - 40 - 8;
 
 pub const EMPTY_OPT_LEN: usize = 11;
 
+const EXTENDED_RCODE_AT: usize = 5;
+
 const OPTION_HEAD_LEN: usize = 4;
 
-pub const fn opt_head(
-    udp_payload: u16,
-    dnssec_ok: bool,
-    options_len: usize,
-) -> [u8; EMPTY_OPT_LEN] {
+pub const fn empty_opt(udp_payload: u16, dnssec_ok: bool) -> [u8; EMPTY_OPT_LEN] {
     let [t0, t1] = RecordType::OPT.0.to_be_bytes();
     let [p0, p1] = udp_payload.to_be_bytes();
-    let [l0, l1] = (options_len as u16).to_be_bytes();
-    let flags = (dnssec_ok as u8) << 7;
-    [0, t0, t1, p0, p1, 0, 0, flags, 0, l0, l1]
+    [0, t0, t1, p0, p1, 0, 0, (dnssec_ok as u8) << 7, 0, 0, 0]
+}
+
+#[must_use]
+pub struct OptWriter<'w> {
+    w: &'w mut Writer,
+    start: usize,
+}
+
+impl Writer {
+    #[inline]
+    pub fn append_opt(&mut self, udp_payload: u16, dnssec_ok: bool) -> OptWriter<'_> {
+        count_additional(&mut self.buf);
+        OptWriter::new(self, empty_opt(udp_payload, dnssec_ok))
+    }
+}
+
+impl<'w> OptWriter<'w> {
+    fn new(w: &'w mut Writer, empty: [u8; EMPTY_OPT_LEN]) -> Self {
+        let start = w.buf.len();
+        w.push_array(empty);
+        Self { w, start }
+    }
+
+    pub fn set_extended_rcode(&mut self, rcode: u16) {
+        if let Some(upper) = self.w.buf.get_mut(self.start + EXTENDED_RCODE_AT) {
+            *upper = (rcode >> 4) as u8;
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, code: u16, data: &[&[u8]]) {
+        let len = data.iter().map(|part| part.len()).sum::<usize>();
+        if self.w.reserve_append(OPTION_HEAD_LEN + len) {
+            self.w.buf.extend_from_slice(&option_head(code, len));
+            for part in data {
+                self.w.buf.extend_from_slice(part);
+            }
+        }
+    }
+
+    pub fn push_ede(&mut self, info_code: u16, extra_text: &str) {
+        self.push(
+            EDE_OPTION,
+            &[&info_code.to_be_bytes(), extra_text.as_bytes()],
+        );
+    }
+
+    pub fn push_encoded(&mut self, options: &[u8]) {
+        if !options.is_empty() {
+            self.w.push_bytes(options);
+        }
+    }
+
+    /// Pads as far as the message may grow, since RFC 7830 puts its limit first.
+    pub fn finish(self, pad_to: u16) {
+        let (w, block) = (self.w, usize::from(pad_to));
+        let end = w.buf.len() + OPTION_HEAD_LEN;
+        if block > 0 && end <= w.limit() {
+            let zeros = end.next_multiple_of(block).min(w.limit()) - end;
+            w.push_array(option_head(EDNS_PADDING, zeros));
+            w.reserve_block(zeros);
+        }
+        w.backpatch_len(self.start + EMPTY_OPT_LEN - 2);
+    }
+}
+
+fn count_additional(message: &mut [u8]) {
+    if let Some([.., high, low]) = message.first_chunk_mut::<HEADER_LEN>() {
+        [*high, *low] = (u16::from_be_bytes([*high, *low]) + 1).to_be_bytes();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,31 +170,22 @@ impl Edns {
     }
 
     pub fn encode(&self, udp_payload: u16, rcode: u16, w: &mut Writer) {
-        let options = self.options.as_bytes();
-        let end = w.buf.len() + EMPTY_OPT_LEN + options.len();
-        let padding = self.padding(end, w.limit());
-        let padded = padding.map_or(0, |zeros| OPTION_HEAD_LEN + zeros);
-        let mut head = opt_head(udp_payload, self.dnssec_ok, options.len() + padded);
-        head[5] = (rcode >> 4) as u8;
-        head[6] = self.version;
-        w.push_array(head);
-        w.push_bytes(options);
-        if let Some(zeros) = padding {
-            w.push_array(option_head(EDNS_PADDING, zeros));
-            w.reserve_block(zeros);
-        }
+        let mut empty = empty_opt(udp_payload, self.dnssec_ok);
+        empty[EXTENDED_RCODE_AT + 1] = self.version;
+        let mut opt = OptWriter::new(w, empty);
+        opt.set_extended_rcode(rcode);
+        opt.push_encoded(self.options.as_bytes());
+        opt.finish(self.pad_to);
     }
 
-    /// As far as the message may grow, since RFC 7830 puts its limit first.
-    fn padding(&self, end: usize, limit: usize) -> Option<usize> {
-        let block = usize::from(self.pad_to);
-        let end = end + OPTION_HEAD_LEN;
-        (block > 0 && end <= limit).then(|| end.next_multiple_of(block).min(limit) - end)
+    pub fn append_to(&self, rcode: u16, w: &mut Writer) {
+        count_additional(&mut w.buf);
+        self.encode(self.udp_payload, rcode, w);
     }
 
     pub fn push_ede(&mut self, info_code: u16, extra_text: &str) -> bool {
         let parts = [&info_code.to_be_bytes()[..], extra_text.as_bytes()];
-        self.options.push_parts(EDE_OPTION, parts)
+        self.options.push_parts(EDE_OPTION, &parts)
     }
 
     pub fn ede(&self) -> Option<(u16, String)> {
@@ -143,11 +211,10 @@ impl EdnsOptions {
     const MAX_LEN: usize = u16::MAX as usize;
 
     fn parse(wire: &[u8]) -> Result<Self, ProtoError> {
-        let mut rest = wire;
-        while !rest.is_empty() {
-            let (_, after) = split_option(rest)
-                .ok_or_else(|| ProtoError::Message("EDNS option is truncated".into()))?;
-            rest = after;
+        let mut options = OptionReader::new(wire);
+        while options.next().is_some() {}
+        if !options.unread().is_empty() {
+            return Err(ProtoError::Message("EDNS option is truncated".into()));
         }
         Ok(Self::holding(wire.to_vec()))
     }
@@ -170,13 +237,8 @@ impl EdnsOptions {
         })
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (u16, &[u8])> + '_ {
-        let mut rest = self.as_bytes();
-        std::iter::from_fn(move || {
-            let (option, after) = split_option(rest)?;
-            rest = after;
-            Some(option)
-        })
+    pub fn iter(&self) -> OptionReader<'_> {
+        OptionReader::new(self.as_bytes())
     }
 
     pub fn get(&self, code: u16) -> Option<&[u8]> {
@@ -186,10 +248,10 @@ impl EdnsOptions {
     }
 
     pub fn push(&mut self, code: u16, data: &[u8]) -> bool {
-        self.push_parts(code, [data])
+        self.push_parts(code, &[data])
     }
 
-    fn push_parts<const N: usize>(&mut self, code: u16, data: [&[u8]; N]) -> bool {
+    pub fn push_parts(&mut self, code: u16, data: &[&[u8]]) -> bool {
         let len = data.iter().map(|part| part.len()).sum::<usize>();
         if OPTION_HEAD_LEN + len > Self::MAX_LEN - self.as_bytes().len() {
             return false;
@@ -213,7 +275,7 @@ impl EdnsOptions {
             return;
         };
         let (mut read, mut kept) = (0, 0);
-        while let Some(((code, data), _)) = split_option(&wire[read..]) {
+        while let Some((code, data)) = OptionReader::new(&wire[read..]).next() {
             let end = read + OPTION_HEAD_LEN + data.len();
             if keep(code) {
                 wire.copy_within(read..end, kept);
@@ -228,12 +290,29 @@ impl EdnsOptions {
     }
 }
 
-type Split<'a> = ((u16, &'a [u8]), &'a [u8]);
+pub struct OptionReader<'a> {
+    unread: &'a [u8],
+}
 
-fn split_option(wire: &[u8]) -> Option<Split<'_>> {
-    let (&[c0, c1, l0, l1], rest) = wire.split_first_chunk()?;
-    let (data, rest) = rest.split_at_checked(usize::from(u16::from_be_bytes([l0, l1])))?;
-    Some(((u16::from_be_bytes([c0, c1]), data), rest))
+impl<'a> OptionReader<'a> {
+    pub fn new(options: &'a [u8]) -> Self {
+        Self { unread: options }
+    }
+
+    pub fn unread(&self) -> &'a [u8] {
+        self.unread
+    }
+}
+
+impl<'a> Iterator for OptionReader<'a> {
+    type Item = (u16, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&[c0, c1, l0, l1], rest) = self.unread.split_first_chunk()?;
+        let (data, rest) = rest.split_at_checked(usize::from(u16::from_be_bytes([l0, l1])))?;
+        self.unread = rest;
+        Some((u16::from_be_bytes([c0, c1]), data))
+    }
 }
 
 #[cfg(test)]

@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use onetdns_config::{effects, Config, CookieMode};
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_proto::RecordType;
 
 #[test]
 fn every_displayed_qtype_name_parses_back_to_its_own_number() {
     for number in 0u16..=u16::MAX {
-        let rtype = onetdns_proto::RecordType(number);
+        let rtype = RecordType(number);
         if rtype.name() == "UNKNOWN" {
             continue;
         }
@@ -182,8 +183,8 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
         .wire
         .lease_names
         .expect("DHCP 이름 계층이 있으면 빠른 경로가 그 이름을 넘겨야 합니다");
-    assert!(scope.takes(&wire("printer.lan"), 1));
-    assert!(!scope.takes(&wire("printer.example"), 1));
+    assert!(scope.takes(&wire("printer.lan"), RecordType::A));
+    assert!(!scope.takes(&wire("printer.example"), RecordType::A));
 
     cfg.dhcp_enable = false;
     assert!(

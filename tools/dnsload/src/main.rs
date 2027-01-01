@@ -31,7 +31,7 @@ const RCODES: [&str; 11] = [
 
 const USAGE: &str = "사용법: dnsload -s IP:PORT -d 질의목록 [-m udp|doq|doh3] [-l 초] [-T 스레드]
                [-c 스레드당 미회수] [--sockets 스레드당 소켓] [--queries-per-conn 연결당 질의]
-               [-Q 초당 질의] [-n 회독] [-t 대기 초] [-e]
+               [-Q 초당 질의] [-n 회독] [-t 대기 초] [-e] [--option 번호:16진수]
        dnsload --serve-echo [포트] [스레드]";
 
 /// Measures the platform's UDP round trip, which no DNS server can beat.
@@ -89,7 +89,7 @@ struct Plan {
     rate: Option<f64>,
     passes: u64,
     timeout: Duration,
-    edns: bool,
+    edns: Option<Edns>,
 }
 
 fn parsed<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
@@ -103,6 +103,10 @@ fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
+    let edns = || Edns {
+        udp_payload: EDNS_PAYLOAD,
+        ..Edns::default()
+    };
     let mut plan = Plan {
         server: SocketAddr::from(([127, 0, 0, 1], 15353)),
         transport: Transport::Udp,
@@ -115,11 +119,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
         rate: None,
         passes: 0,
         timeout: Duration::from_secs(5),
-        edns: false,
+        edns: None,
     };
     while let Some(flag) = args.next() {
         if flag == "-e" || flag == "--edns" {
-            plan.edns = true;
+            plan.edns.get_or_insert_with(edns);
             continue;
         }
         let value = args
@@ -139,6 +143,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
             "-Q" | "--rate" => plan.rate = Some(parsed(&flag, &value)?),
             "-n" | "--passes" => plan.passes = parsed(&flag, &value)?,
             "-t" | "--timeout" => plan.timeout = seconds(&flag, &value)?,
+            "--option" => {
+                let edns = plan.edns.get_or_insert_with(edns);
+                let option = value.split_once(':').and_then(|(code, data)| {
+                    let data = onetdns_core::from_hex(data)?;
+                    edns.options.push(code.parse().ok()?, &data).then_some(())
+                });
+                option.ok_or_else(|| format!("{flag}의 값 {value}은 번호:16진수여야 합니다"))?;
+            }
             other => return Err(format!("모르는 인자입니다: {other}")),
         }
     }
@@ -172,7 +184,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
     Ok(plan)
 }
 
-fn bake_queries(path: &str, edns: bool) -> Result<Vec<Vec<u8>>, String> {
+fn bake_queries(path: &str, edns: Option<&Edns>) -> Result<Vec<Vec<u8>>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("{path}를 읽지 못했습니다: {e}"))?;
     let mut out = Vec::new();
@@ -191,10 +203,7 @@ fn bake_queries(path: &str, edns: bool) -> Result<Vec<Vec<u8>>, String> {
         let name = Name::from_str(name_text)
             .map_err(|e| format!("{path}:{}: {name_text}: {e:?}", index + 1))?;
         let mut message = Message::query(0, name, qtype);
-        message.edns = edns.then(|| Edns {
-            udp_payload: EDNS_PAYLOAD,
-            ..Edns::default()
-        });
+        message.edns = edns.cloned();
         out.push(
             message
                 .try_encode()
@@ -580,7 +589,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    match bake_queries(&plan.queries, plan.edns).and_then(|queries| drive(&plan, &queries)) {
+    match bake_queries(&plan.queries, plan.edns.as_ref()).and_then(|queries| drive(&plan, &queries))
+    {
         Ok(tally) => report(&tally),
         Err(message) => {
             eprintln!("{message}");

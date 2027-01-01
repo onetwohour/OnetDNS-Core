@@ -97,8 +97,8 @@ fn an_entry_is_for_its_own_key_alone() {
         other_type,
         other_class,
         other_flags,
-        with_option(65_001),
         with_option(65_002),
+        with_option(65_003),
     ];
     let keys: Vec<_> = asked.iter().map(key_of).collect();
     for (at, request) in asked.iter().enumerate() {

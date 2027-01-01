@@ -14,7 +14,9 @@ fn options_skip_names_they_do_not_know() {
     assert_eq!(read("hostname="), Some([Some(""), None]));
     assert_eq!(read("later=1 later=2"), Some([None, None]));
     assert_eq!(read("tv"), None, "a value without a name");
-    assert_eq!(read("hostname=a hostname=b"), None, "a name given twice");
+    for twice in ["hostname=a hostname=b", "hostname=a hostname=a"] {
+        assert_eq!(read(twice), None, "a name given twice");
+    }
     assert_eq!(options("x=1".split_whitespace(), []), Some([]));
     assert_eq!(options("x".split_whitespace(), []), None);
 }

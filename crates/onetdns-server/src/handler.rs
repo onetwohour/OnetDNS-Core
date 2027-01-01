@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use onetdns_control::Action;
 use onetdns_core::{AclDecision, RateDecision, RateLimiter};
-use onetdns_proto::{DnsClass, Message, ProtoError, ResponseCode, Writer};
+use onetdns_proto::{DnsClass, Message, ProtoError, ResponseCode, Writer, EDNS_CLIENT_MAC};
 use onetdns_resolver::alone::alone;
 use onetdns_resolver::net::{aside, LaneNet};
 use onetdns_runtime::{answer_limit, encode_for, observe, Handler, RequestCtx, Transport};
@@ -81,7 +81,7 @@ impl NativeServer {
         let client = under.filter.client(client);
         let finish = |reply: Option<Message>, kept: Option<Kept<'r>>| {
             let mut message = reply?;
-            postprocess(features, &mut message, request);
+            postprocess(features, &mut message, request, &client);
             Some(Reply {
                 message,
                 kept,
@@ -228,7 +228,7 @@ impl NativeServer {
         ctx: &RequestCtx,
     ) -> Option<Result<Transfer, Message>> {
         let features = &under.features;
-        let client = self.identify(ctx, Some(request));
+        let client = self.identify(ctx, request.option(EDNS_CLIENT_MAC));
         let acl = features.admission.acl.check(&client);
         if let AclDecision::Drop(reason) = acl {
             note_dropped(client.source_ip, reason);

@@ -302,7 +302,7 @@ def leg(ctx: Context, engine: engines.Engine, scenario: Scenario, transport: str
             seconds=SECONDS if rate is None else max(SECONDS, SAMPLES / rate),
             outstanding=CLOSED_LOOP if rate is None else rate * TIMEOUT,
             once=scenario.queries in ("unique", "hierarchy"),
-            per_connection=scenario.per_connection)
+            per_connection=scenario.per_connection, options=scenario.options)
         record |= asdict(generate(ctx, load, PORTS[transport], process, cores))
         record["netem_dropped"] = ctx.network.dropped() - dropped
         record["engines_overflowed"], record["world_overflowed"] = (

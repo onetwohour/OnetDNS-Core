@@ -6,10 +6,7 @@ use std::sync::Arc;
 use onetdns_core::poll::Poller;
 use onetdns_core::Transport;
 use onetdns_dnssec::tsig;
-use onetdns_proto::{
-    DnsClass, Edns, EdnsOptions, Message, Name, RData, Record, RecordType, ResponseCode,
-    EDE_OPTION, EDNS_CLIENT_MAC,
-};
+use onetdns_proto::{DnsClass, RData, Record};
 use onetdns_resolver::answer::base_response;
 use onetdns_resolver::chain::Chains;
 use onetdns_resolver::testing::{q, Resolver};
@@ -17,9 +14,8 @@ use onetdns_runtime::RequestCtx;
 use onetdns_security::CookieKeeper;
 
 use crate::testing::{
-    ctx, fixed_answer_cache, server_over, shaped_server, update_features, TestLane, WireDisposition,
+    ctx, fixed_answer_cache, server_over, shaped_server, tcp_ctx, update_features, TestLane,
 };
-use crate::CookiePolicy;
 
 #[test]
 fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
@@ -31,8 +27,8 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
             dnssec_ok: true,
             ..Default::default()
         };
-        edns.options.push(OPT_COOKIE, &[client; 8]);
-        edns.options.push(OPT_NSID, &[]);
+        edns.options.push(EDNS_COOKIE, &[client; 8]);
+        edns.options.push(EDNS_NSID, &[]);
         let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, client];
         edns.options.push(EDNS_CLIENT_MAC, &mac);
         edns.options.push(EDNS_TCP_KEEPALIVE, &[0, 10]);
@@ -67,6 +63,10 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
     let again = for_resolver(&first, &name);
     assert!(matches!(again, Cow::Borrowed(_)), "{again:?}");
 
+    let mut optioned = request(1);
+    optioned.additionals.clear();
+    assert_eq!(for_resolver(&optioned, &name).edns, first.edns);
+
     let mut signed = request(1);
     signed.edns = None;
     let unsigned = for_resolver(&signed, &name);
@@ -74,45 +74,35 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
 }
 
 fn read_cookie(response: &Message) -> Option<Vec<u8>> {
-    response.option(OPT_COOKIE).map(<[u8]>::to_vec)
+    response.option(EDNS_COOKIE).map(<[u8]>::to_vec)
 }
 
 #[test]
-fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
+fn only_the_first_of_a_repeated_option_counts() {
+    let mut sent = EdnsOptions::default();
+    for value in [1, 2] {
+        for code in [EDNS_COOKIE, EDNS_CLIENT_SUBNET, EDNS_CLIENT_MAC] {
+            assert!(sent.push(code, &[value; 8]));
+        }
+    }
+    let read = ClientOptions::read(sent.iter());
+    let first = [read.cookie, read.subnet, read.mac];
+    assert_eq!(first, [Some(&[1; 8][..]); 3]);
+}
+
+#[test]
+fn a_client_gets_a_server_cookie_and_strict_mode_wants_it_back() {
     let server = shaped_server(true);
+    let keeper = Arc::new(CookieKeeper::from_secret(&[2; 16]));
     update_features(&server, |features| {
-        features.cookies = CookiePolicy {
-            keeper: Some(Arc::new(CookieKeeper::from_secret(&[2; 16]))),
-            strict: false,
-        };
+        features.cookies.keeper = Some(keeper.clone());
     });
-
     let plain = q("cookie-wire.example");
-    let mut output = onetdns_proto::Writer::with_limit(1232);
-    let packet = plain.try_encode().unwrap();
-    server.answer_packet(&packet, &ctx(), &mut output, onetdns_runtime::Now::read());
-    assert_eq!(
-        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        WireDisposition::Respond,
-        "쿠키를 보내지 않은 질의는 기존 wire 레인을 유지합니다"
-    );
-
     let client_cookie = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let mut cookie_request = q("cookie-wire.example");
     let mut edns = Edns::default();
-    edns.options.push(OPT_COOKIE, &client_cookie);
+    edns.options.push(EDNS_COOKIE, &client_cookie);
     cookie_request.edns = Some(edns);
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &cookie_request.try_encode().unwrap(),
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "COOKIE 옵션은 서버 쿠키를 만들 수 있는 구조적 경로가 맡습니다"
-    );
 
     let response = server
         .handle(&cookie_request, &ctx())
@@ -143,11 +133,15 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
         .expect("strict BADCOOKIE 응답");
     assert_eq!(strict.header.rcode, ResponseCode::BadCookie.0);
     let returned = read_cookie(&strict).expect("BADCOOKIE 에 실은 서버 쿠키");
-    assert_eq!(
-        returned.len(),
-        24,
-        "클라이언트는 받은 서버 쿠키로 다시 묻습니다"
+    let options = &mut cookie_request.edns.as_mut().unwrap().options;
+    options.set(EDNS_COOKIE, &returned);
+    let answered = server.handle(&cookie_request, &ctx()).unwrap();
+    assert!(
+        answered.header.rcode == ResponseCode::NoError.0 && !answered.header.truncated,
+        "받은 서버 쿠키로 다시 물은 클라이언트를 거절했습니다"
     );
+    let over_tcp = server.handle(&plain, &tcp_ctx()).unwrap();
+    assert!(!over_tcp.header.truncated);
 }
 
 #[test]
@@ -155,17 +149,14 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
 fn malformed_cookie_is_formerr_that_still_carries_opt() {
     let server = shaped_server(true);
     update_features(&server, |features| {
-        features.cookies = CookiePolicy {
-            keeper: Some(Arc::new(CookieKeeper::from_secret(&[3; 16]))),
-            strict: false,
-        };
+        features.cookies.keeper = Some(Arc::new(CookieKeeper::from_secret(&[3; 16])));
     });
 
     for length in [1usize, 7, 9, 15, 41, 64] {
         let mut request = q("bad-cookie.example");
         let mut edns = Edns::default();
         edns.udp_payload = 1232;
-        edns.options.push(OPT_COOKIE, &vec![0x5a; length]);
+        edns.options.push(EDNS_COOKIE, &vec![0x5a; length]);
         request.edns = Some(edns);
 
         let response = server
@@ -189,7 +180,7 @@ fn malformed_cookie_is_formerr_that_still_carries_opt() {
     let mut valid = q("bad-cookie.example");
     let mut edns = Edns::default();
     edns.udp_payload = 1232;
-    edns.options.push(OPT_COOKIE, &[0x5a; 8]);
+    edns.options.push(EDNS_COOKIE, &[0x5a; 8]);
     valid.edns = Some(edns);
     let response = server.handle(&valid, &ctx()).expect("정상 COOKIE 응답");
     assert_ne!(
@@ -197,6 +188,15 @@ fn malformed_cookie_is_formerr_that_still_carries_opt() {
         ResponseCode::FormErr.0,
         "8바이트 클라이언트 쿠키는 규격에 맞습니다"
     );
+}
+
+fn client(transport: Transport) -> ClientInfo<'static> {
+    ClientInfo {
+        source_ip: ctx().src.ip(),
+        client_id: None,
+        transport,
+        authenticated: false,
+    }
 }
 
 #[test]
@@ -211,14 +211,12 @@ fn only_a_tcp_or_dot_client_learns_how_long_an_idle_connection_stays() {
         if asks {
             edns.options.push(EDNS_TCP_KEEPALIVE, &[]);
         }
-        let client = ClientInfo {
-            source_ip: ctx().src.ip(),
-            client_id: None,
-            transport,
-            authenticated: false,
-        };
-        let edns = answer_edns(&features, &request, &client).unwrap().unwrap();
-        edns.options
+        let mut told = EdnsOptions::default();
+        let sent = ClientOptions::read(request.options());
+        sent.push_replies(&features, &client(transport), |code, data| {
+            assert!(told.push_parts(code, data));
+        });
+        told
     };
     let mut timeout = EdnsOptions::default();
     timeout.push(EDNS_TCP_KEEPALIVE, &300u16.to_be_bytes());
@@ -250,6 +248,11 @@ fn a_padded_answer_grows_only_as_far_as_the_message_may() {
     edns.options.push(EDNS_PADDING, &[]);
     let longest = usize::from(edns.udp_payload);
     let packet = request.try_encode().unwrap();
+    let sealed = RequestCtx {
+        transport: onetdns_runtime::Transport::DnsCryptUdp,
+        ..ctx()
+    };
+    lane.writer = onetdns_proto::Writer::with_limit(longest);
     for (block, len) in [
         (128, 128),
         (1000, 1000),
@@ -257,7 +260,7 @@ fn a_padded_answer_grows_only_as_far_as_the_message_may() {
         (u16::MAX, longest),
     ] {
         update_features(&server, |features| features.padding_block = block);
-        lane.submit_packet(&packet, &ctx());
+        lane.submit_packet(&packet, &sealed);
         lane.finish();
         let sent = lane.out.sent.pop().unwrap();
         assert_eq!(sent.answers.len(), 1, "{block}");
@@ -320,8 +323,8 @@ fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
         answer
     };
     let reason = (EDE_OPTION, &[0, 22, b'r'][..]);
-    let cookie = (OPT_COOKIE, &[7; 24][..]);
-    let nsid = (OPT_NSID, &[1][..]);
+    let cookie = (EDNS_COOKIE, &[7; 24][..]);
+    let nsid = (EDNS_NSID, &[1][..]);
     let answer = finalize_answer(upstream(&[reason]), None);
     assert!(
         answer.edns.is_none(),
@@ -384,7 +387,8 @@ fn postprocess_minimal_responses_and_padding() {
     e.options.push(EDNS_PADDING, &[]);
     req.edns = Some(e);
 
-    postprocess(&f, &mut msg, &req);
+    let encrypted = client(Transport::DoT);
+    postprocess(&f, &mut msg, &req, &encrypted);
     assert!(
         msg.authorities.is_empty() && msg.additionals.is_empty(),
         "minimal-responses가 권한 섹션 제거"
@@ -401,7 +405,7 @@ fn postprocess_minimal_responses_and_padding() {
     let plain = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
     f.chains = Arc::default();
     let before = msg2.try_encode().unwrap().len();
-    postprocess(&f, &mut msg2, &plain);
+    postprocess(&f, &mut msg2, &plain, &encrypted);
     assert_eq!(
         msg2.try_encode().unwrap().len(),
         before,
@@ -437,7 +441,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
         (RData::Ns(name("ns.y.test")), "위임의 NS"),
     ] {
         let mut alias = response(RData::Cname(name("y.test")), vec![authority]);
-        postprocess(&f, &mut alias, &request);
+        postprocess(&f, &mut alias, &request, &client(Transport::Do53Udp));
         assert_eq!(
             alias.authorities.len(),
             1,
@@ -456,7 +460,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
             covering(RecordType::NS),
         ],
     );
-    postprocess(&f, &mut wildcard, &request);
+    postprocess(&f, &mut wildcard, &request, &client(Transport::Do53Udp));
     let kept: Vec<_> = wildcard.authorities.iter().map(|kept| kept.rtype).collect();
     let proof = [RecordType::NSEC, RecordType::RRSIG];
     assert_eq!(kept, proof, "와일드카드 답의 증명만 남겨야 합니다");

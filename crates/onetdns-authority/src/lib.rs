@@ -32,7 +32,7 @@ pub use source::{DirZoneSource, ZoneSource};
 pub use sqlite::SqliteZoneSource;
 pub use store::ZoneStore;
 pub use text::{rdata_text, record_to_master_line};
-pub use wire::{WireEdns, WireRequest};
+pub use wire::WireRequest;
 
 use std::sync::Arc;
 

@@ -122,6 +122,7 @@ class Load:
     outstanding: int
     once: bool = False
     per_connection: bool = False
+    options: tuple[str, ...] = ()
     flows: int = FLOWS
 
 
@@ -194,6 +195,8 @@ def command(load: Load, port: int, threads: int, dnsload: Path) -> list[str]:
         argv = [str(dnsload), "-s", f"127.0.0.1:{port}", "-m", load.transport,
                 "-d", str(load.queries), "-T", str(threads), "--sockets", str(sockets),
                 "-c", str(outstanding), "-l", f"{load.seconds:g}", "-e"]
+        for option in load.options:
+            argv += ["--option", option]
         if load.per_connection:
             argv += ["--queries-per-conn", "1"]
     else:
@@ -202,6 +205,8 @@ def command(load: Load, port: int, threads: int, dnsload: Path) -> list[str]:
                 "-d", str(load.queries), "-T", str(threads), "-c", str(max(threads, load.flows)),
                 "-q", str(load.outstanding), "-l", f"{load.seconds:g}", "-e",
                 "-O", "latency-histogram", "-O", "suppress=timeout,unexpected"]
+        for option in load.options:
+            argv += ["-E", option]
         if load.transport == "doh":
             argv += ["-O", f"doh-uri=https://127.0.0.1:{port}/dns-query"]
         if load.per_connection:

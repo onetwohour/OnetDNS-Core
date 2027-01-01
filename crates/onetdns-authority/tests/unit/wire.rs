@@ -3,7 +3,7 @@ use onetdns_core::fuzz::Rng;
 use onetdns_core::test_alloc::allocations;
 use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
 use onetdns_proto::alias::{answers_question, MAX_ALIASES};
-use onetdns_proto::{Edns, Message, Name, Record};
+use onetdns_proto::{Message, Name, Record};
 
 use crate::parse::parse_zone;
 use crate::testing::{n, random_name, random_zone};
@@ -33,10 +33,7 @@ fn asking<'a>(name: &'a Name, key: &'a [u8], qtype: RecordType, signed: bool) ->
         name: name.as_uncompressed_wire(),
         key,
         qtype,
-        edns: signed.then_some(WireEdns {
-            udp_payload: 1232,
-            dnssec_ok: true,
-        }),
+        signed,
         minimal: false,
     }
 }
@@ -101,11 +98,7 @@ fn a_written_answer_says_what_the_structured_one_does() {
                 shortened += usize::from(!expected.additional.is_empty());
                 expected.additional.clear();
             }
-            let edns = signed.then(|| Edns {
-                dnssec_ok: true,
-                ..Edns::default()
-            });
-            assert_eq!(message.edns, edns);
+            assert_eq!(message.edns, None);
             let header = &message.header;
             assert_eq!(header.id, 0x1234);
             assert!(header.response && header.recursion_desired && header.checking_disabled);
@@ -167,9 +160,9 @@ fn an_answer_over_the_limit_leaves_nothing() {
     let name = n("many.wide.test");
     let key = name.canonical_key();
     let request = asking(&name, &key, RecordType::A, true);
-    let len = 12 + key.len() + 4 + 64 * 16 + 11;
+    let len = 12 + key.len() + 4 + 64 * 16;
     assert_eq!(written(&store, &request, len).unwrap().len(), len);
-    for limit in [0, 11, 12, 40, 512, len - 11, len - 1] {
+    for limit in [0, 11, 12, 40, 512, len - 1] {
         assert_eq!(written(&store, &request, limit), None, "{limit}");
     }
 }

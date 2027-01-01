@@ -162,7 +162,7 @@ fn every_answer_to_a_signed_request_is_signed() {
         options.push(EDNS_PADDING, &[]);
         let now = onetdns_core::unix_now();
         let (request, mac) = signed(request, &key, now);
-        let answer = handled(&srv, &request, RtTransport::Do53Tcp);
+        let answer = handled(&srv, &request, RtTransport::DoT);
         assert_eq!(answer.header.rcode, ResponseCode::NoError.0);
         assert!(answer.edns.is_some());
         let transferred = answer.answers.iter().any(|r| r.rtype == RecordType::SOA);

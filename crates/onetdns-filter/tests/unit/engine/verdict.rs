@@ -186,14 +186,12 @@ fn rpz_client_ip_triggers_verdict() {
     ));
     let eng = engine_with(parts);
 
-    let e = eng.explain(
-        &name("anything.test."),
-        RecordType::A,
-        &client_ip("10.1.2.3"),
-    );
-    assert_eq!(e.stage, MatchStage::RpzClientIp);
-    assert!(matches!(e.verdict, FilterVerdict::Block(_)));
-    assert_eq!(e.matched.as_deref(), Some("10.0.0.0/8"));
+    for qname in ["anything.test.", "."] {
+        let e = eng.explain(&name(qname), RecordType::A, &client_ip("10.1.2.3"));
+        assert_eq!(e.stage, MatchStage::RpzClientIp, "{qname}");
+        assert!(matches!(e.verdict, FilterVerdict::Block(_)));
+        assert_eq!(e.matched.as_deref(), Some("10.0.0.0/8"));
+    }
 
     let e2 = eng.explain(
         &name("anything.test."),

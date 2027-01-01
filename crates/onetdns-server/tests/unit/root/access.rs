@@ -1,6 +1,6 @@
 use super::*;
 
-use onetdns_proto::Name;
+use onetdns_proto::{Name, EDNS_CLIENT_MAC};
 use onetdns_resolver::cache::MAX_LARGE_QUERY_BYTES;
 
 #[test]
@@ -408,21 +408,18 @@ fn a_trusted_relay_names_the_device_it_forwards_for() {
         .unwrap();
     let s = server("").with_mac_cache(neighbors);
     s.set_acl(IpAcl::allow_all().with_ids(vec![], cfg.acl_deny_ids.clone()));
-    let naming = |mac: &[u8]| {
-        let mut query = q("x.test");
-        let mut edns = Edns::default();
-        edns.options.push(onetdns_proto::EDNS_CLIENT_MAC, mac);
-        query.edns = Some(edns);
-        query
-    };
-    let denied = naming(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);
+    let mut denied = q("x.test");
+    let options = &mut denied.edns.get_or_insert_default().options;
+    let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f];
+    options.push(EDNS_CLIENT_MAC, &mac);
     let from_relay = ctx();
     let elsewhere = RequestCtx {
         src: "127.0.0.2:5555".parse().unwrap(),
         ..ctx()
     };
 
-    let client = s.identify(&from_relay, Some(&denied));
+    let relayed = denied.option(EDNS_CLIENT_MAC);
+    let client = s.identify(&from_relay, relayed);
     assert_eq!(
         (
             client.client_id.as_deref(),
@@ -445,7 +442,7 @@ fn a_trusted_relay_names_the_device_it_forwards_for() {
         "중계기가 전달한 질의는 중계기가 알린 기기의 규칙을 따라야 합니다"
     );
     assert_eq!(
-        s.identify(&elsewhere, Some(&denied)).client_id.as_deref(),
+        s.identify(&elsewhere, relayed).client_id.as_deref(),
         Some("02:00:00:00:00:01"),
         "믿지 않는 주소에서 온 질의는 출발지의 MAC 으로 찾아야 합니다"
     );
@@ -454,7 +451,7 @@ fn a_trusted_relay_names_the_device_it_forwards_for() {
         .expect("믿지 않는 주소가 적은 MAC 때문에 질의를 버렸습니다");
     assert_eq!(answered.header.rcode, ResponseCode::NoError.0);
     assert_eq!(
-        s.identify(&from_relay, Some(&naming(&[0xaa; 8])))
+        s.identify(&from_relay, Some(&[0xaa; 8]))
             .client_id
             .as_deref(),
         Some("02:00:00:00:00:01"),

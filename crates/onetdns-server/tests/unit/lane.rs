@@ -13,16 +13,18 @@ use onetdns_core::workers::{Closures, Pool as WorkerPool};
 use onetdns_core::{BlockResponse, RateDecision, RateLimiter, SnapshotCell};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::wire::HEADER_LEN;
-use onetdns_proto::{DnsClass, Edns, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{
+    DnsClass, Edns, Name, RData, Record, RecordType, ResponseCode, EDNS_CLIENT_MAC,
+    EDNS_CLIENT_SUBNET, EDNS_COOKIE, EDNS_NSID, EDNS_PADDING,
+};
 use onetdns_resolver::backend::{Base, Recursion};
 use onetdns_resolver::cache::testing::{address, keep, new_address, Upstream, OLD};
 use onetdns_resolver::cache::{CacheHandle, CacheLayer, StaleRules};
 use onetdns_resolver::chain::Chain;
 use onetdns_resolver::testing::{local_recursor, local_recursor_within, over, wait};
 use onetdns_runtime::{Transport, SERVER_UDP_MAX};
-use onetdns_security::{CookieKeeper, IpAcl};
+use onetdns_security::{Cookie, CookieKeeper, IpAcl};
 
-use crate::edns::{OPT_COOKIE, OPT_NSID};
 use crate::testing::*;
 use crate::CookiePolicy;
 
@@ -68,6 +70,12 @@ fn with_options(mut request: Message, options: &[(u16, &[u8])]) -> Message {
         edns.options.push(*code, data);
     }
     request.edns = Some(edns);
+    request
+}
+
+fn off_wire(name: &str) -> Message {
+    let mut request = q(name);
+    request.header.recursion_available = true;
     request
 }
 
@@ -123,7 +131,7 @@ fn a_dropped_query_is_not_taken_for_one_there_is_no_room_for() {
 #[test]
 fn a_query_waits_with_no_more_than_answers_it() {
     let record = || Record::new(Name::root(), 60, RData::A(Ipv4Addr::LOCALHOST));
-    let asked = with_options(q("ok."), &[(OPT_NSID, &[])]);
+    let asked = with_options(q("ok."), &[(EDNS_NSID, &[])]);
     let mut request = asked.clone();
     request.answers.push(record());
     request.authorities.push(record());
@@ -284,10 +292,10 @@ fn options_that_end_at_this_server_share_one_resolution() {
             };
         });
         for (code, data) in [
-            (OPT_COOKIE, vec![1; 8]),
-            (OPT_NSID, vec![]),
-            (onetdns_proto::EDNS_CLIENT_MAC, vec![0xaa; 6]),
-            (onetdns_proto::EDNS_PADDING, vec![0; 8]),
+            (EDNS_COOKIE, vec![1; 8]),
+            (EDNS_NSID, vec![]),
+            (EDNS_CLIENT_MAC, vec![0xaa; 6]),
+            (EDNS_PADDING, vec![0; 8]),
         ] {
             let request = with_options(q("option.example"), &[(code, &data)]);
             assert_eq!(lane.submit(&request), LaneDisposition::Submitted, "{code}");
@@ -298,7 +306,8 @@ fn options_that_end_at_this_server_share_one_resolution() {
         1,
         "이 서버에서 끝나는 옵션이 같은 질의를 갈라 놓았습니다"
     );
-    let subnet = with_options(q("option.example"), &[(8, &[0, 1, 24, 0, 192, 0, 2])]);
+    let subnet = (EDNS_CLIENT_SUBNET, &[0, 1, 24, 0, 192, 0, 2][..]);
+    let subnet = with_options(q("option.example"), &[subnet]);
     assert_eq!(lane.submit(&subnet), LaneDisposition::Submitted);
     assert_eq!(resolutions(&server), 2);
 }
@@ -496,7 +505,7 @@ fn a_full_lane_still_answers_what_is_stored() {
     let (server, _) = lane_server(spawn_parity_authority(), no_rules());
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
-    let stored = with_options(q("ok."), &[(OPT_NSID, &[])]);
+    let stored = off_wire("ok.");
     assert_eq!(lane.submit(&stored), LaneDisposition::Submitted);
     lane.finish();
     static NONE_LEFT: Pool = Pool::new(|| 0);
@@ -560,10 +569,11 @@ fn shown(server: &NativeServer, mut answer: Message) -> String {
     let features = server.features.load();
     let keeper = features.cookies.keeper.as_ref().unwrap();
     let options = &mut answer.edns.as_mut().unwrap().options;
-    let cookie = options.get(OPT_COOKIE).unwrap();
-    let check = keeper.parse_and_validate(cookie, ctx().src.ip()).unwrap();
-    assert!(check.valid, "응답에 실은 서버 쿠키가 맞지 않습니다");
-    options.set(OPT_COOKIE, &check.client);
+    let cookie = Cookie::parse(options.get(EDNS_COOKIE).unwrap()).unwrap();
+    let issued = keeper.issued(&cookie, ctx().src.ip());
+    assert!(issued, "응답에 실은 서버 쿠키가 맞지 않습니다");
+    let client = *cookie.client;
+    options.set(EDNS_COOKIE, &client);
     format!("{answer:#?}")
 }
 
@@ -589,7 +599,7 @@ fn a_lane_answers_what_a_blocking_caller_gets() {
             "servfail.",
             "refused.",
         ] {
-            let request = with_options(q(name), &[(OPT_COOKIE, &[1; 8]), (OPT_NSID, &[])]);
+            let request = with_options(q(name), &[(EDNS_COOKIE, &[1; 8]), (EDNS_NSID, &[])]);
             let [server, other] =
                 [(); 2].map(|()| parity_server(authority, parity, patience(name)));
             let blocking = blocking_answer(&server, &request);
@@ -639,7 +649,7 @@ fn a_lane_rewrites_names_like_a_blocking_caller() {
         });
         request.question.as_mut().unwrap().name = Name::from_str(name).unwrap();
         request.question.as_mut().unwrap().qtype = [RecordType::A, RecordType::AAAA][at / 3];
-        let request = with_options(request.clone(), &[(OPT_COOKIE, &[1; 8])]);
+        let request = with_options(request.clone(), &[(EDNS_COOKIE, &[1; 8])]);
         let poller = Poller::new().unwrap();
         let mut lane = TestLane::new(&servers[0], &poller);
         lane.submit(&request);
@@ -790,7 +800,7 @@ fn a_rule_that_gives_another_name_is_followed_on_the_lane() {
         let server = server.with_recorder(Some(recorder));
         server.set_limiters(vec![limiter.clone()]);
         update_features(&server, |features| features.inflight_max = 1);
-        let request = with_options(q("ok."), &[(OPT_NSID, &[])]);
+        let request = off_wire("ok.");
         let poller = Poller::new().unwrap();
         let mut lane = TestLane::new(&server, &poller);
         let walled = RData::Cname(Name::from_str("walled.example").unwrap());
@@ -880,14 +890,13 @@ fn a_lane_answer_carries_the_conditions_it_was_submitted_under() {
 #[test]
 fn a_lane_blocks_a_name_the_wire_path_did_not_check() {
     let poller = Poller::new().unwrap();
-    for (rule, options) in [
-        ("||ok.example^", &[(OPT_NSID, &[][..])][..]),
-        ("||ok.example^$client=127.0.0.1", &[]),
+    for (rule, request) in [
+        ("||ok.example^", off_wire("ok.example")),
+        ("||ok.example^$client=127.0.0.1", q("ok.example")),
     ] {
         let filter = onetdns_filter::build_from_str(rule, "", BlockResponse::NxDomain);
         let (server, _) = lane_server(SILENT, filter);
         let mut lane = TestLane::new(&server, &poller);
-        let request = with_options(q("ok.example"), options);
         assert_eq!(lane.submit(&request), LaneDisposition::Respond, "{rule}");
         assert_eq!(
             lane.out.sent[0].header.rcode,
@@ -1053,7 +1062,6 @@ fn a_panic_ends_its_query_alone() {
     update_features(&server, |features| features.inflight_max = 8);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
-    let off_wire = |name| with_options(q(name), &[(OPT_NSID, &[])]);
     let submitted = LaneDisposition::Submitted;
     assert_eq!(lane.submit(&off_wire("okfirst.")), submitted);
     assert_eq!(

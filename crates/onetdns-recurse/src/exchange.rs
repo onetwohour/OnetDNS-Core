@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_forward::{Encryption, MIN_PATIENCE};
 use onetdns_proto::labels::MAX_NAME_LEN;
-use onetdns_proto::{opt_head, Message, Name, Question, RecordType, EMPTY_OPT_LEN};
+use onetdns_proto::{empty_opt, Message, Name, Question, RecordType, EMPTY_OPT_LEN};
 
 use crate::infra::{Health, DEFAULT_RTT_MS};
 use crate::trace::rtrace;
@@ -127,7 +127,7 @@ impl Recursor {
 const HEADER: [u8; 12] = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1];
 
 /// A validating client behind this server needs the signatures, so DO is always set.
-const OPT: [u8; EMPTY_OPT_LEN] = opt_head(onetdns_forward::UPSTREAM_UDP_PAYLOAD, true, 0);
+const OPT: [u8; EMPTY_OPT_LEN] = empty_opt(onetdns_forward::UPSTREAM_UDP_PAYLOAD, true);
 
 pub(crate) type Case = [u8; (MAX_NAME_LEN + 1) / 8];
 

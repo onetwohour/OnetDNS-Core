@@ -3,94 +3,80 @@
 use onetdns_proto::labels::MAX_NAME_LEN;
 use onetdns_proto::{Labels, Name};
 
-/// Aligned, so the check for UTF-8 takes whole words.
-#[repr(align(16))]
-pub struct NameKey([u8; KEY_MAX]);
-
 /// Each octet of a name takes at most three bytes, as a replacement character does.
 pub(crate) const KEY_MAX: usize = 3 * (MAX_NAME_LEN - 1);
 
-impl Default for NameKey {
-    fn default() -> Self {
-        Self([0; KEY_MAX])
-    }
+#[derive(Default)]
+pub struct NameKey {
+    plain: Option<[u8; MAX_NAME_LEN]>,
+    escaped: Option<[u8; KEY_MAX]>,
 }
 
 impl NameKey {
     pub(crate) fn normalize(&mut self, labels: Labels<'_>) -> Option<&str> {
-        let len = match self.join(labels.as_wire()) {
-            Some(len) => len,
-            None => self.escape(labels)?,
-        };
-        std::str::from_utf8(&self.0[..len]).ok()
+        let plain = self.plain.insert([0; MAX_NAME_LEN]);
+        match join(labels.as_wire(), plain) {
+            Some(key) => Some(key),
+            None => escape(labels, self.escaped.insert([0; KEY_MAX])),
+        }
     }
+}
 
-    fn join(&mut self, wire: &[u8]) -> Option<usize> {
-        let Some((&first, text)) = wire.split_first() else {
-            return Some(0);
-        };
-        let key = self.0.get_mut(..text.len())?;
-        let mut odd = false;
-        for (key, &byte) in key.iter_mut().zip(text) {
-            *key = byte.to_ascii_lowercase();
-            odd |= !byte.is_ascii() | (byte == b'.') | (byte == b'\\');
-        }
-        if odd {
-            return None;
-        }
-        let mut at = usize::from(first);
-        while let Some(&len) = text.get(at) {
-            key[at] = b'.';
-            at += 1 + usize::from(len);
-        }
-        Some(text.len())
+fn join<'k>(wire: &[u8], key: &'k mut [u8]) -> Option<&'k str> {
+    let Some((&first, text)) = wire.split_first() else {
+        return Some("");
+    };
+    let key = key.get_mut(..text.len())?;
+    let mut odd = false;
+    for (key, &byte) in key.iter_mut().zip(text) {
+        *key = byte.to_ascii_lowercase();
+        odd |= !byte.is_ascii() | (byte == b'.') | (byte == b'\\');
     }
-
-    #[cold]
-    fn escape(&mut self, labels: Labels<'_>) -> Option<usize> {
-        let mut len = 0;
-        for label in labels {
-            if len != 0 {
-                self.push(&mut len, b'.')?;
-            }
-            for &b in label {
-                if b == b'.' || b == b'\\' {
-                    self.push(&mut len, b'\\')?;
-                }
-                self.push(&mut len, b.to_ascii_lowercase())?;
-            }
-        }
-        if std::str::from_utf8(&self.0[..len]).is_err() {
-            len = self.replace_invalid(len)?;
-        }
-        Some(len)
+    if odd {
+        return None;
     }
+    let mut at = usize::from(first);
+    while let Some(&len) = text.get(at) {
+        key[at] = b'.';
+        at += 1 + usize::from(len);
+    }
+    // SAFETY: a byte that is not ASCII is odd.
+    Some(unsafe { std::str::from_utf8_unchecked(key) })
+}
 
-    fn push(&mut self, len: &mut usize, byte: u8) -> Option<()> {
-        *self.0.get_mut(*len)? = byte;
-        *len += 1;
+#[cold]
+fn escape<'k>(labels: Labels<'_>, key: &'k mut [u8]) -> Option<&'k str> {
+    let mut raw = [0; 2 * MAX_NAME_LEN];
+    let mut len = 0;
+    let mut push = |byte| {
+        *raw.get_mut(len)? = byte;
+        len += 1;
         Some(())
+    };
+    for label in labels {
+        push(b'.')?;
+        for &byte in label {
+            if matches!(byte, b'.' | b'\\') {
+                push(b'\\')?;
+            }
+            push(byte.to_ascii_lowercase())?;
+        }
     }
 
-    fn replace_invalid(&mut self, len: usize) -> Option<usize> {
-        let mut raw = [0; 2 * (MAX_NAME_LEN - 1)];
-        let raw = raw.get_mut(..len)?;
-        raw.copy_from_slice(&self.0[..len]);
-        let mut len = 0;
-        for chunk in raw.utf8_chunks() {
-            let replacement = if chunk.invalid().is_empty() {
-                ""
-            } else {
-                "\u{FFFD}"
-            };
-            for part in [chunk.valid(), replacement] {
-                let end = len + part.len();
-                self.0.get_mut(len..end)?.copy_from_slice(part.as_bytes());
-                len = end;
-            }
+    let mut end = 0;
+    for chunk in raw.get(1..len)?.utf8_chunks() {
+        let replacement = if chunk.invalid().is_empty() {
+            ""
+        } else {
+            "\u{FFFD}"
+        };
+        for part in [chunk.valid(), replacement] {
+            let start = end;
+            end += part.len();
+            key.get_mut(start..end)?.copy_from_slice(part.as_bytes());
         }
-        Some(len)
     }
+    std::str::from_utf8(&key[..end]).ok()
 }
 
 pub fn normalize_str(domain: &str) -> String {

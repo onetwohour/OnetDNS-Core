@@ -14,8 +14,12 @@ enum LeaseQuestion<'a> {
     Reverse(Ipv4Addr),
 }
 
-fn lease_question<'a>(qname: &'a [u8], qtype: u16, domain: &[u8]) -> Option<LeaseQuestion<'a>> {
-    match RecordType(qtype) {
+fn lease_question<'a>(
+    qname: &'a [u8],
+    qtype: RecordType,
+    domain: &[u8],
+) -> Option<LeaseQuestion<'a>> {
+    match qtype {
         RecordType::A | RecordType::AAAA => {
             let len = usize::from(*qname.first()?);
             let (label, rest) = qname.get(1..)?.split_at_checked(len)?;
@@ -81,7 +85,7 @@ impl LeaseNameScope {
         })
     }
 
-    pub fn takes(&self, qname: &[u8], qtype: u16) -> bool {
+    pub fn takes(&self, qname: &[u8], qtype: RecordType) -> bool {
         match lease_question(qname, qtype, self.domain.as_uncompressed_wire()) {
             Some(LeaseQuestion::Host(_)) => true,
             Some(LeaseQuestion::Reverse(ip)) => u32::from(ip) & self.mask == self.network,
@@ -116,7 +120,7 @@ impl DhcpDnsLayer {
         let q = req.question.as_ref()?;
         let record = match lease_question(
             q.name.as_uncompressed_wire(),
-            q.qtype.0,
+            q.qtype,
             domain.as_uncompressed_wire(),
         )? {
             LeaseQuestion::Host(host) => {

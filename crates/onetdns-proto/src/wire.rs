@@ -136,7 +136,7 @@ impl Writer {
         }
     }
 
-    fn reserve_append(&mut self, additional: usize) -> bool {
+    pub(crate) fn reserve_append(&mut self, additional: usize) -> bool {
         if self.error.is_some() {
             return false;
         }
@@ -145,7 +145,7 @@ impl Writer {
             return false;
         };
         if total > self.limit {
-            self.fail(format!("DNS message exceeds the {}-byte limit", self.limit));
+            self.error = Some(ProtoError::TooLong { limit: self.limit });
             return false;
         }
         true

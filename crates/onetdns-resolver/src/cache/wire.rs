@@ -1,45 +1,49 @@
 //! A feature that makes a response depend on more must close the wire lane.
 
 use onetdns_proto::wire::HEADER_LEN;
-use onetdns_proto::{opt_head, DnsClass, RecordType, EDNS_PADDING, EMPTY_OPT_LEN};
+use onetdns_proto::{is_hop_by_hop, DnsClass, Labels, OptionReader, RecordType, EMPTY_OPT_LEN};
 
 use super::key::{key_flags, INLINE_REQUEST_KEY_CAPACITY};
 use crate::cache::key::TYPE_AND_CLASS_LEN;
 
+pub struct KeyBuffer([u8; INLINE_REQUEST_KEY_CAPACITY]);
+
+impl Default for KeyBuffer {
+    fn default() -> Self {
+        Self([0; INLINE_REQUEST_KEY_CAPACITY])
+    }
+}
+
 pub struct ScannedQuery<'a> {
     pub id: [u8; 2],
     pub question: &'a [u8],
-    pub qtype: u16,
+    pub name: Labels<'a>,
+    pub qtype: RecordType,
     pub rd: bool,
     pub cd: bool,
-    pub edns: Option<ScannedEdns>,
-    key: [u8; INLINE_REQUEST_KEY_CAPACITY],
+    pub edns: Option<ScannedEdns<'a>>,
+    pub key: &'a [u8],
 }
 
 #[derive(Clone, Copy)]
-/// Options or DO mean the structured path must take the query.
-pub struct ScannedEdns {
+pub struct ScannedEdns<'a> {
     pub udp_payload: u16,
     pub dnssec_ok: bool,
-    pub has_options: bool,
+    pub options: &'a [u8],
 }
 
 impl<'a> ScannedQuery<'a> {
-    pub fn key(&self) -> &[u8] {
-        &self.key[..=self.question.len()]
+    pub fn canonical_name(&self) -> &'a [u8] {
+        &self.key[1..=self.name.wire.len()]
     }
 
-    pub fn qname(&self) -> &'a [u8] {
-        &self.question[..self.question.len() - TYPE_AND_CLASS_LEN]
-    }
-
-    pub fn canonical_qname(&self) -> &[u8] {
-        &self.key[1..=self.question.len() - TYPE_AND_CLASS_LEN]
+    pub fn options(&self) -> OptionReader<'a> {
+        OptionReader::new(self.edns.map_or(&[], |edns| edns.options))
     }
 }
 
 /// Must reject every query the structured cache makes no key for.
-pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
+pub fn scan_query<'a>(packet: &'a [u8], key: &'a mut KeyBuffer) -> Option<ScannedQuery<'a>> {
     #[cfg(any(test, feature = "testing"))]
     super::testing::SCANS.with(|scans| scans.set(scans.get() + 1));
     let (&[id0, id1, flags2, flags3, counts @ ..], rest) =
@@ -54,16 +58,9 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
         return None;
     }
 
-    let mut name_len = 0;
-    loop {
-        match *rest.get(name_len)? {
-            0 => break,
-            len @ 1..=0x3F => name_len += 1 + usize::from(len),
-            _ => return None,
-        }
-    }
-    let (question, rest) = rest.split_at_checked(name_len + 1 + TYPE_AND_CLASS_LEN)?;
-    let &[t0, t1, c0, c1] = question.last_chunk::<TYPE_AND_CLASS_LEN>()?;
+    let (name, behind) = Labels::split_from(rest)?;
+    let (&[t0, t1, c0, c1], behind) = behind.split_first_chunk::<TYPE_AND_CLASS_LEN>()?;
+    let question = &rest[..name.wire.len() + TYPE_AND_CLASS_LEN];
     let qtype = u16::from_be_bytes([t0, t1]);
     if u16::from_be_bytes([c0, c1]) != DnsClass::IN.0
         || matches!(qtype, 0 | 41 | 250 | 251 | 252 | 253 | 254 | 255)
@@ -71,35 +68,40 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
         return None;
     }
     let edns = if additionals == 1 {
-        Some(scan_opt(rest)?)
-    } else if rest.is_empty() {
+        Some(scan_opt(behind)?)
+    } else if behind.is_empty() {
         None
     } else {
         return None;
     };
 
     let (rd, ad, cd) = (flags2 & 0x01 != 0, flags3 & 0x20 != 0, flags3 & 0x10 != 0);
-    let mut key = [0; INLINE_REQUEST_KEY_CAPACITY];
-    let copy = key.get_mut(1..=question.len())?;
-    copy.copy_from_slice(question);
+    let (key, named) = (&mut key.0, 1 + name.wire.len());
+    key.get_mut(1..named)?.copy_from_slice(name.wire);
     // A label's length is below every letter.
-    copy[..=name_len].make_ascii_lowercase();
+    key.make_ascii_lowercase();
     key[0] = key_flags(rd, ad, cd, edns.is_some_and(|edns| edns.dnssec_ok));
-
+    let asked = named + TYPE_AND_CLASS_LEN;
+    key.get_mut(named..asked)?
+        .copy_from_slice(&[t0, t1, c0, c1]);
+    let options = edns.map_or(&[][..], |edns| edns.options);
+    let len = push_kept_options(key, asked, options)?;
     Some(ScannedQuery {
         id: [id0, id1],
         question,
-        qtype,
+        name,
+        qtype: RecordType(qtype),
         rd,
         cd,
         edns,
-        key,
+        key: key.get(..len)?,
     })
 }
 
 /// The parser takes the first TTL byte for RCODE bits, which the structured key rejects.
-fn scan_opt(record: &[u8]) -> Option<ScannedEdns> {
-    let (&[0, t0, t1, p0, p1, 0, 0, z0, _, l0, l1], mut options) =
+#[inline(always)]
+fn scan_opt(record: &[u8]) -> Option<ScannedEdns<'_>> {
+    let (&[0, t0, t1, p0, p1, 0, 0, z0, _, l0, l1], options) =
         record.split_first_chunk::<EMPTY_OPT_LEN>()?
     else {
         return None;
@@ -109,34 +111,27 @@ fn scan_opt(record: &[u8]) -> Option<ScannedEdns> {
     {
         return None;
     }
-    let has_options = !options.is_empty();
-    while !options.is_empty() {
-        let (&[c0, c1, l0, l1], rest) = options.split_first_chunk()?;
-        if u16::from_be_bytes([c0, c1]) != EDNS_PADDING {
-            return None;
-        }
-        options = rest.get(usize::from(u16::from_be_bytes([l0, l1]))..)?;
-    }
     Some(ScannedEdns {
         udp_payload: u16::from_be_bytes([p0, p1]),
         dnssec_ok: z0 & 0x80 != 0,
-        has_options,
+        options,
     })
 }
 
-#[inline]
-pub(super) fn push_opt(wire: &mut Vec<u8>, udp_payload: u16, dnssec_ok: bool, options: &[u8]) {
-    count_additional(wire);
-    wire.extend_from_slice(&opt_head(udp_payload, dnssec_ok, options.len()));
-    if !options.is_empty() {
-        wire.extend_from_slice(options);
-    }
-}
-
-#[inline]
-pub(super) fn count_additional(wire: &mut [u8]) {
-    if let Some([.., high, low]) = wire.first_chunk_mut::<HEADER_LEN>() {
-        [*high, *low] = (u16::from_be_bytes([*high, *low]) + 1).to_be_bytes();
+#[inline(always)]
+fn push_kept_options(key: &mut [u8], mut len: usize, options: &[u8]) -> Option<usize> {
+    let mut options = OptionReader::new(options);
+    loop {
+        let from = options.unread();
+        let Some((code, _)) = options.next() else {
+            return from.is_empty().then_some(len);
+        };
+        if !is_hop_by_hop(code) {
+            let option = &from[..from.len() - options.unread().len()];
+            let room = key.get_mut(len..len + option.len())?;
+            room.copy_from_slice(option);
+            len += option.len();
+        }
     }
 }
 

@@ -9,11 +9,13 @@ use onetdns_core::log::{enabled, Level};
 use onetdns_core::mac::MacText;
 use onetdns_core::{
     AclDecision, BlockResponse, ClientId, ClientInfo, FilterExplanation, FilterVerdict, MatchStage,
-    RateDecision, RateLimiter, RewriteTarget,
+    RewriteTarget,
 };
 use onetdns_filter::safesearch::safe_target;
 use onetdns_filter::{FilterClient, NameKey};
-use onetdns_proto::{ede_code, DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{
+    ede_code, DnsClass, Message, Name, RData, Record, RecordType, ResponseCode, EDNS_CLIENT_MAC,
+};
 use onetdns_resolver::answer::{answer_ips, base_response, error_resp, retarget};
 use onetdns_resolver::cache::MAX_LARGE_QUERY_BYTES;
 use onetdns_resolver::chain::Chain;
@@ -23,7 +25,8 @@ use onetdns_resolver::outcome::{ResolveFailure, ResolveOutcome, Ticket};
 use onetdns_runtime::RequestCtx;
 
 use crate::edns::{
-    answer_edns, ede_text, edns_error_resp, finalize_answer, for_resolver, NOT_ALLOWED, OVER_RATE,
+    ede_text, edns_error_resp, finalize_answer, for_resolver, negotiate_edns, ClientOptions,
+    Refusal, NOT_ALLOWED, OVER_RATE,
 };
 use crate::observe::{failure_diagnosis, note_dropped};
 use crate::response::{
@@ -104,14 +107,14 @@ impl NativeServer {
     pub(crate) fn identify<'a>(
         &self,
         ctx: &RequestCtx<'a>,
-        query: Option<&Message>,
+        relayed_mac: Option<&[u8]>,
     ) -> ClientInfo<'a> {
         let source_ip = ctx.src.ip().to_canonical();
         ClientInfo {
             source_ip,
             client_id: ctx.auth_identity.map(ClientId::from).or_else(|| {
-                self.mac_cache
-                    .lookup(source_ip, query.and_then(relayed_mac))
+                let mac = relayed_mac.and_then(|mac| mac.try_into().ok());
+                self.mac_cache.lookup(source_ip, mac.map(MacText::new))
             }),
             transport: ctx.transport.into(),
             authenticated: ctx.auth_identity.is_some(),
@@ -137,7 +140,7 @@ impl NativeServer {
         ctx: &RequestCtx<'a>,
         request: &Message,
     ) -> Option<(ClientInfo<'a>, AclDecision)> {
-        let client = self.identify(ctx, Some(request));
+        let client = self.identify(ctx, request.option(EDNS_CLIENT_MAC));
         match features.admission.acl.check(&client) {
             AclDecision::Drop(reason) => {
                 note_dropped(client.source_ip, reason);
@@ -247,20 +250,32 @@ impl NativeServer {
             ));
         }
 
-        match answer_edns(f, request, &scope.client) {
-            Ok(edns) => scope.resp_edns = edns,
-            Err(refusal) => return ControlFlow::Break(Some(refusal)),
+        let mut edns = match negotiate_edns(request, f.edns_buffer) {
+            Ok(edns) => edns,
+            Err(refused) => return ControlFlow::Break(Some(refused)),
+        };
+        let mut sent = ClientOptions::read(request.options());
+        let refusal = match checked {
+            Checked::Nothing => sent.refusal(f, &scope.client),
+            Checked::Admission | Checked::Filter => None,
+        };
+        if let Some(edns) = &mut edns {
+            sent.push_replies(f, &scope.client, |code, data| {
+                edns.options.push_parts(code, data);
+            });
         }
-
-        let due = checked < Checked::Rate;
-        if due && scope.limiters.check(&scope.client) == RateDecision::Throttle {
+        scope.resp_edns = edns;
+        let Some(refusal) = refusal else {
+            return ControlFlow::Continue(scope);
+        };
+        let over_rate = refusal == Refusal::OverRate;
+        if over_rate {
             let (name, qtype) = (Some(scope.qname), Some(scope.qtype));
             cx.log.rec(&scope.client, Action::Throttled, name, qtype);
-            let response = error_resp(request, ResponseCode::ServFail);
-            return ControlFlow::Break(scope.reply(response, Some(OVER_RATE)));
         }
-
-        ControlFlow::Continue(scope)
+        let mut response = error_resp(request, refusal.rcode());
+        response.header.truncated = refusal == Refusal::NoCookie;
+        ControlFlow::Break(scope.reply(response, over_rate.then_some(OVER_RATE)))
     }
 
     fn apply_request_policy(
@@ -677,11 +692,6 @@ struct Resolved<'r> {
     request: Cow<'r, Message>,
     nameserver: Option<FilterVerdict>,
     ticket: Option<Ticket>,
-}
-
-fn relayed_mac(query: &Message) -> Option<MacText> {
-    let mac = query.option(onetdns_proto::EDNS_CLIENT_MAC)?;
-    Some(MacText::new(mac.try_into().ok()?))
 }
 
 /// This server must not claim validation it did not do.

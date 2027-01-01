@@ -359,6 +359,10 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         snapshot.total, 2,
         "무할당 경로로 답한 질의가 지표에 남지 않았습니다"
     );
+    assert_eq!(
+        snapshot.cache_lookups, 0,
+        "영역의 답은 캐시의 답이 아닙니다"
+    );
     assert!(
         snapshot.avg_latency_ms() >= Some(20.0),
         "무할당 경로가 받은 시각부터 잰 처리시간을 평균에 넣지 않았습니다: {:?}",

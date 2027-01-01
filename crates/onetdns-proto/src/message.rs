@@ -1,4 +1,4 @@
-use crate::edns::Edns;
+use crate::edns::{Edns, OptionReader};
 use crate::name::Name;
 use crate::rdata::{DnsClass, Record, RecordType};
 use crate::wire::{Reader, Writer, HEADER_LEN, MAX_DNS_WIRE_LEN};
@@ -390,6 +390,11 @@ impl Message {
 
     pub fn dnssec_ok(&self) -> bool {
         self.edns.as_ref().is_some_and(|edns| edns.dnssec_ok)
+    }
+
+    pub fn options(&self) -> OptionReader<'_> {
+        let options = self.edns.as_ref().map(|edns| edns.options.as_bytes());
+        OptionReader::new(options.unwrap_or_default())
     }
 
     pub fn option(&self, code: u16) -> Option<&[u8]> {

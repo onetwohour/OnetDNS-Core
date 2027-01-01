@@ -1,6 +1,7 @@
 use super::*;
 
 use onetdns_proto::{Name, Record};
+use onetdns_resolver::cache::wire::{scan_query, KeyBuffer};
 use onetdns_resolver::outcome::ResolveOutcome;
 use onetdns_resolver::testing::{over, zone_layer};
 
@@ -282,8 +283,9 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
         );
 
         let tag = server.conditions().tag();
-        let scanned = onetdns_resolver::cache::wire::scan_query(&packet).unwrap();
-        let key = cache.hashed(scanned.key());
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(&packet, &mut key).unwrap();
+        let key = cache.hashed(scanned.key);
         assert!(
             cache
                 .wire_get(key, tag, onetdns_core::Uptime::now())

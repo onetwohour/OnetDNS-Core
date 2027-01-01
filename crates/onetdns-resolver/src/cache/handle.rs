@@ -2,12 +2,12 @@ use std::borrow::Borrow;
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::{FilterVerdict, Hashed, MutexExt, Uptime};
-use onetdns_proto::{Message, Writer, EMPTY_OPT_LEN};
+use onetdns_proto::{Message, Writer};
 
 use super::key::{KeyRef, RequestKey};
 use super::store::{Asked, CacheEpoch, NativeCache};
 use super::table::Found;
-use super::wire::{count_additional, push_opt, ScannedEdns, ScannedQuery};
+use super::wire::ScannedQuery;
 use crate::answer::retarget;
 use crate::outcome::{ResolveOutcome, Ticket};
 
@@ -38,23 +38,22 @@ pub struct WireHit<'a> {
 }
 
 impl WireHit<'_> {
-    pub fn wire_len(&self, edns: Option<&ScannedEdns>) -> usize {
-        let opt = edns.map_or(0, |_| EMPTY_OPT_LEN + self.entry.ede().len());
-        self.entry.wire().len() + opt
-    }
-
     pub fn write(
         &self,
         query: &ScannedQuery<'_>,
         recursion_available: bool,
-        udp_payload: u16,
         out: &mut Writer,
-    ) {
-        self.entry.copy_to(query.id, query.qname(), self.age, out);
-        out.buf[3] |= u8::from(recursion_available) << 7;
-        if let Some(edns) = &query.edns {
-            push_opt(&mut out.buf, udp_payload, edns.dnssec_ok, self.entry.ede());
+    ) -> bool {
+        if self.entry.wire().len() > out.limit() {
+            return false;
         }
+        self.entry.copy_to(query.id, query.name.wire, self.age, out);
+        out.buf[3] |= u8::from(recursion_available) << 7;
+        true
+    }
+
+    pub fn ede(&self) -> &[u8] {
+        self.entry.ede()
     }
 }
 
@@ -114,8 +113,7 @@ impl CacheHandle {
         entry.copy_to(id, name, ticket.age, out);
         out.buf[2..4].copy_from_slice(&reply.header.flags().to_be_bytes());
         if let Some(edns) = &reply.edns {
-            edns.encode(edns.udp_payload, reply.header.rcode, out);
-            count_additional(&mut out.buf);
+            edns.append_to(reply.header.rcode, out);
         }
         entry.vouch(filter_tag);
         !out.is_failed() && out.buf.len() <= room

@@ -10,7 +10,7 @@ fn key(name: &Name) -> Option<String> {
 fn a_dot_inside_a_label_keeps_its_label() {
     let of = |name: &str| key(&Name::from_str(name).unwrap()).unwrap();
     assert_eq!(of("A\\.B.Example."), "a\\.b.example");
-    assert_eq!(of("a.b.example"), "a.b.example");
+    assert_eq!(of("A.b.Example."), "a.b.example");
     assert_eq!(of("a\\\\.b"), "a\\\\.b");
     assert_eq!(normalize_str("A\\046B.example."), "a\\.b.example");
     assert_eq!(normalize_str("*.Ads.Example."), "ads.example");
@@ -44,6 +44,14 @@ fn the_longest_names_fit() {
         replaced.split('.').next(),
         Some("\u{FFFD}".repeat(63).as_str())
     );
+}
+
+#[test]
+fn a_label_as_long_as_the_code_of_a_dot_is_still_a_label() {
+    for len in 1..=63 {
+        let text = format!("a.{}.c", "b".repeat(len));
+        assert_eq!(key(&Name::from_str(&text).unwrap()).unwrap(), text);
+    }
 }
 
 #[test]

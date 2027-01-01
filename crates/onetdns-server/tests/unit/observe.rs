@@ -2,7 +2,7 @@ use super::*;
 
 use onetdns_core::Transport;
 use onetdns_proto::Edns;
-use onetdns_resolver::cache::wire::scan_query;
+use onetdns_resolver::cache::wire::{scan_query, KeyBuffer};
 use onetdns_resolver::testing::q;
 use onetdns_runtime::Transport as RtTransport;
 
@@ -53,7 +53,8 @@ fn a_query_leaves_the_same_flags_parsed_or_scanned() {
             ..Edns::default()
         });
         let wire = request.try_encode().unwrap();
-        let scanned = scan_query(&wire).unwrap();
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(&wire, &mut key).unwrap();
         let read = (query_flags(&request), scanned_query_flags(&scanned));
         assert_eq!(read, (expected, expected), "{bits:04b}");
     }

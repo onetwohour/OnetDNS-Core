@@ -1,8 +1,6 @@
 use super::*;
 
-use onetdns_proto::Name;
-
-use crate::edns::OPT_NSID;
+use onetdns_proto::{Name, EDNS_NSID};
 
 #[test]
 fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
@@ -248,8 +246,8 @@ fn nsid_attached_to_response() {
 
     let mut req = q("allowed.test");
     let mut edns = Edns::default();
-    edns.options.push(OPT_NSID, &[]);
+    edns.options.push(EDNS_NSID, &[]);
     req.edns = Some(edns);
     let resp = s.handle(&req, &ctx()).unwrap();
-    assert_eq!(resp.option(OPT_NSID), Some(&b"onetdns"[..]));
+    assert_eq!(resp.option(EDNS_NSID), Some(&b"onetdns"[..]));
 }

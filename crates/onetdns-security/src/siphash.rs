@@ -61,6 +61,7 @@ impl<const C: usize, const D: usize> SipHasher<C, D> {
         }
     }
 
+    #[inline]
     fn compress(&mut self, m: u64) {
         self.v3 ^= m;
         for _ in 0..C {
@@ -69,6 +70,7 @@ impl<const C: usize, const D: usize> SipHasher<C, D> {
         self.v0 ^= m;
     }
 
+    #[inline]
     pub fn write(&mut self, mut msg: &[u8]) {
         self.length += msg.len();
         if self.ntail != 0 {
@@ -89,6 +91,7 @@ impl<const C: usize, const D: usize> SipHasher<C, D> {
         self.ntail = tail.len();
     }
 
+    #[inline]
     pub fn finish(&self) -> u64 {
         let (mut v0, mut v1, mut v2, mut v3) = (self.v0, self.v1, self.v2, self.v3);
         let b = ((self.length as u64 & 0xff) << 56) | self.tail;

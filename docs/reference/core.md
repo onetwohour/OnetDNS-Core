@@ -381,7 +381,7 @@ UDP answer size this server advertises that it can receive. UDP answers sent by 
 edns_padding_block = 0
 ```
 
-Padding block size for encrypted DNS messages. Zero disables padding.
+Pads the response to an encrypted query that has padding to a multiple of this size. Zero disables padding.
 
 **Unit:** bytes.
 

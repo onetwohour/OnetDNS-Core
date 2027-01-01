@@ -2,8 +2,11 @@ use std::net::Ipv4Addr;
 
 use onetdns_core::poll::Poller;
 use onetdns_core::test_sockets::{udp_server, upstream_answering};
-use onetdns_proto::{Edns, Message, Name, RData, RecordType, Writer, EDNS_PADDING};
-use onetdns_runtime::{encode_for, Now, RequestCtx, Transport};
+use onetdns_proto::{
+    Message, Name, RData, RecordType, Writer, EDNS_CLIENT_SUBNET, EDNS_COOKIE, EDNS_NSID,
+    EDNS_PADDING,
+};
+use onetdns_runtime::{encode_for, Now, RequestCtx};
 use onetdns_server::testing::{allocations, ctx, update_features, TestLane, WireDisposition};
 use onetdns_server::NativeServer;
 
@@ -67,16 +70,17 @@ fn a_setting_keeps_off_the_wire_only_the_queries_it_changes() {
     let hit = asking("hit.test", RecordType::A);
     let ipv6 = asking("hit.test", RecordType::AAAA);
     let own = asking("own.test", RecordType::A);
-    let mut padded = hit.clone();
-    let mut edns = Edns::default();
-    edns.options.push(EDNS_PADDING, &[0; 4]);
-    padded.edns = Some(edns);
+    let mut with_options = hit.clone();
+    let options = &mut with_options.edns.get_or_insert_default().options;
+    options.push(EDNS_COOKIE, &[1; 8]);
+    options.push(EDNS_NSID, &[]);
+    options.push(EDNS_CLIENT_SUBNET, &[0, 1, 0, 0]);
+    options.push(EDNS_PADDING, &[0; 4]);
 
     let plain = configured("");
     for (set, changed) in [
         ("block_aaaa = true", Some(&ipv6)),
         ("dns64_prefix = \"64:ff9b::/96\"", Some(&ipv6)),
-        ("edns_padding_block = 128", Some(&padded)),
         ("safe_search = true", Some(&asking("www.bing.com", RecordType::A))),
         (
             "[[views]]\nname = \"home\"\nclients = [\"127.0.0.1\"]\nlocal_a = [[\"own.test\", \"192.0.2.9\"]]",
@@ -91,22 +95,18 @@ fn a_setting_keeps_off_the_wire_only_the_queries_it_changes() {
             "domain_needed = true\nbogus_priv = true\nempty_zones = true",
             None,
         ),
+        ("cookies = \"strict\"", None),
+        ("nsid = \"ns1\"\nedns_padding_block = 128", None),
     ] {
         let configured = configured(set);
-        assert!(on_wire(configured.server(), &hit, &ctx()), "{set}");
+        for hit in [&hit, &with_options] {
+            assert!(on_wire(configured.server(), hit, &ctx()), "{set}");
+        }
         if let Some(changed) = changed {
             assert!(on_wire(plain.server(), changed, &ctx()), "{set}");
             assert!(!on_wire(configured.server(), changed, &ctx()), "{set}");
         }
     }
-
-    let strict = configured("cookies = \"strict\"");
-    let tcp = RequestCtx {
-        transport: Transport::Do53Tcp,
-        ..ctx()
-    };
-    assert!(on_wire(strict.server(), &hit, &tcp));
-    assert!(!on_wire(strict.server(), &hit, &ctx()));
 
     let limited = configured("name_ratelimit_per_sec = 1000");
     assert!(!on_wire(limited.server(), &hit, &ctx()));

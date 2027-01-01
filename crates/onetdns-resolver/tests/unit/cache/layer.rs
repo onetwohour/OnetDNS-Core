@@ -424,7 +424,7 @@ fn oversized_or_malformed_cache_keys_bypass_cache() {
     let query = |id, option_len: usize| {
         let mut query = Message::query(id, Name::from_str("large.example").unwrap(), RecordType::A);
         let options = &mut query.edns.get_or_insert_default().options;
-        options.push(65_001, &vec![0; option_len]);
+        options.push(65_002, &vec![0; option_len]);
         query
     };
     let base = RequestKey::from_request(&query(1, 0))

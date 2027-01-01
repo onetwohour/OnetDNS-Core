@@ -4,7 +4,7 @@ use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::test_time::WAIT;
 use onetdns_forward::{ForwardError, Upstream};
-use onetdns_proto::Writer;
+use onetdns_proto::{Writer, EDNS_CLIENT_SUBNET, EDNS_COOKIE, EDNS_NSID};
 use onetdns_resolver::backend::Base;
 use onetdns_runtime::{LaneDisposition, Now, Tag, SERVER_UDP_MAX};
 
@@ -20,6 +20,26 @@ fn a_signed_answer_of_a_zone_allocates_nothing() {
     let server = serving(&[signed], vec![], false);
     for name in ["alias.nsec.test", "nx.nsec.test"] {
         let request = asking(name, RecordType::A, Some((1232, true)));
+        let packet = request.try_encode().unwrap();
+        assert_eq!(fewest(&server, &vec![packet; RUN]), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_stored_answer_with_every_option_allocates_nothing() {
+    let server = server_over("||blocked.example^", fixed_answer_cache());
+    update_features(&server, |features| {
+        let keeper = onetdns_security::CookieKeeper::from_master_secret(&[7; 16]);
+        features.cookies.keeper = Some(Arc::new(keeper));
+        features.nsid = Some(b"ns1".to_vec());
+        features.ecs_in_use = true;
+    });
+    for name in ["ok.example", "blocked.example"] {
+        let mut request = q(name);
+        let options = &mut request.edns.get_or_insert_default().options;
+        options.push(EDNS_COOKIE, &[1; 8]);
+        options.push(EDNS_NSID, &[]);
+        options.push(EDNS_CLIENT_SUBNET, &[0, 1, 0, 0]);
         let packet = request.try_encode().unwrap();
         assert_eq!(fewest(&server, &vec![packet; RUN]), 0, "{name}");
     }

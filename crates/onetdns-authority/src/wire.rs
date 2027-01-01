@@ -1,6 +1,6 @@
 use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::wire::HEADER_LEN;
-use onetdns_proto::{opt_head, DnsClass, RecordType, Writer};
+use onetdns_proto::{DnsClass, RecordType, Writer};
 
 use super::layout::{StoredRecord, STORED_TAG_A, STORED_TAG_AAAA};
 use super::query::{Extras, Owner, Section, Sink};
@@ -12,14 +12,8 @@ pub struct WireRequest<'a> {
     pub name: &'a [u8],
     pub key: &'a [u8],
     pub qtype: RecordType,
-    pub edns: Option<WireEdns>,
+    pub signed: bool,
     pub minimal: bool,
-}
-
-#[derive(Clone, Copy)]
-pub struct WireEdns {
-    pub udp_payload: u16,
-    pub dnssec_ok: bool,
 }
 
 impl Zone {
@@ -33,7 +27,7 @@ impl Zone {
         }
         out.begin_reply(request.id, request.name, request.qtype.0, DnsClass::IN.0);
         let extras = Extras {
-            signed: request.edns.is_some_and(|edns| edns.dnssec_ok),
+            signed: request.signed,
             minimal: request.minimal,
         };
         let mut wire = Wire {
@@ -43,11 +37,7 @@ impl Zone {
             out,
         };
         let verdict = self.answer(request.name, request.key, request.qtype, extras, &mut wire);
-        let mut counts = wire.counts;
-        if let Some(edns) = request.edns {
-            out.push_array(opt_head(edns.udp_payload, edns.dnssec_ok, 0));
-            counts[Section::Additional as usize] += 1;
-        }
+        let counts = wire.counts;
         let authoritative = if verdict.authoritative {
             AUTHORITATIVE
         } else {

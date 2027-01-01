@@ -13,8 +13,9 @@ pub mod walk;
 pub mod wire;
 
 pub use edns::{
-    ede_code, opt_head, Edns, EdnsOptions, EDE_OPTION, EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET,
-    EDNS_PADDING, EDNS_TCP_KEEPALIVE, EMPTY_OPT_LEN, UNFRAGMENTED_UDP_PAYLOAD,
+    ede_code, empty_opt, is_hop_by_hop, Edns, EdnsOptions, OptWriter, OptionReader, EDE_OPTION,
+    EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET, EDNS_COOKIE, EDNS_NSID, EDNS_PADDING, EDNS_TCP_KEEPALIVE,
+    EMPTY_OPT_LEN, UNFRAGMENTED_UDP_PAYLOAD,
 };
 pub use labels::{write_lower_labels, Labels};
 pub use message::{Header, Message, Question, ResponseCode};
@@ -42,6 +43,8 @@ pub enum ProtoError {
     Name(String),
 
     Message(String),
+
+    TooLong { limit: usize },
 }
 
 impl std::fmt::Display for ProtoError {
@@ -50,6 +53,9 @@ impl std::fmt::Display for ProtoError {
             ProtoError::Eof => write!(f, "Read past the end of the message"),
             ProtoError::Name(s) => write!(f, "Name parse error: {s}"),
             ProtoError::Message(s) => write!(f, "DNS message error: {s}"),
+            ProtoError::TooLong { limit } => {
+                write!(f, "DNS message exceeds the {limit}-byte limit")
+            }
         }
     }
 }

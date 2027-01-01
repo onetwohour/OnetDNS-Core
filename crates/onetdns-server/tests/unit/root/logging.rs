@@ -2,8 +2,9 @@ use super::*;
 
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::udp_server;
-use onetdns_proto::Name;
+use onetdns_proto::{Name, EDNS_COOKIE};
 use onetdns_resolver::cache::MAX_LARGE_QUERY_BYTES;
+use onetdns_security::CookieKeeper;
 
 #[test]
 fn filter_noresponse_answers_nothing_and_logs_the_drop() {
@@ -220,6 +221,7 @@ fn dnstap_logs_the_response_as_it_went_out() {
         features.dnstap = Some(Arc::new(
             onetdns_control::DnstapWriter::create(&path, "test").unwrap(),
         ));
+        features.cookies.keeper = Some(Arc::new(CookieKeeper::from_secret(&[3; 16])));
     });
     let request = q("cut.test");
     let whole = s.handle(&request, &ctx()).unwrap().try_encode().unwrap();
@@ -240,11 +242,16 @@ fn dnstap_logs_the_response_as_it_went_out() {
     let hit = lane.writer.buf.clone();
     lane.submit(&q("blocked.test"));
     let blocked = lane.writer.buf.clone();
+    let mut malformed = q("lane.test");
+    let options = &mut malformed.edns.get_or_insert_default().options;
+    options.push(EDNS_COOKIE, &[1]);
+    lane.submit(&malformed);
+    let refused = lane.writer.buf.clone();
     drop(lane);
 
     let holds = |file: &[u8], wire: &[u8]| file.windows(wire.len()).any(|bytes| bytes == wire);
     let holds_all = |file: &[u8]| {
-        let mut sent = [&cut, &answered, &hit, &blocked].into_iter();
+        let mut sent = [&cut, &answered, &hit, &blocked, &refused].into_iter();
         sent.all(|wire| holds(file, wire))
     };
     let deadline = Instant::now() + onetdns_core::test_time::WAIT;

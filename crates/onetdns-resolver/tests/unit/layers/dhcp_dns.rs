@@ -158,7 +158,7 @@ fn fast_paths_leave_exactly_the_lease_questions_to_the_layer() {
             .as_uncompressed_wire()
             .to_vec()
     };
-    let takes = |name: &str, qtype: RecordType| scope.takes(&wire(name), qtype.0);
+    let takes = |name: &str, qtype: RecordType| scope.takes(&wire(name), qtype);
 
     assert!(takes("printer.lan", RecordType::A));
     assert!(takes("PRINTER.LAN", RecordType::AAAA));

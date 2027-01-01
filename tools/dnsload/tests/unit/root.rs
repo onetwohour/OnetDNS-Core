@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_proto::{Message, RecordType};
+use onetdns_proto::{Edns, EdnsOptions, Message, RecordType};
 
 use super::*;
 
-fn baked(lines: &[String], edns: bool) -> Result<Vec<Vec<u8>>, String> {
+fn baked(lines: &[String], edns: Option<&Edns>) -> Result<Vec<Vec<u8>>, String> {
     let dir = ScratchDir::new();
     let path = dir.join("queries.txt");
     std::fs::write(&path, lines.join("\n")).unwrap();
@@ -43,7 +43,7 @@ fn arguments_keep_their_defaults_and_read_every_flag() {
     let plan = args("-d q.txt").unwrap();
     assert_eq!(plan.deadline, Some(Duration::from_secs(10)));
     assert_eq!((plan.threads, plan.sockets, plan.outstanding), (4, 1, 64));
-    assert_eq!((plan.rate, plan.passes, plan.edns), (None, 0, false));
+    assert_eq!((plan.rate, plan.passes, plan.edns), (None, 0, None));
     assert_eq!(
         (plan.transport, plan.per_connection),
         (Transport::Udp, None)
@@ -53,13 +53,22 @@ fn arguments_keep_their_defaults_and_read_every_flag() {
     assert_eq!(plan.server, SocketAddr::from(([127, 0, 0, 2], 53)));
     assert_eq!(plan.deadline, None);
     assert_eq!((plan.threads, plan.sockets, plan.outstanding), (3, 8, 16));
-    assert_eq!((plan.rate, plan.passes, plan.edns), (Some(2500.0), 1, true));
+    assert_eq!((plan.rate, plan.passes), (Some(2500.0), 1));
+    let edns = plan.edns.unwrap();
+    assert_eq!(edns.udp_payload, EDNS_PAYLOAD);
+    assert!(edns.options.is_empty());
     assert_eq!(plan.timeout, Duration::from_millis(500));
     let plan = args("-d q.txt -m doh3 --queries-per-conn 5").unwrap();
     assert_eq!(
         (plan.transport, plan.per_connection),
         (Transport::Doh3, Some(5))
     );
+    let plan = args("-d q.txt --option 10:0102030405060708 --option 8:00010000").unwrap();
+    let mut options = EdnsOptions::default();
+    options.push(10, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    options.push(8, &[0, 1, 0, 0]);
+    let edns = plan.edns.unwrap();
+    assert_eq!((edns.udp_payload, edns.options), (EDNS_PAYLOAD, options));
 }
 
 #[test]
@@ -80,6 +89,9 @@ fn arguments_outside_their_range_are_refused() {
         "-d q.txt -m doq --queries-per-conn 0",
         "-d q.txt --queries-per-conn 1",
         "-d q.txt -x 1",
+        "-d q.txt --option 10",
+        "-d q.txt --option 70000:00",
+        "-d q.txt --option 10:0",
         "-d",
     ] {
         assert!(args(bad).is_err(), "{bad}");
@@ -89,7 +101,7 @@ fn arguments_outside_their_range_are_refused() {
 #[test]
 fn queries_are_encoded_with_their_type_and_optional_edns() {
     let lines = ["# comment", "a.example A", "b.example HTTPS", "c.example"].map(String::from);
-    let plain = baked(&lines, false).unwrap();
+    let plain = baked(&lines, None).unwrap();
     let types: Vec<RecordType> = plain
         .iter()
         .map(|wire| Message::parse(wire).unwrap().asked().qtype)
@@ -98,10 +110,12 @@ fn queries_are_encoded_with_their_type_and_optional_edns() {
     for wire in &plain {
         assert!(Message::parse(wire).unwrap().edns.is_none());
     }
-    for wire in &baked(&lines, true).unwrap() {
-        assert_eq!(Message::parse(wire).unwrap().udp_size(), Some(EDNS_PAYLOAD));
+    let edns = args("-d q.txt --option 3:").unwrap().edns;
+    assert!(edns.is_some());
+    for wire in &baked(&lines, edns.as_ref()).unwrap() {
+        assert_eq!(Message::parse(wire).unwrap().edns, edns);
     }
-    assert!(baked(&["a.example NOSUCHTYPE".to_string()], false).is_err());
+    assert!(baked(&["a.example NOSUCHTYPE".to_string()], None).is_err());
 }
 
 /// `x` names get NXDOMAIN, `drop` names nothing, and `deaf` ignores one source port.
@@ -172,7 +186,7 @@ fn answers_losses_and_rcodes_are_counted_once_each() {
             _ => format!("a{i}.test AAAA"),
         })
         .collect();
-    let queries = baked(&lines, false).unwrap();
+    let queries = baked(&lines, None).unwrap();
     let (tally, _) = run_against_responder(&queries, false, |plan| {
         plan.deadline = None;
         plan.passes = 1;
@@ -185,7 +199,7 @@ fn answers_losses_and_rcodes_are_counted_once_each() {
 
 #[test]
 fn a_fixed_rate_never_runs_ahead_of_its_schedule_and_rotates_its_sockets() {
-    let queries = baked(&["a.test A".to_string()], false).unwrap();
+    let queries = baked(&["a.test A".to_string()], None).unwrap();
     let (tally, heard) = run_against_responder(&queries, false, |plan| {
         plan.threads = 1;
         plan.sockets = 4;
@@ -202,7 +216,7 @@ fn a_fixed_rate_never_runs_ahead_of_its_schedule_and_rotates_its_sockets() {
 
 #[test]
 fn a_closed_loop_asks_again_on_the_socket_that_answered() {
-    let queries = baked(&["a.test A".to_string()], false).unwrap();
+    let queries = baked(&["a.test A".to_string()], None).unwrap();
     let (tally, heard) = run_against_responder(&queries, true, |plan| {
         plan.threads = 1;
         plan.sockets = 2;

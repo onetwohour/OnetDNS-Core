@@ -1,29 +1,45 @@
 use super::*;
 use onetdns_proto::{
-    DnsClass, Edns, Name, RData, Record, RecordType, EDNS_CLIENT_SUBNET, EDNS_PADDING,
+    DnsClass, Edns, Name, RData, Record, RecordType, EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET,
+    EDNS_COOKIE, EDNS_NSID, EDNS_PADDING, EDNS_TCP_KEEPALIVE,
 };
 
+use crate::cache::wire::{scan_query, KeyBuffer};
+
+const HOP_BY_HOP: [(u16, &[u8]); 5] = [
+    (EDNS_NSID, &[]),
+    (EDNS_COOKIE, &[7; 8]),
+    (EDNS_TCP_KEEPALIVE, &[]),
+    (EDNS_PADDING, &[0; 16]),
+    (EDNS_CLIENT_MAC, &[0xaa; 6]),
+];
+
 #[test]
-fn flight_key_normalizes_only_id_case_and_edns_padding() {
-    let asked = |id, name: &str, subnet: u8, padding: Option<&[u8]>| {
+fn a_key_leaves_out_the_id_the_case_and_what_only_this_server_reads() {
+    let asked = |id, name: &str, subnet: u8, others: &[(u16, &[u8])]| {
         let mut request = Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
         let edns = request.edns.get_or_insert_default();
         edns.dnssec_ok = true;
         let subnet = [0, 1, 24, 0, 192, 0, subnet];
         edns.options.push(EDNS_CLIENT_SUBNET, &subnet);
-        if let Some(padding) = padding {
-            edns.options.push(EDNS_PADDING, padding);
+        for (code, data) in others {
+            edns.options.push(*code, data);
         }
         request
     };
-    let first = asked(1, "WWW.Example", 2, Some(&[0; 16]));
-    let same = asked(65_535, "www.EXAMPLE", 2, None);
+    let first = asked(1, "WWW.Example", 2, &HOP_BY_HOP);
+    let same = asked(65_535, "www.EXAMPLE", 2, &[]);
     assert_eq!(
         RequestKey::from_request(&first),
         RequestKey::from_request(&same)
     );
+    let unknown = asked(65_535, "www.EXAMPLE", 2, &[(4242, &[])]);
+    assert_ne!(
+        RequestKey::from_request(&same),
+        RequestKey::from_request(&unknown)
+    );
 
-    let different_ecs = asked(65_535, "www.EXAMPLE", 3, None);
+    let different_ecs = asked(65_535, "www.EXAMPLE", 3, &[]);
     assert_ne!(
         RequestKey::from_request(&same),
         RequestKey::from_request(&different_ecs)
@@ -115,20 +131,30 @@ fn wire_and_structured_cache_keys_agree() {
     big.edns = Some(edns);
     cases.push(("다른 UDP 크기", big));
 
-    let mut padded = Message::query(5, name, RecordType::A);
+    let mut hop_by_hop = Message::query(5, name.clone(), RecordType::A);
     let mut edns = Edns::default();
-    edns.options.push(EDNS_PADDING, &[0; 8]);
-    padded.edns = Some(edns);
-    cases.push(("패딩만 담긴 EDNS", padded));
+    for (code, data) in HOP_BY_HOP {
+        edns.options.push(code, data);
+    }
+    hop_by_hop.edns = Some(edns.clone());
+    cases.push(("이 서버에서 끝나는 옵션", hop_by_hop));
+
+    let mut mixed = Message::query(6, name, RecordType::A);
+    edns.options.push(4242, &[1, 2, 3]);
+    edns.options.push(EDNS_COOKIE, &[8; 8]);
+    edns.options.push(EDNS_CLIENT_SUBNET, &[0, 1, 0, 0]);
+    mixed.edns = Some(edns);
+    cases.push(("답을 가르는 옵션이 섞인 EDNS", mixed));
 
     for (label, request) in cases {
         let packet = request.try_encode().unwrap();
-        let scanned = crate::cache::wire::scan_query(&packet)
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(&packet, &mut key)
             .unwrap_or_else(|| panic!("{label}: 무할당 경로가 이 질의를 읽지 못했습니다"));
         let structured = RequestKey::from_request(&request)
             .unwrap_or_else(|| panic!("{label}: 구조화 키를 만들지 못했습니다"));
         assert_eq!(
-            scanned.key(),
+            scanned.key,
             structured.as_slice(),
             "{label}: 두 키가 다릅니다"
         );
@@ -147,9 +173,10 @@ fn a_key_leaves_out_the_udp_size_and_refuses_an_unknown_edns_version() {
         };
         request.edns = Some(edns);
         let packet = request.try_encode().unwrap();
-        let scanned = crate::cache::wire::scan_query(&packet).map(|scan| scan.key().to_vec());
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(&packet, &mut key).map(|scan| scan.key);
         let structured = RequestKey::from_request(&request).map(|key| key.as_slice().to_vec());
-        assert_eq!(scanned, structured, "{udp_payload}, {version}");
+        assert_eq!(scanned, structured.as_deref(), "{udp_payload}, {version}");
         structured
     };
     assert!(key(1232, 0).is_some());
@@ -200,11 +227,7 @@ fn plain_query(packet: &[u8]) -> Option<(Message, RequestKey)> {
     }
     let key = RequestKey::from_request(&request)?;
     let question = request.asked();
-    let padded_at_most = (request.edns.iter())
-        .flat_map(|edns| edns.options.iter())
-        .all(|(code, _)| code == EDNS_PADDING);
-    let plain = padded_at_most
-        && question.qclass == DnsClass::IN
+    let plain = question.qclass == DnsClass::IN
         && !matches!(question.qtype.0, 0 | 41 | 250..=255)
         && key.as_slice().len() <= INLINE_REQUEST_KEY_CAPACITY;
     plain.then_some((request, key))
@@ -216,15 +239,17 @@ fn the_wire_scanner_accepts_the_plain_queries_and_reads_them_as_the_parser_does(
     let plain = Message::query(1, name.clone(), RecordType::A)
         .try_encode()
         .unwrap();
-    let mut padded = Message::query(2, name, RecordType::AAAA);
+    let mut optioned = Message::query(2, name, RecordType::AAAA);
     let mut edns = Edns::default();
-    edns.options.push(EDNS_PADDING, &[0; 4]);
-    padded.edns = Some(edns);
-    let padded = padded.try_encode().unwrap();
+    edns.options.push(EDNS_COOKIE, &[9; 8]);
+    edns.options.push(EDNS_CLIENT_SUBNET, &[0, 1, 0, 0]);
+    optioned.edns = Some(edns);
+    let optioned = optioned.try_encode().unwrap();
 
     let mut accepted = 0;
     let mut check = |packet: &[u8]| {
-        let scanned = crate::cache::wire::scan_query(packet);
+        let mut key = KeyBuffer::default();
+        let scanned = scan_query(packet, &mut key);
         let parsed = plain_query(packet);
         assert_eq!(scanned.is_some(), parsed.is_some(), "{packet:02x?}");
         let Some((scanned, (request, key))) = scanned.zip(parsed) else {
@@ -232,29 +257,28 @@ fn the_wire_scanner_accepts_the_plain_queries_and_reads_them_as_the_parser_does(
         };
         accepted += 1;
         let question = request.asked();
-        assert_eq!(scanned.key(), key.as_slice(), "{packet:02x?}");
+        assert_eq!(scanned.key, key.as_slice(), "{packet:02x?}");
         assert_eq!(scanned.id, request.header.id.to_be_bytes());
-        assert_eq!(scanned.qname(), question.name.as_uncompressed_wire());
+        assert_eq!(scanned.name.wire, question.name.as_uncompressed_wire());
         assert_eq!(
-            scanned.canonical_qname(),
-            scanned.qname().to_ascii_lowercase()
+            scanned.canonical_name(),
+            scanned.name.wire.to_ascii_lowercase()
         );
-        assert_eq!(scanned.qtype, question.qtype.0);
+        assert_eq!(scanned.qtype, question.qtype);
         assert_eq!(scanned.rd, request.header.recursion_desired);
         assert_eq!(scanned.cd, request.header.checking_disabled);
-        assert_eq!(
-            scanned
-                .edns
-                .map(|edns| (edns.udp_payload, edns.dnssec_ok, edns.has_options)),
-            request
-                .edns
-                .map(|edns| (edns.udp_payload, edns.dnssec_ok, !edns.options.is_empty())),
-            "{packet:02x?}"
-        );
+        let read = (scanned.edns).map(|edns| (edns.udp_payload, edns.dnssec_ok, edns.options));
+        let parsed = request.edns.as_ref();
+        let parsed = parsed.map(|edns| (edns.udp_payload, edns.dnssec_ok, edns.options.as_bytes()));
+        assert_eq!(read, parsed, "{packet:02x?}");
     };
     let qtype_at = plain.len() - 4;
-    for base in [&plain, &padded] {
-        for at in [2, qtype_at] {
+    let subnet_at = optioned.len() - 8;
+    for (base, swept) in [
+        (&plain, &[2, qtype_at][..]),
+        (&optioned, &[2, qtype_at, subnet_at]),
+    ] {
+        for &at in swept {
             for value in 0..=u16::MAX {
                 let mut packet = base.clone();
                 packet[at..at + 2].copy_from_slice(&value.to_be_bytes());

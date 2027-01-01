@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
 use onetdns_core::Hashed;
-use onetdns_proto::{EdnsOptions, Message, EDNS_PADDING, EMPTY_OPT_LEN};
+use onetdns_proto::{is_hop_by_hop, EdnsOptions, Message, EMPTY_OPT_LEN};
 
 /// Anything longer carries bytes no answer depends on.
 pub const MAX_LARGE_QUERY_BYTES: usize = {
@@ -152,7 +152,7 @@ pub(super) fn key_flags(rd: bool, ad: bool, cd: bool, dnssec_ok: bool) -> u8 {
 }
 
 fn answer_options(options: &EdnsOptions) -> impl Iterator<Item = (u16, &[u8])> {
-    options.iter().filter(|(code, _)| *code != EDNS_PADDING)
+    options.iter().filter(|(code, _)| !is_hop_by_hop(*code))
 }
 
 pub(crate) type KeyRef<'a> = Hashed<&'a [u8]>;

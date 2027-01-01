@@ -31,6 +31,7 @@ use onetdns_zones::{AuthoritySettings, NotifyKick};
 
 use crate::authority::asks_transfer;
 use crate::observe::QueryLog;
+use crate::wire::{Checked, Conditions};
 
 pub use onetdns_resolver::testing::{
     forwarding_to, parity_answer, q, recursion, spawn_parity_authority,
@@ -202,14 +203,25 @@ impl NativeServer {
 
     pub fn answer_packet(&self, packet: &[u8], ctx: &RequestCtx, out: &mut Writer, now: Now) {
         let under = self.conditions();
-        let Err(passed) = self.answer_wire(&under, packet, ctx, now, out) else {
-            return;
-        };
+        if let Err(passed) = self.answer_wire(&under, packet, ctx, now, out) {
+            self.answer_parsed(&under, passed, packet, ctx, out, now);
+        }
+    }
+
+    pub(crate) fn answer_parsed(
+        &self,
+        under: &Conditions,
+        passed: Checked,
+        packet: &[u8],
+        ctx: &RequestCtx,
+        out: &mut Writer,
+        now: Now,
+    ) {
         let request = Message::parse(packet).unwrap();
         let log = QueryLog::until_sent(self.events(), now.instant);
         let reply = alone(&self.blocking, async |net| {
             let cx = Cx { net, log: &log };
-            self.answer(&cx, &under, passed, &request, ctx).await
+            self.answer(&cx, under, passed, &request, ctx).await
         });
         let reply = reply.unwrap().expect("답을 받을 클라이언트의 질의");
         log.sent(self.write_reply(&request, ctx.transport, &reply, under.tag(), out));

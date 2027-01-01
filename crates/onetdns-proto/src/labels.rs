@@ -50,13 +50,15 @@ pub struct Labels<'a> {
 }
 
 impl<'a> Labels<'a> {
-    pub fn from_uncompressed_wire(bytes: &'a [u8]) -> Option<Self> {
+    pub fn split_from(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let (wire, rest) = split_name(bytes)?;
-        rest.is_empty().then_some(Labels {
-            wire,
-            front: 0,
-            back: wire.len() - 1,
-        })
+        let (front, back) = (0, wire.len() - 1);
+        Some((Self { wire, front, back }, rest))
+    }
+
+    pub fn from_uncompressed_wire(bytes: &'a [u8]) -> Option<Self> {
+        let (name, rest) = Self::split_from(bytes)?;
+        rest.is_empty().then_some(name)
     }
 
     pub fn write_text(self, out: &mut impl std::fmt::Write) -> std::fmt::Result {

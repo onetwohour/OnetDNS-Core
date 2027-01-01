@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Message, Name, Record};
+use crate::{Message, Name, Record, ResponseCode};
 
 const MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f];
 
@@ -164,6 +164,72 @@ fn padding_stops_at_the_longest_message_and_never_costs_an_answer() {
 }
 
 #[test]
+fn an_opt_added_to_a_written_message_is_the_one_the_encoder_writes() {
+    let subnet = [0, 1, 24, 0, 192, 0, 2];
+    let mut encoded_subnet = EdnsOptions::default();
+    encoded_subnet.push(EDNS_CLIENT_SUBNET, &subnet);
+    let address = crate::RData::A([192, 0, 2, 1].into());
+    let glue = Record::new(Name::from_str("glue.test").unwrap(), 60, address);
+    for (glues, dnssec_ok, rcode, pad_to) in [
+        (0, false, 0, 0),
+        (1, true, 0x0abc, 468),
+        (255, false, 3, 128),
+    ] {
+        let mut message = query();
+        message.additionals = vec![glue.clone(); glues];
+        message.header.rcode = rcode & 0xf;
+        let without = || {
+            let mut out = Writer::new();
+            message.try_encode_into(&mut out).unwrap();
+            out
+        };
+        let (mut added, mut appended) = (without(), without());
+
+        let mut opt = added.append_opt(1232, dnssec_ok);
+        opt.set_extended_rcode(rcode);
+        opt.push(EDNS_COOKIE, &[&[1; 8], &[2; 16]]);
+        opt.push_ede(ede_code::BLOCKED, "why");
+        opt.push_encoded(encoded_subnet.as_bytes());
+        opt.finish(pad_to);
+
+        let mut edns = Edns {
+            dnssec_ok,
+            pad_to,
+            ..Edns::default()
+        };
+        let cookie = [[1; 8], [2; 8], [2; 8]].concat();
+        edns.options.push(EDNS_COOKIE, &cookie);
+        edns.push_ede(ede_code::BLOCKED, "why");
+        edns.options.push(EDNS_CLIENT_SUBNET, &subnet);
+        edns.append_to(rcode, &mut appended);
+
+        message.header.rcode = rcode;
+        message.edns = Some(edns);
+        let encoded = message.try_encode().unwrap();
+        assert_eq!(added.buf, encoded, "{glues}");
+        assert_eq!(appended.buf, encoded, "{glues}");
+    }
+}
+
+#[test]
+fn an_opt_the_message_has_no_room_for_fails_the_writer() {
+    let plain = query().try_encode().unwrap().len();
+    let option = 4 + 2;
+    for room in 0..EMPTY_OPT_LEN + option {
+        let mut out = Writer::new();
+        query().try_encode_into(&mut out).unwrap();
+        out.limit_to(plain + room);
+        let mut opt = out.append_opt(1232, true);
+        opt.set_extended_rcode(ResponseCode::BadCookie.0);
+        opt.push(EDNS_TCP_KEEPALIVE, &[&[0, 1]]);
+        opt.finish(128);
+        let limit = plain + room;
+        assert_eq!(out.error(), Some(&ProtoError::TooLong { limit }));
+        assert!(out.buf.len() <= limit, "{room}");
+    }
+}
+
+#[test]
 fn a_signature_stays_behind_the_opt_record() {
     let mut message = query();
     let address = crate::RData::A([192, 0, 2, 1].into());
@@ -175,7 +241,7 @@ fn a_signature_stays_behind_the_opt_record() {
     let mut last = Writer::new();
     signature.encode(&mut last);
     assert!(wire.ends_with(&last.buf));
-    let opt = opt_head(UNFRAGMENTED_UDP_PAYLOAD, false, 0);
+    let opt = empty_opt(UNFRAGMENTED_UDP_PAYLOAD, false);
     let at = wire.len() - last.buf.len() - opt.len();
     assert_eq!(wire[at..at + opt.len()], opt);
     assert_eq!(sent(&message).additionals.len(), 2);
@@ -189,7 +255,7 @@ fn a_signature_stays_behind_the_opt_record() {
 
 #[test]
 fn an_opt_record_has_its_place_and_the_root_for_an_owner() {
-    let opt = opt_head(1232, false, 0);
+    let opt = empty_opt(1232, false);
     let holding = |section: usize, owner: &[u8]| {
         let mut wire = vec![0u8; 12];
         wire[section] = 1;
