@@ -1,8 +1,10 @@
-use super::*;
-use crate::config::edit::{rewrite_config_string_array, upstream_key, upstream_values};
-use crate::native::config::stable_resource_id;
-use crate::resolver::upstream::stats::upstreams_in_use;
 use onetdns_control::controls::Upstreams;
+use onetdns_resolver::upstream::stats::upstreams_in_use;
+
+use super::*;
+use crate::config::edit::{
+    rewrite_config_string_array, stable_resource_id, upstream_key, upstream_values,
+};
 
 impl Upstreams for ControlDeps {
     fn upstream_test(&self, body: &str) -> Result<String, String> {
@@ -50,7 +52,7 @@ impl Upstreams for ControlDeps {
                 "{{\"ok\":false,\"error\":{},\"rcode\":{},\"addr\":{}}}",
                 onetdns_core::json::escape(&format!(
                     "Upstream DNS server answered {}",
-                    native::rcode_str(onetdns_proto::ResponseCode(ans.header.rcode))
+                    onetdns_server::rcode_str(onetdns_proto::ResponseCode(ans.header.rcode))
                 )),
                 ans.header.rcode,
                 onetdns_core::json::escape(&addr_s)

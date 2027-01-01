@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use onetdns_forward::{Encryption, MIN_PATIENCE};
-use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::labels::MAX_NAME_LEN;
 use onetdns_proto::{DnsClass, Message, Name, Question, RecordType};
 
 use crate::trace::rtrace;

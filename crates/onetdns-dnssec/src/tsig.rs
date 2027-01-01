@@ -2,12 +2,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use zeroize::Zeroizing;
-
-use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::labels::MAX_NAME_LEN;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{DnsClass, Message, Name, ProtoError, RData, Record, RecordType, Writer};
+use sha2::Sha256;
+use zeroize::Zeroizing;
 
 pub const TSIG_TYPE: u16 = 250;
 

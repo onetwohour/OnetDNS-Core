@@ -6,7 +6,7 @@ use onetdns_tls::{handshake, Handshake, Level, Output, ServerConfig, TlsError};
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
 use super::keys::level_space;
-use super::limits::{StreamWindows, MAX_RETRY_TOKEN};
+use super::limits::StreamWindows;
 use super::queue::FrameQueue;
 use super::spaces::INITIAL;
 use super::{Connection, Role};
@@ -15,6 +15,7 @@ use crate::frame::Frame;
 use crate::params::TransportParams;
 use crate::protect::{PacketKeys, Suite};
 use crate::retry::verify_integrity;
+use crate::sizes::MAX_RETRY_TOKEN;
 
 #[derive(Default)]
 pub(super) struct Opening {

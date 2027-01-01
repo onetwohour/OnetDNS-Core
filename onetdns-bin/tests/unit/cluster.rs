@@ -1,12 +1,13 @@
 use super::*;
-use onetdns_core::test_scratch::ScratchDir;
+
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
 use onetdns_core::json::Json;
+use onetdns_core::test_scratch::ScratchDir;
 
+use crate::apply::HotConfigApply;
 use crate::config::edit::{json_to_raft_toml_literal, rewrite_config_kv, MAX_RAFT_VALUE_DEPTH};
-use crate::config::HotConfigApply;
 
 fn one<'a>(key: &'a str, value: Json<'a>) -> Vec<Field<'a>> {
     vec![(key.into(), value)]
@@ -134,7 +135,7 @@ fn a_change_may_name_every_shared_setting() {
     let dir = ScratchDir::new();
     let (_, context) = applying_to_file(&dir, "");
     let shared = onetdns_config::KEYS.iter().map(|key| key.name);
-    let shared = shared.filter(|name| !keys::node_local(name));
+    let shared = shared.filter(|name| !effects::node_local(name));
     let all: Vec<_> = shared.map(|name| (name.into(), Json::Null)).collect();
     context.after(&raft_command(all)).unwrap();
 }
@@ -767,10 +768,14 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
         state_path: PathBuf::new(),
     };
     let handle = RaftServer {
-        version: crate::update::VERSION,
+        version: onetdns_core::VERSION,
         listener,
         peers: HashMap::new(),
-        node: onetdns_cluster::RaftNode::new(1, vec![1], onetdns_cluster::Config::new(1 << 20)),
+        node: onetdns_cluster::RaftNode::new(
+            1,
+            vec![1],
+            onetdns_cluster::Config::new(1 << 20, onetdns_cluster::PART_BYTES),
+        ),
         tick: Duration::from_millis(10),
         secret: SECRET,
         seed: &identity.node_seed,

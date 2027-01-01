@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(windows)]
-use crate::os::service;
+use crate::service;
 use onetdns_control::controls::System;
 
 impl ControlDeps {
@@ -13,7 +13,7 @@ impl ControlDeps {
     }
 
     fn file_runs(&self) -> Result<(), String> {
-        crate::config::file_runs(self.config_path.as_deref(), &self.runtime_cfg.load())
+        crate::apply::file_runs(self.config_path.as_deref(), &self.runtime_cfg.load())
     }
 }
 
@@ -186,7 +186,7 @@ impl System for ControlDeps {
         let config = self.config_path.clone();
         let runtime = self.runtime_cfg.clone();
         start_update_job(&self.jobs, running, move |running| {
-            let file_runs = || crate::config::file_runs(config.as_deref(), &runtime.load());
+            let file_runs = || crate::apply::file_runs(config.as_deref(), &runtime.load());
             crate::update::task::install_release(
                 running,
                 &release,

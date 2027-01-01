@@ -3,8 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use onetdns_config::Config;
 use onetdns_edge::dnr::Instance;
 use onetdns_proto::Name;
-
-use crate::resolver::layers::DdrEndpoint;
+use onetdns_resolver::layers::{encrypted_endpoints, DdrEndpoint};
 
 /// Part of the edge services' identity, so a change restarts them.
 #[derive(Debug, PartialEq)]
@@ -87,59 +86,6 @@ fn listens_on(listen: &[IpAddr], addr: IpAddr, here: impl Fn(IpAddr) -> bool) ->
 /// Only an address this host has takes a bind.
 fn assigned_here(addr: IpAddr) -> bool {
     onetdns_core::udp::bind(SocketAddr::new(addr, 0)).is_ok()
-}
-
-/// Most widely supported first, so upgrades succeed more often.
-pub(crate) fn encrypted_endpoints(cfg: &Config) -> Vec<(DdrEndpoint, Vec<IpAddr>)> {
-    // RFC 9461 wants a URI template with the dns variable.
-    let dohpath = format!("{}{{?dns}}", cfg.doh_path);
-    let mut out: Vec<(DdrEndpoint, Vec<IpAddr>)> = Vec::new();
-    for (priority, alpn, addrs, path, ohttp) in [
-        (
-            1u16,
-            &["h2"][..],
-            &cfg.listen_doh,
-            Some(dohpath.clone()),
-            cfg.ohttp_gateway,
-        ),
-        (
-            2,
-            &["h3"][..],
-            &cfg.listen_doh3,
-            Some(dohpath),
-            cfg.ohttp_gateway,
-        ),
-        (3, &["dot"][..], &cfg.listen_dot, None, false),
-        (4, &["doq"][..], &cfg.listen_doq, None, false),
-    ] {
-        let transport = out.len();
-        for addr in addrs {
-            match out[transport..]
-                .iter_mut()
-                .find(|(endpoint, _)| endpoint.port == addr.port())
-            {
-                Some((_, ips)) => ips.push(addr.ip()),
-                None => out.push((
-                    DdrEndpoint {
-                        priority,
-                        alpn,
-                        port: addr.port(),
-                        dohpath: path.clone(),
-                        ohttp,
-                    },
-                    vec![addr.ip()],
-                )),
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn ddr_endpoints_from(cfg: &Config) -> Vec<DdrEndpoint> {
-    encrypted_endpoints(cfg)
-        .into_iter()
-        .map(|(endpoint, _)| endpoint)
-        .collect()
 }
 
 #[cfg(test)]

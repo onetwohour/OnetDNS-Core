@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
-use onetdns_proto::name::canonical_order;
-use onetdns_proto::walk::WireRecord;
+use onetdns_proto::labels::canonical_order;
+use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::{RData, RecordType};
 
 use super::layout::StoredRecord;

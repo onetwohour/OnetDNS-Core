@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::settings::ConfigError;
+use crate::error::ConfigError;
 use crate::toml::Value;
 
 pub type Units = &'static [(&'static str, u64)];

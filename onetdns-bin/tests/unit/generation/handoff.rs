@@ -1,93 +1,17 @@
 use super::*;
-use crate::generation::testing::Running;
-use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::test_sockets::free_addr;
-use testing::link;
 
-#[test]
-fn takes_only_the_matching_role_address_and_kind() {
-    let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let udp_addr = udp.local_addr().unwrap();
-    let tcp_addr = tcp.local_addr().unwrap();
-    let mut pool = SocketPool::default();
-    pool.put(SocketRole::Do53, udp_addr, ListeningSocket::Udp(udp));
-    pool.put(SocketRole::Dot, tcp_addr, ListeningSocket::Tcp(tcp));
-
-    assert!(pool.take_tcp(SocketRole::Do53, udp_addr).is_empty());
-    assert!(pool.take_udp(SocketRole::Doq, udp_addr).is_empty());
-    assert_eq!(pool.take_udp(SocketRole::Do53, udp_addr).len(), 1);
-    assert!(pool.take_udp(SocketRole::Do53, udp_addr).is_empty());
-    assert!(!pool.is_empty());
-    assert_eq!(pool.take_tcp(SocketRole::Dot, tcp_addr).len(), 1);
-    assert!(pool.is_empty());
-}
-
-#[test]
-fn an_offer_stands_until_it_is_taken() {
-    let links = Links::default();
-    assert!(!links.offered().is_raised());
-    links.offer(link().0);
-    assert!(links.offered().is_raised());
-    assert!(links.take_successor().is_some());
-    assert!(!links.offered().is_raised());
-}
-
-#[test]
-fn a_wait_ends_with_the_message_the_deadline_the_abort_or_the_other_side_leaving() {
-    let (successor, predecessor) = link();
-    successor
-        .send(FromPredecessor::Released(Carried::default()))
-        .unwrap();
-    assert!(matches!(
-        predecessor.recv(Instant::now() + Duration::from_secs(5), &[]),
-        Ok(FromPredecessor::Released(_))
-    ));
-
-    let started = Instant::now();
-    assert_eq!(
-        successor
-            .recv(Instant::now() + Duration::from_millis(50), &[])
-            .unwrap_err(),
-        LinkError::TimedOut
-    );
-    assert!(started.elapsed() < Duration::from_secs(1));
-    let stop = Signal::default();
-    let aborted = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(50));
-            stop.raise();
-        });
-        successor
-            .recv(Instant::now() + Duration::from_secs(30), &[&stop])
-            .unwrap_err()
-    });
-    assert_eq!(aborted, LinkError::Aborted);
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "신호에 깨어나지 않았습니다"
-    );
-
-    drop(predecessor);
-    assert_eq!(
-        successor
-            .recv(Instant::now() + Duration::from_secs(5), &[])
-            .unwrap_err(),
-        LinkError::Gone
-    );
-    assert_eq!(
-        successor
-            .send(FromPredecessor::Released(Carried::default()))
-            .unwrap_err(),
-        LinkError::Gone
-    );
-}
-
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::testing::{wait_until, QueryLoad};
+use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_sockets::free_addr;
+use onetdns_core::test_time::wait_until;
+
+use crate::generation::testing::Running;
+use crate::link::testing::link;
+use crate::link::Links;
+use crate::testing::QueryLoad;
 
 const OLD_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const NEW_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -220,7 +144,7 @@ impl AskingConnection {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut ask = move |id: u16| -> std::io::Result<()> {
-            let wire = crate::testing::query(id, "asking.handover.test");
+            let wire = onetdns_core::test_sockets::query(id, "asking.handover.test");
             let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
             framed.extend_from_slice(&wire);
             stream.write_all(&framed)?;
@@ -421,7 +345,7 @@ fn the_statistics_carry_over_to_the_successor() {
 #[test]
 fn the_upstream_statistics_carry_over_to_the_successor() {
     let dir = ScratchDir::new();
-    let upstream = crate::testing::upstream_answering(OLD_ANSWER);
+    let upstream = onetdns_core::test_sockets::upstream_answering(OLD_ANSWER);
     let _serial = one_at_a_time();
     let dns = free_addr();
     let text = format!(
@@ -431,7 +355,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
     let config_path = dir.join(crate::CONFIG_FILE_NAME);
     std::fs::write(&config_path, &text).unwrap();
     let config = || Config::from_toml_str(&text).unwrap();
-    let saved = crate::resolver::upstream::stats::upstream_stats_path(Some(&config_path)).unwrap();
+    let saved = onetdns_resolver::upstream::stats::upstream_stats_path(Some(&config_path)).unwrap();
 
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
@@ -440,7 +364,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
     wait_until(
         "the running generation did not save its upstream statistics",
         || {
-            crate::resolver::upstream::stats::load_upstream_stats(&saved)
+            onetdns_resolver::upstream::stats::load_upstream_stats(&saved)
                 .iter()
                 .any(|report| report.queries > 0)
         },
@@ -611,7 +535,7 @@ fn ask_dot(
         ..Default::default()
     };
     let mut conn = onetdns_tls::client_handshake(&mut socket, client).unwrap();
-    let wire = crate::testing::query(7, "dot.handover.test");
+    let wire = onetdns_core::test_sockets::query(7, "dot.handover.test");
     let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
     framed.extend_from_slice(&wire);
     conn.write_app(&mut socket, &framed).unwrap();
@@ -665,90 +589,4 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
     );
 
     new.stop().expect("the successor failed");
-}
-
-fn part(
-    failures: usize,
-) -> (
-    RestartSlot,
-    RestartHook,
-    Arc<std::sync::atomic::AtomicUsize>,
-) {
-    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = starts.clone();
-    let hook: RestartHook = Arc::new(move |_: &Config| {
-        if counted.fetch_add(1, Ordering::SeqCst) < failures {
-            Err("the port is still held".to_string())
-        } else {
-            Ok(())
-        }
-    });
-    (Arc::default(), hook, starts)
-}
-
-fn due_now(exclusive: &Exclusive) -> Duration {
-    let mut stalled = exclusive.stalled.lock_recover();
-    let waiting = stalled.as_mut().expect("다시 시도할 기능이 없습니다");
-    waiting.due = Instant::now();
-    waiting.wait
-}
-
-#[test]
-fn a_failed_handoff_restarts_every_exclusive_part_and_retries_the_failed_ones() {
-    let mut exclusive = Exclusive::new(GenerationJobs::new(Default::default()), true);
-    let (failing, hook, failing_starts) = part(2);
-    assert!(!exclusive.install_restart_only(&failing, hook));
-    let (later, hook, later_starts) = part(0);
-    assert!(!exclusive.install_restart_only(&later, hook));
-    let runtime = SnapshotCell::from_pointee(Config::default());
-    let starts = || failing_starts.load(Ordering::SeqCst);
-
-    exclusive.restart(&runtime.load());
-    assert_eq!(
-        later_starts.load(Ordering::SeqCst),
-        1,
-        "앞 기능이 실패하자 뒤 기능을 다시 띄우지 않았습니다"
-    );
-    if let Some(waiting) = exclusive.stalled.lock_recover().as_mut() {
-        waiting.due = Instant::now() + Duration::from_secs(3_600);
-    }
-    let wait = FIRST_RETRY;
-    let next = exclusive.retry(&runtime).unwrap();
-    assert!(next > Instant::now() + wait);
-    assert_eq!(starts(), 1, "기다리는 시간이 지나기 전에 다시 시도했습니다");
-
-    assert_eq!(due_now(&exclusive), wait);
-    let applying = crate::config::runtime_config_update_lock().lock_recover();
-    let put_off = exclusive.retry(&runtime).unwrap();
-    assert!(Instant::now() < put_off && put_off <= Instant::now() + wait);
-    assert_eq!(starts(), 1, "설정을 적용하는 중에 다시 시도했습니다");
-    drop(applying);
-    wait_until(
-        "실패한 기능을 다시 시도하지 않았습니다",
-        || {
-            exclusive.retry(&runtime);
-            starts() == 2
-        },
-    );
-    assert_eq!(
-        due_now(&exclusive),
-        FIRST_RETRY * 2,
-        "다시 실패한 기능의 기다림이 늘지 않았습니다"
-    );
-    wait_until(
-        "한 번 더 실패한 기능을 다시 시도하지 않았습니다",
-        || {
-            exclusive.retry(&runtime);
-            starts() == 3
-        },
-    );
-    assert!(
-        exclusive.stalled.lock_recover().is_none(),
-        "다시 띄운 기능을 계속 다시 시도합니다"
-    );
-    assert_eq!(
-        later_starts.load(Ordering::SeqCst),
-        1,
-        "이미 띄운 기능을 다시 시도했습니다"
-    );
 }

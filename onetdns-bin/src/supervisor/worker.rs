@@ -2,13 +2,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::error::BoxResult;
 use onetdns_core::signal::Signal;
-use onetdns_core::MutexExt;
+use onetdns_core::{anyhow, MutexExt};
 
 use super::channel::{self, Reply, Start};
+use super::command::CHANNEL_ENV;
+use super::policy::room_for_successor;
 use super::{sys, Joined};
-use crate::error::BoxResult;
-use crate::generation::handoff::{wire, Link, Links};
+use crate::link::{wire, Link, Links};
+use crate::os::usage;
+use crate::update::launch::{Requested, Successor};
 
 /// The predecessor introduces itself as soon as it gets the link.
 const INTRODUCTION_WAIT: Duration = Duration::from_secs(30);
@@ -18,7 +22,7 @@ static HANDING_OVER: AtomicBool = AtomicBool::new(false);
 
 /// On Linux call it before starting threads.
 pub fn join(links: &Arc<Links>) -> BoxResult<Joined> {
-    if std::env::var_os(channel::CHANNEL_ENV).is_none() {
+    if std::env::var_os(CHANNEL_ENV).is_none() {
         return Ok(Joined::default());
     }
     sys::prepare_worker()?;
@@ -31,11 +35,11 @@ pub fn join(links: &Arc<Links>) -> BoxResult<Joined> {
         Start::Successor(stream) => {
             let key =
                 wire::introduced(&stream, Instant::now() + INTRODUCTION_WAIT).map_err(|error| {
-                    crate::anyhow!(format!(
+                    anyhow!(format!(
                         "The running version did not introduce itself: {error}"
                     ))
                 })?;
-            onetdns_control::adopt_credential_key(&key).map_err(|error| crate::anyhow!(error))?;
+            onetdns_control::adopt_credential_key(&key).map_err(|error| anyhow!(error))?;
             let released = sys::until_released(&stream)?;
             *links.predecessor.lock_recover() = Some(Link::over(stream));
             Some(released)
@@ -58,17 +62,18 @@ pub fn join(links: &Arc<Links>) -> BoxResult<Joined> {
     })
 }
 
-pub(crate) enum Requested {
-    Linked,
-    Cancelled,
-    Unavailable(String),
+pub fn successor() -> Successor {
+    Successor {
+        fits: successor_fits,
+        request: request_successor,
+    }
 }
 
-pub(crate) fn successor_fits() -> bool {
-    super::room_for_successor(sys::own_memory()).is_ok()
+fn successor_fits() -> bool {
+    room_for_successor(usage::own_memory()).is_ok()
 }
 
-pub(crate) fn request_successor() -> Requested {
+fn request_successor() -> Requested {
     HANDING_OVER.store(true, Ordering::Release);
     let stream = match channel::request_successor() {
         Ok(Reply::Link(stream)) => stream,

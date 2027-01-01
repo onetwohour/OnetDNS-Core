@@ -4,8 +4,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use onetdns_proto::canonical::{same_owner, same_rrset};
-use onetdns_proto::name::{shared_suffix_len, split_name};
-use onetdns_proto::walk::WireRecord;
+use onetdns_proto::labels::{shared_suffix_len, split_name};
+use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 use super::Zone;

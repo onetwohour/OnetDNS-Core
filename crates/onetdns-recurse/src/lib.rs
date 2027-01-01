@@ -1,4 +1,5 @@
 mod alias;
+mod chain;
 mod exchange;
 mod infra;
 mod keys;
@@ -15,7 +16,7 @@ mod ttl;
 mod validate;
 mod walk;
 
-pub use resolve::{NameServers, Resolved, MAX_TOTAL_QUERIES};
+pub use reactor::{NameServers, Resolved};
 pub use settings::default_roots;
 pub use validate::{validation_bogus_total, VALIDATION_BOGUS_TOTAL};
 
@@ -28,6 +29,9 @@ use onetdns_proto::Name;
 use infra::{InfraKey, InfraStat};
 use keys::{DnskeyEntry, ValidatedKeyEntry};
 use nameservers::{DelegationEntry, NsAddrEntry};
+
+/// Against NXNSAttack, about twice the normal worst case.
+pub const MAX_TOTAL_QUERIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecurseError {

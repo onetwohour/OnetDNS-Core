@@ -1,5 +1,5 @@
+use crate::entries::{UpdatePolicyRule, WhenDown};
 use crate::keys::Config;
-use crate::settings::entries::{UpdatePolicyRule, WhenDown};
 
 #[test]
 fn policy_suffixes_are_domain_names() {

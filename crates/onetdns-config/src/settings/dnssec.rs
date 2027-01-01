@@ -1,8 +1,8 @@
 use onetdns_dnssec::MAX_NSEC3_ITERATIONS;
 
-use super::choices::BackendKind;
-use super::formats::valid_dns_name;
-use super::load::ConfigError;
+use crate::choices::BackendKind;
+use crate::error::ConfigError;
+use crate::formats::valid_dns_name;
 use crate::keys::Config;
 
 impl Config {

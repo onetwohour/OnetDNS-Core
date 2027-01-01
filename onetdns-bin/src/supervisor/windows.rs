@@ -11,14 +11,16 @@ use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use onetdns_core::anyhow;
+use onetdns_core::error::{BoxResult, Context};
 use onetdns_core::signal::Signal;
 
-use super::channel::CHANNEL_ENV;
-use super::supervise::{Worker, WorkerCommand};
-use crate::error::{BoxResult, Context};
-use crate::generation::handoff::wire::{self, Frame, Reader, Stream, Writer};
-use crate::generation::handoff::LinkError;
+use super::command::{WorkerCommand, CHANNEL_ENV};
+use crate::link::wire::{self, Frame, Reader, Stream, Writer};
+use crate::link::LinkError;
+use crate::os::usage;
 use crate::tui::ChildConsole;
+use crate::update::launch::UPDATE_EXIT_CODE;
 
 const STOP_ENV: &str = "ONETDNS_SUPERVISOR_STOP";
 /// As std's `Child::kill` uses.
@@ -120,43 +122,6 @@ mod win32 {
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() == 144);
 
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct MEMORYSTATUSEX {
-        pub dwLength: u32,
-        pub dwMemoryLoad: u32,
-        pub ullTotalPhys: u64,
-        pub ullAvailPhys: u64,
-        pub ullTotalPageFile: u64,
-        pub ullAvailPageFile: u64,
-        pub ullTotalVirtual: u64,
-        pub ullAvailVirtual: u64,
-        pub ullAvailExtendedVirtual: u64,
-    }
-
-    /// 100-nanosecond intervals.
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct FILETIME {
-        pub dwLowDateTime: u32,
-        pub dwHighDateTime: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct PROCESS_MEMORY_COUNTERS {
-        pub cb: u32,
-        pub PageFaultCount: u32,
-        pub PeakWorkingSetSize: usize,
-        pub WorkingSetSize: usize,
-        pub QuotaPeakPagedPoolUsage: usize,
-        pub QuotaPagedPoolUsage: usize,
-        pub QuotaPeakNonPagedPoolUsage: usize,
-        pub QuotaNonPagedPoolUsage: usize,
-        pub PagefileUsage: usize,
-        pub PeakPagefileUsage: usize,
-    }
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GetCurrentProcess() -> HANDLE;
@@ -220,19 +185,6 @@ mod win32 {
             length: u32,
         ) -> i32;
         pub fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
-        pub fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> i32;
-        pub fn K32GetProcessMemoryInfo(
-            process: HANDLE,
-            counters: *mut PROCESS_MEMORY_COUNTERS,
-            size: u32,
-        ) -> i32;
-        pub fn GetProcessTimes(
-            process: HANDLE,
-            creation: *mut FILETIME,
-            exit: *mut FILETIME,
-            kernel: *mut FILETIME,
-            user: *mut FILETIME,
-        ) -> i32;
     }
 }
 
@@ -295,14 +247,12 @@ impl Process {
     }
 }
 
-pub(super) fn wait(stop: &Signal, workers: &[&Worker], time: Duration) {
-    let open = workers.iter().filter(|worker| worker.open);
-    let open: Vec<&Stream> = open.map(|worker| &worker.channel).collect();
-    let processes = workers
+pub(super) fn wait(stop: &Signal, open: &[&Stream], processes: &[&Process], time: Duration) {
+    let processes: Vec<_> = processes
         .iter()
-        .map(|worker| worker.process.handle.as_handle());
-    let processes: Vec<_> = processes.collect();
-    wire::wait_for(&[stop], &open, &processes, time);
+        .map(|process| process.handle.as_handle())
+        .collect();
+    wire::wait_for(&[stop], open, &processes, time);
 }
 
 fn wait_status(process: &OwnedHandle) -> io::Result<ExitStatus> {
@@ -332,7 +282,7 @@ fn wait_for(process: &OwnedHandle, milliseconds: u32) -> io::Result<Option<ExitS
 pub(super) fn worker_image() -> BoxResult<PathBuf> {
     crate::update::install::current()
         .map(|install| install.path().to_path_buf())
-        .map_err(|reason| crate::anyhow!(reason))
+        .map_err(|reason| anyhow!(reason))
 }
 
 pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
@@ -659,48 +609,12 @@ fn push_quoted(line: &mut Vec<u16>, arg: &OsStr) {
 }
 
 pub(super) fn memory(current: &Process) -> Option<(u64, u64)> {
-    memory_of(raw(&current.handle))
+    usage::memory_of(raw(&current.handle))
 }
 
-pub(crate) fn own_memory() -> Option<(u64, u64)> {
-    // SAFETY: Takes no arguments; the pseudo handle needs no closing.
-    memory_of(unsafe { win32::GetCurrentProcess() })
-}
-
-pub(crate) fn own_cpu_time() -> Option<std::time::Duration> {
-    let mut times: [win32::FILETIME; 4] = Default::default();
-    let [creation, exit, kernel, user] = &mut times;
-    // SAFETY: The pseudo handle needs no closing, and each pointer is valid for one FILETIME.
-    let ok =
-        unsafe { win32::GetProcessTimes(win32::GetCurrentProcess(), creation, exit, kernel, user) };
-    if ok == 0 {
-        return None;
-    }
-    let ticks = |time: &win32::FILETIME| {
-        u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
-    };
-    let total = ticks(kernel).saturating_add(ticks(user));
-    Some(std::time::Duration::from_nanos(total.saturating_mul(100)))
-}
-
-fn memory_of(process: win32::HANDLE) -> Option<(u64, u64)> {
-    let mut status = win32::MEMORYSTATUSEX {
-        dwLength: std::mem::size_of::<win32::MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `status` is sized as dwLength says.
-    if unsafe { win32::GlobalMemoryStatusEx(&raw mut status) } == 0 {
-        return None;
-    }
-    let mut counters = win32::PROCESS_MEMORY_COUNTERS {
-        cb: std::mem::size_of::<win32::PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `counters` is sized as cb says, and the process handle is open.
-    if unsafe { win32::K32GetProcessMemoryInfo(process, &raw mut counters, counters.cb) } == 0 {
-        return None;
-    }
-    Some((status.ullAvailPhys, counters.WorkingSetSize as u64))
+/// One that is ended exits with the code its killer chose.
+pub(super) fn was_killed(status: ExitStatus) -> bool {
+    !matches!(status.code(), Some(0 | UPDATE_EXIT_CODE))
 }
 
 /// Codes of a crash are NTSTATUS values, best read in hexadecimal.
@@ -775,7 +689,7 @@ pub(super) fn adopt(named: &str) -> BoxResult<Stream> {
         .parse::<u32>()
         .ok()
         .and_then(|handle| owned_pipe(handle as win32::HANDLE))
-        .ok_or_else(|| crate::anyhow!(format!("{named} does not name a supervisor channel handle")))
+        .ok_or_else(|| anyhow!(format!("{named} does not name a supervisor channel handle")))
 }
 
 pub(super) fn prepare_worker() -> BoxResult<()> {
@@ -787,9 +701,7 @@ pub(super) fn prepare_worker() -> BoxResult<()> {
         .to_str()
         .and_then(|text| text.parse::<u32>().ok())
         .filter(|handle| *handle != 0)
-        .ok_or_else(|| {
-            crate::anyhow!("The supervisor named a stop event this version cannot use")
-        })?;
+        .ok_or_else(|| anyhow!("The supervisor named a stop event this version cannot use"))?;
     // SAFETY: the supervisor named this event for this process alone.
     let event = unsafe { owned(handle as win32::HANDLE) };
     // SAFETY: Changes a flag of the handle just taken.
@@ -849,8 +761,8 @@ pub(super) fn supersede() -> String {
     );
     match started.and_then(|(process, _)| wait_status(&process)) {
         Ok(status) => {
-            if let Some(console) = &console {
-                console.child_exited(status);
+            if let Some(console) = console.filter(|_| was_killed(status)) {
+                console.restore();
             }
             std::process::exit(status.code().unwrap_or(1))
         }

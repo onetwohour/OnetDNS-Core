@@ -1,5 +1,7 @@
 use super::*;
+
 use onetdns_config::{Config, OhttpRelay};
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_forward::odoh::PublicConfig;
 use onetdns_forward::ohttp::KeyConfig;
 use onetdns_proto::{Name, RecordType};
@@ -7,6 +9,7 @@ use onetdns_tls::hpke::PrivateKey;
 use onetdns_tls::TrustStore;
 
 use crate::transport::testing::{answer_in_bhttp, doh_in_bhttp};
+use crate::CONFIG_FILE_NAME;
 
 const PEER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 9);
 
@@ -215,4 +218,19 @@ fn a_gateway_says_inside_the_encapsulation_what_a_target_says_outside() {
     };
     let damaged = text(damaged);
     assert!(damaged.starts_with("HTTP/1.1 400 "), "{damaged}");
+}
+
+#[test]
+fn the_target_and_the_gateway_each_keep_a_key_of_their_own() {
+    let dir = ScratchDir::new();
+    let config_path = dir.join(CONFIG_FILE_NAME);
+    let keys = || {
+        let target = load_or_create_odoh_target(Some(&config_path)).unwrap();
+        let gateway = load_or_create_ohttp_gateway(Some(&config_path)).unwrap();
+        [target.public_key(), gateway.public_key()]
+    };
+    let first = keys();
+    assert_ne!(first[0], first[1]);
+    assert!(dir.join("odoh-target.key").exists() && dir.join("ohttp-gateway.key").exists());
+    assert_eq!(keys(), first);
 }

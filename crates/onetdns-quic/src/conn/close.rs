@@ -2,11 +2,11 @@ use onetdns_tls::aead::TAG_LEN;
 use onetdns_tls::TlsError;
 
 use super::error::{QuicError, APPLICATION_ERROR};
-use super::limits::{close_reason_room, MIN_INITIAL_DATAGRAM, PN_LEN};
 use super::spaces::{APP, HANDSHAKE, INITIAL};
 use super::{Connection, Role};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype};
+use crate::sizes::{close_reason_room, MIN_INITIAL_DATAGRAM, PN_LEN};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerClose {

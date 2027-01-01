@@ -2,7 +2,7 @@ use onetdns_core::Transport;
 use onetdns_proto::Name;
 
 use super::record::{encode, Entry, EventDiag, ACTION};
-use crate::metrics::Action;
+use crate::action::Action;
 
 pub(super) fn batch(first_id: u64, count: u64) -> Vec<u8> {
     let mut out = Vec::new();

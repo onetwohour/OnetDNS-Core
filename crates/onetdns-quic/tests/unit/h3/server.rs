@@ -1,4 +1,8 @@
 use super::*;
+
+use onetdns_http2::media::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
+use onetdns_http2::HttpResponse;
+
 use crate::h3::frames::{FRAME_DATA, FRAME_HEADERS};
 use crate::h3::testing::{
     encoded_headers, fields_of, frames_in, fresh, h3_pair, h3_pair_with_server_tp, h3_params,
@@ -7,8 +11,6 @@ use crate::h3::testing::{
 use crate::h3::{H3_NO_ERROR, H3_REQUEST_CANCELLED};
 use crate::params::TransportParams;
 use crate::testing::unfinished_head;
-use onetdns_http2::server::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
-use onetdns_http2::HttpResponse;
 
 impl H3Connection {
     pub(crate) fn take_requests(&mut self) -> Vec<(u64, Vec<u8>)> {

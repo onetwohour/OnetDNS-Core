@@ -1,5 +1,6 @@
 use super::*;
-use crate::name::MAX_NAME_LEN;
+
+use crate::labels::MAX_NAME_LEN;
 use crate::{Edns, Message, Name, RData, Reader, Record};
 
 fn answer() -> Message {

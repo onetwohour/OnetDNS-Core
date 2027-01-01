@@ -1,39 +1,10 @@
-use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use onetdns_core::poll::Poller;
 use onetdns_proto::{Message, Name, Record, RecordType};
 
-use crate::reactor::Reactor;
-use crate::walk::ZoneStep;
+use crate::reactor::{Reactor, Resolved};
 use crate::{RecurseError, Recursor};
-
-/// Against NXNSAttack, about twice the normal worst case.
-pub const MAX_TOTAL_QUERIES: usize = 256;
-
-/// Each keeps the ones above it waiting. PowerDNS looks this deep and BIND less.
-pub(crate) const MAX_NS_DEPTH: usize = 16;
-
-#[derive(Clone)]
-pub struct Resolved {
-    pub message: Message,
-    pub servers: NameServers,
-    pub answered_by: Option<SocketAddr>,
-}
-
-#[derive(Clone)]
-pub struct NameServers(pub(crate) Vec<ZoneStep>);
-
-impl NameServers {
-    pub fn names(&self) -> impl Iterator<Item = &Name> {
-        self.0.iter().flat_map(|step| &step.ns_names)
-    }
-
-    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        let servers = self.0.iter().flat_map(|step| &step.servers);
-        servers.map(|server| server.ip())
-    }
-}
 
 impl Recursor {
     fn run(

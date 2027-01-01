@@ -7,9 +7,10 @@ use onetdns_core::poll::{Interest, Watch, WAITER};
 use onetdns_core::tcp::DRAIN_IDLE;
 
 use super::output::Output;
-use super::queries::{Turn, Use};
-use super::{Common, Context, Engine};
-use crate::stream::inbox::{Left, Then};
+use super::Common;
+use crate::stream::answers::{Left, Then};
+use crate::stream::queries::{Turn, Use};
+use crate::stream::round::{Context, Engine};
 use crate::stream::{Next, Received, Session};
 
 pub(super) struct Tcp {

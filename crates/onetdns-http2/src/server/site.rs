@@ -1,8 +1,9 @@
 use super::oblivious::{oblivious, Oblivious};
 use super::target::{get_dns_param, match_doh_path};
 use super::web::{serves_dns, Web, WebRequest};
-use super::{AppResponse, Media, STATUS_BAD_REQUEST};
+use super::{AppResponse, STATUS_BAD_REQUEST};
 use crate::line::Method;
+use crate::media::Media;
 use crate::scratch;
 
 pub trait Site {

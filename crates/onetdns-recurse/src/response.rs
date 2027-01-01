@@ -1,7 +1,5 @@
+use onetdns_proto::alias::next_alias;
 use onetdns_proto::{DnsClass, Message, Name, Question, RData, Record, RecordType, ResponseCode};
-
-use crate::alias::{cname_owner_is_valid, cname_target, dname_rewrite};
-use crate::walk::NextQuery;
 
 pub(crate) fn is_within(name: &Name, zone: &Name) -> bool {
     name.ends_with_ignore_case(zone)
@@ -52,31 +50,6 @@ pub(crate) fn referral_servers(resp: &Message, zone: &Name) -> Vec<Name> {
             _ => None,
         });
     servers.collect()
-}
-
-/// RFC 9156: a server of both parent and child answers from the child, which is a cut too.
-pub(crate) fn answer_zone_cut(resp: &Message, plan: &NextQuery, zone: &Name) -> Option<Vec<Name>> {
-    if plan.is_final
-        || plan.mtype != RecordType::NS
-        || resp.header.rcode != ResponseCode::NoError.0
-        || !resp.header.authoritative
-        || !is_closer(&plan.mname, zone)
-    {
-        return None;
-    }
-    let ns: Vec<Name> = resp
-        .answers
-        .iter()
-        .filter_map(|record| match &record.rdata {
-            RData::Ns(target)
-                if record.class == DnsClass::IN && record.name.eq_ignore_case(&plan.mname) =>
-            {
-                Some(target.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    (!ns.is_empty()).then_some(ns)
 }
 
 /// The signer of the RRSIGs or the owner of the SOA names the zone that answered.
@@ -159,15 +132,11 @@ fn has_relevant_soa(resp: &Message, qname: &Name, zone: &Name) -> bool {
         })
 }
 
-fn has_relevant_alias(resp: &Message, qname: &Name) -> bool {
-    cname_target(resp, qname).is_some() || dname_rewrite(resp, qname).is_some()
-}
-
 pub(crate) fn is_relevant_positive(resp: &Message, qname: &Name, qtype: RecordType) -> bool {
     resp.header.rcode == ResponseCode::NoError.0
         && resp.header.authoritative
-        && cname_owner_is_valid(resp, qname)
-        && (has_direct_qtype_answer(resp, qname, qtype) || has_relevant_alias(resp, qname))
+        && next_alias(qname, DnsClass::IN, &resp.answers)
+            .is_ok_and(|alias| alias.is_some() || has_direct_qtype_answer(resp, qname, qtype))
 }
 
 /// Any server's NXDOMAIN without AA could delete arbitrary names.

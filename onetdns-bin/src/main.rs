@@ -1,27 +1,21 @@
-#[macro_use]
-mod error;
-mod atomic_file;
-mod cache;
+mod apply;
 mod cli;
 mod cluster;
 mod config;
 mod control_api;
 mod edge;
-mod filters;
 mod generation;
-mod native;
+mod link;
 mod os;
-mod resolver;
+mod service;
 mod supervisor;
 #[cfg(test)]
 #[path = "../tests/unit/testing/mod.rs"]
 mod testing;
-mod threads;
 mod tls_material;
 mod transport;
 mod tui;
 mod update;
-mod zones;
 
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -29,8 +23,9 @@ use cli::commands::{check_config, gen_passwd, list_services, print_licenses, que
 use cli::ctl::{ctl_add, ctl_reload, ctl_stats, ctl_top};
 use cli::{parse_args, Command};
 use config::auto::existing_auto_config;
-use error::BoxResult;
 use generation::serve_directly;
+use onetdns_core::anyhow;
+use onetdns_core::error::BoxResult;
 use tls_material::gen_cert;
 
 #[cfg(all(target_os = "linux", target_env = "musl", not(test)))]
@@ -38,9 +33,6 @@ use tls_material::gen_cert;
 /// The allocator of static builds contends as threads grow.
 static GLOBAL_ALLOC: onetdns_core::talloc::ThreadCachedSystem =
     onetdns_core::talloc::ThreadCachedSystem;
-
-/// Crate names cannot use it: mixed case trips `non_snake_case`.
-pub(crate) const PRODUCT_NAME: &str = "OnetDNS";
 
 pub(crate) const CONFIG_FILE_NAME: &str = "OnetDNS.toml";
 
@@ -68,7 +60,7 @@ fn main() -> BoxResult<()> {
 
     let mut rng_probe = [0u8; 32];
     onetdns_core::try_fill_random(&mut rng_probe).map_err(|error| {
-        crate::anyhow!("The operating system secure random source is unavailable: {error}")
+        anyhow!("The operating system secure random source is unavailable: {error}")
     })?;
 
     #[cfg(windows)]
@@ -76,7 +68,7 @@ fn main() -> BoxResult<()> {
         action: cli::ServiceAction::Run { config },
     } = &cmd
     {
-        return os::service::run_dispatcher(config.clone());
+        return service::run_dispatcher(config.clone());
     }
 
     match cmd {
@@ -113,7 +105,7 @@ fn main() -> BoxResult<()> {
         Command::Check { config } => check_config(config.or_else(existing_auto_config)),
         Command::Update { action, config } => {
             let config = config.or_else(existing_auto_config);
-            update::task::run_cli(action, config.as_deref()).map_err(|error| crate::anyhow!(error))
+            cli::commands::update(action, config.as_deref()).map_err(|error| anyhow!(error))
         }
         Command::Top { ctl } => ctl_top(&ctl),
         Command::Services => list_services(),

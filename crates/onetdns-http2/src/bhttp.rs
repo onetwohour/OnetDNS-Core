@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
+use crate::media::{Media, MAX_DNS_MESSAGE};
 use crate::server::{
-    get_dns_param, Content, DohCacheControl, Media, ALLOWED_METHODS, MAX_DNS_MESSAGE,
-    STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
-    STATUS_UNSUPPORTED_MEDIA_TYPE,
+    get_dns_param, Content, DohCacheControl, ALLOWED_METHODS, STATUS_BAD_GATEWAY,
+    STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use crate::{decimal, token_byte, valid_field_value, Fields, Method};
 

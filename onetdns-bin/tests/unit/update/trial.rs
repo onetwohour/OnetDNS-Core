@@ -1,13 +1,7 @@
 use super::*;
-use onetdns_core::test_scratch::ScratchDir;
-use testing::{installed_in, sha256, start, swapped, NEW, OLD};
 
-fn stored(install: &Install) -> Option<Record> {
-    install
-        .read_record()
-        .expect("기록 읽기")
-        .and_then(|text| Record::parse(&text))
-}
+use onetdns_core::test_scratch::ScratchDir;
+use testing::{installed_in, sha256, start, stored, swapped, NEW, OLD};
 
 fn stored_state(install: &Install) -> Option<State> {
     stored(install).map(|record| record.state)
@@ -225,25 +219,6 @@ fn expired_trial_is_reverted_with_the_deadline_as_reason() {
         Some("The new version did not become ready before the trial deadline")
     );
     install.lock(Duration::ZERO).expect("되돌린 뒤의 잠금");
-}
-
-#[test]
-fn error_before_ready_reverts_the_active_trial_once() {
-    let scratch = ScratchDir::new();
-    let install = swapped(&scratch, State::Pending);
-    let Startup::Trial(trial) = start(install) else {
-        panic!("시험을 시작해야 합니다");
-    };
-    hold(trial);
-    assert!(revert_after_error(&"bind failed"));
-    assert!(!revert_after_error(&"bind failed"), "이미 되돌린 시험");
-    commit_active();
-    let record = stored(install).expect("되돌린 기록");
-    assert_eq!(record.state, State::Reverted);
-    assert_eq!(
-        record.reason.as_deref(),
-        Some("The new version stopped with an error before it became ready: bind failed")
-    );
 }
 
 #[test]

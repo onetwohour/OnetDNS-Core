@@ -7,9 +7,9 @@ use onetdns_core::test_sockets::udp_server;
 use onetdns_dnssec::sign::{sign_zone, SignAlgorithm, ZoneSigner};
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
+use crate::chain::ZoneStep;
 use crate::keys::{DsEvidence, ValidatedKeyEntry, ZoneTrust};
 use crate::ttl::TtlLifetime;
-use crate::walk::ZoneStep;
 use crate::Recursor;
 
 #[global_allocator]

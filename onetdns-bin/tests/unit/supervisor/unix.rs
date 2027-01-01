@@ -1,4 +1,7 @@
 use super::*;
+
+use onetdns_core::test_time::WAIT;
+
 use crate::supervisor::channel::LINK;
 
 /// The standard library does not reap a child it drops.
@@ -11,20 +14,28 @@ impl From<std::process::Child> for Process {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
-fn memory_figures_are_read_in_kib() {
-    let meminfo = "MemTotal:       16318500 kB\nMemAvailable:    9841224 kB\n";
-    assert_eq!(kib(meminfo, "MemAvailable:"), Some(9_841_224));
-    assert_eq!(kib(meminfo, "MemFree:"), None);
-    assert_eq!(kib("VmRSS:\t  51200 kB\n", "VmRSS:"), Some(51_200));
-    assert_eq!(kib("VmRSS:\t  51200 MB\n", "VmRSS:"), None);
+fn only_a_signal_kills_a_child() {
+    use std::os::unix::process::ExitStatusExt;
+    assert!(was_killed(ExitStatus::from_raw(libc::SIGKILL)));
+    assert!(!was_killed(ExitStatus::from_raw(1 << 8)));
+}
+
+fn this_process() -> Process {
+    Process {
+        pid: std::process::id() as libc::pid_t,
+    }
+}
+
+#[test]
+fn a_process_without_a_channel_is_not_waited_for_long() {
+    let started = std::time::Instant::now();
+    wait(&Signal::default(), &[], &[&this_process()], WAIT);
+    assert!(started.elapsed() < WAIT);
 }
 
 #[test]
 fn a_link_is_the_one_descriptor_of_its_frame() {
-    let us = Process {
-        pid: std::process::id() as libc::pid_t,
-    };
+    let us = this_process();
     let (ours, _) = UnixStream::pair().unwrap();
     let link = with_stream(LINK, ours, &us, &us).unwrap();
     assert_eq!((link.payload.len(), link.fds.len()), (0, 1));

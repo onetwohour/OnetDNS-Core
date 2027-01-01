@@ -1,50 +1,30 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use onetdns_core::admission::{ConnectionGuard, ConnectionLimiter};
-use onetdns_core::memory::Share;
-use onetdns_core::poll::Poller;
-use onetdns_proto::Writer;
-
-use super::batch::Outgoing;
-use super::datagram::Route;
-use super::inbox::{Accepted, Then};
-use super::networks::Network;
-use super::spare::Spares;
-use super::{Listener, Next, Session};
-use crate::{Lane, Now, Tag};
-
 mod output;
-mod queries;
 mod tcp;
 #[cfg(any(test, feature = "test-session"))]
 mod test_session;
 mod udp;
 
-pub(super) use queries::Turn;
-pub use queries::{Asked, Queries};
-use queries::{InFlight, Use};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use onetdns_core::admission::ConnectionGuard;
+use onetdns_core::memory::Share;
 use tcp::Tcp;
-#[cfg(any(test, feature = "test-session"))]
-pub use test_session::{answer_with, Answering, EachQuery, TestQueries, TestSession};
+
+use super::answers::Then;
+use super::datagram::Route;
+use super::inbox::Accepted;
+use super::networks::Network;
+use super::queries::{InFlight, Queries, Turn, Use};
+use super::round::{Context, Engine};
+use super::{Listener, Next, Session};
+use crate::Tag;
+
 pub(super) use udp::Udp;
 
-pub(super) struct Engine<'a> {
-    pub lane: Box<dyn Lane + 'a>,
-    pub writer: Writer,
-}
-
-pub(super) struct Context<'a> {
-    pub poller: &'a Poller,
-    pub spares: &'a Arc<Spares>,
-    pub connections: &'a Arc<ConnectionLimiter>,
-    pub out: Vec<u8>,
-    pub landed: Vec<u8>,
-    pub outgoing: Outgoing,
-    pub now: Now,
-    pub idle: Option<Duration>,
-}
+#[cfg(any(test, feature = "test-session"))]
+pub use test_session::{answer_with, Answering, EachQuery, TestQueries, TestSession};
 
 /// Dropped in field order, so its socket closes before its place is free.
 pub(super) struct Connection {

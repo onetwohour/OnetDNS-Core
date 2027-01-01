@@ -5,9 +5,9 @@ use onetdns_proto::{Name, RecordType};
 
 use super::place::{Accum, Kind, Placement};
 use crate::engine::{
-    normalize_str, ClientAction, ClientCond, ClientRule, RegexAction, RewriteException,
-    RewriteValue, TypeSet,
+    ClientAction, ClientCond, ClientRule, RegexAction, RewriteException, RewriteValue, TypeSet,
 };
+use crate::names::normalize_str;
 use crate::regex::RegexSet;
 
 fn split_mods(s: &str) -> (&str, Vec<&str>) {

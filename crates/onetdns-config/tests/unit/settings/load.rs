@@ -1,5 +1,6 @@
 use super::*;
-use crate::settings::choices::{EcsMode, UpstreamStrategy};
+
+use crate::choices::{EcsMode, UpstreamStrategy};
 
 #[test]
 fn removed_udp_worker_overlap_is_rejected() {

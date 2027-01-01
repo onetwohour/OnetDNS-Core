@@ -1,139 +1,39 @@
 mod stream;
 
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::instant_after;
 use onetdns_core::poll::{AsSocket, Interest, Pipe, Poller, Watch, WAITER};
 use onetdns_core::timers::Timers;
-use onetdns_core::upstream::{self, left};
-use onetdns_core::{Hashed, HashedMap};
-use onetdns_http2::ObliviousMedia;
+use onetdns_core::upstream::{left, IdleSockets};
+use onetdns_core::{instant_after, Hashed, HashedMap};
 use onetdns_tls::{TlsSession, TrustStore};
 
 use crate::connect::outgoing_bind;
-use crate::idle::{self, Idle, SharedIdle};
-use crate::quic::{self, QuicConn};
+use crate::idle::{Idle, SharedIdle};
+use crate::quic::QuicConn;
 use crate::reply::Reply;
 use crate::stats::{UpstreamStat, Waited};
 use crate::trust::{tls_cache_scope, TlsCacheScope};
-use crate::upstream::{Endpoint, HttpServer, HttpVersion, Transport, Upstream};
+use crate::upstream::Endpoint;
 use crate::{note_upstream_connect_failure, ForwardError, Lost};
 use stream::StreamConn;
 
+pub use crate::protocol::{LinkServer, Protocol};
+
 /// The rest of the tag is the link's index; an exchange's is its slot.
-pub(super) const LINK: u32 = WAITER >> 1;
+pub const LINK: u32 = WAITER >> 1;
 
 #[derive(Clone, Copy)]
-pub(super) struct LinkServer<'a> {
-    pub endpoint: &'a Endpoint,
-    pub name: &'a str,
-    pub path: &'a str,
-    pub protocol: Protocol,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Destination<'a> {
+pub struct Destination<'a> {
     pub server: LinkServer<'a>,
     pub key: Hashed<()>,
     pub stat: &'a Arc<UpstreamStat>,
     pub trust: &'a Arc<TrustStore>,
     pub timeout: Duration,
     pub shared: bool,
-}
-
-impl LinkServer<'_> {
-    pub(super) fn key(&self) -> Hashed<()> {
-        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-        let server = (self.endpoint, self.protocol, self.name);
-        Hashed::by(&HASHER, server).map(|_| ())
-    }
-}
-
-impl<'a> From<&'a Upstream> for LinkServer<'a> {
-    fn from(upstream: &'a Upstream) -> Self {
-        let http = |server: &'a HttpServer, sealed| {
-            let protocol = match server.version {
-                HttpVersion::Two => Protocol::Http2(sealed),
-                HttpVersion::Three => Protocol::Quic(quic::Protocol::Http3(sealed)),
-            };
-            (server.name.as_str(), server.path.as_str(), protocol)
-        };
-        let (name, path, protocol) = match &upstream.transport {
-            Transport::Udp | Transport::Tcp => ("", "", Protocol::Tcp),
-            Transport::Dot { server_name } => (server_name.as_str(), "", Protocol::Dot),
-            Transport::Doh(server) => http(server, None),
-            Transport::Doq { server_name } => (
-                server_name.as_str(),
-                "",
-                Protocol::Quic(quic::Protocol::Doq),
-            ),
-            Transport::Dnscrypt { provider_name, .. } => {
-                (provider_name.as_str(), "", Protocol::Dnscrypt)
-            }
-            Transport::Odoh { proxy, .. } => http(proxy, Some(ObliviousMedia::Odoh)),
-            Transport::Ohttp { relay, .. } => http(relay, Some(ObliviousMedia::Ohttp)),
-        };
-        LinkServer {
-            endpoint: &upstream.endpoint,
-            name,
-            path,
-            protocol,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Protocol {
-    Tcp,
-    Dot,
-    Http2(Option<ObliviousMedia>),
-    Quic(quic::Protocol),
-    Dnscrypt,
-}
-
-impl Protocol {
-    fn label(self) -> &'static str {
-        match self {
-            Protocol::Tcp => "tcp",
-            Protocol::Dot => "dot",
-            Protocol::Http2(sealed) => HttpVersion::Two.label(sealed),
-            Protocol::Quic(quic) => quic.label(),
-            Protocol::Dnscrypt => "dnscrypt",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Protocol::Tcp => "TCP",
-            Protocol::Dot => "DoT",
-            Protocol::Http2(sealed) => HttpVersion::Two.name(sealed),
-            Protocol::Quic(quic) => quic.name(),
-            Protocol::Dnscrypt => "DNSCrypt",
-        }
-    }
-
-    fn alpn(self) -> Option<&'static [u8]> {
-        match self {
-            Protocol::Dot => Some(b"dot"),
-            Protocol::Http2(_) => Some(b"h2"),
-            Protocol::Quic(quic) => Some(quic.alpn()),
-            Protocol::Tcp | Protocol::Dnscrypt => None,
-        }
-    }
-
-    /// DoH and QUIC tell queries apart by stream and send them with ID 0.
-    fn answer_id(self) -> Option<u16> {
-        use quic::Protocol::{Doq, Http3};
-        matches!(
-            self,
-            Protocol::Http2(None) | Protocol::Quic(Doq | Http3(None))
-        )
-        .then_some(0)
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -220,7 +120,7 @@ impl Conn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reached {
+pub enum Reached {
     Nothing,
     Host,
     Service,
@@ -538,21 +438,14 @@ impl Idle<Peer> for Link {
 /// RFC 9230: shared by all clients, so a target cannot group queries by connection.
 fn pool() -> &'static SharedIdle<Peer, Link> {
     static POOL: OnceLock<SharedIdle<Peer, Link>> = OnceLock::new();
+    static SOCKETS: IdleSockets = IdleSockets::new(|| pool().close_one());
     POOL.get_or_init(|| {
-        upstream::on_shortage(idle::close_one);
+        SOCKETS.close_on_shortage();
         SharedIdle::new()
     })
 }
 
-pub(crate) fn link_key(upstream: &Upstream) -> Hashed<()> {
-    LinkServer::from(upstream).key()
-}
-
-pub(crate) fn close_shared() -> bool {
-    pool().close_one()
-}
-
-pub(super) struct Links<'a> {
+pub struct Links<'a> {
     poller: &'a Poller,
     links: Vec<Option<Link>>,
     free: Vec<usize>,
@@ -830,7 +723,7 @@ struct LinkLost {
     answered: bool,
 }
 
-pub(super) struct LinkTry {
+pub struct LinkTry {
     link: usize,
     stream: Option<u64>,
     protocol: Protocol,

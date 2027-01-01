@@ -3,72 +3,17 @@
 mod gc;
 mod simd;
 
-use super::module::{block_type, heap_type, val_type, GlobalType, MemType, TableType};
 use super::op::{Catch, CatchKind, Code, Op, Target, TryRegion};
 use super::reader::Reader;
-use super::types::{
-    self, CompType, FieldType, HeapType, RefType, TypeId, TypeInfo, Types, ValType,
-};
+use super::types::{self, CompType, FieldType, HeapType, RefType, ValType};
 use super::Error;
-use std::collections::HashMap;
+use crate::wasmrt::type_codes::{block_type, heap_type, val_type};
+use crate::wasmrt::types::{GlobalType, MemType, TableType, TypeMap};
 
 const MAX_LOCALS: usize = 50_000;
 const MAX_BR_TABLE: u32 = 1_000_000;
 
 use ValType::{F32, F64, I32, I64};
-
-pub(crate) struct TypeMap {
-    pub by_index: Vec<&'static TypeInfo>,
-    by_id: HashMap<TypeId, &'static TypeInfo>,
-}
-
-impl TypeMap {
-    pub(crate) fn new() -> Self {
-        TypeMap {
-            by_index: Vec::new(),
-            by_id: HashMap::new(),
-        }
-    }
-
-    pub(crate) fn push(&mut self, info: &'static TypeInfo) {
-        self.by_id.entry(info.id).or_insert(info);
-        self.by_index.push(info);
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.by_index.len()
-    }
-
-    pub(crate) fn info(&self, index: u32) -> Result<&'static TypeInfo, Error> {
-        self.by_index
-            .get(index as usize)
-            .copied()
-            .ok_or_else(|| Error::invalid("unknown type"))
-    }
-
-    pub(crate) fn def(&self, id: TypeId) -> Option<&'static TypeInfo> {
-        self.by_id.get(&id).copied()
-    }
-
-    pub(crate) fn heap(&self, index: u32) -> Result<HeapType, Error> {
-        Ok(HeapType::Def(self.info(index)?.id))
-    }
-
-    pub(crate) fn func(&self, index: u32) -> Result<&'static types::FuncType, Error> {
-        self.info(index)?
-            .func()
-            .ok_or_else(|| Error::invalid("type mismatch: not a function type"))
-    }
-}
-
-impl Types for TypeMap {
-    fn get(&self, id: TypeId) -> &TypeInfo {
-        self.by_id
-            .get(&id)
-            .copied()
-            .unwrap_or_else(|| types::lookup(id))
-    }
-}
 
 pub(crate) struct Ctx<'a> {
     pub types: &'a TypeMap,

@@ -3,7 +3,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
-use crate::name::eq_ignore_case;
+use crate::labels::eq_ignore_case;
 
 /// Odd, and spreads the low bits of a product into its high bits, where slot indexes come from.
 pub const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;

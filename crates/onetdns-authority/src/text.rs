@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use onetdns_core::push_decimal;
-use onetdns_proto::walk::WireRecord;
+use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::{Labels, Record, RecordType};
 
 use super::source::{SourceDigest, ZoneText};

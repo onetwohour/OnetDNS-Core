@@ -1,17 +1,19 @@
+use super::*;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::Ordering;
 
 use onetdns_core::admission::CONNECTION_BYTES;
+use onetdns_core::test_sockets::upstream_answering;
 use onetdns_dnscrypt::client::Session as Sealer;
 use onetdns_dnscrypt::{Provider, RESOLVER_MAGIC};
 use onetdns_proto::Message;
 use onetdns_runtime::stream::{StreamListener, TestSession};
 use onetdns_security::IpAcl;
+use onetdns_server::NativeServer;
 
-use super::*;
-use crate::native::NativeServer;
-use crate::testing::{error_count, upstream_answering};
+use crate::testing::error_count;
 use crate::transport::dnscrypt::testing::{certificate_lookup, provider, query, sealer, server};
 use crate::transport::testing::{
     connect, counting, handler, handler_with, listen_to, memory_per_connection, Taking, ANSWER,

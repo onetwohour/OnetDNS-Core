@@ -27,16 +27,27 @@ impl Launch {
     }
 }
 
+pub(crate) struct Successor {
+    pub(crate) fits: fn() -> bool,
+    pub(crate) request: fn() -> Requested,
+}
+
 struct Server {
     stop: Arc<Signal>,
+    successor: Successor,
 }
 
 /// Absent in processes that are not servers, such as management commands.
 static SERVER: OnceLock<Server> = OnceLock::new();
 static RESTART: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn register(stop: Arc<Signal>) {
-    let _ = SERVER.set(Server { stop });
+pub(crate) fn register(stop: Arc<Signal>, successor: Successor) {
+    let _ = SERVER.set(Server { stop, successor });
+}
+
+pub(crate) fn hands_over() -> bool {
+    let fits = |server: &Server| (server.successor.fits)();
+    current() == Launch::SupervisedChild && SERVER.get().is_some_and(fits)
 }
 
 pub(crate) fn current() -> Launch {
@@ -56,12 +67,11 @@ pub(crate) fn request_restart() -> bool {
     };
     match current() {
         Launch::Manual => false,
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Launch::SupervisedChild => {
-            hand_over_or_restart(server.stop.clone());
+            hand_over_or_restart(server);
             true
         }
-        _ => {
+        Launch::SingleProcess => {
             restart(&server.stop);
             true
         }
@@ -74,25 +84,19 @@ fn restart(stop: &Signal) {
 }
 
 /// On its own thread, so the job that called this ends first and its result goes along.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn hand_over_or_restart(stop: Arc<Signal>) {
-    use crate::supervisor::Requested;
-
+fn hand_over_or_restart(server: &'static Server) {
     let asked = std::thread::Builder::new()
         .name("update-successor".to_string())
-        .spawn({
-            let stop = stop.clone();
-            move || match crate::supervisor::request_successor() {
-                Requested::Linked | Requested::Cancelled => {}
-                Requested::Unavailable(reason) => {
-                    onetdns_core::info!(event = "update.restarting", %reason, "Restarting into the new version, since it cannot take over while this version serves");
-                    restart(&stop);
-                }
+        .spawn(|| match (server.successor.request)() {
+            Requested::Linked | Requested::Cancelled => {}
+            Requested::Unavailable(reason) => {
+                onetdns_core::info!(event = "update.restarting", %reason, "Restarting into the new version, since it cannot take over while this version serves");
+                restart(&server.stop);
             }
         });
     if let Err(error) = asked {
         onetdns_core::warn!(event = "update.successor_request_failed", %error, "Could not ask the supervisor to start the new version beside this one; restarting into it");
-        restart(&stop);
+        restart(&server.stop);
     }
 }
 
@@ -174,4 +178,10 @@ fn exec_installed_or_previous() -> String {
         install.path().display(),
         exec_installed(install)
     )
+}
+
+pub(crate) enum Requested {
+    Linked,
+    Cancelled,
+    Unavailable(String),
 }

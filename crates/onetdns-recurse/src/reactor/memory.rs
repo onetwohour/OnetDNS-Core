@@ -1,12 +1,19 @@
-use onetdns_core::upstream::{Room, EXCHANGE_BYTES, EXCHANGE_HEAP};
+use onetdns_core::places::Room;
+use onetdns_core::quota::{EXCHANGES, EXCHANGE_BYTES, EXCHANGE_HEAP};
 
-#[derive(Default)]
 pub(super) struct Memory {
     pub(super) room: Room,
     pub(super) bytes: usize,
 }
 
 impl Memory {
+    pub(super) fn new() -> Self {
+        Self {
+            room: Room::of(&EXCHANGES),
+            bytes: 0,
+        }
+    }
+
     pub(super) fn recount(&mut self, counted: &mut usize, held: usize) {
         self.bytes = self.bytes - *counted + held;
         *counted = held;

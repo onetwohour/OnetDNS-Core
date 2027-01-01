@@ -1,13 +1,15 @@
 use std::io::{self, Read, Write};
 
+use onetdns_core::admission::ConnectionLimiter;
+use onetdns_core::poll::Poller;
 use onetdns_core::workers::Pool;
-use onetdns_proto::Message;
+use onetdns_proto::{Message, Writer};
 
 use super::*;
-use crate::stream::inbox::Inbox;
-use crate::stream::spare::Spare;
+use crate::stream::answers::Answers;
+use crate::stream::spare::{Spare, Spares};
 use crate::stream::Service;
-use crate::{encode_for, Handler, LaneDisposition, RequestCtx};
+use crate::{encode_for, Handler, Lane, LaneDisposition, Now, RequestCtx};
 
 pub struct EachQuery<F>(pub F);
 
@@ -57,6 +59,12 @@ pub fn answer_with(
     LaneDisposition::Respond
 }
 
+struct Nowhere;
+
+impl Answers for Nowhere {
+    fn put(&self, _: Tag, _: Vec<u8>, _: Then) {}
+}
+
 pub struct TestQueries {
     pub turn: bool,
     used: Use,
@@ -74,7 +82,7 @@ impl TestQueries {
         let now = Now::read();
         let spare = Spare {
             handler: handler.clone(),
-            inbox: Arc::new(Inbox::new().unwrap()),
+            answers: Arc::new(Nowhere),
         };
         Self {
             turn: true,
@@ -82,7 +90,7 @@ impl TestQueries {
             start: now.instant,
             now,
             handler,
-            connections: ConnectionLimiter::of_process().clone(),
+            connections: onetdns_core::quota::clients().clone(),
             spares: Pool::taking_turns("test-spare", spare, usize::MAX),
             in_flight: InFlight::default(),
             writer: Writer::new(),

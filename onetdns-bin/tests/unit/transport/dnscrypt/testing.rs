@@ -5,9 +5,9 @@ use onetdns_dnscrypt::client::{Certificate, Session as Sealer};
 use onetdns_dnscrypt::relay::Relay;
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::RecordType;
+use onetdns_server::NativeServer;
 
 use super::Server;
-use crate::native::NativeServer;
 use crate::transport::testing::framed;
 
 const PROVIDER: &str = "2.dnscrypt-cert.test";

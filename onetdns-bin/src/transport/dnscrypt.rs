@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -13,12 +13,12 @@ use onetdns_dnscrypt::relay::Relay;
 use onetdns_dnscrypt::Provider;
 use onetdns_runtime::stream::StreamListener;
 use onetdns_runtime::{worker_count, RequestCtx, Transport};
+use onetdns_server::NativeServer;
 
-use super::listeners::{self, Key, ListenerSet};
-use super::{listener_open_error, load_or_create_key_seed, open_when_free, KeyFileError};
-use crate::generation::handoff::{SocketPool, SocketRole};
-use crate::native::NativeServer;
-use crate::threads;
+use super::group::{self, Key, Listeners};
+use super::sockets::{listener_open_error, open_when_free, Sockets};
+use crate::link::{SocketPool, SocketRole};
+use crate::transport::key_file;
 
 mod tcp;
 #[cfg(test)]
@@ -45,7 +45,7 @@ fn settings(cfg: &Config, loops: usize) -> String {
             "relay {:?} {:?} {:?}",
             cfg.dnscrypt_relay_ports,
             cfg.dnscrypt_relay_allow_targets,
-            crate::resolver::upstream::dns_listeners(cfg)
+            onetdns_resolver::upstream::dns_listeners(cfg)
         )
     });
     format!(
@@ -57,14 +57,15 @@ fn settings(cfg: &Config, loops: usize) -> String {
 
 pub(super) fn reconcile_dnscrypt(
     cfg: &Config,
-    set: &ListenerSet,
+    listeners: &Listeners<Listener>,
+    sockets: &Sockets,
     handler: &Arc<NativeServer>,
     config_path: Option<&Path>,
     tasks: &Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) -> Result<(), String> {
     let loops = worker_count(cfg.workers);
     let wanted = Key::each(&cfg.listen_dnscrypt, &settings(cfg, loops));
-    if !set.dnscrypt.hold(&wanted) {
+    if !listeners.hold(&wanted) {
         let provider = load_or_create_provider(cfg, config_path, CERT_VALID_SECS)?;
         onetdns_core::info!(event = "dnscrypt.provider_key_loaded",
             provider = %cfg.dnscrypt_provider_name,
@@ -72,23 +73,23 @@ pub(super) fn reconcile_dnscrypt(
             "Loaded DNSCrypt provider key; clients must trust this public key"
         );
         let relay = relay(cfg);
-        set.dnscrypt.open(&wanted, |addr| {
+        listeners.open(&wanted, |addr| {
             let server = Server {
                 provider: provider.clone(),
                 handler: handler.clone(),
                 relay: relay.clone(),
             };
-            let listener = Listener::open(set, server, addr, loops)?;
+            let listener = Listener::open(sockets, server, addr, loops)?;
             // Last, as only a listener stops it.
             let renewal = listener.renew_certificate().map_err(|error| {
                 format!("Could not start the DNSCrypt certificate renewal task: {error}")
             })?;
-            threads::track_service_thread(tasks, renewal);
+            onetdns_core::jobs::track_service_thread(tasks, renewal);
             onetdns_core::info!(event = "dnscrypt.started", %addr, "Accepting DNSCrypt queries (UDP and TCP)");
             Ok(listener)
         })?;
     }
-    set.dnscrypt.keep(&wanted);
+    listeners.keep(&wanted);
     Ok(())
 }
 
@@ -114,18 +115,18 @@ pub(super) struct Listener {
 
 impl Listener {
     fn open(
-        set: &ListenerSet,
+        sockets: &Sockets,
         server: Server,
         addr: SocketAddr,
         loops: usize,
     ) -> Result<Self, String> {
         let provider = server.provider.clone();
         let serve = || {
-            let udp = open_when_free(|| set.udp_sockets(SocketRole::Dnscrypt, addr, loops))?;
-            let tcp = open_when_free(|| set.tcp_sockets(SocketRole::Dnscrypt, addr, loops))?;
+            let udp = open_when_free(|| sockets.udp(SocketRole::Dnscrypt, addr, loops))?;
+            let tcp = open_when_free(|| sockets.tcp(SocketRole::Dnscrypt, addr, loops))?;
             udp.iter().for_each(onetdns_core::udp::allow_fragmentation);
             // Not with plain UDP, which would wait for every key exchange.
-            let streams = set.streams(&server.handler, loops)?;
+            let streams = sockets.streams(&server.handler, loops)?;
             let server = Arc::new(server);
             let udp = streams.listen_queries(udp, DnscryptUdp(server.clone()))?;
             io::Result::Ok((udp, streams.listen(tcp, DnscryptTcp(server))?))
@@ -174,7 +175,7 @@ impl Listener {
     }
 }
 
-impl listeners::Listener for Listener {
+impl group::Listener for Listener {
     fn signal_stop(&mut self) {
         self.stop.raise();
         self.udp.signal_stop();
@@ -200,13 +201,9 @@ impl listeners::Listener for Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        listeners::Listener::signal_stop(self);
+        group::Listener::signal_stop(self);
         self.udp.drain();
     }
-}
-
-fn provider_key_path(config_path: Option<&Path>) -> Option<PathBuf> {
-    Some(config_path?.parent()?.join("dnscrypt-provider.key"))
 }
 
 fn load_or_create_provider(
@@ -214,23 +211,7 @@ fn load_or_create_provider(
     config_path: Option<&Path>,
     valid_secs: u32,
 ) -> Result<Provider, String> {
-    let path = provider_key_path(config_path).ok_or_else(|| {
-        "There is no configuration file path to store the DNSCrypt provider key, so DNSCrypt is not started; this keeps the public key from changing on restart".to_string()
-    })?;
-    let seed = load_or_create_key_seed(&path).map_err(|error| match error {
-        KeyFileError::Corrupt => format!(
-            "DNSCrypt provider key file is corrupted ({}); it is not replaced automatically so that clients that trust the current public key keep working",
-            path.display()
-        ),
-        KeyFileError::Read(error) => format!(
-            "Could not read the DNSCrypt provider key file ({}): {error}",
-            path.display()
-        ),
-        KeyFileError::Write(error) => format!(
-            "Could not save the DNSCrypt provider key to a file ({}): {error}. DNSCrypt is not started because the public key could not be kept across restarts",
-            path.display()
-        ),
-    })?;
+    let seed = key_file::load_or_create(config_path, "dnscrypt-provider.key", "DNSCrypt provider")?;
     Ok(Provider::with_signing_seed(
         &seed,
         &cfg.dnscrypt_provider_name,
@@ -250,12 +231,12 @@ fn relay(cfg: &Config) -> Option<Arc<Relay>> {
     }
     let ports = cfg.dnscrypt_relay_ports.clone();
     let allowed = cfg.dnscrypt_relay_allow_targets.clone();
-    let listeners = crate::resolver::upstream::dns_listeners(cfg);
+    let listeners = onetdns_resolver::upstream::dns_listeners(cfg);
     let relay = Relay::new(move |target: SocketAddr| {
         ports.contains(&target.port())
             && (allowed.iter().any(|net| net.contains(&target.ip()))
                 || onetdns_core::is_globally_routable(target.ip())
-                    && !crate::resolver::upstream::points_at_listener(target, &listeners))
+                    && !onetdns_resolver::upstream::points_at_listener(target, &listeners))
     });
     match relay {
         Ok(relay) => Some(Arc::new(relay)),

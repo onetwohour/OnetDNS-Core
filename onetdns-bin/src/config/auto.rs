@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use onetdns_config::Config;
+use onetdns_core::error::BoxResult;
+use onetdns_core::fs::atomic_write_private;
+use onetdns_core::{anyhow, PRODUCT_NAME};
 
 use super::edit::{rewrite_config_kv, toml_quote};
-use crate::atomic_file::atomic_write_private;
-use crate::error::BoxResult;
-use crate::tui;
-use crate::{CONFIG_FILE_NAME, DEFAULT_CONTROL_LISTEN, PRODUCT_NAME};
+use crate::{CONFIG_FILE_NAME, DEFAULT_CONTROL_LISTEN};
 
 static NO_WEB: AtomicBool = AtomicBool::new(false);
 
@@ -21,16 +21,19 @@ pub(crate) fn default_control_listen() -> Option<SocketAddr> {
     (!NO_WEB.load(Ordering::Relaxed)).then_some(DEFAULT_CONTROL_LISTEN)
 }
 
-pub(crate) fn apply_web_defaults(cfg: &mut Config, config_path: Option<&std::path::Path>) {
+pub(crate) fn apply_web_defaults(
+    cfg: &mut Config,
+    config_path: Option<&std::path::Path>,
+) -> Vec<String> {
     if cfg.control_listen.is_some() {
-        return;
+        return Vec::new();
     }
     let Some(addr) = default_control_listen() else {
         onetdns_core::info!(
             event = "serve.dashboard_disabled",
             "Starting DNS without the dashboard"
         );
-        return;
+        return Vec::new();
     };
     cfg.control_listen = Some(addr);
     let auto_token = cfg.control_token.is_empty();
@@ -59,7 +62,7 @@ pub(crate) fn apply_web_defaults(cfg: &mut Config, config_path: Option<&std::pat
         });
         banner.push("Pass --no-web to run DNS without the dashboard.".to_string());
     }
-    tui::print_block(&banner);
+    banner
 }
 
 fn persist_control_token(path: &std::path::Path, token: &str) -> Result<(), String> {
@@ -138,7 +141,7 @@ fn unusable_config(
     path: &std::path::Path,
     error: &std::io::Error,
 ) -> Box<dyn std::error::Error + Send + Sync> {
-    crate::anyhow!(
+    anyhow!(
         "OnetDNS did not start because it could not use {}: {error}. {CONFIG_ACCESS_HINT}",
         path.display()
     )
@@ -168,7 +171,7 @@ fn prepare_auto_config(path: &std::path::Path, exists: bool) -> std::io::Result<
         onetdns_core::info!(event = "config.autocreated", path = %path.display(), "Created a default configuration file");
     }
     #[cfg(windows)]
-    crate::atomic_file::harden_windows_secret_acl(path)?;
+    onetdns_core::fs::restrict_to_owner(path)?;
     Ok(())
 }
 

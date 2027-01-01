@@ -2,10 +2,11 @@ use std::cell::Cell;
 use std::mem::replace;
 
 use super::{
-    Media, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE,
-    STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
+    STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED,
+    STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use crate::line::{Kind, Line, Method};
+use crate::media::{Media, MAX_DNS_MESSAGE};
 use crate::{decimal, Fields};
 
 /// RFC 9113: before the regular fields, once each. Leniency here smuggles requests.

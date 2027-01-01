@@ -3,11 +3,12 @@ use std::fmt::{self, Write};
 use onetdns_core::memory::Share;
 
 use super::body::Writing;
-use super::http::unpayable;
-use super::route::{json_error, lookup_resp, ok_json, result_resp, Answer, Request};
 use super::stats::{
     metrics_json, metrics_text, recent_json, stats_history_json, stats_json, top_json,
 };
+use crate::api::answer::{json_error, lookup_resp, ok_json, result_resp, Answer};
+use crate::api::halt::unpayable;
+use crate::api::request::Request;
 use crate::metrics::GraphRange;
 use crate::querylog::LogQuery;
 

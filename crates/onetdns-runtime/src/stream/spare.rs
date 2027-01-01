@@ -1,20 +1,19 @@
 use std::net::SocketAddr;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use onetdns_core::isolation::catch_request;
 use onetdns_core::workers::{Pool, Work};
 use onetdns_proto::Writer;
 
-use super::inbox::{Event, Inbox, Promise, Then};
+use super::answers::{Answers, Promise, Then};
 use crate::{Handler, RequestCtx, Tag, Transport};
 
 pub(super) type Spares = Pool<Spare>;
 
 pub(super) struct Spare {
     pub handler: Arc<dyn Handler>,
-    pub inbox: Arc<Inbox>,
+    pub answers: Arc<dyn Answers>,
 }
 
 pub(super) enum Task {
@@ -52,7 +51,7 @@ impl Work for Spare {
             auth_identity: transfer.identity.as_deref(),
         };
         let mut reply = Reply {
-            inbox: &self.inbox,
+            answers: &*self.answers,
             tag: transfer.tag,
             paid: transfer.paid,
             last: Vec::new(),
@@ -70,7 +69,7 @@ impl Work for Spare {
 
 /// The last message goes with the end of the transfer, so each waits for the next.
 struct Reply<'a> {
-    inbox: &'a Inbox,
+    answers: &'a dyn Answers,
     tag: Tag,
     paid: usize,
     last: Vec<u8>,
@@ -88,11 +87,8 @@ impl Reply<'_> {
         let more = move || {
             let _ = tell.send(());
         };
-        self.inbox.post(Event::Answer {
-            tag: self.tag,
-            wire: before,
-            then: Then::More(Box::new(more)),
-        });
+        self.answers
+            .put(self.tag, before, Then::More(Box::new(more)));
         let sent = left.recv().is_ok();
         if !sent {
             self.last = Vec::new();
@@ -103,13 +99,11 @@ impl Reply<'_> {
 
 impl Drop for Reply<'_> {
     fn drop(&mut self) {
-        self.inbox.post(Event::Answer {
-            tag: self.tag,
-            wire: std::mem::take(&mut self.last),
-            then: Then::Done {
-                paid: self.paid,
-                close: self.close,
-            },
-        });
+        let then = Then::Done {
+            paid: self.paid,
+            close: self.close,
+        };
+        self.answers
+            .put(self.tag, std::mem::take(&mut self.last), then);
     }
 }

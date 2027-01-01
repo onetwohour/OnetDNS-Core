@@ -200,7 +200,7 @@ fn write_backup_atomic(path: &Path, adapter: &str, data: &[u8]) -> Result<(), St
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Could not create the backup directory: {e}"))?;
     }
-    crate::atomic_file::atomic_write(path, &backup_blob(adapter, data))
+    onetdns_core::fs::atomic_write(path, &backup_blob(adapter, data))
         .map_err(|e| format!("Could not write the DNS backup: {e}"))
 }
 

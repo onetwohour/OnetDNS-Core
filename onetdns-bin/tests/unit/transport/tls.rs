@@ -1,3 +1,5 @@
+use super::*;
+
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -6,15 +8,15 @@ use std::thread;
 
 use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::tcp::DRAIN_LIMIT;
-use onetdns_core::test_sockets::udp_server;
+use onetdns_core::test_sockets::{answer_for, udp_server, upstream_answering};
+use onetdns_core::test_time::wait_until;
 use onetdns_proto::{RData, RecordType};
 use onetdns_runtime::stream::{StreamListener, TestSession};
 use onetdns_security::IpAcl;
+use onetdns_server::NativeServer;
 use onetdns_tls::{client_handshake, ClientConfig};
 
-use super::*;
-use crate::native::NativeServer;
-use crate::testing::{answer_for, error_count, upstream_answering, wait_until};
+use crate::testing::error_count;
 use crate::transport::dot::Dot;
 use crate::transport::testing::{
     certificate, client_config, connect, counting, framed, handler, handler_with, listen,

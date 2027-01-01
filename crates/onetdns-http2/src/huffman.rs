@@ -472,6 +472,8 @@ impl<const N: usize> Numbered<N> {
     }
 }
 
+pub const LENGTH_VALUE: Numbered<0> = Numbered::new("");
+
 #[cfg(test)]
 #[path = "../tests/unit/huffman.rs"]
 mod tests;

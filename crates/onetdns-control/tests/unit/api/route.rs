@@ -1,7 +1,12 @@
 use super::*;
+
 use std::sync::Arc;
 
+use onetdns_core::ChangeError;
+
+use crate::api::answer::status_code;
 use crate::api::auth::{Auth, Role, UserCred};
+use crate::api::public::PAGE_FILES;
 use crate::api::testing::{
     call, exchange, exchange_bytes, hash_eventually, login_eventually, production_source,
     raw_control_request, state_over, test_state, Sample,
@@ -49,20 +54,6 @@ fn a_query_string_does_not_change_which_route_answers() {
             response.lines().next().unwrap_or_default()
         );
     }
-}
-
-#[test]
-fn the_tab_icon_is_served_without_authentication() {
-    let response = raw_control_request(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert!(
-        response.starts_with("HTTP/1.1 200 OK"),
-        "탭 아이콘이 인증을 요구함: {}",
-        response.lines().next().unwrap_or_default()
-    );
-    assert!(
-        response.contains("content-type: image/svg+xml"),
-        "탭 아이콘 형식이 잘못됨: {response}"
-    );
 }
 
 #[test]
@@ -175,27 +166,6 @@ fn removed_unversioned_api_namespace_is_not_routed() {
 }
 
 #[test]
-fn diagnostic_post_requests_do_not_take_the_mutation_lock() {
-    for path in [
-        "/v1/config/validate",
-        "/v1/config/diff",
-        "/v1/config/set/diff",
-        "/v1/explain",
-        "/v1/policies/simulate",
-        "/v1/tls/validate",
-        "/v1/tls/revocation-check",
-        "/v1/client-setup/stamps",
-        "/v1/client-setup/apple-profile",
-        "/v1/upstreams/test",
-    ] {
-        assert!(!is_state_changing_request("POST", path), "{path}");
-    }
-    assert!(is_state_changing_request("POST", "/v1/config/set"));
-    assert!(is_state_changing_request("PATCH", "/v1/clients"));
-    assert!(!is_state_changing_request("GET", "/v1/config"));
-}
-
-#[test]
 fn client_setup_is_admin_only_and_the_profile_keeps_its_media_type() {
     let st = test_state("adm", "ro");
     let profile = |body: &str| {
@@ -228,45 +198,6 @@ fn client_setup_is_admin_only_and_the_profile_keeps_its_media_type() {
     for path in ["/v1/client-setup/stamps", "/v1/client-setup/apple-profile"] {
         assert_eq!(call(&st, "POST", path, "ro", "{}").0, 403, "{path}");
     }
-}
-
-#[test]
-fn raft_changes_use_log_ordering_instead_of_the_http_mutation_lock() {
-    for path in ["/v1/cluster/propose", "/v1/cluster/voters"] {
-        assert!(is_state_changing_request("POST", path));
-        assert!(!requires_control_mutation_lock("POST", path));
-    }
-    assert!(requires_control_mutation_lock("POST", "/v1/config/set"));
-}
-
-#[test]
-fn adding_a_blocklist_locks_only_its_own_save() {
-    assert!(is_state_changing_request(
-        "POST",
-        "/v1/filter/subscriptions"
-    ));
-    assert!(!requires_control_mutation_lock(
-        "POST",
-        "/v1/filter/subscriptions"
-    ));
-    for method in ["PATCH", "DELETE"] {
-        assert!(requires_control_mutation_lock(
-            method,
-            "/v1/filter/subscriptions"
-        ));
-    }
-}
-
-#[test]
-fn refreshing_one_list_does_not_hold_up_other_changes() {
-    assert!(is_state_changing_request(
-        "POST",
-        "/v1/filter/subscriptions/refresh"
-    ));
-    assert!(!requires_control_mutation_lock(
-        "POST",
-        "/v1/filter/subscriptions/refresh"
-    ));
 }
 
 #[test]
@@ -1220,22 +1151,6 @@ fn top_rules_endpoint() {
     assert_eq!(code, 200);
     assert!(body.contains("\"enabled\""));
     assert_eq!(call(&st, "GET", "/v1/filter/top-rules", "", "").0, 401);
-}
-
-#[test]
-fn acme_challenge_answers_any_host_but_other_paths_do_not() {
-    set_acme_http01("hosttoken", "hosttoken.thumb");
-    let answer = raw_control_request(
-        b"GET /.well-known/acme-challenge/hosttoken HTTP/1.1\r\nHost: a1.example\r\n\r\n",
-    );
-    clear_acme_http01("hosttoken");
-    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
-    assert!(answer.ends_with("hosttoken.thumb"), "{answer}");
-    let other = raw_control_request(b"GET /v1/auth HTTP/1.1\r\nHost: a1.example\r\n\r\n");
-    assert!(
-        other.starts_with("HTTP/1.1 421 Misdirected Request"),
-        "{other}"
-    );
 }
 
 #[test]

@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::admission::{ConnectionLimiter, CONNECTION_BYTES};
 use onetdns_core::tcp::DRAIN_LIMIT;
+use onetdns_core::test_time::wait_until;
 
 use crate::stream::{PlainDns, StreamConfig, StreamListener, Streams};
 use crate::testing::{
-    error_count, id, loopback_client, query_wire, seen, wait_until, Correspondent, EchoA, Finish,
-    Letters, Script, CLOSING, KEPT, LOOPBACK,
+    error_count, id, loopback_client, query_wire, seen, Correspondent, EchoA, Finish, Letters,
+    Script, CLOSING, KEPT, LOOPBACK,
 };
 use crate::Handler;
 
@@ -26,7 +27,7 @@ fn start(handler: Arc<dyn Handler>, connections: Arc<ConnectionLimiter>) -> Stre
 }
 
 fn of_process() -> Arc<ConnectionLimiter> {
-    ConnectionLimiter::of_process().clone()
+    onetdns_core::quota::clients().clone()
 }
 
 fn sockets<const COUNT: usize>() -> Vec<UdpSocket> {

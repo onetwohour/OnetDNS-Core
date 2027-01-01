@@ -1,17 +1,18 @@
 use super::*;
+
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use onetdns_core::test_alloc;
+use onetdns_core::test_sockets::query;
 use onetdns_forward::odoh::{PublicConfig, TargetKey};
 use onetdns_http2::ODOH_MEDIA_TYPE;
 use onetdns_quic::{doq, h3};
 use onetdns_runtime::stream::TestQueries;
 use onetdns_tls::hpke::PrivateKey;
 
-use crate::testing::query;
 use crate::transport::doh3::Doh3;
 use crate::transport::doq::Doq;
 use crate::transport::oblivious::ObliviousDoh;

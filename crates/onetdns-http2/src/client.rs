@@ -6,8 +6,10 @@ use std::io::{Read, Write};
 
 use crate::wire::read_frame_into;
 use crate::H2Error;
+
+pub use crate::media::ObliviousMedia;
 pub use connection::H2Connection;
-pub use response::{After, Awaited, HttpResponse, ObliviousMedia, Payload, ResponseHead};
+pub use response::{After, Awaited, HttpResponse, Payload, ResponseHead};
 
 pub struct H2Client<S> {
     stream: S,

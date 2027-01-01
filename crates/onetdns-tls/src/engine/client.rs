@@ -1,9 +1,7 @@
 use super::{psk_binder, Common, Keys, Level, Output, Secret, EXT_QUIC_TRANSPORT_PARAMETERS};
-use crate::aead;
 use crate::cert::{
-    certificate_message, certificate_verify_content, certificate_verify_message,
-    server_certificate, tls13_signature_scheme_allowed, CertificateList, CertificateRequestMsg,
-    CertificateVerify,
+    certificate_message, certificate_verify_content, tls13_signature_scheme_allowed,
+    CertificateList, CertificateRequestMsg, CertificateVerify,
 };
 use crate::config::ClientConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
@@ -17,9 +15,8 @@ use crate::negotiate::{
 };
 use crate::session::{ClientResumption, TlsSession};
 use crate::sys::random_32;
-use crate::tls12;
 use crate::x509::X509;
-use crate::TlsError;
+use crate::{aead, tls12, TlsError};
 
 pub(super) struct Client {
     cfg: ClientConfig,
@@ -131,7 +128,7 @@ impl Client {
             }
             State::Certificate(mut keys, requested) => {
                 let certificates = CertificateList::tls13(&message.body)?;
-                let chain = server_certificate(&self.cfg, certificates)?;
+                let chain = self.cfg.verified(certificates)?;
                 keys.transcript.add(message);
                 State::CertificateVerify(keys, requested, chain)
             }
@@ -241,7 +238,7 @@ impl Client {
                 Some(own) => {
                     keys.send(&own.message, common);
                     let hash = keys.transcript.hash();
-                    keys.send(&certificate_verify_message(&hash, false, own), common);
+                    keys.send(&own.certificate_verify(&hash, false), common);
                 }
                 None => keys.send(&certificate_message(&[]), common),
             }

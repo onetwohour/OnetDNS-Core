@@ -1,8 +1,9 @@
 use super::Payload;
 use crate::frame::DEFAULT_MAX_FRAME;
 use crate::hpack::{encode_field, encode_int, encode_literal, index_of, recent, Allowance};
-use crate::server::{StackStr, LENGTH_VALUE};
+use crate::huffman::LENGTH_VALUE;
 use crate::table::entry_size;
+use crate::text::StackStr;
 
 const POST: u8 = index_of(":method", "POST");
 const HTTPS: u8 = index_of(":scheme", "https");

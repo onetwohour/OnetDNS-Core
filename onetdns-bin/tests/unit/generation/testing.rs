@@ -6,14 +6,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::error::BoxResult;
 use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_zones::ZoneState;
 
 use super::{control_proxy_policy, hot_apply, serve, Generation, Parts, ServeShared, StartFile};
-use crate::error::BoxResult;
 use crate::transport::doh::DashboardAt;
 use crate::transport::listeners::ListenerSlot;
-use crate::zones::ZoneState;
 
 pub(crate) fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
     use std::io::{Read, Write};
@@ -83,7 +83,7 @@ impl Running {
         shared: ServeShared,
     ) -> Self {
         let running = Self::start(cfg, file, path, shared);
-        crate::testing::wait_until("the generation did not start", || {
+        onetdns_core::test_time::wait_until("the generation did not start", || {
             running.is_ready() || running.is_finished()
         });
         if !running.is_ready() {
@@ -129,7 +129,7 @@ impl Drop for Running {
 }
 
 pub(crate) struct QueryHandler {
-    server: Arc<crate::native::NativeServer>,
+    server: Arc<onetdns_server::NativeServer>,
     parts: Parts,
     generation: Generation,
     shared: ServeShared,
@@ -161,7 +161,7 @@ impl QueryHandler {
             .at(addr)
     }
 
-    pub(crate) fn server(&self) -> &crate::native::NativeServer {
+    pub(crate) fn server(&self) -> &onetdns_server::NativeServer {
         &self.server
     }
 
@@ -173,7 +173,7 @@ impl QueryHandler {
         &self.generation.slots.listeners
     }
 
-    pub(super) fn forward(&self) -> &crate::native::ForwardSlot {
+    pub(super) fn forward(&self) -> &onetdns_resolver::backend::ForwardSlot {
         &self.generation.slots.forward
     }
 

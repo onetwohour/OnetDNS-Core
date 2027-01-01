@@ -14,23 +14,22 @@ mod web;
 pub use h1::H1;
 pub use h2::H2;
 pub use headers::{Content, RequestHead};
-pub use oblivious::{
-    Oblivious, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
-    OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
-};
+pub use oblivious::{Oblivious, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
 pub use site::{ask, target_to_keep, Need, Reply, Request, Site};
 pub use target::{get_dns_param, match_doh_path};
-#[cfg(any(test, feature = "test-server"))]
-pub use test_server::{DohAnswer, TestServer};
 pub use web::{Web, WebRequest};
 
 use std::borrow::Cow;
 
-use onetdns_core::memory::{Body, Holder};
+use onetdns_core::memory::Body;
 
 use crate::huffman::{whole_bytes, Numbered};
-use crate::line::same_text;
+use crate::media::{ODOH_MEDIA_TYPE, OHTTP_KEYS_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE};
+use crate::text::StackStr;
 use crate::ObliviousMedia;
+
+#[cfg(any(test, feature = "test-server"))]
+pub use test_server::{DohAnswer, TestServer};
 
 pub enum AppResponse<'a> {
     Status(&'static str),
@@ -191,41 +190,10 @@ fn field_pairs(fields: &[Field]) -> impl Iterator<Item = (&str, &str)> + Clone {
         .map(|(name, value)| (name.as_ref(), value.as_ref()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Media {
-    Dns,
-    Oblivious,
-    OhttpRequest,
-    Other,
-}
-
-impl Media {
-    pub(crate) const fn of(content_type: &[u8]) -> Self {
-        if same_text(content_type, DNS_MEDIA_TYPE.as_bytes()) {
-            Media::Dns
-        } else if same_text(content_type, ODOH_MEDIA_TYPE.as_bytes()) {
-            Media::Oblivious
-        } else if same_text(content_type, OHTTP_REQUEST_MEDIA_TYPE.as_bytes()) {
-            Media::OhttpRequest
-        } else {
-            Media::Other
-        }
-    }
-
-    pub(crate) fn max_body(self) -> usize {
-        match self {
-            Media::Dns => MAX_DNS_MESSAGE,
-            Media::Oblivious => MAX_ODOH_MESSAGE,
-            Media::OhttpRequest | Media::Other => Holder::Connections.bytes(),
-        }
-    }
-}
-
 /// Private, because the answer depends on who asks.
 const MAX_AGE: &str = "private, max-age=";
 
 pub const MAX_AGE_VALUE: Numbered<{ whole_bytes(MAX_AGE) }> = Numbered::new(MAX_AGE);
-pub const LENGTH_VALUE: Numbered<0> = Numbered::new("");
 
 pub struct DohCacheControl(pub u32);
 
@@ -242,40 +210,6 @@ impl std::fmt::Display for DohCacheControl {
         write!(f, "{MAX_AGE}{}", self.0)
     }
 }
-
-/// On the stack: answers go out at query rate.
-pub struct StackStr<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackStr<N> {
-    pub fn new(value: impl std::fmt::Display) -> Self {
-        let mut s = Self {
-            bytes: [0; N],
-            len: 0,
-        };
-        std::fmt::write(&mut s, format_args!("{value}")).expect("The value must fit in N bytes");
-        s
-    }
-
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len]).expect("Only whole strings are written")
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackStr<N> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let end = self.len + s.len();
-        let slot = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
-        slot.copy_from_slice(s.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
-pub const DNS_MEDIA_TYPE: &str = "application/dns-message";
-pub const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 pub const STATUS_BAD_REQUEST: &str = "400";
 

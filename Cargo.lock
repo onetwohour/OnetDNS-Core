@@ -932,7 +932,6 @@ name = "onetdns"
 version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
- "hmac 0.12.1",
  "libc",
  "onetdns-authority",
  "onetdns-cluster",
@@ -946,13 +945,17 @@ dependencies = [
  "onetdns-forward",
  "onetdns-http",
  "onetdns-http2",
+ "onetdns-lists",
  "onetdns-policy",
  "onetdns-proto",
  "onetdns-quic",
  "onetdns-recurse",
+ "onetdns-resolver",
  "onetdns-runtime",
  "onetdns-security",
+ "onetdns-server",
  "onetdns-tls",
+ "onetdns-zones",
  "p256",
  "sha2 0.10.9",
  "wat",
@@ -969,7 +972,6 @@ dependencies = [
  "onetdns-http",
  "onetdns-proto",
  "onetdns-tls",
- "p256",
  "rcgen",
  "sha1",
  "sha2 0.10.9",
@@ -1073,7 +1075,6 @@ dependencies = [
 name = "onetdns-forward"
 version = "0.2.0"
 dependencies = [
- "libc",
  "onetdns-core",
  "onetdns-dnscrypt",
  "onetdns-http2",
@@ -1098,6 +1099,19 @@ name = "onetdns-http2"
 version = "0.2.0"
 dependencies = [
  "onetdns-core",
+]
+
+[[package]]
+name = "onetdns-lists"
+version = "0.2.0"
+dependencies = [
+ "onetdns-authority",
+ "onetdns-config",
+ "onetdns-core",
+ "onetdns-filter",
+ "onetdns-http",
+ "onetdns-proto",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1126,7 +1140,6 @@ dependencies = [
  "onetdns-core",
  "onetdns-http2",
  "onetdns-tls",
- "p256",
  "rcgen",
  "zeroize",
 ]
@@ -1145,6 +1158,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "onetdns-resolver"
+version = "0.2.0"
+dependencies = [
+ "hmac 0.12.1",
+ "libc",
+ "onetdns-authority",
+ "onetdns-config",
+ "onetdns-core",
+ "onetdns-dnssec",
+ "onetdns-edge",
+ "onetdns-filter",
+ "onetdns-forward",
+ "onetdns-http",
+ "onetdns-proto",
+ "onetdns-recurse",
+ "onetdns-runtime",
+ "onetdns-security",
+ "onetdns-tls",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "onetdns-runtime"
 version = "0.2.0"
 dependencies = [
@@ -1158,6 +1194,32 @@ name = "onetdns-security"
 version = "0.2.0"
 dependencies = [
  "onetdns-core",
+ "zeroize",
+]
+
+[[package]]
+name = "onetdns-server"
+version = "0.2.0"
+dependencies = [
+ "onetdns-authority",
+ "onetdns-config",
+ "onetdns-control",
+ "onetdns-core",
+ "onetdns-dnscrypt",
+ "onetdns-dnssec",
+ "onetdns-edge",
+ "onetdns-filter",
+ "onetdns-forward",
+ "onetdns-http2",
+ "onetdns-policy",
+ "onetdns-proto",
+ "onetdns-resolver",
+ "onetdns-runtime",
+ "onetdns-security",
+ "onetdns-tls",
+ "onetdns-zones",
+ "sha2 0.10.9",
+ "wat",
  "zeroize",
 ]
 
@@ -1179,6 +1241,23 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "onetdns-zones"
+version = "0.2.0"
+dependencies = [
+ "onetdns-authority",
+ "onetdns-config",
+ "onetdns-core",
+ "onetdns-dnssec",
+ "onetdns-http",
+ "onetdns-proto",
+ "onetdns-runtime",
+ "onetdns-security",
+ "onetdns-tls",
+ "sha2 0.10.9",
  "zeroize",
 ]
 

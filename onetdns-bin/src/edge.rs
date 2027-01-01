@@ -3,18 +3,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use onetdns_config::Config;
-use onetdns_control::ChangeError;
-use onetdns_core::fs::read_text_limited;
+use onetdns_core::fs::{atomic_write, read_text_limited};
+use onetdns_core::jobs::{JobGroup, JobGroupLock};
 use onetdns_core::json::{array, escape, nullable};
 use onetdns_core::mac::MacText;
 use onetdns_core::signal::Signal;
-use onetdns_core::{from_hex, MutexExt};
+use onetdns_core::{from_hex, ChangeError, MutexExt};
 use onetdns_edge::dnr::Instance;
-use onetdns_edge::{dhcp, dhcp6, ra, tftp};
+use onetdns_edge::{dhcp, dhcp6, mac, ra, tftp};
 
-use crate::atomic_file::atomic_write;
-use crate::threads::{JobGroup, JobGroupLock};
-use crate::{os::mac, transport::dnr};
+use crate::transport::dnr;
 
 mod lease_sync;
 pub(crate) use lease_sync::{apply_lease_sync, lease_sync_restart};
@@ -37,33 +35,20 @@ pub(crate) fn build_dhcp_config(cfg: &Config) -> Result<dhcp::DhcpConfig, String
             .parse()
             .map_err(|_| format!("{name} is malformed"))
     };
-    let opt = |o: &Option<String>, name: &str, default: Ipv4Addr| -> Result<Ipv4Addr, String> {
-        match o.as_deref() {
-            None => Ok(default),
-            Some(s) => s.parse().map_err(|_| format!("{name} is malformed")),
-        }
-    };
-    let server_ip = p(&cfg.dhcp_server_ip, "dhcp_server_ip")?;
+    let (server_ip, subnet_mask) = cfg.dhcp_subnet()?;
     let range_start = p(&cfg.dhcp_range_start, "dhcp_range_start")?;
     let range_end = p(&cfg.dhcp_range_end, "dhcp_range_end")?;
-    let subnet_mask = opt(
-        &cfg.dhcp_subnet_mask,
-        "dhcp_subnet_mask",
-        Ipv4Addr::new(255, 255, 255, 0),
-    )?;
-    let router = opt(&cfg.dhcp_router, "dhcp_router", server_ip)?;
+    let router = match cfg.dhcp_router.as_deref() {
+        None => server_ip,
+        Some(router) => router.parse().map_err(|_| "dhcp_router is malformed")?,
+    };
 
     if u32::from(range_start) > u32::from(range_end) {
         return Err("dhcp_range_start must be less than or equal to dhcp_range_end".to_string());
     }
     let mask = u32::from(subnet_mask);
-
-    let inv = !mask;
-    if mask == 0 || (inv & inv.wrapping_add(1)) != 0 {
-        return Err("dhcp_subnet_mask must be a valid netmask with contiguous bits".to_string());
-    }
     let net = u32::from(server_ip) & mask;
-    let bcast = net | inv;
+    let bcast = net | !mask;
     let in_subnet = |ip: Ipv4Addr| (u32::from(ip) & mask) == net;
     for (ip, name) in [
         (range_start, "dhcp_range_start"),
@@ -647,7 +632,7 @@ pub(crate) fn start_edge_services(
     services: &JobGroup,
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
-    mac_cache: &crate::os::mac::MacCache,
+    mac_cache: &onetdns_edge::mac::MacCache,
 ) -> Result<(), String> {
     let wanted = edge_service_keys(cfg);
     let running = services.lock();
@@ -677,7 +662,7 @@ pub(crate) fn reconcile_edge_services(
     services: &JobGroup,
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
-    mac_cache: &crate::os::mac::MacCache,
+    mac_cache: &onetdns_edge::mac::MacCache,
     announce: &Arc<Signal>,
 ) -> Result<(), String> {
     let wanted = edge_service_keys(cfg);
@@ -750,7 +735,7 @@ impl EdgeRollback {
         services: &JobGroup,
         dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
         dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
-        mac_cache: &crate::os::mac::MacCache,
+        mac_cache: &onetdns_edge::mac::MacCache,
     ) -> Result<(), String> {
         if let Some((pool, reservations)) = self.dhcp {
             pool.lock_recover().restore_reservations(reservations);
@@ -814,7 +799,7 @@ fn start_edge_service(
     cfg: &Config,
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
-    mac_cache: &crate::os::mac::MacCache,
+    mac_cache: &onetdns_edge::mac::MacCache,
     stop: &Arc<Signal>,
     announce: &Arc<Signal>,
 ) -> Result<Option<JoinHandle<()>>, String> {

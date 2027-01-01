@@ -28,7 +28,7 @@ fn prometheus_exposes_cache_and_overload_counters() {
 #[test]
 fn prometheus_exports_every_query_disposition() {
     let text = written(|out| metrics_text(&test_state("adm", "ro"), out));
-    for action in crate::metrics::Action::ALL {
+    for action in crate::action::Action::ALL {
         let metric = format!("onetdns_{}_total", action.name());
         assert!(
             text.contains(&metric),

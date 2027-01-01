@@ -1,7 +1,7 @@
 use std::net::Ipv6Addr;
 
+use crate::dhcp6::binding::Ia;
 use crate::dhcp6::message::{Options, Request, OPT_CLIENT_ID, OPT_IA_ADDR, OPT_IA_NA, SOLICIT};
-use crate::dhcp6::pool::Ia;
 use crate::dhcp6::{make_server_duid, reply, Dhcp6Config, Lease6Pool};
 
 #[derive(Clone)]

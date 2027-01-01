@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use onetdns_core::signal::Signal;
@@ -138,16 +138,6 @@ pub(crate) const MAX_REQUEST_BATCH: usize = 256;
 
 /// RFC 2131 clients ask again after four seconds.
 pub(crate) const LEASE_FILE_RETRY: Duration = Duration::from_millis(500);
-
-pub(crate) fn recv_queued(
-    socket: &UdpSocket,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr)> {
-    if !onetdns_core::poll::readable(socket, Duration::ZERO)? {
-        return Err(std::io::ErrorKind::WouldBlock.into());
-    }
-    socket.recv_from(buf)
-}
 
 fn send_reply(
     sock: &std::net::UdpSocket,

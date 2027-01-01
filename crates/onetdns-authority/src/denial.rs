@@ -4,7 +4,7 @@ use onetdns_core::base32hex_digits;
 use onetdns_dnssec::nsec3_hash_wire;
 use onetdns_proto::alias::MAX_ALIASES;
 use onetdns_proto::canonical::same_owner;
-use onetdns_proto::name::canonical_order;
+use onetdns_proto::labels::canonical_order;
 use onetdns_proto::{RData, Record, RecordType};
 
 use super::layout::{full_rrset, shared, NameIndex, Node, Place, WILDCARD_LABEL};

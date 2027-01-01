@@ -1,9 +1,13 @@
 use super::*;
-use crate::client::{Certificate, Session};
-use crate::Provider;
-use onetdns_core::upstream::Pool;
+
 use std::net::UdpSocket;
 use std::sync::{OnceLock, Weak};
+
+use onetdns_core::places::Pool;
+use onetdns_core::test_time::wait_until;
+
+use crate::client::{Certificate, Session};
+use crate::Provider;
 
 fn certificate_query(name: &str) -> Vec<u8> {
     let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -204,16 +208,8 @@ fn answering_target() -> (SocketAddr, UdpSocket) {
     })
 }
 
-fn until(failure: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(Instant::now() < deadline, "{failure}");
-        std::thread::yield_now();
-    }
-}
-
 fn taken(relay: &Relay) {
-    until(
+    wait_until(
         "릴레이 스레드가 넘긴 질의를 가져가지 않았습니다",
         || relay.shared.queued.load(Ordering::Relaxed) == 0,
     );
@@ -267,11 +263,11 @@ fn unanswered_queries_give_back_what_they_took_at_their_deadline() {
         relay.queue.send(query).map_err(drop).unwrap();
     }
     relay.shared.waker.wake();
-    until(
+    wait_until(
         "답이 없는 질의를 기한이 지나도 놓지 않습니다",
         || Arc::strong_count(&waiting) == 1,
     );
-    until(
+    wait_until(
         "끝난 질의의 메모리를 돌려주지 않습니다",
         || Room::of(&POOL).fits(28),
     );
@@ -293,7 +289,7 @@ fn a_query_that_cannot_be_sent_leaves_its_place_in_the_queue() {
 fn a_full_relay_lets_the_query_waiting_longest_go() {
     static FOR_TWO: Pool = Pool::new(|| 8);
     let relays = [
-        Relay::start(|_target| true, || 2, Room::default()),
+        Relay::start(|_target| true, || 2, Room::of(&EXCHANGES)),
         Relay::start(|_target| true, upstream::left, Room::of(&FOR_TWO)),
     ];
     for relay in relays.map(Result::unwrap) {
@@ -324,7 +320,7 @@ fn a_full_relay_lets_the_query_waiting_longest_go() {
 fn a_stalled_relay_thread_is_handed_no_more_than_fit() {
     let (answering, _server) = answering_target();
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    let relay = Relay::start(|_target| true, || 2, Room::default()).unwrap();
+    let relay = Relay::start(|_target| true, || 2, Room::of(&EXCHANGES)).unwrap();
     let send = |target, reply: Box<dyn FnOnce(&[u8]) + Send>| {
         let forward = relay.accept(&wrap(target, &[0x11; 256])).unwrap();
         relay.send(forward, reply);
@@ -379,7 +375,7 @@ fn the_relay_thread_ends_with_its_relay() {
     let shared = Arc::new(OnceLock::<Weak<Shared>>::new());
     let left = shared.clone();
     let ended = OnDrop(move || {
-        until(
+        wait_until(
             "릴레이가 사라져도 스레드가 끝나지 않았습니다",
             || left.get().unwrap().strong_count() == 1,
         );
@@ -391,7 +387,7 @@ fn the_relay_thread_ends_with_its_relay() {
     })
     .unwrap();
     shared.set(Arc::downgrade(&relay.shared)).unwrap();
-    until(
+    wait_until(
         "릴레이 스레드가 질의를 기다리지 않습니다",
         || relay.shared.parked.load(Ordering::Relaxed),
     );

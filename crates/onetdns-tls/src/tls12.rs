@@ -4,7 +4,9 @@ use zeroize::Zeroizing;
 
 use crate::aead::{self, Aead, AeadKey, MAX_KEY_LEN, TAG_LEN};
 use crate::kdf::{Hash, Mac};
-use crate::msg::consts::{SECP256R1, X25519};
+use crate::msg::consts::{
+    EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO, SECP256R1, X25519,
+};
 use crate::record::{self, ContentType, TlsRecord, HEADER_LEN, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
@@ -18,13 +20,7 @@ pub mod suites {
     pub const ECDHE_RSA_CHACHA20_SHA256: u16 = 0xCCA8;
 }
 
-/// Only the uncompressed format is used.
-pub const EXT_EC_POINT_FORMATS: u16 = 11;
 pub const EC_POINT_FORMAT_UNCOMPRESSED: u8 = 0;
-/// RFC 7627, against session confusion.
-pub const EXT_EXTENDED_MASTER_SECRET: u16 = 23;
-/// Sent empty; this side never renegotiates.
-pub const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 /// RFC 5746 treats it as an empty renegotiation_info extension.
 pub const TLS_EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
 pub const CERT_TYPE_RSA_SIGN: u8 = 1;

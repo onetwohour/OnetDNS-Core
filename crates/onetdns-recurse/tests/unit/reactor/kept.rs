@@ -1,10 +1,11 @@
+use super::*;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use onetdns_core::test_alloc::held;
+use onetdns_core::places::{Pool, Room};
+use onetdns_core::quota::EXCHANGE_BYTES;
+use onetdns_core::test_alloc::kept_blocks;
 use onetdns_core::test_sockets::udp_server;
-use onetdns_core::upstream::{Pool, Room, EXCHANGE_BYTES};
-
-use super::*;
 
 fn crowd() -> String {
     ["c".repeat(63), "c".repeat(63), "c".repeat(63)].join(".")
@@ -57,21 +58,23 @@ fn what_a_query_keeps_of_its_replies_is_counted() {
     let recursor = recursor_of_crowd().0.with_trust_anchors(vec![ds(0)]);
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
-    let before = held();
-    start(
-        &mut reactor,
-        &recursor,
-        &format!("victim.{}", zone_of_crowd()),
-    );
-    drive_until(&mut reactor, &recursor, |reactor| {
-        let mut slots = reactor.slots.iter().flatten();
-        slots.any(|slot| matches!(slot.wait, Some(Wait::Address(_))))
+    start(&mut reactor, &recursor, "fine");
+    drive(&mut reactor, &recursor);
+    let kept = kept_blocks(|| {
+        start(
+            &mut reactor,
+            &recursor,
+            &format!("victim.{}", zone_of_crowd()),
+        );
+        drive_until(&mut reactor, &recursor, |reactor| {
+            let mut slots = reactor.slots.iter().flatten();
+            slots.any(|slot| matches!(slot.wait, Some(Wait::Address(_))))
+        });
     });
-    let kept = (held() - before) as usize;
     let counted = reactor.memory.bytes;
     assert!(kept > 50 * EXCHANGE_BYTES, "{kept}바이트만 쥐었습니다");
     assert!(
-        counted.abs_diff(kept) < kept / 20,
+        counted.abs_diff(kept) < EXCHANGE_BYTES,
         "{kept}바이트를 쥔 질의를 {counted}바이트로 셌습니다"
     );
 }

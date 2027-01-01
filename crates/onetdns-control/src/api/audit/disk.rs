@@ -61,7 +61,7 @@ impl AuditFile {
             Some(file) => file,
             None => {
                 if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-                    crate::persist::create_dir_private(dir)?;
+                    onetdns_core::fs::create_dir_private(dir)?;
                 }
                 self.file
                     .insert(open_private(&self.path, PrivateOpen::Append)?)

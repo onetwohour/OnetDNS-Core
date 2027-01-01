@@ -6,7 +6,7 @@ use onetdns_core::RewriteTarget;
 use onetdns_proto::heap_block;
 
 use super::domain_set::NO_SOURCE;
-use super::name::{normalize_str, suffixes};
+use crate::names::{normalize_str, suffixes};
 
 #[derive(Debug)]
 pub(crate) struct Rewrite {

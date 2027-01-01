@@ -1,6 +1,6 @@
 mod common;
 
-use common::{production_files, read, rel, root, string_literals};
+use common::{production_files, read, rel, root, string_literals, SERVER};
 
 const FORBIDDEN_EXACT: &[&str] = &[
     "invalid content-length",
@@ -79,20 +79,15 @@ fn dashboard_file(name: &str) -> String {
 }
 
 fn public_sources() -> Vec<(String, String)> {
-    production_files(&[
-        "onetdns-bin/src",
-        "crates/onetdns-control/src/api.rs",
-        "crates/onetdns-config/src/settings.rs",
-        "crates/onetdns-config/src/key.rs",
-        "crates/onetdns-config/src/keys.rs",
-    ])
-    .into_iter()
-    .map(|path| (rel(&path), read(&path)))
-    .collect()
+    let messages = ["crates/onetdns-config/src", "crates/onetdns-control/src"];
+    production_files(&[SERVER.as_slice(), &messages].concat())
+        .into_iter()
+        .map(|path| (rel(&path), read(&path)))
+        .collect()
 }
 
 fn binary_production_source() -> String {
-    production_files(&["onetdns-bin/src"])
+    production_files(&SERVER)
         .iter()
         .map(|path| read(path))
         .collect::<Vec<_>>()

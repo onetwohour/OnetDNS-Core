@@ -1,9 +1,12 @@
+use super::*;
+
+use std::collections::hash_map::RandomState;
 use std::net::Shutdown;
 
-use super::*;
 use crate::connect::trial_query_source;
 use crate::deadline::MIN_PATIENCE;
 use crate::testing::read_framed;
+use crate::upstream::Upstream;
 
 fn tokens(done: &[Completion]) -> Vec<Token> {
     let mut tokens: Vec<_> = done.iter().map(|completion| answer(completion).0).collect();

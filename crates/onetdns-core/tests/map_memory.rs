@@ -3,7 +3,7 @@ use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{BTreeMap, HashMap};
 
 use onetdns_core::bounded_map::BoundedMap;
-use onetdns_core::memory::{map_entry_bytes, tree_bytes, CountedMap};
+use onetdns_core::memory::{map_entry_bytes, tree_held_bytes, CountedMap};
 use onetdns_core::order::UNIT;
 use onetdns_core::test_alloc::{self, Counting};
 use onetdns_core::{shrink_if_sparse, KeyCounts};
@@ -129,12 +129,26 @@ fn full_tables_keep_no_more_than_counted() {
             }
             tree
         });
-        let (first, each) = tree_bytes::<u128, u128>();
-        let counted = first + size * each;
+        let counted = tree_held_bytes::<u128, u128>(size);
         assert!(
             kept <= counted,
             "항목 {size}개인 BTreeMap 이 {kept}바이트를 쥐었습니다. 셈은 {counted}바이트입니다"
         );
+    }
+}
+
+#[test]
+fn small_trees_keep_no_more_than_counted() {
+    for size in 1..=64 {
+        let kept = test_alloc::kept(|| {
+            let mut tree = BTreeMap::new();
+            for key in 0..size {
+                tree.insert(key, 0u128);
+            }
+            tree
+        });
+        let counted = tree_held_bytes::<u128, u128>(size as usize);
+        assert!(kept <= counted, "{size}: {kept} > {counted}");
     }
 }
 

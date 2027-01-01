@@ -4,14 +4,16 @@ use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::anyhow;
+use onetdns_core::error::{BoxResult, Context};
 use onetdns_core::signal::Signal;
 
 use super::channel::{self, Hello};
+use super::command::WorkerCommand;
+use super::policy::{room_for_successor, RestartDecision, RestartPolicy, MAX_STARTUP_FAILURES};
 use super::sys::{self, Process};
-use super::{RestartDecision, RestartPolicy, MAX_STARTUP_FAILURES};
-use crate::error::{BoxResult, Context};
-use crate::generation::handoff::wire::{self, Frame, FrameReader, Stream, PROTOCOL};
-use crate::generation::handoff::LinkError;
+use crate::link::wire::{self, Frame, FrameReader, Stream, PROTOCOL};
+use crate::link::LinkError;
 use crate::tui::ChildConsole;
 use crate::update::launch::UPDATE_EXIT_CODE;
 use crate::update::trial::{Startup, Trial, WAIT_REPORT_INTERVAL};
@@ -20,14 +22,6 @@ const RESTARTS_ENV: &str = "ONETDNS_SUPERVISOR_RESTARTS";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 const END_GRACE: Duration = Duration::from_secs(30);
-
-pub(super) struct WorkerCommand<'a> {
-    pub(super) image: &'a Path,
-    /// The name ps and service managers show.
-    pub(super) program: &'a Path,
-    pub(super) args: Vec<OsString>,
-    pub(super) env: Vec<(&'static str, OsString)>,
-}
 
 pub(super) struct Worker {
     pub(super) process: Process,
@@ -97,11 +91,11 @@ impl Worker {
         }
         // Started from this supervisor's own image, so it must be this version.
         #[cfg(target_os = "linux")]
-        if hello.version != crate::update::VERSION {
+        if hello.version != onetdns_core::VERSION {
             return Err(format!(
                 "It is version {}, not {}",
                 hello.version,
-                crate::update::VERSION
+                onetdns_core::VERSION
             ));
         }
         self.answered = true;
@@ -189,7 +183,7 @@ impl Successor {
         restarts: u64,
         current: &Worker,
     ) -> Result<Self, String> {
-        super::room_for_successor(sys::memory(&current.process))?;
+        room_for_successor(sys::memory(&current.process))?;
         let install = crate::update::install::current()?;
         let worker = spawn_worker(install.path(), program, config_path, no_web, restarts)
             .map_err(|error| error.to_string())?;
@@ -337,6 +331,13 @@ fn link(successor: &Worker, current: &Worker) -> std::io::Result<()> {
     Ok(())
 }
 
+fn wait_for_any(stop: &Signal, workers: &[&Worker], time: Duration) {
+    let open = workers.iter().filter(|worker| worker.open);
+    let open: Vec<&Stream> = open.map(|worker| &worker.channel).collect();
+    let processes: Vec<&Process> = workers.iter().map(|worker| &worker.process).collect();
+    sys::wait(stop, &open, &processes, time);
+}
+
 fn terminate_child(child: &Worker, console: Option<&ChildConsole>) {
     child.process.stop();
     let deadline = Instant::now() + SHUTDOWN_GRACE;
@@ -345,7 +346,7 @@ fn terminate_child(child: &Worker, console: Option<&ChildConsole>) {
         match child.process.try_wait() {
             Ok(Some(status)) => {
                 if let Some(console) = console {
-                    console.child_exited(status);
+                    restore_after(console, status);
                 }
                 return;
             }
@@ -365,7 +366,7 @@ fn kill_child(child: &Worker, console: Option<&ChildConsole>) -> bool {
     match child.process.wait() {
         Ok(status) => {
             if let Some(console) = console {
-                console.child_exited(status);
+                restore_after(console, status);
             }
             true
         }
@@ -397,7 +398,7 @@ pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         None,
     )? {
         Ended::Stopped => Ok(()),
-        Ended::Superseded => Err(crate::anyhow!(sys::supersede())),
+        Ended::Superseded => Err(anyhow!(sys::supersede())),
     }
 }
 
@@ -438,7 +439,7 @@ fn supervise(
             Startup::Normal => None,
             Startup::Trial(trial) => Some(trial),
             Startup::Reverted => {
-                sys::follow_install().map_err(|reason| crate::anyhow!(reason))?;
+                sys::follow_install().map_err(|reason| anyhow!(reason))?;
                 None
             }
         }
@@ -691,7 +692,7 @@ impl Supervisor {
         let taking = successor.filter(|_| ending.is_none());
         let workers = [Some(child), taking.map(|successor| &successor.worker)];
         let workers: Vec<&Worker> = workers.into_iter().flatten().collect();
-        sys::wait(&self.stop, &workers, time);
+        wait_for_any(&self.stop, &workers, time);
     }
 
     fn due(
@@ -737,7 +738,7 @@ impl Supervisor {
             return Ok(false);
         }
         terminate_child(child, self.console.as_ref());
-        sys::follow_install().map_err(|reason| crate::anyhow!(reason))?;
+        sys::follow_install().map_err(|reason| anyhow!(reason))?;
         Ok(true)
     }
 
@@ -754,7 +755,7 @@ impl Supervisor {
         };
         if let Err(error) = crate::os::privdrop::drop_privileges(&user, group.as_deref()) {
             terminate_child(child, self.console.as_ref());
-            return Err(crate::anyhow!(format!(
+            return Err(anyhow!(format!(
                 "Stopping the service because the supervisor could not drop privileges: {error}"
             )));
         }
@@ -762,7 +763,7 @@ impl Supervisor {
             crate::os::privdrop::executable_still_runnable(Path::new(sys::SELF_IMAGE))
         {
             terminate_child(child, self.console.as_ref());
-            return Err(crate::anyhow!(format!(
+            return Err(anyhow!(format!(
                 "Stopping the service because {user} cannot run {} to restart the DNS service process: {error}",
                 self.program.display()
             )));
@@ -784,7 +785,7 @@ impl Supervisor {
             event = "supervisor.update_exec",
             "Starting the supervisor of the new version"
         );
-        let error = sys::exec_adopting(child, self.console.as_ref());
+        let error = sys::exec_adopting(&child.process, &child.channel, self.console.as_ref());
         onetdns_core::error!(event = "supervisor.update_exec_failed", %error, "Could not start the supervisor of the new version; this one supervises the DNS service process until it ends, then gives way to the new version");
         child.follow = false;
         self.behind = true;
@@ -814,7 +815,7 @@ impl Supervisor {
             runtime,
         } = exit;
         if let Some(console) = &self.console {
-            console.child_exited(status);
+            restore_after(console, status);
         }
         if self.stop.is_raised() {
             return Ok(false);
@@ -826,7 +827,7 @@ impl Supervisor {
             );
             match trial.revert(&reason) {
                 Ok(()) => {
-                    sys::follow_install().map_err(|reason| crate::anyhow!(reason))?;
+                    sys::follow_install().map_err(|reason| anyhow!(reason))?;
                     return Ok(true);
                 }
                 Err(trial) => self.trial = Some(trial),
@@ -850,7 +851,7 @@ impl Supervisor {
             return Ok(true);
         }
         match self.policy.child_exited(ready, runtime) {
-            RestartDecision::GiveUp => Err(crate::anyhow!(format!(
+            RestartDecision::GiveUp => Err(anyhow!(format!(
                 "The DNS child exited {MAX_STARTUP_FAILURES} times in a row before becoming ready ({})",
                 sys::status_text(status)
             ))),
@@ -867,6 +868,12 @@ impl Supervisor {
                 Ok(!self.stop.sleep(delay))
             }
         }
+    }
+}
+
+fn restore_after(console: &ChildConsole, status: ExitStatus) {
+    if sys::was_killed(status) {
+        console.restore();
     }
 }
 

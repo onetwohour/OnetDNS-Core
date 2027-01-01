@@ -1,0 +1,699 @@
+use super::*;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use onetdns_dnssec::sign::SignAlgorithm;
+use onetdns_proto::{Edns, Message, RData, Record, RecordType, ResponseCode};
+
+use crate::testing::{
+    a_answer, bare_step, base, dnskey_rec, ecdsa_key, name_key, nsec_rec, rrsig_rec,
+    spawn_cohosted_zones, spawn_server, trusted, SignedZone, SignedZones, AMPLE, BOGUS_ANSWERS,
+    COHOSTED_TARGET,
+};
+use crate::RecurseError;
+
+#[test]
+fn keys_that_fail_validation_are_asked_for_again() {
+    let (signing_key, key) = ecdsa_key(95);
+    let (_, trusted_key) = ecdsa_key(96);
+    let root = Name::root();
+    let anchor = onetdns_dnssec::Ds::from_dnskey(&trusted_key, &root, 2).unwrap();
+    let rec = Recursor::new(vec![], Duration::from_secs(1)).with_trust_anchors(vec![anchor]);
+    let keys = dnskey_rec(".", &key);
+    let covered = std::slice::from_ref(&keys);
+    let signature = rrsig_rec(&signing_key, &key, ".", RecordType::DNSKEY.0, covered);
+    let mut response = Message::default();
+    response.answers = vec![keys, signature];
+    rec.absorb_dnskey_response(&root, &response);
+    let chain = [bare_step(&root)];
+    let trust = rec.chain_trust(&chain, &[]);
+    assert!(matches!(trust, Err(NoTrust::Bogus(_))));
+    let trust = rec.chain_trust(&chain, &[]);
+    assert!(matches!(trust, Err(NoTrust::Missing(_))));
+}
+
+#[test]
+fn an_unsigned_delegation_proven_in_a_referral_is_insecure() {
+    use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
+    let parent = Name::from_str("example").unwrap();
+    let child = Name::from_str("child.example").unwrap();
+    let signer = ZoneSigner::generate(parent.clone(), [94; 32]);
+    let delegation = Record::new(
+        child.clone(),
+        3600,
+        RData::Ns(Name::from_str("ns.child.example").unwrap()),
+    );
+    let hashed_twice = Nsec3Params {
+        iterations: 1,
+        ..Nsec3Params::default()
+    };
+    for mode in [DenialMode::Nsec, DenialMode::Nsec3(hashed_twice)] {
+        let referral = sign_zone_with(
+            std::slice::from_ref(&delegation),
+            &signer,
+            onetdns_core::unix_now(),
+            &mode,
+        );
+        let chain = [
+            ZoneStep {
+                start_trust: Some(ValidatedKeyEntry {
+                    trust: ZoneTrust::Secure(signer.dnskeys().into()),
+                    anchors: Arc::new(Vec::new()),
+                    lifetime: TtlLifetime::new(3600),
+                }),
+                ..bare_step(&parent)
+            },
+            ZoneStep {
+                ds: DsEvidence::of(&referral, &child),
+                ..bare_step(&child)
+            },
+        ];
+        let recursor = Recursor::new(vec![], Duration::from_secs(1)).with_dnssec_strict(true);
+        assert!(
+            matches!(recursor.chain_trust(&chain, &[]), Ok(ZoneTrust::Insecure)),
+            "{mode:?}: 위임에 DS 가 없다는 증명을 받아들이지 않았습니다"
+        );
+        let recursor = recursor.with_nsec3_max_iterations(0);
+        let refused = matches!(
+            recursor.chain_trust(&chain, &[]),
+            Err(NoTrust::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS))
+        );
+        assert_eq!(refused, matches!(mode, DenialMode::Nsec3(_)));
+    }
+}
+
+fn below_example(
+    rec: &Recursor,
+    key: &onetdns_dnssec::Dnskey,
+    ttl: u32,
+    below: Vec<ZoneStep>,
+) -> Vec<ZoneStep> {
+    let keys = ZoneTrust::Secure(vec![key.clone()].into());
+    let start = ZoneStep {
+        start_trust: Some(trusted(keys, &rec.trust_anchors.load_full(), ttl)),
+        ..bare_step(&Name::from_str("example").unwrap())
+    };
+    std::iter::once(start).chain(below).collect()
+}
+
+fn step(zone: &str, evidence: &[Record]) -> ZoneStep {
+    let zone = Name::from_str(zone).unwrap();
+    ZoneStep {
+        ds: DsEvidence::of(evidence, &zone),
+        ..bare_step(&zone)
+    }
+}
+
+fn no_ds(types: &[u16]) -> (onetdns_dnssec::Dnskey, [Record; 2]) {
+    let (signing_key, key) = ecdsa_key(96);
+    let nsec = nsec_rec("child.example", "z.example", types);
+    let covered = std::slice::from_ref(&nsec);
+    let signature = rrsig_rec(&signing_key, &key, "example", RecordType::NSEC.0, covered);
+    (key, [nsec, signature])
+}
+
+const UNSIGNED: &[u16] = &[RecordType::NS.0, RecordType::RRSIG.0, RecordType::NSEC.0];
+
+fn seconds_left(rec: &Recursor, zone: &str) -> Option<u32> {
+    let known = rec.zone_trust(&name_key(zone), rec.trust_anchors.load().as_arc())?;
+    known.lifetime.remaining_secs(cache_now_millis())
+}
+
+#[test]
+fn a_missing_ds_must_be_proven_only_when_strict() {
+    let host = &[RecordType::A.0, RecordType::RRSIG.0, RecordType::NSEC.0];
+    let (key, delegation) = no_ds(UNSIGNED);
+    let (_, no_delegation) = no_ds(host);
+    for (evidence, proven) in [
+        (&delegation[..], true),
+        (&no_delegation, false),
+        (&[], false),
+    ] {
+        for strict in [false, true] {
+            let rec = Recursor::new(vec![], Duration::from_secs(1)).with_dnssec_strict(strict);
+            let below = vec![step("child.example", evidence)];
+            let chain = below_example(&rec, &key, 3600, below);
+            let accepted = matches!(rec.chain_trust(&chain, &[]), Ok(ZoneTrust::Insecure));
+            assert_eq!(accepted, proven || !strict, "{evidence:?}");
+        }
+    }
+}
+
+#[test]
+fn a_zone_whose_ds_this_server_cannot_use_is_unsigned() {
+    let (signing_key, key) = ecdsa_key(96);
+    let ds = onetdns_dnssec::Ds {
+        key_tag: 1,
+        algorithm: 200,
+        digest_type: 2,
+        digest: vec![1; 32],
+    };
+    let ds = RData::Unknown(RecordType::DS.0, ds.rdata_bytes());
+    let ds = Record::new(Name::from_str("child.example").unwrap(), 3600, ds);
+    let covered = std::slice::from_ref(&ds);
+    let signed = rrsig_rec(&signing_key, &key, "example", RecordType::DS.0, covered);
+    for (evidence, unsigned) in [(vec![ds.clone(), signed], true), (vec![ds], false)] {
+        let rec = Recursor::new(vec![], Duration::from_secs(1));
+        let chain = below_example(&rec, &key, 3600, vec![step("child.example", &evidence)]);
+        let trust = rec.chain_trust(&chain, &[]);
+        assert_eq!(matches!(trust, Ok(ZoneTrust::Insecure)), unsigned);
+    }
+}
+
+#[test]
+fn trust_ends_no_later_than_what_it_follows_from() {
+    let (key, evidence) = no_ds(UNSIGNED);
+    for (above, max) in [(5, u32::MAX), (3600, 5)] {
+        let rec = Recursor::new(vec![], Duration::from_secs(1)).with_recursive_cache_ttl_max(max);
+        let below = vec![step("child.example", &evidence)];
+        let chain = below_example(&rec, &key, above, below);
+        assert!(rec.chain_trust(&chain, &[]).is_ok());
+        let left = seconds_left(&rec, "child.example").expect("신뢰를 남기지 않았습니다");
+        assert!(left <= 5, "{left}초 남았습니다");
+    }
+}
+
+#[test]
+fn keys_are_trusted_no_longer_than_the_ds_or_the_keys_last() {
+    let (parent_signing, parent_key) = ecdsa_key(97);
+    let (child_signing, child_key) = ecdsa_key(98);
+    let child = Name::from_str("child.example").unwrap();
+    let ds = onetdns_dnssec::Ds::from_dnskey(&child_key, &child, 2).unwrap();
+    let ds = RData::Unknown(RecordType::DS.0, ds.rdata_bytes());
+    let ds = Record::new(child.clone(), 3600, ds);
+    let signed = |key: (_, _), signer, rtype: RecordType, record: &Record| {
+        rrsig_rec(key.0, key.1, signer, rtype.0, std::slice::from_ref(record))
+    };
+    let parent = (&parent_signing, &parent_key);
+    let ds_signature = signed(parent, "example", RecordType::DS, &ds);
+    let key = dnskey_rec("child.example", &child_key);
+    let own = (&child_signing, &child_key);
+    let key_signature = signed(own, "child.example", RecordType::DNSKEY, &key);
+    for (ds_ttl, key_ttl, fetched) in [(3600, 7, true), (3600, 7, false), (7, 3600, true)] {
+        let rec = Recursor::new(vec![], Duration::from_secs(1));
+        let ds = Record {
+            ttl: ds_ttl,
+            ..ds.clone()
+        };
+        let below = vec![step("child.example", &[ds, ds_signature.clone()])];
+        let chain = below_example(&rec, &parent_key, 3600, below);
+        assert!(matches!(
+            rec.chain_trust(&chain, &[]),
+            Err(NoTrust::Missing(step)) if step.zone.eq_ignore_case(&child)
+        ));
+
+        let mut reply = Message::default();
+        let key = Record {
+            ttl: key_ttl,
+            ..key.clone()
+        };
+        reply.answers = vec![key, key_signature.clone()];
+        let keys = Some(rec.absorb_dnskey_response(&child, &reply));
+        let zone = child.clone();
+        let keys = Rc::new(FetchedKeys { zone, keys });
+        let keys = if fetched { &[keys][..] } else { &[] };
+        let trust = rec.chain_trust(&chain, keys);
+        assert!(matches!(trust, Ok(ZoneTrust::Secure(_))));
+        let left = seconds_left(&rec, "child.example").expect("신뢰를 남기지 않았습니다");
+        assert!(left <= 7, "{left}초 남았습니다");
+    }
+}
+
+#[test]
+fn trust_kept_below_a_zone_found_unsigned_is_not_built_on() {
+    let (key, evidence) = no_ds(UNSIGNED);
+    let rec = Recursor::new(vec![], Duration::from_secs(1)).with_dnssec_strict(true);
+    let zones = [
+        "child.example",
+        "sub.child.example",
+        "leaf.sub.child.example",
+    ];
+    let below = zones.map(|zone| step(zone, &evidence)).to_vec();
+    let chain = below_example(&rec, &key, 3600, below);
+    let secure = ZoneTrust::Secure(vec![key].into());
+    let anchors = rec.trust_anchors.load_full();
+    rec.learn(&chain[2].zone, trusted(secure, &anchors, 3600));
+    let trust = rec.chain_trust(&chain, &[]);
+    assert!(matches!(trust, Ok(ZoneTrust::Insecure)));
+}
+
+#[test]
+fn trust_already_known_needs_nothing_from_the_walk() {
+    let (key, _) = no_ds(UNSIGNED);
+    let secure = ZoneTrust::Secure(vec![key.clone()].into());
+    for (zone, trust) in [
+        ("child.example", ZoneTrust::Insecure),
+        ("sub.child.example", secure),
+    ] {
+        let rec = Recursor::new(vec![], Duration::from_secs(1)).with_dnssec_strict(true);
+        let below = ["child.example", "sub.child.example"].map(|zone| step(zone, &[]));
+        let chain = below_example(&rec, &key, 3600, below.to_vec());
+        let entry = trusted(trust, &rec.trust_anchors.load_full(), 3600);
+        let expected = entry.is_insecure();
+        rec.learn(&Name::from_str(zone).unwrap(), entry);
+        let Ok(trust) = rec.chain_trust(&chain, &[]) else {
+            panic!("{zone}의 신뢰를 알면서 증거를 찾았습니다");
+        };
+        assert_eq!(matches!(trust, ZoneTrust::Insecure), expected, "{zone}");
+    }
+}
+
+#[test]
+fn the_ds_of_a_cut_below_an_unsigned_delegation_is_not_asked_for() {
+    const PORT: u16 = 5414;
+    let (root, ds_queries) = spawn_cohosted_zones(
+        Ipv4Addr::new(127, 0, 0, 52),
+        Ipv4Addr::new(127, 0, 0, 53),
+        PORT,
+    );
+
+    let anchor = onetdns_dnssec::Ds {
+        key_tag: 1,
+        algorithm: 13,
+        digest_type: 2,
+        digest: vec![1; 32],
+    };
+    let rec = validating_recursor(root, PORT, anchor).with_dnssec_permissive(true);
+    let resp = rec
+        .resolve(
+            &Name::from_str("o-o.myaddr.l.parent.test").unwrap(),
+            RecordType::A,
+        )
+        .expect("검증을 켜도 경계를 따라 내려가야 합니다");
+    assert!(resp
+        .answers
+        .iter()
+        .any(|record| matches!(&record.rdata, RData::A(ip) if *ip == COHOSTED_TARGET)));
+    assert_eq!(ds_queries.load(Ordering::Relaxed), 0);
+}
+
+fn spawn_signed_cohosted_zones(
+    root_ip: Ipv4Addr,
+    zone_ip: Ipv4Addr,
+    port: u16,
+    child_ds_seed: Option<u8>,
+) -> (SocketAddr, onetdns_dnssec::Ds) {
+    const CHILD: &str = "l.parent.test";
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let address = |owner: &str| Record::new(name(owner), 3600, RData::A(COHOSTED_TARGET));
+    let server = name("ns.parent.test");
+    let served = [
+        Record::new(name(CHILD), 3600, RData::Ns(server.clone())),
+        address("host.l.parent.test"),
+        address(CHILD),
+    ];
+    let child = SignedZone::new(CHILD, 73, &served);
+    let delegated = child_ds_seed.map(|seed| SignedZone::new(CHILD, seed, &[]).delegation(zone_ip));
+    let delegated = delegated.as_ref().map_or(&[][..], |records| records);
+    let parent = SignedZone::new("parent.test", 72, delegated);
+    let root = SignedZone::new(".", 71, &parent.delegation(zone_ip));
+    let anchor = root.ds.clone();
+    let told_apex = AtomicBool::new(false);
+    spawn_server(&zone_ip.to_string(), port, move |req| {
+        let q = &req.questions[0];
+        let mut m = base(req);
+        match (q.name.to_ascii_lower().as_str(), q.qtype) {
+            ("parent.test", _) => parent.answer(req),
+            (CHILD, RecordType::DS) if child_ds_seed.is_some() => parent.answer(req),
+            (CHILD, RecordType::DS) => {
+                m.header.rcode = ResponseCode::Refused.0;
+                m
+            }
+            (CHILD, RecordType::A) if told_apex.swap(true, Ordering::Relaxed) => {
+                m.header.authoritative = true;
+                m
+            }
+            (CHILD, RecordType::NS) => {
+                m = child.answer(req);
+                let glue = Record::new(server.clone(), 3600, RData::A(zone_ip));
+                m.additionals.push(glue);
+                m
+            }
+            _ => child.answer(req),
+        }
+    });
+    let root = spawn_server(&root_ip.to_string(), port, move |req| root.answer(req));
+    (root, anchor)
+}
+
+#[test]
+fn a_signed_answer_zone_cut_validates_through_the_fetched_ds() {
+    const PORT: u16 = 5415;
+    let (root, anchor) = spawn_signed_cohosted_zones(
+        Ipv4Addr::new(127, 0, 0, 54),
+        Ipv4Addr::new(127, 0, 0, 55),
+        PORT,
+        Some(73),
+    );
+    let rec = Recursor::new(vec![root], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+    let resp = rec
+        .resolve(
+            &Name::from_str("host.l.parent.test").unwrap(),
+            RecordType::A,
+        )
+        .expect("서명된 자식 영역의 답을 받아야 합니다");
+    assert_eq!(resp.header.rcode, ResponseCode::NoError.0, "{resp:?}");
+    assert!(
+        resp.answers
+            .iter()
+            .any(|record| matches!(&record.rdata, RData::A(ip) if *ip == COHOSTED_TARGET)),
+        "최종 답을 얻지 못했습니다: {resp:?}"
+    );
+    assert!(
+        resp.header.authentic_data,
+        "부모에게 받은 DS로 자식 키를 확인해 Secure여야 합니다"
+    );
+}
+
+#[test]
+fn a_signed_answer_zone_cut_with_a_mismatched_ds_is_bogus() {
+    const PORT: u16 = 5416;
+    let (root, anchor) = spawn_signed_cohosted_zones(
+        Ipv4Addr::new(127, 0, 0, 56),
+        Ipv4Addr::new(127, 0, 0, 57),
+        PORT,
+        Some(74),
+    );
+    let rec = Recursor::new(vec![root], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+    let resp = rec
+        .resolve(
+            &Name::from_str("host.l.parent.test").unwrap(),
+            RecordType::A,
+        )
+        .expect("검증 실패도 응답으로 돌아와야 합니다");
+    assert_eq!(resp.header.rcode, ResponseCode::ServFail.0, "{resp:?}");
+    assert!(!resp.header.authentic_data);
+}
+
+#[test]
+fn an_answer_zone_cut_whose_ds_is_refused_is_not_followed() {
+    const PORT: u16 = 5460;
+    let (root, anchor) = spawn_signed_cohosted_zones(
+        Ipv4Addr::new(127, 0, 0, 225),
+        Ipv4Addr::new(127, 0, 0, 226),
+        PORT,
+        None,
+    );
+    let rec = validating_recursor(root, PORT, anchor);
+    assert_eq!(
+        rec.resolve(
+            &Name::from_str("host.l.parent.test").unwrap(),
+            RecordType::A
+        )
+        .err(),
+        Some(RecurseError::NoReachableNs)
+    );
+}
+
+#[test]
+fn a_signed_answer_at_a_hidden_child_apex_validates_through_its_ds() {
+    for (port, ip, child_ds_seed, secure) in [
+        (5426, Ipv4Addr::new(127, 0, 0, 76), 73, true),
+        (5427, Ipv4Addr::new(127, 0, 0, 78), 74, false),
+    ] {
+        let (root, anchor) = spawn_signed_cohosted_zones(
+            Ipv4Addr::new(127, 0, 0, ip.octets()[3] - 1),
+            ip,
+            port,
+            Some(child_ds_seed),
+        );
+        let rec = Recursor::new(vec![root], AMPLE)
+            .with_port(port)
+            .with_test_loopback()
+            .with_trust_anchors(vec![anchor]);
+        let resp = rec
+            .resolve(&Name::from_str("l.parent.test").unwrap(), RecordType::A)
+            .expect("검증 결과와 상관없이 응답으로 돌아와야 합니다");
+        if secure {
+            assert_eq!(resp.header.rcode, ResponseCode::NoError.0, "{resp:?}");
+            assert!(
+                resp.header.authentic_data,
+                "자식의 DS로 확인해 Secure여야 합니다"
+            );
+        } else {
+            assert_eq!(resp.header.rcode, ResponseCode::ServFail.0, "{resp:?}");
+            assert!(!resp.header.authentic_data);
+        }
+    }
+}
+
+type Counter = Arc<AtomicUsize>;
+
+fn spawn_three_level_signed_hierarchy(
+    port: u16,
+    [root_ip, test_ip, sub_ip]: [&str; 3],
+    wrong_sub_ds: bool,
+) -> (SocketAddr, onetdns_dnssec::Ds, Counter, Counter) {
+    let host = |owner: &str, last: u8| {
+        let address = RData::A(Ipv4Addr::new(10, 0, 0, last));
+        Record::new(Name::from_str(owner).unwrap(), 3600, address)
+    };
+    let sub = SignedZone::new("sub.test", 33, &[host("host.sub.test", 10)]);
+    let other = SignedZone::new("sub.test", 34, &[]);
+    let told = if wrong_sub_ds { &other } else { &sub };
+    let mut held = told.delegation(sub_ip.parse().unwrap()).to_vec();
+    held.push(host("host.test", 9));
+    let test = SignedZone::new("test", 32, &held);
+    let root = SignedZone::new(".", 31, &test.delegation(test_ip.parse().unwrap()));
+    let anchor = root.ds.clone();
+
+    let (root_queries, leaf_queries) = (Counter::default(), Counter::default());
+    let asked = root_queries.clone();
+    let root = spawn_server(root_ip, port, move |req| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        root.answer(req)
+    });
+    spawn_server(test_ip, port, move |req| test.answer(req));
+    let asked = leaf_queries.clone();
+    spawn_server(sub_ip, port, move |req| {
+        if req.questions[0].qtype == RecordType::A {
+            asked.fetch_add(1, Ordering::SeqCst);
+        }
+        sub.answer(req)
+    });
+    (root, anchor, root_queries, leaf_queries)
+}
+
+fn warmed_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) -> Recursor {
+    let rec = Recursor::new(vec![root], AMPLE)
+        .with_port(port)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+    let warm = rec
+        .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
+        .expect("상위 영역 해석");
+    assert!(warm.header.authentic_data, "상위 영역 답은 AD=1");
+    rec
+}
+
+#[test]
+fn a_validated_cached_start_validates_the_child_without_walking_from_the_root() {
+    let ips = ["127.0.0.110", "127.0.0.111", "127.0.0.112"];
+    let (root, anchor, root_queries, leaf_queries) =
+        spawn_three_level_signed_hierarchy(5430, ips, false);
+    let rec = warmed_recursor(root, 5430, anchor);
+    let root_before = root_queries.load(Ordering::SeqCst);
+
+    let resp = rec
+        .resolve(&Name::from_str("host.sub.test").unwrap(), RecordType::A)
+        .expect("하위 영역 해석");
+    assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
+    assert!(
+        resp.header.authentic_data,
+        "상위 영역의 검증된 키에서 이어 검증한 답은 AD=1"
+    );
+    assert_eq!(
+        root_queries.load(Ordering::SeqCst),
+        root_before,
+        "루트부터 다시 걸으면 안 됨"
+    );
+    assert_eq!(
+        leaf_queries.load(Ordering::SeqCst),
+        1,
+        "하위 영역에 최종 질의를 한 번만 보내야 함"
+    );
+}
+
+#[test]
+fn each_zone_on_the_way_is_a_start_for_the_names_below_it() {
+    let ips = ["127.0.0.116", "127.0.0.117", "127.0.0.118"];
+    let (root, anchor, root_queries, _) = spawn_three_level_signed_hierarchy(5470, ips, false);
+    let rec = validating_recursor(root, 5470, anchor);
+    let resolve = |qname: &str| {
+        let answer = rec.resolve(&Name::from_str(qname).unwrap(), RecordType::A);
+        assert!(answer.unwrap().header.authentic_data, "{qname}");
+    };
+    resolve("host.sub.test");
+    let before = root_queries.load(Ordering::SeqCst);
+    resolve("host.test");
+    assert_eq!(
+        root_queries.load(Ordering::SeqCst),
+        before,
+        "지나온 영역의 신뢰를 버리고 루트부터 다시 걸었습니다"
+    );
+}
+
+#[test]
+fn a_zone_already_trusted_is_not_asked_for_its_keys() {
+    let ips = ["127.0.0.116", "127.0.0.117", "127.0.0.118"];
+    let (root, anchor, root_queries, _) = spawn_three_level_signed_hierarchy(5490, ips, false);
+    let rec = validating_recursor(root, 5490, anchor);
+    let host = Name::from_str("host.sub.test").unwrap();
+    assert!(rec.resolve(&host, RecordType::A).is_ok());
+    for zone in ["test", "sub.test"] {
+        rec.deleg_evict(&Name::from_str(zone).unwrap());
+    }
+    let key = Name::root().canonical_key();
+    assert!(rec.dnskey_cache.lock(&key).pop(&key).is_some());
+    let before = root_queries.load(Ordering::SeqCst);
+    let answer = rec.resolve(&host, RecordType::A).unwrap();
+    assert!(answer.header.authentic_data);
+    assert_eq!(root_queries.load(Ordering::SeqCst), before + 1);
+}
+
+#[test]
+fn a_validated_cached_start_still_rejects_a_mismatched_child_ds() {
+    let ips = ["127.0.0.113", "127.0.0.114", "127.0.0.115"];
+    let (root, anchor, _, _) = spawn_three_level_signed_hierarchy(5431, ips, true);
+    let rec = warmed_recursor(root, 5431, anchor);
+
+    let resp = rec
+        .resolve(&Name::from_str("host.sub.test").unwrap(), RecordType::A)
+        .expect("하위 영역 해석 시도");
+    assert_eq!(
+        resp.header.rcode,
+        ResponseCode::ServFail.0,
+        "다른 키를 가리키는 DS는 캐시된 출발점에서도 bogus"
+    );
+    assert!(!resp.header.authentic_data);
+}
+
+fn spawn_signed_zone_holding_its_answer(
+    port: u16,
+    [root_ip, test_ip]: [&str; 2],
+) -> (SocketAddr, onetdns_dnssec::Ds, Arc<AtomicBool>) {
+    let host = Record::new(
+        Name::from_str("host.test").unwrap(),
+        3600,
+        RData::A(Ipv4Addr::new(10, 0, 0, 11)),
+    );
+    let zones = SignedZones::new(test_ip, SignAlgorithm::default(), &[host], &[]);
+    let anchor = zones.anchor.clone();
+    let zones = Arc::new(zones);
+    let above = zones.clone();
+    let root = spawn_server(root_ip, port, move |req| above.root_answer(req));
+
+    let keys_first = Arc::new(AtomicBool::new(false));
+    let flag = keys_first.clone();
+    let addr = SocketAddr::new(test_ip.parse().unwrap(), port);
+    let sock = onetdns_core::udp::bind(addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    std::thread::spawn(move || {
+        let reply = |req: &Message| zones.test_answer(req).try_encode().unwrap();
+        let mut buf = [0u8; 4096];
+        let mut held: Option<(Message, SocketAddr)> = None;
+        let mut keys_asked = false;
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                if let Some((req, to)) = held.take() {
+                    let _ = sock.send_to(&reply(&req), to);
+                }
+                continue;
+            };
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            match req.questions.first().map(|q| q.qtype) {
+                Some(RecordType::DNSKEY) => {
+                    keys_asked = true;
+                    let _ = sock.send_to(&reply(&req), from);
+                    if let Some((held_req, to)) = held.take() {
+                        flag.store(true, Ordering::SeqCst);
+                        let _ = sock.send_to(&reply(&held_req), to);
+                    }
+                }
+                Some(RecordType::A) if !keys_asked => held = Some((req, from)),
+                Some(RecordType::A) => {
+                    flag.store(true, Ordering::SeqCst);
+                    let _ = sock.send_to(&reply(&req), from);
+                }
+                _ => {
+                    let _ = sock.send_to(&reply(&req), from);
+                }
+            }
+        }
+    });
+    (root, anchor, keys_first)
+}
+
+fn validating_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) -> Recursor {
+    Recursor::new(vec![root], AMPLE)
+        .with_port(port)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor])
+}
+
+#[test]
+fn a_signed_zone_is_asked_for_its_keys_alongside_the_query() {
+    let (root, anchor, keys_first) =
+        spawn_signed_zone_holding_its_answer(5433, ["127.0.0.119", "127.0.0.120"]);
+    let rec = validating_recursor(root, 5433, anchor);
+
+    let resp = rec
+        .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
+        .expect("서명된 영역 해석");
+    assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
+    assert!(resp.header.authentic_data, "검증된 답은 AD=1");
+    assert!(
+        keys_first.load(Ordering::SeqCst),
+        "답이 나가기 전에 영역 키를 물어야 함"
+    );
+}
+
+#[test]
+fn unfetchable_keys_are_reported_as_an_unreachable_authority() {
+    const PORT: u16 = 5424;
+    let root = spawn_server("127.0.0.93", PORT, |req| {
+        if req.questions.first().unwrap().qtype == RecordType::DNSKEY {
+            let mut m = base(req);
+            m.header.id = req.header.id.wrapping_add(1);
+            return m;
+        }
+        a_answer(req, Ipv4Addr::new(192, 0, 2, 93))
+    });
+    let anchor = onetdns_dnssec::Ds {
+        key_tag: 1,
+        algorithm: 13,
+        digest_type: 2,
+        digest: vec![1; 32],
+    };
+    let rec = Recursor::new(vec![root], Duration::from_millis(800))
+        .with_port(PORT)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+
+    let before = BOGUS_ANSWERS.get();
+    let resp = rec
+        .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
+        .expect("SERVFAIL 응답이어야 합니다");
+    assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
+    let (code, _) = Edns::from_record(resp.opt().expect("OPT"))
+        .expect("EDNS")
+        .ede()
+        .expect("EDE");
+    assert_eq!(code, ede_code::NO_REACHABLE_AUTHORITY);
+    assert_eq!(
+        BOGUS_ANSWERS.get(),
+        before,
+        "키를 받지 못한 것을 검증 실패로 셌습니다"
+    );
+}

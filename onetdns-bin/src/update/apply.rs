@@ -5,9 +5,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use onetdns_core::VERSION;
+
 use super::install::{self, Install, UpdateLock};
 use super::record::{Record, StartupAction, State};
-use super::VERSION;
 
 /// Antivirus may scan a new executable before it first runs.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -251,7 +252,7 @@ fn preflight(executable: &Path, version: &str, config: Option<&Path>) -> Result<
     let mut command = Command::new(executable);
     command.arg("--version");
     let finished = run_bounded(command, VERSION_TIMEOUT)?;
-    if !finished.success || finished.stdout.trim_end() != crate::cli::version_line(version) {
+    if !finished.success || finished.stdout.trim_end() != crate::update::version_line(version) {
         return Err(format!(
             "The new executable did not report version {version}; {}",
             finished.describe()

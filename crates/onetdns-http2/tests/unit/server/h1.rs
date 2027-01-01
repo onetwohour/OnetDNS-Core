@@ -1,4 +1,5 @@
 use super::*;
+
 use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -7,8 +8,9 @@ use std::thread;
 use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_core::test_sockets::deadline_accept;
 
+use crate::media::MAX_DNS_MESSAGE;
 use crate::server::testing::{answer, h1_request};
-use crate::server::{DohAnswer, HttpReply, Request, TestServer, Web, MAX_DNS_MESSAGE};
+use crate::server::{DohAnswer, HttpReply, Request, TestServer, Web};
 
 fn run_h1(get: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -1,12 +1,6 @@
-use onetdns_core::ml_dsa;
-
-use crate::config::ClientConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
-use crate::identity::Identity;
 use crate::msg::consts;
-use crate::sys::now_epoch;
 use crate::wire::{Reader, Writer};
-use crate::x509::X509;
 use crate::TlsError;
 
 pub(crate) fn certificate_chain_is_valid(chain: &[Vec<u8>]) -> bool {
@@ -80,23 +74,6 @@ impl<'a> CertificateList<'a> {
         let mut r = Reader::new(self.list);
         std::iter::from_fn(move || certificates.entry(&mut r).ok())
     }
-}
-
-pub(crate) fn server_certificate(
-    cfg: &ClientConfig,
-    certificates: CertificateList<'_>,
-) -> Result<Vec<X509>, TlsError> {
-    let leaf = certificates.leaf().ok_or(TlsError::Decode)?;
-    let Some(store) = &cfg.roots else {
-        let leaf = X509::parse(leaf)?;
-        if cfg.insecure_verifier.is_none()
-            || (cfg.verify_name && !leaf.matches_hostname(&cfg.server_name))
-        {
-            return Err(TlsError::BadCert);
-        }
-        return Ok(vec![leaf]);
-    };
-    crate::trust::verify_chain(certificates.iter(), store, &cfg.server_name, now_epoch())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,94 +219,6 @@ pub(crate) fn certificate_message(chain: &[Vec<u8>]) -> HandshakeMsg {
     });
     HandshakeMsg::new(HandshakeType::Certificate, w.buf)
 }
-
-pub(crate) fn certificate_verify_message(
-    transcript_hash: &[u8],
-    server: bool,
-    own: &Identity,
-) -> HandshakeMsg {
-    let verify = CertificateVerify {
-        algorithm: own.scheme,
-        signature: own.sign(&certificate_verify_content(transcript_hash, server)),
-    };
-    HandshakeMsg::new(HandshakeType::CertificateVerify, verify.encode())
-}
-
-pub fn verify_signature(
-    scheme: u16,
-    public_key: &[u8],
-    content: &[u8],
-    signature: &[u8],
-) -> Result<(), TlsError> {
-    match scheme {
-        consts::ED25519 => verify_ed25519(public_key, content, signature),
-        consts::MLDSA44 => verify_ml_dsa::<ml_dsa::MlDsa44>(public_key, content, signature),
-        consts::MLDSA65 => verify_ml_dsa::<ml_dsa::MlDsa65>(public_key, content, signature),
-        consts::MLDSA87 => verify_ml_dsa::<ml_dsa::MlDsa87>(public_key, content, signature),
-        consts::ECDSA_SECP256R1_SHA256 => verify_ecdsa_p256(public_key, content, signature),
-        consts::ECDSA_SECP384R1_SHA384 => verify_ecdsa_p384(public_key, content, signature),
-        consts::RSA_PSS_RSAE_SHA256 => verify_rsa_pss_sha256(public_key, content, signature),
-        consts::RSA_PSS_RSAE_SHA384 => verify_rsa_pss_sha384(public_key, content, signature),
-        consts::RSA_PSS_RSAE_SHA512 => verify_rsa_pss_sha512(public_key, content, signature),
-        consts::RSA_PKCS1_SHA256 => verify_rsa_pkcs1_sha256(public_key, content, signature),
-        consts::RSA_PKCS1_SHA384 => verify_rsa_pkcs1_sha384(public_key, content, signature),
-        consts::RSA_PKCS1_SHA512 => verify_rsa_pkcs1_sha512(public_key, content, signature),
-        other => Err(TlsError::UnsupportedSig(other)),
-    }
-}
-
-fn verify_ed25519(pk: &[u8], content: &[u8], sig: &[u8]) -> Result<(), TlsError> {
-    let pk: [u8; 32] = pk.try_into().map_err(|_| TlsError::BadCert)?;
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk).map_err(|_| TlsError::BadCert)?;
-    let sig: [u8; 64] = sig.try_into().map_err(|_| TlsError::BadSignature)?;
-    vk.verify_strict(content, &ed25519_dalek::Signature::from_bytes(&sig))
-        .map_err(|_| TlsError::BadSignature)
-}
-
-/// RFC 9881: pure, with an empty context.
-fn verify_ml_dsa<P: ml_dsa::ParameterSet>(
-    pk: &[u8],
-    content: &[u8],
-    sig: &[u8],
-) -> Result<(), TlsError> {
-    ml_dsa::verify::<P>(pk, content, sig).map_err(|invalid| match invalid {
-        ml_dsa::Invalid::PublicKey => TlsError::BadCert,
-        ml_dsa::Invalid::Signature => TlsError::BadSignature,
-    })
-}
-
-fn verify_ecdsa_p256(pk: &[u8], content: &[u8], sig: &[u8]) -> Result<(), TlsError> {
-    use p256::ecdsa::signature::Verifier;
-    let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(pk).map_err(|_| TlsError::BadCert)?;
-    let sig = p256::ecdsa::Signature::from_der(sig).map_err(|_| TlsError::BadSignature)?;
-    vk.verify(content, &sig).map_err(|_| TlsError::BadSignature)
-}
-
-fn verify_ecdsa_p384(pk: &[u8], content: &[u8], sig: &[u8]) -> Result<(), TlsError> {
-    use p384::ecdsa::signature::Verifier;
-    let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(pk).map_err(|_| TlsError::BadCert)?;
-    let sig = p384::ecdsa::Signature::from_der(sig).map_err(|_| TlsError::BadSignature)?;
-    vk.verify(content, &sig).map_err(|_| TlsError::BadSignature)
-}
-
-macro_rules! rsa_verify {
-    ($name:ident, $verify:path, $hash:expr) => {
-        fn $name(pk: &[u8], content: &[u8], sig: &[u8]) -> Result<(), TlsError> {
-            let (n, e) = crate::x509::rsa_public_key_components(pk)?;
-            $verify($hash, n, e, content, sig).map_err(|err| match err {
-                onetdns_core::rsa::RsaError::BadKey => TlsError::BadCert,
-                onetdns_core::rsa::RsaError::BadSignature => TlsError::BadSignature,
-            })
-        }
-    };
-}
-use onetdns_core::rsa::{verify_pkcs1, verify_pss, RsaHash};
-rsa_verify!(verify_rsa_pss_sha256, verify_pss, RsaHash::Sha256);
-rsa_verify!(verify_rsa_pss_sha384, verify_pss, RsaHash::Sha384);
-rsa_verify!(verify_rsa_pss_sha512, verify_pss, RsaHash::Sha512);
-rsa_verify!(verify_rsa_pkcs1_sha256, verify_pkcs1, RsaHash::Sha256);
-rsa_verify!(verify_rsa_pkcs1_sha384, verify_pkcs1, RsaHash::Sha384);
-rsa_verify!(verify_rsa_pkcs1_sha512, verify_pkcs1, RsaHash::Sha512);
 
 #[cfg(test)]
 #[path = "../tests/unit/cert.rs"]

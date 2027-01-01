@@ -1,7 +1,7 @@
 use std::io;
 use std::mem::size_of;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 pub(crate) fn check(rc: libc::c_int) -> io::Result<()> {
     if rc < 0 {
@@ -43,6 +43,44 @@ fn set<T>(
             size_of::<T>() as libc::socklen_t,
         )
     })
+}
+
+/// Closes on exec, or the executable an update starts would inherit it.
+pub(crate) fn bound(
+    addr: SocketAddr,
+    kind: libc::c_int,
+    dual_stack: bool,
+    shared: bool,
+) -> io::Result<OwnedFd> {
+    let family = match addr {
+        SocketAddr::V4(_) => libc::AF_INET,
+        SocketAddr::V6(_) => libc::AF_INET6,
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = kind | libc::SOCK_CLOEXEC;
+    // SAFETY: every argument is a plain value.
+    let raw = unsafe { libc::socket(family, kind, 0) };
+    check(raw)?;
+    // SAFETY: the socket was just opened and nothing else owns it; `fd` closes it.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    // SAFETY: a live socket.
+    check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    #[cfg(target_vendor = "apple")]
+    set_option(&fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+    if dual_stack {
+        set_option(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)?;
+    }
+    if kind & libc::SOCK_STREAM == libc::SOCK_STREAM {
+        // std sets it on Unix listeners so a restart can rebind at once.
+        set_option(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    }
+    if shared {
+        // Only this user can join these. SO_REUSEADDR would let any take their datagrams.
+        set_option(&fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    }
+    bind(&fd, addr)?;
+    Ok(fd)
 }
 
 pub(crate) fn bind(socket: &impl AsRawFd, addr: SocketAddr) -> io::Result<()> {

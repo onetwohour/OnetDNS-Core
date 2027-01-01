@@ -1,25 +1,22 @@
-mod algorithm;
-mod extension;
-mod issue;
+pub(crate) mod algorithm;
+pub(crate) mod extension;
 mod time;
 
-pub(crate) use algorithm::rsa_public_key_components;
 pub use algorithm::{scheme_from_sig_algid, PublicKeyAlgorithm};
 pub(crate) use extension::{extensions, Extension};
-pub use issue::{certificate_request, generate_p256, SelfSigned, MAX_VALIDITY_DAYS};
 pub use time::{encode_time, parse_time};
 
 use std::net::IpAddr;
 
 use sha2::{Digest, Sha256};
 
-use crate::cert::verify_signature;
 use crate::der::{self, bit_string_bytes, Der};
+use crate::signature::verify_signature;
 use crate::TlsError;
 use algorithm::{public_key_algorithm_from_algid, public_key_encoding_valid};
 use extension::{parse_extensions, KeyIds, ParsedExt};
 
-const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+pub(crate) const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
 const KU_KEY_CERT_SIGN: u16 = 1 << 5;
 

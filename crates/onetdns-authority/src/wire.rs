@@ -1,4 +1,4 @@
-use onetdns_proto::walk::WireRecord;
+use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::wire::HEADER_LEN;
 use onetdns_proto::{DnsClass, RecordType, Writer};
 

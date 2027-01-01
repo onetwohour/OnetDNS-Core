@@ -66,6 +66,10 @@ fn only_in_tests(attribute: &str) -> bool {
         || all.is_some_and(|terms| terms.split([',', ')']).any(|term| term.trim() == "test"))
 }
 
+fn shared_with_other_crates(attribute: &str) -> bool {
+    attribute == "#[cfg(any(test, feature = \"testing\"))]"
+}
+
 fn resolve(file: &str, path: &str) -> String {
     let mut parts: Vec<&str> = file.split('/').collect();
     parts.pop();
@@ -117,7 +121,8 @@ fn problems(files: &BTreeMap<String, String>) -> Vec<String> {
             found.push(format!("{file}: 시험은 src 가 아니라 tests/unit 에 둡니다"));
         }
         for (attributes, line) in code(source) {
-            if !attributes.iter().any(|attribute| only_in_tests(attribute)) {
+            let any = |rule: fn(&str) -> bool| attributes.iter().any(|line| rule(line));
+            if !any(only_in_tests) && !any(shared_with_other_crates) {
                 continue;
             }
             let Some((name, _)) = module(line) else {
@@ -221,6 +226,8 @@ fn each_layout_rule_catches_its_case() {
     };
     let tests = |path: &str| format!("#[cfg(test)]\n#[path = \"{path}\"]\nmod tests;\n");
     let testing = |path: &str| format!("#[cfg(test)]\n#[path = \"{path}\"]\nmod testing;\n");
+    let shared = "#[cfg(any(test, feature = \"testing\"))]\n";
+    let lent = |path: &str| format!("{shared}#[path = \"{path}\"]\npub mod testing;\n");
 
     assert_eq!(
         check(&[
@@ -242,6 +249,8 @@ fn each_layout_rule_catches_its_case() {
             ("c/tests/unit/a/b/testing.rs", ""),
             ("c/src/d/mod.rs", &tests("./../../tests/./unit/d/mod.rs")),
             ("c/tests/unit/d/mod.rs", ""),
+            ("c/src/e.rs", &lent("../tests/unit/e/testing.rs")),
+            ("c/tests/unit/e/testing.rs", ""),
         ]),
         0
     );
@@ -266,6 +275,10 @@ fn each_layout_rule_catches_its_case() {
             )],
         ),
         (
+            "다른 크레이트의 시험에만 여는 항목",
+            vec![("c/src/a.rs", &*format!("{shared}pub fn len() {{}}"))],
+        ),
+        (
             "다른 모듈의 tests 를 빌린 시험",
             vec![("c/src/a.rs", "use crate::b::tests::server;")],
         ),
@@ -274,6 +287,8 @@ fn each_layout_rule_catches_its_case() {
         assert_eq!(check(&files), 1, "{what}");
     }
     let elsewhere = tests("../tests/unit/b.rs");
+    assert_eq!(check(&[("c/src/a.rs", &elsewhere)]), 1);
+    let elsewhere = lent("../tests/unit/testing.rs");
     assert_eq!(check(&[("c/src/a.rs", &elsewhere)]), 1);
     let taken = tests("../tests/unit/a/mod.rs");
     assert_eq!(

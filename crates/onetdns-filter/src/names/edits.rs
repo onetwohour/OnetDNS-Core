@@ -1,6 +1,5 @@
 use super::key_sort::KeySort;
-use super::{reversed, MapBuilder, NameMap, Run};
-use crate::engine::KEY_MAX;
+use super::{reversed, MapBuilder, NameMap, Run, KEY_MAX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Edit {

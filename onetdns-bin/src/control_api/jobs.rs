@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use onetdns_control::ApiResponse;
+use onetdns_core::jobs::track_service_thread;
 use onetdns_core::MutexExt;
 
 use super::subscriptions::error_response;
 use super::ControlDeps;
-use crate::threads::track_service_thread;
 
 impl ControlDeps {
     pub(super) fn start_job(

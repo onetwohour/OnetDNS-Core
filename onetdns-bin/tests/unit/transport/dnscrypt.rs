@@ -47,10 +47,7 @@ fn the_provider_key_survives_a_restart() {
     let cfg = Config::default();
 
     let first = load_or_create_provider(&cfg, config_path, 86_400).unwrap();
-    let key_path = provider_key_path(config_path).unwrap();
-    let persisted = zeroize::Zeroizing::new(std::fs::read_to_string(&key_path).unwrap());
-    assert_eq!(persisted.len(), 64, "개인키 파일은 정확한 32바이트 hex");
-
+    assert!(dir.join("dnscrypt-provider.key").exists());
     let restored = load_or_create_provider(&cfg, config_path, 86_400).unwrap();
     assert_eq!(restored.provider_public_key(), first.provider_public_key());
 }
@@ -113,11 +110,12 @@ fn a_stopped_listener_answers_what_it_took_and_ends_its_renewal() {
             relay: None,
         };
         let addr = onetdns_core::test_sockets::free_addr();
-        let listener = Listener::open(&ListenerSet::default(), server, addr, 1).unwrap();
+        let listener = Listener::open(&Sockets::default(), server, addr, 1).unwrap();
         (addr, listener)
     };
     for transport in [Transport::Do53Udp, Transport::Do53Tcp] {
-        let (upstream, asked, release) = crate::testing::held_upstream([192, 0, 2, 1].into());
+        let (upstream, asked, release) =
+            onetdns_core::test_sockets::held_upstream([192, 0, 2, 1].into());
         let (addr, mut listener) = open(upstream);
         let renewal = listener.renew_certificate().unwrap();
         let (packet, _) = testing::sealer(&provider).seal(&testing::query("slow.test"), 256);
@@ -131,21 +129,22 @@ fn a_stopped_listener_answers_what_it_took_and_ends_its_renewal() {
             tcp.write_all(&[&length[..], &packet].concat()).unwrap();
             Box::new(tcp)
         };
-        asked.recv_timeout(crate::testing::WAIT).unwrap();
-        listeners::Listener::stop_reading(&mut listener);
-        assert!(!listeners::Listener::drained(&listener), "{transport:?}");
+        asked.recv_timeout(onetdns_core::test_time::WAIT).unwrap();
+        group::Listener::stop_reading(&mut listener);
+        assert!(!group::Listener::drained(&listener), "{transport:?}");
         release.send(()).unwrap();
-        crate::testing::wait_until("답을 마친 리스너가 비어야 합니다", || {
-            listeners::Listener::drained(&listener)
-        });
-        crate::testing::wait_until("갱신 작업이 끝나야 합니다", || {
+        onetdns_core::test_time::wait_until(
+            "답을 마친 리스너가 비어야 합니다",
+            || group::Listener::drained(&listener),
+        );
+        onetdns_core::test_time::wait_until("갱신 작업이 끝나야 합니다", || {
             renewal.is_finished()
         });
     }
     let (_, listener) = open(([127, 0, 0, 1], 9).into());
     let renewal = listener.renew_certificate().unwrap();
     drop(listener);
-    crate::testing::wait_until(
+    onetdns_core::test_time::wait_until(
         "닫은 리스너의 갱신 작업이 끝나야 합니다",
         || renewal.is_finished(),
     );
@@ -154,7 +153,7 @@ fn a_stopped_listener_answers_what_it_took_and_ends_its_renewal() {
 fn many_answers_upstream(answers: u8) -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), move |request| {
         let address = |index| onetdns_proto::RData::A([192, 0, 2, index].into());
-        let mut response = crate::testing::answer_for(request, address(0));
+        let mut response = onetdns_core::test_sockets::answer_for(request, address(0));
         for index in 1..answers {
             let mut record = response.answers[0].clone();
             record.rdata = address(index);

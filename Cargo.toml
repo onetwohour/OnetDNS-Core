@@ -20,6 +20,10 @@ members = [
     "crates/onetdns-cluster",
     "crates/onetdns-edge",
     "crates/onetdns-http",
+    "crates/onetdns-lists",
+    "crates/onetdns-zones",
+    "crates/onetdns-resolver",
+    "crates/onetdns-server",
     "onetdns-bin",
 ]
 
@@ -65,6 +69,10 @@ onetdns-authority = { version = "0.2.0", path = "crates/onetdns-authority" }
 onetdns-cluster = { version = "0.2.0", path = "crates/onetdns-cluster" }
 onetdns-edge = { version = "0.2.0", path = "crates/onetdns-edge" }
 onetdns-http = { version = "0.2.0", path = "crates/onetdns-http" }
+onetdns-server = { version = "0.2.0", path = "crates/onetdns-server" }
+onetdns-resolver = { version = "0.2.0", path = "crates/onetdns-resolver" }
+onetdns-zones = { version = "0.2.0", path = "crates/onetdns-zones" }
+onetdns-lists = { version = "0.2.0", path = "crates/onetdns-lists" }
 
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 ed25519-dalek = { version = "3", features = ["alloc", "pkcs8"] }
@@ -92,7 +100,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "unwind"
@@ -100,4 +108,3 @@ panic = "unwind"
 [profile.release-min]
 inherits = "release"
 opt-level = "z"
-lto = "fat"

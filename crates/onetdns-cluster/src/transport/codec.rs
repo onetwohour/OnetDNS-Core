@@ -4,7 +4,7 @@ use crate::raft::Msg;
 
 const APPEND_FIELDS: usize = 1 + 8 * 4 + 4;
 
-pub(crate) const PART_BYTES: usize = MAX_MESSAGE - APPEND_FIELDS - ENTRY_HEADER_LEN;
+pub const PART_BYTES: usize = MAX_MESSAGE - APPEND_FIELDS - ENTRY_HEADER_LEN;
 
 pub fn encode_msg(message: &Msg) -> Vec<u8> {
     let mut out = Vec::new();

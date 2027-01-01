@@ -1,8 +1,8 @@
 use onetdns_core::bounded_map::MAX_CAPACITY;
 
-use super::choices::{BackendKind, EcsMode};
-use super::formats::normalized_dns_name;
-use super::load::ConfigError;
+use crate::choices::{BackendKind, EcsMode};
+use crate::error::ConfigError;
+use crate::formats::normalized_dns_name;
 use crate::keys::Config;
 
 impl Config {

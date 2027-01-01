@@ -50,7 +50,7 @@ use onetdns_proto::Record;
 
 use crate::infra::InfraKey;
 use crate::keys::ZoneTrust;
-use crate::resolve::MAX_NS_DEPTH;
+use crate::reactor::children::MAX_NS_DEPTH;
 use crate::testing::{
     a_answer, base, name_key, ns_addr_key, referral, soa, spawn_server, trusted, AMPLE,
 };

@@ -1,5 +1,6 @@
 use super::*;
-use crate::settings::entries::LocalAnswer;
+
+use crate::entries::LocalAnswer;
 use crate::settings::testing::saved_with_advisory;
 
 #[test]
@@ -203,4 +204,28 @@ fn a_name_answered_twice_is_refused() {
         "같은 stub 접미사를 받았습니다"
     );
     assert!(stub("lab.corp.example").is_ok());
+}
+
+#[test]
+fn a_blocked_name_is_answered_as_configured() {
+    let answer = |text: &str| Config::from_toml_str(text).unwrap().blocked_answer();
+    assert_eq!(
+        answer("block_response = \"zero_ip\"\n"),
+        BlockResponse::ZeroIp
+    );
+    assert_eq!(
+        answer("block_response = \"refused\"\n"),
+        BlockResponse::Refused
+    );
+    assert_eq!(
+        answer("block_response = \"nxdomain\"\n"),
+        BlockResponse::NxDomain
+    );
+    let custom =
+        "block_response = \"custom\"\nblock_ipv4 = \"192.0.2.1\"\nblock_ipv6 = \"2001:db8::1\"\n";
+    let expected = BlockResponse::Custom {
+        v4: Some("192.0.2.1".parse().unwrap()),
+        v6: Some("2001:db8::1".parse().unwrap()),
+    };
+    assert_eq!(answer(custom), expected);
 }

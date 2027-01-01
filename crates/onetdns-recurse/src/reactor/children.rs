@@ -11,9 +11,11 @@ use super::{
 };
 use crate::alias::alias_hop;
 use crate::keys::FetchedKeys;
-use crate::resolve::MAX_NS_DEPTH;
 use crate::walk::{Walk, WalkStart};
 use crate::{RecurseError, Recursor};
+
+/// Each keeps the ones above it waiting. PowerDNS looks this deep and BIND less.
+pub(crate) const MAX_NS_DEPTH: usize = 16;
 
 impl Reactor<'_> {
     pub(super) fn find_address(&mut self, r: &Recursor, idx: usize, now: Instant) {

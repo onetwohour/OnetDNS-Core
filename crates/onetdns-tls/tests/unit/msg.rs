@@ -1,5 +1,4 @@
 use super::*;
-use crate::tls12::{EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO};
 
 #[test]
 fn client_hello_roundtrip_with_extensions() {

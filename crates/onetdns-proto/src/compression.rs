@@ -1,9 +1,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
-use crate::name::{eq_ignore_case, MAX_LABELS, MAX_NAME_LEN};
-
-pub(crate) const POINTER: u16 = 0xC000;
+use crate::labels::{eq_ignore_case, MAX_LABELS, MAX_NAME_LEN, POINTER};
 
 /// Pointers have 14 bits.
 const REACH: usize = 0x4000;

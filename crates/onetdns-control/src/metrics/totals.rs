@@ -1,12 +1,6 @@
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use onetdns_core::Transport;
 
-use onetdns_core::{unix_now, MutexExt, Transport};
-
-use super::history::{GraphRange, MetricBucket, MetricHistory, MetricPoint};
-use super::shard::{Shard, Shards};
-use super::Action;
+use crate::action::Action;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
@@ -34,11 +28,11 @@ pub struct Totals {
 
 /// Added in one go, so no graph bin holds a query without its latency.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Tally {
-    pub(super) transport: Transport,
-    pub(super) action: Action,
-    pub(super) latency_us: u64,
-    pub(super) cache: (u64, u64),
+pub struct Tally {
+    pub transport: Transport,
+    pub action: Action,
+    pub latency_us: u64,
+    pub cache: (u64, u64),
 }
 
 impl Totals {
@@ -136,89 +130,6 @@ pub(super) fn mean_ms(sum_us: u64, count: u64) -> Option<f64> {
 
 pub(super) fn percent(part: u64, whole: u64) -> Option<f64> {
     (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
-}
-
-#[derive(Default)]
-pub struct Metrics {
-    /// Kept apart from what this process counts, or graphs would show a spike.
-    carried: Mutex<Totals>,
-    shards: Shards,
-    pub(crate) dropped_stream_events: AtomicU64,
-    pub(crate) dropped_store_events: AtomicU64,
-    pub(crate) persist_failures: AtomicU64,
-    history: Mutex<MetricHistory>,
-}
-
-impl Metrics {
-    pub(super) fn push(
-        &self,
-        record: &[u8],
-        tally: &Tally,
-        log: bool,
-        stat: bool,
-    ) -> Result<bool, u64> {
-        self.shards.push(record, tally, log, stat)
-    }
-
-    pub(super) fn shards(&self) -> impl Iterator<Item = &Shard> {
-        self.shards.iter()
-    }
-
-    fn counted_with(&self, mut shards: Totals) -> Totals {
-        shards.dropped_stream_events = self.dropped_stream_events.load(Ordering::Relaxed);
-        shards.dropped_store_events = self.dropped_store_events.load(Ordering::Relaxed);
-        shards.persist_failures = self.persist_failures.load(Ordering::Relaxed);
-        shards
-    }
-
-    fn counted(&self) -> Totals {
-        self.counted_with(self.shards.totals())
-    }
-
-    pub fn snapshot(&self) -> Totals {
-        self.total_of(self.shards.totals())
-    }
-
-    pub(super) fn total_of(&self, shards: Totals) -> Totals {
-        let mut totals = *self.carried.lock_recover();
-        totals.add(self.counted_with(shards));
-        totals
-    }
-
-    pub(crate) fn carry(&self, totals: Totals) {
-        self.carried.lock_recover().add(totals);
-    }
-
-    pub(super) fn sample_now(&self) -> Totals {
-        let mut history = self.history.lock_recover();
-        let counted = self.counted();
-        history.sample(counted, unix_now());
-        counted
-    }
-
-    pub(super) fn set_history_retention(&self, retention_secs: u64) {
-        self.history.lock_recover().retention_secs = retention_secs;
-    }
-
-    pub(super) fn add_history(&self, seconds: Vec<MetricBucket>, minutes: Vec<MetricBucket>) {
-        self.history
-            .lock_recover()
-            .merge(seconds, minutes, unix_now());
-    }
-
-    pub fn history(&self, range: GraphRange, now_sec: u64) -> Vec<MetricPoint> {
-        self.sample_now();
-        self.history.lock_recover().points(range, now_sec)
-    }
-
-    pub(super) fn with_history<R>(
-        &self,
-        f: impl FnOnce(&VecDeque<MetricBucket>, &VecDeque<MetricBucket>) -> R,
-    ) -> R {
-        let history = self.history.lock_recover();
-        let (seconds, minutes) = history.intervals();
-        f(seconds, minutes)
-    }
 }
 
 #[cfg(test)]

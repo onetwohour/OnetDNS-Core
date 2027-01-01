@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 use onetdns_config::{BackendKind, Config, Mode};
 use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_resolver::upstream::stats::upstreams_in_use;
 
-use crate::resolver::upstream::stats::upstreams_in_use;
+use crate::os::usage;
 use crate::transport::listeners::ListenerSlot;
 
 const TICK: Duration = Duration::from_millis(200);
@@ -30,7 +31,7 @@ pub(crate) struct Generation {
     pub(crate) cfg: Arc<SnapshotCell<Config>>,
     pub(crate) ready: Arc<AtomicBool>,
     pub(crate) listeners: ListenerSlot,
-    pub(crate) forward: crate::native::ForwardSlot,
+    pub(crate) forward: onetdns_resolver::backend::ForwardSlot,
 }
 
 pub(crate) type GenerationSlot = Arc<Mutex<Option<Generation>>>;
@@ -210,18 +211,8 @@ impl ChildConsole {
         wanted().then(term::Saved::capture).flatten().map(Self)
     }
 
-    pub(crate) fn child_exited(&self, status: std::process::ExitStatus) {
-        #[cfg(unix)]
-        let killed = std::os::unix::process::ExitStatusExt::signal(&status).is_some();
-        // One that is ended exits with the code its killer chose.
-        #[cfg(windows)]
-        let killed = !matches!(
-            status.code(),
-            Some(0 | crate::update::launch::UPDATE_EXIT_CODE)
-        );
-        if killed {
-            self.0.restore();
-        }
+    pub(crate) fn restore(&self) {
+        self.0.restore();
     }
 
     /// The terminal may already be in the console's state then.
@@ -237,7 +228,7 @@ impl ChildConsole {
 }
 
 fn clock() -> String {
-    let (hour, minute, second) = crate::os::localtime::local_clock(SystemTime::now());
+    let (hour, minute, second) = onetdns_core::localtime::local_clock(SystemTime::now());
     format!("{hour:02}:{minute:02}:{second:02}")
 }
 
@@ -388,7 +379,7 @@ impl Usage {
                 return self.shown;
             }
         }
-        let cpu = own_cpu_time();
+        let cpu = usage::own_cpu_time();
         let cpu_pct = match (self.last, cpu) {
             (Some((at, Some(before))), Some(cpu)) => Some(
                 cpu.saturating_sub(before).as_secs_f64() * 100.0
@@ -399,30 +390,10 @@ impl Usage {
         self.last = Some((now, cpu));
         self.shown = view::Usage {
             cpu_pct,
-            resident: own_resident_memory(),
+            resident: usage::own_memory().map(|(_, used)| used),
         };
         self.shown
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn own_cpu_time() -> Option<Duration> {
-    crate::supervisor::own_cpu_time()
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn own_resident_memory() -> Option<u64> {
-    crate::supervisor::own_memory().map(|(_, used)| used)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn own_cpu_time() -> Option<Duration> {
-    None
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn own_resident_memory() -> Option<u64> {
-    None
 }
 
 #[derive(Default)]
@@ -497,7 +468,7 @@ impl Feed {
             None => (None, None, Vec::new(), Vec::new()),
         };
         view::Status {
-            version: crate::update::VERSION,
+            version: onetdns_core::VERSION,
             serving,
             uptime: self.started.elapsed(),
             usage: self.usage.sample(),

@@ -1,9 +1,9 @@
-use super::*;
-use crate::cli::ctl::counts;
-use crate::config::edit::{edit_config_keys, set_rewrite, toml_string_array};
 use onetdns_control::controls::Filtering;
 use onetdns_control::{FilterApply, ListCounts};
 use onetdns_core::json::Json;
+
+use super::*;
+use crate::config::edit::{edit_config_keys, set_rewrite, toml_string_array};
 
 impl ControlDeps {
     pub(super) fn edit_filter(
@@ -375,6 +375,10 @@ fn parse_control_backup(
         .and_then(Json::as_bool)
         .ok_or_else(|| "The safe_search field of the backup JSON must be a boolean".to_string())?;
     Ok((block, allow, services, refused_domains, safe_search))
+}
+
+fn counts((block, allow): (usize, usize)) -> onetdns_control::ListCounts {
+    onetdns_control::ListCounts { block, allow }
 }
 
 #[cfg(test)]

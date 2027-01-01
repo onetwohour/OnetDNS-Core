@@ -1,10 +1,12 @@
 //! Access is set at creation: a handle opened before a later restriction keeps reading.
 
 mod stamp;
+mod together;
 #[cfg(windows)]
 mod windows;
 
 pub use stamp::FileStamp;
+pub use together::{change_together, failed_at};
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -40,6 +42,17 @@ pub fn open_private(path: &Path, how: PrivateOpen) -> io::Result<File> {
         }
         options.open(path)
     }
+}
+
+/// Unix: 0700. Windows keeps the ACL it inherits.
+pub fn create_dir_private(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)
 }
 
 pub fn unnamed_copy(folder: &Path, mut contents: impl Read) -> io::Result<File> {

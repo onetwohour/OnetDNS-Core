@@ -3,8 +3,19 @@ use std::net::{IpAddr, SocketAddr};
 use onetdns_core::{HttpsOrigin, IpNet};
 
 use super::controls::FilterApply;
-use super::http::{SECURE_SESSION_COOKIE, SESSION_COOKIE};
 use super::precondition::IfMatch;
+
+pub(super) const SESSION_COOKIE: &str = "onetdns_session";
+
+/// Browsers take a `__Host-` cookie only without Domain, so no subdomain can overwrite it.
+pub(super) const SECURE_SESSION_COOKIE: &str = "__Host-onetdns_session";
+
+#[derive(Clone, Copy)]
+pub(super) struct ConnInfo {
+    pub(super) peer: SocketAddr,
+    pub(super) local_port: u16,
+    pub(super) https: bool,
+}
 
 #[derive(Default)]
 /// On the plain listener only `trusted` peers may use `origins` and X-Forwarded-For.
@@ -103,12 +114,21 @@ impl Caller {
         )
     }
 
-    pub(super) fn session_cookie(&self) -> &'static str {
+    pub(super) fn cookie_name(&self) -> &'static str {
         if self.public() {
             SECURE_SESSION_COOKIE
         } else {
             SESSION_COOKIE
         }
+    }
+
+    /// Some browsers do not store a Secure cookie over plain loopback HTTP.
+    pub(super) fn session_cookie(&self, token: &str, max_age: u64) -> String {
+        let secure = if self.public() { " Secure;" } else { "" };
+        format!(
+            "{}={token};{secure} HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}",
+            self.cookie_name()
+        )
     }
 }
 

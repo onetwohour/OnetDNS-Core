@@ -1,24 +1,28 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use onetdns_config::{BackendKind, BlockResponseKind, Config, CookieMode, EcsMode, Mode};
+use onetdns_core::error::{BoxResult, Context};
+use onetdns_core::{anyhow, bail};
+use onetdns_lists::service_catalog;
+use onetdns_resolver::upstream::{self, forward_strategy};
+use onetdns_server::config::parse_qtype;
+use onetdns_zones::check_zone_files;
 
 use super::ServiceAction;
-use crate::config::preflight::runtime_preflight;
-use crate::error::{BoxResult, Context};
+use crate::apply::preflight::runtime_preflight;
+use crate::cli::UpdateAction;
 use crate::generation::unlisted_client_policy;
-use crate::native::config::parse_qtype;
-use crate::resolver::upstream::forward_strategy;
-use crate::zones::check_zone_files;
+use crate::update::release::Finding;
+use crate::update::task::{begin, describe, find, install_release, rollback, Task};
 use crate::CONFIG_FILE_NAME;
-use crate::{filters, filters::service_catalog, native, resolver::upstream};
 
 /// Reads one line: reading stdin to EOF looks like a hang when typed by hand.
 pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
     let login = name.unwrap_or_else(|| "admin".to_string());
     if login.trim().is_empty() || login.len() > 64 {
-        return Err(crate::anyhow!("The login name must be 1 to 64 characters"));
+        return Err(anyhow!("The login name must be 1 to 64 characters"));
     }
 
     eprintln!("Type the password for dashboard account '{login}' and press Enter.");
@@ -32,7 +36,7 @@ pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
         .read_line(&mut line)
         .with_context(|| "Could not read the password")?;
     let pw = line.trim_end_matches(['\n', '\r']);
-    let hash = onetdns_control::hash_password(pw).map_err(|error| crate::anyhow!("{error}"))?;
+    let hash = onetdns_control::hash_password(pw).map_err(|error| anyhow!("{error}"))?;
 
     eprintln!();
     eprintln!(
@@ -52,11 +56,11 @@ fn user_snippet(login: &str, hash: &str) -> String {
 pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     let cfg = Config::load_or_default(config.as_deref())?;
     service_catalog::load_cache(
-        filters::runtime::blocklist_cache_dir(config.as_deref()).as_deref(),
+        onetdns_lists::runtime::blocklist_cache_dir(config.as_deref()).as_deref(),
     );
     runtime_preflight(&cfg)
         .and_then(|()| check_zone_files(&cfg))
-        .map_err(|error| crate::anyhow!(error))?;
+        .map_err(|error| anyhow!(error))?;
 
     let mode_label = match cfg.mode {
         Mode::Personal => "personal (private network)",
@@ -235,36 +239,36 @@ pub(crate) fn run_service(action: ServiceAction) -> BoxResult<()> {
     {
         match action {
             ServiceAction::Install { config } => {
-                println!("{}", crate::os::service::install_elevating(config)?);
+                println!("{}", crate::service::install_elevating(config)?);
                 Ok(())
             }
             ServiceAction::Uninstall => {
-                println!("{}", crate::os::service::uninstall_elevating()?);
+                println!("{}", crate::service::uninstall_elevating()?);
                 Ok(())
             }
-            ServiceAction::Run { config } => crate::os::service::run_dispatcher(config),
+            ServiceAction::Run { config } => crate::service::run_dispatcher(config),
         }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         match action {
             ServiceAction::Install { config } => {
-                println!("{}", crate::os::service_unix::install(config)?);
+                println!("{}", crate::service::install(config)?);
                 Ok(())
             }
             ServiceAction::Uninstall => {
-                println!("{}", crate::os::service_unix::uninstall()?);
+                println!("{}", crate::service::uninstall()?);
                 Ok(())
             }
             ServiceAction::Run {} => {
-                crate::bail!("`service run` is for the Windows service manager only; use `run`")
+                bail!("`service run` is for the Windows service manager only; use `run`")
             }
         }
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = action;
-        crate::bail!("The service command is not available on this platform")
+        bail!("The service command is not available on this platform")
     }
 }
 
@@ -304,7 +308,7 @@ pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>
         &upstream::UpstreamRoute::forwarding(&cfg),
     );
     if ups.is_empty() {
-        crate::bail!("No upstream DNS servers are set in `upstreams`");
+        bail!("No upstream DNS servers are set in `upstreams`");
     }
     let fwd = onetdns_forward::Forwarder::with_upstreams(
         ups,
@@ -314,16 +318,16 @@ pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>
     .with_parallel_limit(cfg.upstream_concurrency);
     let fwd = std::sync::Arc::new(fwd);
     let qtype = parse_qtype(qtype.as_deref())?;
-    let qname = onetdns_proto::Name::from_str(&name)
-        .map_err(|_| crate::anyhow!("Invalid domain name: {name}"))?;
+    let qname =
+        onetdns_proto::Name::from_str(&name).map_err(|_| anyhow!("Invalid domain name: {name}"))?;
     let req = onetdns_proto::Message::query(0x4242, qname, qtype);
     let resp = fwd
         .resolve(&req)
-        .map_err(|e| crate::anyhow!("Could not resolve the DNS query: {e}"))?;
+        .map_err(|e| anyhow!("Could not resolve the DNS query: {e}"))?;
 
     println!(
         "Response code: {} ({})",
-        native::rcode_str(onetdns_proto::ResponseCode(resp.header.rcode)),
+        onetdns_server::rcode_str(onetdns_proto::ResponseCode(resp.header.rcode)),
         resp.header.rcode
     );
     if resp.answers.is_empty() {
@@ -338,6 +342,55 @@ fn answer_text(resp: &onetdns_proto::Message) -> String {
         .iter()
         .map(onetdns_authority::record_to_master_line)
         .collect()
+}
+
+/// Runs no server, so it leaves the restart to the operator.
+pub(crate) fn update(action: UpdateAction, config: Option<&Path>) -> Result<(), String> {
+    let cfg = onetdns_config::Config::load_or_default(config)
+        .map_err(|error| format!("Could not read the configuration: {error}"))?;
+    let resolver = onetdns_resolver::host::blocklist_host_resolver(&cfg);
+    match action {
+        UpdateAction::Check => {
+            let _running = begin(Task::Check)?;
+            println!("{}", describe(&find(&resolver, cfg.update_channel)?));
+        }
+        UpdateAction::Apply { version } => {
+            let running = begin(Task::Apply)?;
+            let release = match find(&resolver, cfg.update_channel)? {
+                Finding::Available(release) => release,
+                Finding::UpToDate => {
+                    println!("{}", describe(&Finding::UpToDate));
+                    return Ok(());
+                }
+                manual @ Finding::Manual { .. } => return Err(describe(&manual)),
+            };
+            if let Some(version) = version.filter(|version| *version != release.version) {
+                return Err(format!(
+                    "The newest release is version {}, not {version}",
+                    release.version
+                ));
+            }
+            let swapped = install_release(&running, &release, &resolver, config, &|| Ok(()))?;
+            println!(
+                "Installed version {} in place of version {}.",
+                swapped.to, swapped.from
+            );
+            println!(
+                "Restart OnetDNS to start it. It is tried out when it starts, and version {} is put back if it does not become ready.",
+                swapped.from
+            );
+        }
+        UpdateAction::Rollback => {
+            let running = begin(Task::Rollback)?;
+            let swapped = rollback(&running, config)?;
+            println!(
+                "Reinstalled version {} in place of version {}.",
+                swapped.to, swapped.from
+            );
+            println!("Restart OnetDNS to start it.");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

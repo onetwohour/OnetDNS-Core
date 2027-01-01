@@ -1,5 +1,6 @@
 use super::*;
-use crate::api::route::is_state_changing_request;
+
+use crate::api::request::is_state_changing_request;
 use crate::api::testing::{call, test_state};
 
 impl RequestFailures {

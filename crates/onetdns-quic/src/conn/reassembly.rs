@@ -2,10 +2,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use onetdns_core::memory::{Budget, Share};
+use onetdns_core::memory::{tree_held_bytes, Budget, Share};
 
 use super::error::QuicError;
-use super::memory::btree_retained_bytes;
 use crate::varint;
 
 #[derive(Default)]
@@ -17,7 +16,7 @@ pub(super) struct Reasm {
 
 impl Reasm {
     pub(super) fn retained_payload_bytes(&self) -> usize {
-        btree_retained_bytes::<u64, VecDeque<u8>>(self.pending.len()) + self.held
+        tree_held_bytes::<u64, VecDeque<u8>>(self.pending.len()) + self.held
     }
 
     pub(super) fn has_pending(&self) -> bool {

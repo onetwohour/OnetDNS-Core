@@ -1,4 +1,5 @@
 use super::*;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -6,9 +7,10 @@ use std::sync::mpsc::channel;
 use std::sync::Arc;
 
 use onetdns_core::admission::CONNECTION_BYTES;
+use onetdns_core::places::Pool;
+use onetdns_core::quota::EXCHANGE_BYTES;
 use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::deadline_accept;
-use onetdns_core::upstream::{Pool, EXCHANGE_BYTES};
 use onetdns_tls::{server_handshake, TlsStream};
 
 use crate::testing::quic::{quic_upstream, Act};

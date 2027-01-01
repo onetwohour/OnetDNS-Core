@@ -1,12 +1,15 @@
 use super::*;
-use crate::generation::testing::{control_request, Running};
+
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
 
+use crate::generation::testing::{control_request, Running};
+use crate::update::launch::Requested;
+
 #[test]
 fn a_change_waits_until_a_handover_has_ended() {
-    if !crate::testing::in_child() {
-        return crate::testing::run_alone(
+    if !onetdns_core::test_process::in_child() {
+        return onetdns_core::test_process::run_alone(
             "supervisor::worker::tests::a_change_waits_until_a_handover_has_ended",
         );
     }

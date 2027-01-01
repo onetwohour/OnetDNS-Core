@@ -2,12 +2,14 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::LazyLock;
+
 #[cfg(unix)]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use onetdns_proto::Message;
+use onetdns_proto::{Message, RData, Record};
 
 use crate::poll::{any_ready, AsSocket, Interest, Waker};
 use crate::upstream;
@@ -175,4 +177,39 @@ fn arm(stream: TcpStream) -> TcpStream {
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     stream.set_write_timeout(Some(DEADLINE)).unwrap();
     stream
+}
+
+pub fn answer_for(request: &Message, rdata: RData) -> Message {
+    let mut reply = Message::default();
+    reply.header.id = request.header.id;
+    reply.header.response = true;
+    reply.header.recursion_available = true;
+    reply.questions = request.questions.clone();
+    let name = request.questions[0].name.clone();
+    reply.answers.push(Record::new(name, 60, rdata));
+    reply
+}
+
+pub fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
+    udp_server(([127, 0, 0, 1], 0), move |request| {
+        answer_for(request, RData::A(answer))
+    })
+}
+
+/// An upstream that answers each query only once told to.
+pub fn held_upstream(answer: Ipv4Addr) -> (SocketAddr, Receiver<()>, Sender<()>) {
+    let (asked, waiting) = channel();
+    let (release, released) = channel::<()>();
+    let upstream = udp_server(([127, 0, 0, 1], 0), move |request| {
+        asked.send(()).ok()?;
+        released.recv_timeout(crate::test_time::WAIT).ok()?;
+        Some(answer_for(request, RData::A(answer)))
+    });
+    (upstream, waiting, release)
+}
+
+pub fn query(id: u16, name: &str) -> Vec<u8> {
+    let name = onetdns_proto::Name::from_str(name).unwrap();
+    let query = Message::query(id, name, onetdns_proto::RecordType::A);
+    query.try_encode().unwrap()
 }

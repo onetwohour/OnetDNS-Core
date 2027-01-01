@@ -1,417 +1,24 @@
-use std::net::{SocketAddr, TcpListener, UdpSocket};
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_config::restart::RestartHook;
 use onetdns_config::Config;
 use onetdns_control::{PersistOpts, Recorder, Stats};
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-use onetdns_core::signal;
 use onetdns_core::signal::Signal;
-use onetdns_core::{MutexExt, SnapshotCell};
-use onetdns_runtime::stream::StreamListener;
-
-use super::GenerationJobs;
-use crate::config::{install_restart, RestartHook, StagedRestart};
-use crate::resolver::upstream::stats::{
+use onetdns_core::MutexExt;
+use onetdns_resolver::upstream::stats::{
     load_upstream_stats, observed_since, parse_upstream_stats, upstream_stats_json,
 };
-use crate::transport::{listeners::ListenerSet, TicketKeys, TlsSlots};
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) mod wire;
+use super::restart::{install_restart, run_restart, Exclusive, RestartSlot};
+use crate::link::{
+    wire, Carried, FromPredecessor, FromSuccessor, LinkError, PredecessorLink, SocketPool,
+    SuccessorLink,
+};
+use crate::tls_material::slots::TlsSlots;
+use crate::transport::listeners::ListenerSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SocketRole {
-    Do53,
-    Dot,
-    Doh,
-    Doq,
-    Doh3,
-    Dnscrypt,
-    Control,
-}
-
-impl SocketRole {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            SocketRole::Do53 => "Plain DNS",
-            SocketRole::Dot => "DoT",
-            SocketRole::Doh => "DoH",
-            SocketRole::Doq => "DoQ",
-            SocketRole::Doh3 => "DoH3",
-            SocketRole::Dnscrypt => "DNSCrypt",
-            SocketRole::Control => "dashboard",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum ListeningSocket {
-    Udp(UdpSocket),
-    Tcp(TcpListener),
-}
-
-/// Port 0 never matches: the configured address differs from the bound one.
-#[derive(Default)]
-pub(crate) struct SocketPool {
-    entries: Vec<(SocketRole, SocketAddr, ListeningSocket)>,
-    tickets: TicketKeys,
-}
-
-/// Leaves the keys out.
-impl std::fmt::Debug for SocketPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SocketPool")
-            .field("entries", &self.entries)
-            .finish_non_exhaustive()
-    }
-}
-
-impl SocketPool {
-    pub(crate) fn put_ticket_keys(&mut self, keys: TicketKeys) {
-        self.tickets = keys;
-    }
-
-    pub(crate) fn take_ticket_keys(&mut self) -> TicketKeys {
-        std::mem::take(&mut self.tickets)
-    }
-
-    pub(crate) fn put(&mut self, role: SocketRole, addr: SocketAddr, socket: ListeningSocket) {
-        self.entries.push((role, addr, socket));
-    }
-
-    pub(crate) fn put_udp(&mut self, role: SocketRole, addr: SocketAddr, sockets: Vec<UdpSocket>) {
-        let sockets = sockets.into_iter().map(ListeningSocket::Udp);
-        self.entries
-            .extend(sockets.map(|socket| (role, addr, socket)));
-    }
-
-    pub(crate) fn put_tcp(
-        &mut self,
-        role: SocketRole,
-        listener: &StreamListener,
-    ) -> std::io::Result<()> {
-        let sockets = listener.sockets()?.into_iter();
-        self.entries
-            .extend(sockets.map(|socket| (role, listener.addr(), ListeningSocket::Tcp(socket))));
-        Ok(())
-    }
-
-    pub(crate) fn take_udp(&mut self, role: SocketRole, addr: SocketAddr) -> Vec<UdpSocket> {
-        self.take(role, addr, |socket| match socket {
-            ListeningSocket::Udp(socket) => Ok(socket),
-            other => Err(other),
-        })
-    }
-
-    pub(crate) fn take_tcp(&mut self, role: SocketRole, addr: SocketAddr) -> Vec<TcpListener> {
-        self.take(role, addr, |socket| match socket {
-            ListeningSocket::Tcp(socket) => Ok(socket),
-            other => Err(other),
-        })
-    }
-
-    fn take<T>(
-        &mut self,
-        role: SocketRole,
-        addr: SocketAddr,
-        mut kind: impl FnMut(ListeningSocket) -> Result<T, ListeningSocket>,
-    ) -> Vec<T> {
-        let mut taken = Vec::new();
-        let mut kept = Vec::with_capacity(self.entries.len());
-        for (entry_role, entry_addr, socket) in self.entries.drain(..) {
-            if entry_role != role || entry_addr != addr {
-                kept.push((entry_role, entry_addr, socket));
-                continue;
-            }
-            match kind(socket) {
-                Ok(socket) => taken.push(socket),
-                Err(socket) => kept.push((entry_role, entry_addr, socket)),
-            }
-        }
-        self.entries = kept;
-        taken
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub(crate) fn describe(&self) -> String {
-        let mut names: Vec<String> = self
-            .entries
-            .iter()
-            .map(|(role, addr, socket)| {
-                let kind = match socket {
-                    ListeningSocket::Udp(_) => "udp",
-                    ListeningSocket::Tcp(_) => "tcp",
-                };
-                format!("{role:?}/{kind}/{addr}")
-            })
-            .collect();
-        names.dedup();
-        names.join(",")
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum FromPredecessor {
-    /// The QUIC sockets are no longer read on this side.
-    Sockets(SocketPool),
-    Released(Carried),
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct Carried {
-    pub(crate) stats: Option<Vec<u8>>,
-    pub(crate) upstreams: Option<String>,
-    pub(crate) sessions: Option<Vec<u8>>,
-    pub(crate) jobs: Option<String>,
-    pub(crate) guesses: Option<Vec<u8>>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FromSuccessor {
-    Request,
-    Reading,
-    Ready,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LinkError {
-    Gone,
-    TimedOut,
-    Aborted,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    Unreadable,
-}
-
-impl std::fmt::Display for LinkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            LinkError::Gone => "the other process ended",
-            LinkError::TimedOut => "the other process did not answer in time",
-            LinkError::Aborted => "stopped while waiting",
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            LinkError::Unreadable => "the other process sent a message this one cannot read",
-        })
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-const LINK_POLL: Duration = Duration::from_millis(200);
 const DRAIN_POLL: Duration = Duration::from_millis(20);
-
-pub(crate) struct Link<Out, In> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    stream: wire::Stream,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    messages: std::marker::PhantomData<fn(Out) -> In>,
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    tx: mpsc::Sender<Out>,
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    rx: mpsc::Receiver<In>,
-}
-
-pub(crate) type SuccessorLink = Link<FromPredecessor, FromSuccessor>;
-pub(crate) type PredecessorLink = Link<FromSuccessor, FromPredecessor>;
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-impl<Out, In> Link<Out, In> {
-    pub(crate) fn send(&self, message: Out) -> Result<(), LinkError> {
-        self.tx.send(message).map_err(|_| LinkError::Gone)
-    }
-
-    pub(crate) fn recv(&self, deadline: Instant, stop: &[&Signal]) -> Result<In, LinkError> {
-        loop {
-            if signal::any_raised(stop) {
-                return Err(LinkError::Aborted);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(LinkError::TimedOut);
-            }
-            match self.rx.recv_timeout(left.min(LINK_POLL)) {
-                Ok(message) => return Ok(message),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(LinkError::Gone),
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct Links {
-    pub(crate) predecessor: Mutex<Option<PredecessorLink>>,
-    successor: Mutex<Offer>,
-}
-
-#[derive(Default)]
-struct Offer {
-    link: Option<SuccessorLink>,
-    made: Arc<Signal>,
-}
-
-impl Links {
-    pub(crate) fn offer(&self, link: SuccessorLink) {
-        let mut offer = self.successor.lock_recover();
-        offer.link = Some(link);
-        offer.made.raise();
-    }
-
-    pub(crate) fn take_successor(&self) -> Option<SuccessorLink> {
-        let mut offer = self.successor.lock_recover();
-        let link = offer.link.take()?;
-        offer.made = Arc::default();
-        Some(link)
-    }
-
-    pub(crate) fn offered(&self) -> Arc<Signal> {
-        self.successor.lock_recover().made.clone()
-    }
-}
-
-type RestartSlot = Arc<Mutex<Option<RestartHook>>>;
-
-/// A successor installs all of these first and runs them once released.
-pub(crate) struct Exclusive {
-    slots: Vec<RestartSlot>,
-    deferred: bool,
-    jobs: GenerationJobs,
-    stalled: Mutex<Option<Stalled>>,
-}
-
-const FIRST_RETRY: Duration = Duration::from_millis(500);
-
-struct Stalled {
-    parts: Vec<RestartSlot>,
-    due: Instant,
-    wait: Duration,
-}
-
-impl Exclusive {
-    pub(crate) fn new(jobs: GenerationJobs, deferred: bool) -> Self {
-        Self {
-            slots: Vec::new(),
-            deferred,
-            jobs,
-            stalled: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn deferred(&self) -> bool {
-        self.deferred
-    }
-
-    pub(crate) fn install(
-        &mut self,
-        slot: &RestartSlot,
-        hook: RestartHook,
-        cfg: &Config,
-    ) -> Result<(), String> {
-        self.slots.push(slot.clone());
-        if self.deferred {
-            *slot.lock_recover() = Some(hook);
-            return Ok(());
-        }
-        install_restart(slot, hook, cfg)
-    }
-
-    pub(crate) fn install_staged(
-        &mut self,
-        slot: &Arc<Mutex<Option<StagedRestart>>>,
-        restart: StagedRestart,
-        cfg: &Config,
-    ) -> Result<(), String> {
-        *slot.lock_recover() = Some(restart);
-        let slot = slot.clone();
-        let run: RestartHook = Arc::new(move |cfg| {
-            if let Some(restart) = slot.lock_recover().as_ref() {
-                restart(cfg)?();
-            }
-            Ok(())
-        });
-        self.install(&Arc::default(), run, cfg)
-    }
-
-    /// Returns whether the caller starts the part now.
-    pub(crate) fn install_restart_only(&mut self, slot: &RestartSlot, hook: RestartHook) -> bool {
-        self.slots.push(slot.clone());
-        *slot.lock_recover() = Some(hook);
-        !self.deferred
-    }
-
-    fn start(&self, cfg: &Config) -> Result<(), String> {
-        for slot in &self.slots {
-            run_restart(slot, cfg)?;
-        }
-        Ok(())
-    }
-
-    /// Each on its own, so one that fails keeps no other down.
-    fn restart(&self, cfg: &Config) {
-        let parts: Vec<RestartSlot> = self
-            .slots
-            .iter()
-            .filter(|slot| !restarted(slot, cfg))
-            .cloned()
-            .collect();
-        let wait = FIRST_RETRY;
-        *self.stalled.lock_recover() = (!parts.is_empty()).then(|| Stalled {
-            parts,
-            due: Instant::now() + wait,
-            wait,
-        });
-    }
-
-    /// The wait doubles, so it stays about as long as they have been down.
-    pub(crate) fn retry(&self, runtime: &SnapshotCell<Config>) -> Option<Instant> {
-        let mut stalled = self.stalled.lock_recover();
-        let waiting = stalled.as_mut()?;
-        if waiting.due > Instant::now() {
-            return Some(waiting.due);
-        }
-        let applying = match crate::config::runtime_config_update_lock().try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        };
-        if applying.is_some() {
-            let cfg = runtime.load();
-            waiting.parts.retain(|slot| !restarted(slot, &cfg));
-            waiting.wait = waiting.wait.saturating_mul(2);
-        }
-        if !waiting.parts.is_empty() {
-            waiting.due = Instant::now() + waiting.wait;
-            return Some(waiting.due);
-        }
-        *stalled = None;
-        onetdns_core::info!(
-            event = "handoff.services_restored",
-            "Restarted the services the failed handoff had left stopped"
-        );
-        None
-    }
-
-    fn release(&self, cfg: &Config) {
-        for group in [
-            &self.jobs.edge,
-            &self.jobs.lease_sync,
-            &self.jobs.zone_transfer,
-            &self.jobs.zsk_rollover,
-            &self.jobs.singletons,
-        ] {
-            group.retire_all();
-        }
-        self.jobs.control.release();
-        // The successor process opens the same Raft address and state file.
-        if cfg.cluster_raft {
-            crate::cluster::stop_raft();
-        }
-    }
-}
 
 /// Two processes would overwrite each other's files.
 pub(crate) fn persistence_restart(
@@ -425,19 +32,6 @@ pub(crate) fn persistence_restart(
     })
 }
 
-fn run_restart(slot: &RestartSlot, cfg: &Config) -> Result<(), String> {
-    let hook = slot.lock_recover();
-    hook.as_ref().map_or(Ok(()), |hook| hook(cfg))
-}
-
-fn restarted(slot: &RestartSlot, cfg: &Config) -> bool {
-    let started = run_restart(slot, cfg);
-    if let Err(error) = &started {
-        onetdns_core::error!(event = "handoff.services_not_restored", %error, "Could not restart a service after the handoff failed; trying it again later");
-    }
-    started.is_ok()
-}
-
 pub(crate) struct Handoff {
     pub(crate) listeners: Arc<ListenerSet>,
     pub(crate) listeners_slot: RestartSlot,
@@ -448,7 +42,7 @@ pub(crate) struct Handoff {
     pub(crate) audit: onetdns_control::AuditLog,
     pub(crate) jobs: Arc<crate::control_api::JobRegistry>,
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    pub(crate) forward_slot: crate::native::ForwardSlot,
+    pub(crate) forward_slot: onetdns_resolver::backend::ForwardSlot,
     pub(crate) upstream_seed: Vec<onetdns_forward::UpstreamStatReport>,
     pub(crate) upstream_stats_path: Option<std::path::PathBuf>,
     pub(crate) config_path: Option<std::path::PathBuf>,
@@ -468,7 +62,7 @@ impl Handoff {
         match handed {
             Ok(FromPredecessor::Sockets(mut pool)) => {
                 self.exclusive.jobs.control.adopt(&mut pool, cfg);
-                self.listeners.adopt(pool);
+                self.listeners.sockets.adopt(pool);
             }
             Ok(FromPredecessor::Released(_)) => return Err(OUT_OF_ORDER.to_string()),
             Err(LinkError::Gone) => onetdns_core::info!(
@@ -482,7 +76,7 @@ impl Handoff {
             }
         }
         install_restart(&self.listeners_slot, listeners_restart, cfg)?;
-        self.listeners.drop_unclaimed();
+        self.listeners.sockets.drop_unclaimed();
         let released = link
             .send(FromSuccessor::Reading)
             .and_then(|()| link.recv(step_deadline(), stop));
@@ -692,11 +286,11 @@ impl Handoff {
 
     fn take_back(&self, kept: SocketPool, cfg: &Config) {
         let closed = self.listeners.take_all();
-        self.listeners.adopt(kept);
+        self.listeners.sockets.adopt(kept);
         if let Err(error) = run_restart(&self.listeners_slot, cfg) {
             onetdns_core::error!(event = "handoff.listeners_not_restored", %error, "Could not reopen every listening address after the handoff failed");
         }
-        self.listeners.drop_unclaimed();
+        self.listeners.sockets.drop_unclaimed();
         drop(closed);
     }
 }
@@ -740,10 +334,6 @@ fn expect(link: &SuccessorLink, wanted: FromSuccessor, stop: &[&Signal]) -> Resu
         Err(error) => Err(error.to_string()),
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/generation/handoff/testing.rs"]
-pub(super) mod testing;
 
 #[cfg(test)]
 #[path = "../../tests/unit/generation/handoff.rs"]

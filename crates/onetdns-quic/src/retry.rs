@@ -4,8 +4,8 @@ use onetdns_tls::aead::{Aead, AeadKey, TAG_LEN};
 use onetdns_tls::kdf::{Hash, Kdf};
 
 use crate::cid::{Cid, MAX_CID_LEN};
-use crate::conn::MAX_RETRY_TOKEN;
 use crate::packet::{ptype, VERSION_1};
+use crate::sizes::MAX_RETRY_TOKEN;
 
 /// Bump when the token format changes.
 const TOKEN_VERSION: u8 = 1;

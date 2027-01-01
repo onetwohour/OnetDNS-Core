@@ -1,11 +1,11 @@
 use super::*;
+
 use std::sync::Arc;
 
 use onetdns_tls::{ClientConfig, ServerConfig};
 
 use crate::conn::close::PeerClose;
 use crate::conn::error::CRYPTO_BUFFER_EXCEEDED;
-use crate::conn::limits::{MAX_RETRY_TOKEN, MIN_INITIAL_DATAGRAM};
 use crate::conn::recovery::ack_ranges;
 use crate::conn::spaces::{APP, HANDSHAKE, INITIAL};
 use crate::conn::testing::{
@@ -13,6 +13,7 @@ use crate::conn::testing::{
     preferred_address, pump, sent_frames, sent_packets, server_cfg,
 };
 use crate::packet::ptype;
+use crate::sizes::{MAX_RETRY_TOKEN, MIN_INITIAL_DATAGRAM};
 use crate::testing::protect_long;
 
 #[test]

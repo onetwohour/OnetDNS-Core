@@ -1,26 +1,26 @@
 pub(crate) mod acme;
+mod pair;
 pub(crate) mod revoke;
+pub(crate) mod slots;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::{Config, KeyExchange};
-use onetdns_core::fs::{read_regular, read_regular_text};
-use onetdns_core::pem;
+use onetdns_core::error::{BoxResult, Context};
+use onetdns_core::fs::{atomic_write_private, read_regular, read_regular_text};
 use onetdns_core::signal::Signal;
-use onetdns_core::MutexExt;
+use onetdns_core::{pem, MutexExt};
 use onetdns_tls::{Identity, SelfSigned, ServerConfig, TrustStore, X509};
 use zeroize::Zeroizing;
 
-use crate::atomic_file::{atomic_write_private, commit_cert_key, rollback_cert_key};
-use crate::config::apply_config_edit;
 use crate::config::edit::{
     remove_config_key, rewrite_config_kv, rewrite_config_string_array, toml_quote,
 };
-use crate::error::{BoxResult, Context};
-use crate::generation::ConfigTextSlot;
-use crate::transport::TlsSlots;
+use crate::config::{apply_config_edit, ConfigTextSlot};
+use crate::tls_material::pair::{commit_cert_key, rollback_cert_key};
+use crate::tls_material::slots::TlsSlots;
 
 /// One for all transports: a client that pinned one could not connect over another.
 #[derive(Clone)]
@@ -225,24 +225,6 @@ pub(crate) fn client_ca(cfg: &Config) -> Result<Option<Arc<TrustStore>>, String>
         format!("The mTLS CA file contains a corrupted or unsupported certificate: {error}")
     })?;
     Ok(Some(Arc::new(store)))
-}
-
-pub(crate) fn cachedb_redis_roots(ca: Option<&std::path::Path>) -> Result<Arc<TrustStore>, String> {
-    let Some(path) = ca else {
-        return Ok(TrustStore::system().clone());
-    };
-    let pem = read_regular(path).map_err(|error| {
-        format!(
-            "Could not read the shared cache TLS CA file ({}): {error}",
-            path.display()
-        )
-    })?;
-    let roots = TrustStore::try_from_pem(&pem).map_err(|error| {
-        format!(
-            "The shared cache TLS CA file contains a corrupted or unsupported certificate: {error}"
-        )
-    })?;
-    Ok(Arc::new(roots))
 }
 
 pub(crate) fn gen_cert(host: String, cert_out: PathBuf, key_out: PathBuf) -> BoxResult<()> {

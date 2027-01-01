@@ -15,7 +15,6 @@ pub mod source;
 mod sql;
 pub mod sqlite;
 mod store;
-mod svcb;
 #[cfg(test)]
 #[path = "../tests/unit/testing.rs"]
 mod testing;

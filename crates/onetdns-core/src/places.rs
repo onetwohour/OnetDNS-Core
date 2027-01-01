@@ -1,4 +1,8 @@
+mod room;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub use room::{Pool, Room};
 
 #[derive(Debug, Default)]
 pub struct Places(AtomicUsize);

@@ -5,25 +5,29 @@ pub mod frame;
 pub mod hpack;
 pub mod huffman;
 pub mod line;
+pub mod media;
 pub mod scratch;
 pub mod server;
 pub(crate) mod table;
+pub(crate) mod text;
 pub(crate) mod wire;
 
 #[cfg(test)]
 #[path = "../tests/unit/testing.rs"]
 mod testing;
 
-pub use client::{
-    After, Awaited, H2Client, H2Connection, HttpResponse, ObliviousMedia, Payload, ResponseHead,
+pub use crate::media::{
+    ObliviousMedia, MAX_ODOH_MESSAGE, ODOH_MEDIA_TYPE, OHTTP_KEYS_MEDIA_TYPE,
+    OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
+pub use client::{After, Awaited, H2Client, H2Connection, HttpResponse, Payload, ResponseHead};
 pub use fields::Fields;
 pub use line::{Coded, Kind, Line, Method, Named};
 pub use server::{
     AppResponse, DohCacheControl, Field, HttpReply, Need, Oblivious, Reply, Request, Site, Web,
-    WebRequest, H1, H2, MAX_ODOH_MESSAGE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
-    OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
+    WebRequest, H1, H2, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH,
 };
+
 #[cfg(any(test, feature = "test-server"))]
 pub use server::{DohAnswer, TestServer};
 

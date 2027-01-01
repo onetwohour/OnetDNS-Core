@@ -1,6 +1,5 @@
 //! The certificate is not checked, so an attacker on the path still sees the queries.
 
-mod probe;
 pub(crate) mod tickets;
 
 use std::collections::hash_map::RandomState;
@@ -10,11 +9,9 @@ use std::sync::{MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use onetdns_core::{BoundedMap, Sharded};
-use onetdns_proto::Message;
 
 use crate::idle::server_table_bytes;
 use crate::ForwardError;
-use probe::Probe;
 
 /// RFC 9539 default.
 const PERSISTENCE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -23,7 +20,7 @@ const PERSISTENCE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const DAMPING: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// RFC 9539 default.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Encryption {
@@ -74,7 +71,7 @@ impl OpportunisticEncryption {
         Self { dot_port, doq_port }
     }
 
-    fn endpoints(self, server: IpAddr, answered: bool) -> Endpoints {
+    pub(crate) fn endpoints(self, server: IpAddr, answered: bool) -> Endpoints {
         Endpoints {
             keys: Encryption::ALL.map(|encryption| {
                 let port = match encryption {
@@ -97,21 +94,6 @@ impl OpportunisticEncryption {
                 endpoint,
                 encryption,
             })
-    }
-
-    pub fn probe(self, server: IpAddr, request: impl FnOnce() -> Message) {
-        self.probe_endpoints(server, true, request);
-    }
-
-    /// Anyone's address may be named, and DoQ's first packet is many times a query.
-    pub fn probe_unanswered(self, server: IpAddr, request: impl FnOnce() -> Message) {
-        self.probe_endpoints(server, false, request);
-    }
-
-    fn probe_endpoints(self, server: IpAddr, answered: bool, request: impl FnOnce() -> Message) {
-        if let Some(probe) = Probe::claim(self.endpoints(server, answered), request) {
-            probe.run();
-        }
     }
 
     /// Drops a success, but is no failure.
@@ -146,11 +128,11 @@ pub fn encrypted_servers() -> Vec<(IpAddr, Encryption)> {
     servers
 }
 
-type Key = (SocketAddr, Encryption);
+pub(crate) type Key = (SocketAddr, Encryption);
 
-struct Endpoints {
-    keys: [Key; 2],
-    hash: u64,
+pub(crate) struct Endpoints {
+    pub keys: [Key; 2],
+    pub(crate) hash: u64,
     answered: bool,
 }
 
@@ -164,7 +146,7 @@ enum Status {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
+pub enum State {
     Encrypted,
     Probing,
     Failed,
@@ -202,7 +184,7 @@ impl Hash for ByServer {
     }
 }
 
-struct Memory {
+pub(crate) struct Memory {
     status: BoundedMap<ByServer, Status>,
 }
 
@@ -213,7 +195,7 @@ impl Memory {
         }
     }
 
-    fn state(&mut self, server: &Endpoints, key: Key, now: Instant) -> Option<State> {
+    pub fn state(&mut self, server: &Endpoints, key: Key, now: Instant) -> Option<State> {
         let status = self.status.get_hashed(server.hash, &ByServer(key));
         status.map(|status| status.state(now))
     }
@@ -223,7 +205,7 @@ impl Memory {
         keys.find(|&key| self.state(server, key, now) == Some(State::Encrypted))
     }
 
-    fn claim_probe(&mut self, server: &Endpoints, now: Instant) -> Option<Key> {
+    pub(crate) fn claim_probe(&mut self, server: &Endpoints, now: Instant) -> Option<Key> {
         if self.route(server, now).is_some() {
             return None;
         }
@@ -254,14 +236,14 @@ impl Memory {
         }
     }
 
-    fn release(&mut self, key: Key) {
+    pub(crate) fn release(&mut self, key: Key) {
         if self.status.peek(&ByServer(key)) == Some(&Status::Probing) {
             self.status.pop(&ByServer(key));
         }
     }
 }
 
-fn memory() -> &'static Sharded<Memory> {
+pub(crate) fn memory() -> &'static Sharded<Memory> {
     static MEMORY: OnceLock<Sharded<Memory>> = OnceLock::new();
     MEMORY.get_or_init(|| {
         let statuses = server_table_bytes() / BoundedMap::<ByServer, Status>::ENTRY_BYTES;

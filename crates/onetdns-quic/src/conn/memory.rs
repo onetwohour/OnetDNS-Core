@@ -1,20 +1,11 @@
 use std::collections::VecDeque;
 
-use onetdns_core::memory::{tree_bytes, CountedMap};
+use onetdns_core::memory::CountedMap;
 use onetdns_tls::Handshake;
 
 use super::close::Closed;
 use super::handshake::Opening;
 use super::Connection;
-
-/// An emptied tree keeps its root leaf.
-pub(super) fn btree_retained_bytes<K, V>(len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let (first, each) = tree_bytes::<K, V>();
-    first + len * each
-}
 
 fn queue_bytes<T>(queue: &VecDeque<T>) -> usize {
     queue.capacity() * size_of::<T>()

@@ -1,8 +1,7 @@
 use super::*;
 use crate::h3::frames::{encode_frame, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS};
-use crate::h3::testing::message;
 use crate::h3::testing::{
-    encoded_headers, fresh, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3,
+    encoded_headers, fresh, h3_pair, h3_pair_with, h3_pair_with_server_tp, message, pump_h3,
     send_second_control_stream,
 };
 use crate::h3::H3Connection;
@@ -646,7 +645,7 @@ fn an_interim_response_comes_before_the_final_one() {
 
 #[test]
 fn content_past_what_the_request_takes_breaks_the_connection() {
-    let most = onetdns_http2::server::MAX_DNS_MESSAGE;
+    let most = onetdns_http2::media::MAX_DNS_MESSAGE;
     let head = encoded_headers(&[(b":status", b"200"), DNS]);
     for (len, taken) in [(most, true), (most + 1, false)] {
         let content = vec![0; len];

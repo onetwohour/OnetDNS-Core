@@ -103,7 +103,7 @@ impl ServedCertificate {
             return Err("The tls_self_signed_host certificate could not be kept in a file, so it changes at every start and a profile made from it would stop working after a restart. Run with a config file, or create a certificate with `OnetDNS --cli cert --host <name>` and set tls_cert and tls_key".to_string());
         }
         let leaf = &self.parsed[0];
-        let max_days = onetdns_tls::x509::MAX_VALIDITY_DAYS;
+        let max_days = onetdns_tls::issue::MAX_VALIDITY_DAYS;
         if leaf.eku_server_auth == Some(true) && leaf.not_after - leaf.not_before < max_days * 86400
         {
             return Ok(());

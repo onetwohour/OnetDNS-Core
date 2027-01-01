@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::isolation::catch_request;
 use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::places::Room;
 use onetdns_core::poll::{Interest, Poller, Waker, Watch, WAITER};
+use onetdns_core::quota::EXCHANGES;
 use onetdns_core::timers::Timers;
-use onetdns_core::upstream::{self, Room, Socket};
+use onetdns_core::upstream::{self, Socket};
 
 use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
 
@@ -105,7 +107,7 @@ impl Relay {
     pub fn new(
         allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start(allow_target, upstream::left, Room::default())
+        Self::start(allow_target, upstream::left, Room::of(&EXCHANGES))
     }
 
     fn start(

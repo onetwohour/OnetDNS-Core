@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use onetdns_core::memory::Share;
-use onetdns_proto::name::parent_canonical_key;
+use onetdns_proto::labels::parent_canonical_key;
 use onetdns_proto::{Name, RecordType, Soa};
 
 use super::layout::owner_hash;

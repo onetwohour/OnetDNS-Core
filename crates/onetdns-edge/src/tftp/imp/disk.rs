@@ -4,8 +4,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use onetdns_core::places::Room;
 use onetdns_core::poll::Waker;
-use onetdns_core::upstream::{self, Room};
+use onetdns_core::quota::EXCHANGES;
+use onetdns_core::upstream;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -39,7 +41,7 @@ impl Disk {
             stopping,
             thread: Some(thread),
             transfers: AtomicUsize::new(0),
-            room: Room::default(),
+            room: Room::of(&EXCHANGES),
             left: upstream::left,
         })
     }

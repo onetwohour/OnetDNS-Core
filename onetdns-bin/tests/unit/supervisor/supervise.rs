@@ -1,7 +1,9 @@
 use super::*;
-use crate::generation::handoff::wire::Writer;
-use crate::update::trial::testing::on_trial;
+
 use onetdns_core::test_scratch::ScratchDir;
+
+use crate::link::wire::Writer;
+use crate::update::trial::testing::on_trial;
 
 const LONG: Duration = Duration::from_secs(30);
 
@@ -55,6 +57,13 @@ fn supervisor() -> Supervisor {
     }
 }
 
+/// Until it runs, a child that another test starts holds a copy of the descriptor.
+fn close(theirs: Stream) {
+    #[cfg(unix)]
+    theirs.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(theirs);
+}
+
 fn heard(theirs: &Stream) -> Option<u8> {
     match wire::recv(theirs, Instant::now() + Duration::from_secs(5), &[]) {
         Ok(frame) => Some(frame.kind),
@@ -97,7 +106,7 @@ fn a_ready_from_a_successor_that_is_gone_does_not_end_the_running_version() {
     let (current, told) = introduced(PROTOCOL);
     let (worker, theirs, stdin) = worker(&WAITS);
     wire::send(&theirs, &Frame::new(channel::READY)).unwrap();
-    drop(theirs);
+    close(theirs);
     let mut successor = Successor {
         worker: Worker {
             answered: true,
@@ -232,7 +241,7 @@ fn a_worker_is_seen_to_end_after_its_channel_closed() {
     });
     let began = Instant::now();
     while child.process.try_wait().unwrap().is_none() {
-        sys::wait(&Signal::default(), &[&child], LONG);
+        wait_for_any(&Signal::default(), &[&child], LONG);
     }
     assert!(began.elapsed() < LONG);
 }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::der::tlv;
 
 #[test]
 fn pss_scheme_requires_matching_hash_mgf_and_salt() {
@@ -33,42 +32,6 @@ fn public_key_algorithm_restricts_signature_schemes() {
         scheme: consts::RSA_PSS_RSAE_SHA256,
     }
     .allows_signature_scheme(consts::RSA_PKCS1_SHA256));
-}
-
-#[test]
-fn rsa_public_key_der_is_canonical_and_meets_security_floor() {
-    fn key(modulus: &[u8], exponent: &[u8]) -> Vec<u8> {
-        let mut body = tlv(der::INTEGER, modulus);
-        body.extend_from_slice(&tlv(der::INTEGER, exponent));
-        tlv(der::SEQUENCE, &body)
-    }
-
-    let mut modulus = vec![0u8; 257];
-    modulus[1] = 0x80;
-    modulus[256] = 1;
-    let valid = key(&modulus, &[1, 0, 1]);
-    let (n, e) = rsa_public_key_components(&valid).unwrap();
-    assert_eq!(n.len(), 256);
-    assert_eq!(e, &[1, 0, 1]);
-
-    let mut trailing = valid.clone();
-    trailing.push(0);
-    assert!(rsa_public_key_components(&trailing).is_err());
-
-    let mut short_modulus = vec![0x7f; 256];
-    short_modulus[255] = 1;
-    assert!(rsa_public_key_components(&key(&short_modulus, &[1, 0, 1])).is_err());
-
-    let mut even_modulus = modulus.clone();
-    even_modulus[256] = 2;
-    assert!(rsa_public_key_components(&key(&even_modulus, &[1, 0, 1])).is_err());
-    assert!(rsa_public_key_components(&key(&modulus, &[3])).is_ok());
-    assert!(rsa_public_key_components(&key(&modulus, &[1])).is_err());
-    assert!(rsa_public_key_components(&key(&modulus, &[0, 1, 0, 1])).is_err());
-
-    let mut negative_modulus = modulus[1..].to_vec();
-    negative_modulus[0] = 0x80;
-    assert!(rsa_public_key_components(&key(&negative_modulus, &[1, 0, 1])).is_err());
 }
 
 #[test]

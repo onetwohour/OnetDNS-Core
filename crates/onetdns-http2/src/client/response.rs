@@ -1,15 +1,9 @@
 use crate::decimal;
 use crate::line::{Kind, Line};
-use crate::server::{
-    Media, DNS_MEDIA_TYPE, MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE, ODOH_MEDIA_TYPE,
+use crate::media::{
+    Media, ObliviousMedia, DNS_MEDIA_TYPE, MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE, ODOH_MEDIA_TYPE,
     OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ObliviousMedia {
-    Odoh,
-    Ohttp,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Payload {

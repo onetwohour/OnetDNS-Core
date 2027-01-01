@@ -5,7 +5,7 @@ use onetdns_core::memory::map_entry_bytes;
 use onetdns_core::RewriteTarget;
 use onetdns_proto::heap_block;
 
-use super::name::{covers, normalize_str, suffixes};
+use crate::names::{covers, normalize_str, suffixes};
 
 #[derive(Debug, Clone)]
 pub enum LocalZoneAction {

@@ -15,16 +15,14 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::PathBuf;
 
-pub use log::Change;
 use log::{changes, Log};
 use snapshot::IncomingSnapshot;
 use storage::{load_state, StableState};
 
 pub use bytes::{skip_later_values, MUST_UNDERSTAND};
+pub use log::Change;
 pub(crate) use voters::has_majority;
 pub use voters::VoterChange;
-
-use crate::transport::PART_BYTES;
 
 pub type NodeId = u64;
 
@@ -151,12 +149,12 @@ impl Config {
     /// The machine's state and its next, the snapshot and one coming in, what applies, a WAL frame.
     const COPIES: usize = 6 + LOG_COPIES;
 
-    pub fn new(memory: usize) -> Self {
+    pub fn new(memory: usize, part_bytes: usize) -> Self {
         Self {
             election_base: 10,
             heartbeat: 3,
-            capacity: memory.saturating_sub(PART_BYTES) / Self::COPIES,
-            part_bytes: PART_BYTES,
+            capacity: memory.saturating_sub(part_bytes) / Self::COPIES,
+            part_bytes,
         }
     }
 }

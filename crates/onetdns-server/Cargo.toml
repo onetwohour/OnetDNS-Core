@@ -1,0 +1,46 @@
+[package]
+name = "onetdns-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+testing = [
+    "onetdns-core/test-alloc",
+    "onetdns-core/test-sockets",
+    "onetdns-core/test-time",
+    "onetdns-resolver/testing",
+    "onetdns-zones/testing",
+]
+
+[dependencies]
+onetdns-authority.workspace = true
+onetdns-config.workspace = true
+onetdns-control.workspace = true
+onetdns-core.workspace = true
+onetdns-dnssec.workspace = true
+onetdns-edge.workspace = true
+onetdns-filter.workspace = true
+onetdns-forward.workspace = true
+onetdns-http2.workspace = true
+onetdns-policy.workspace = true
+onetdns-proto.workspace = true
+onetdns-resolver.workspace = true
+onetdns-runtime.workspace = true
+onetdns-security.workspace = true
+onetdns-tls.workspace = true
+onetdns-zones.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["fuzz", "test-alloc", "test-process", "test-scratch", "test-sockets", "test-time", "test-workers"] }
+onetdns-dnscrypt.workspace = true
+onetdns-edge = { workspace = true, features = ["test-neighbors"] }
+onetdns-resolver = { workspace = true, features = ["testing"] }
+onetdns-zones = { workspace = true, features = ["testing"] }
+wat = "1"
+
+[lints]
+workspace = true

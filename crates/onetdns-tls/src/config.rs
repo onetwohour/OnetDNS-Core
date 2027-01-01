@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
+use crate::cert::CertificateList;
 use crate::identity::Identity;
 use crate::keyschedule::suite_params;
 use crate::msg::is_host_name;
 use crate::negotiate::KeyExchangePolicy;
-use crate::trust::TrustStore;
+use crate::sys::now_epoch;
+use crate::trust::{verify_chain, TrustStore};
+use crate::x509::{peer_host, PeerHost, X509};
+use crate::TlsError;
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -162,10 +166,27 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    pub(crate) fn verified(
+        &self,
+        certificates: CertificateList<'_>,
+    ) -> Result<Vec<X509>, TlsError> {
+        let leaf = certificates.leaf().ok_or(TlsError::Decode)?;
+        let Some(store) = &self.roots else {
+            let leaf = X509::parse(leaf)?;
+            if self.insecure_verifier.is_none()
+                || (self.verify_name && !leaf.matches_hostname(&self.server_name))
+            {
+                return Err(TlsError::BadCert);
+            }
+            return Ok(vec![leaf]);
+        };
+        verify_chain(certificates.iter(), store, &self.server_name, now_epoch())
+    }
+
     /// RFC 6066: no IP addresses, and no trailing dot.
     pub(crate) fn sni(&self) -> Option<&str> {
-        match crate::x509::peer_host(&self.server_name) {
-            crate::x509::PeerHost::Name(name) if !name.is_empty() => Some(name),
+        match peer_host(&self.server_name) {
+            PeerHost::Name(name) if !name.is_empty() => Some(name),
             _ => None,
         }
     }

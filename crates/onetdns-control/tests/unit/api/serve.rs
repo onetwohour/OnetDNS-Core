@@ -1,8 +1,9 @@
 use super::*;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::test_sockets::deadline_connect;
@@ -10,8 +11,9 @@ use onetdns_core::{HttpsOrigin, MutexExt};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_runtime::stream::StreamListener;
 
-use crate::api::caller::{control_caller, HostRejection, ProxyPolicy, Route};
-use crate::api::http::SECURE_SESSION_COOKIE;
+use crate::api::caller::{
+    control_caller, HostRejection, ProxyPolicy, Route, SECURE_SESSION_COOKIE,
+};
 use crate::api::testing::{
     control_error_count, exchange, proxied_policy, serve, state_over, test_state, Sample,
     TEST_REQUEST_BYTES,
@@ -218,7 +220,7 @@ fn the_https_listener_answers_only_at_a_public_origin() {
         "203.0.113.9",
         "X-Forwarded-For를 읽음"
     );
-    assert_eq!(caller.session_cookie(), SECURE_SESSION_COOKIE);
+    assert_eq!(caller.cookie_name(), SECURE_SESSION_COOKIE);
     assert!(caller.public(), "HTTPS 요청을 공개 경로로 보지 않음");
 
     assert_eq!(

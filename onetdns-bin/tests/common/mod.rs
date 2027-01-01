@@ -26,6 +26,14 @@ pub fn collect(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
+pub const SERVER: [&str; 5] = [
+    "crates/onetdns-lists/src",
+    "crates/onetdns-resolver/src",
+    "crates/onetdns-server/src",
+    "crates/onetdns-zones/src",
+    "onetdns-bin/src",
+];
+
 /// The files the server joins into the dashboard's `/app.js`.
 pub fn dashboard_scripts() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -90,6 +98,17 @@ pub fn string_literals(source: &str) -> Vec<(usize, &str)> {
         rest = &rest[len..];
     }
     found
+}
+
+pub fn code_alone(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(first) = rest.chars().next() {
+        let (len, _) = token(rest);
+        code.push(if len == first.len_utf8() { first } else { ' ' });
+        rest = &rest[len..];
+    }
+    code
 }
 
 fn token(rest: &str) -> (usize, Option<&str>) {

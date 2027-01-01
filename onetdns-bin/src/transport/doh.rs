@@ -113,7 +113,7 @@ impl Http {
             let (used, next) = (input.len(), Next::End);
             return Received { used, next };
         };
-        let mut web = Box::new(web.connect(peer, local.port(), true));
+        let mut web = Box::new(ControlConnection::new(web, peer, local.port(), true));
         let received = web.receive(input, queries, out);
         self.version = Version::Web(web);
         received

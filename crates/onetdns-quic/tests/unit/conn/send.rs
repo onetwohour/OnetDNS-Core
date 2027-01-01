@@ -1,7 +1,6 @@
 use super::*;
-use crate::conn::limits::{
-    ACK_DELAY_MS, MAX_ACK_FRAME, MAX_LONG_HEADER_OVERHEAD, MAX_RECV_UDP_PAYLOAD, MAX_RETRY_TOKEN,
-};
+
+use crate::conn::limits::ACK_DELAY_MS;
 use crate::conn::queue::StreamRange;
 use crate::conn::recovery::ack_ranges;
 use crate::conn::testing::{
@@ -10,6 +9,9 @@ use crate::conn::testing::{
 };
 use crate::frame;
 use crate::params::TransportParams;
+use crate::sizes::{
+    MAX_ACK_FRAME, MAX_LONG_HEADER_OVERHEAD, MAX_RECV_UDP_PAYLOAD, MAX_RETRY_TOKEN,
+};
 
 #[test]
 fn client_hello_longer_than_a_packet_goes_out_at_once() {
@@ -668,7 +670,7 @@ fn a_flush_that_sends_nothing_allocates_nothing() {
 #[test]
 fn answer_datagrams_are_full_but_the_last() {
     let (client, mut server) = established_doq_pair();
-    let mut client = crate::doq::DoqClient::new(client);
+    let mut client = crate::doq_client::DoqClient::new(client);
     client.send_query(b"\x00\x00 QUERY").unwrap();
     let mut sizes = Vec::new();
     let mut answered = false;

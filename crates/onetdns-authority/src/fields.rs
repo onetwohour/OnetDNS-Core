@@ -1,3 +1,5 @@
+mod svcb;
+
 use std::fmt::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -8,11 +10,10 @@ use onetdns_core::{
     read_hex,
 };
 use onetdns_dnssec::sign::push_type_bitmap;
+use onetdns_proto::labels::{split_name, MAX_NAME_LEN};
 use onetdns_proto::master_file::read_string;
-use onetdns_proto::name::{read_text, split_name, MAX_NAME_LEN};
+use onetdns_proto::name::read_text;
 use onetdns_proto::{Labels, RecordType};
-
-use super::svcb;
 
 #[derive(Clone, Copy)]
 enum Field {

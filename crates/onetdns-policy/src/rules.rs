@@ -1,37 +1,12 @@
 use std::collections::HashMap;
 
+use onetdns_core::localtime::TimeWindow;
 use onetdns_core::{IpNet, NetIndex};
-use onetdns_proto::name::parent_canonical_key;
+use onetdns_proto::labels::parent_canonical_key;
 use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::Name;
 
 use crate::{Action, PolicyInput};
-
-#[derive(Debug, Clone, Copy)]
-pub struct TimeWindow {
-    /// Bit 0 is Sunday; 0 means every day.
-    pub days: u8,
-    pub start_min: u16,
-    pub end_min: u16,
-}
-
-impl TimeWindow {
-    /// After midnight the window still belongs to the day it opened on.
-    fn contains(&self, minute_of_week: u32) -> bool {
-        let weekday = ((minute_of_week / 1_440) % 7) as u8;
-        let minute = (minute_of_week % 1_440) as u16;
-        if self.start_min < self.end_min {
-            (self.days == 0 || (self.days & (1 << weekday)) != 0)
-                && minute >= self.start_min
-                && minute < self.end_min
-        } else {
-            let previous_weekday = (weekday + 6) % 7;
-            (minute >= self.start_min && (self.days == 0 || (self.days & (1 << weekday)) != 0))
-                || (minute < self.end_min
-                    && (self.days == 0 || (self.days & (1 << previous_weekday)) != 0))
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Rule {

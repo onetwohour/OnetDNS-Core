@@ -1,4 +1,4 @@
-use onetdns_proto::name::{parent_canonical_key, shared_suffix_len, MAX_NAME_LEN};
+use onetdns_proto::labels::{parent_canonical_key, shared_suffix_len, MAX_NAME_LEN};
 use onetdns_proto::{Name, RData, Record};
 
 use crate::nsec3::{nsec3_hash_wire, Nsec3Hash};

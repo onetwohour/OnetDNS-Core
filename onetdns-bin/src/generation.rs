@@ -3,63 +3,65 @@ mod handler;
 pub(crate) mod handoff;
 pub(crate) mod hot_apply;
 mod jobs;
-
-pub(crate) use control::{build_user_creds, control_proxy_policy, ControlListeners};
-pub(crate) use jobs::GenerationJobs;
+mod restart;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use onetdns_config::{AclUnlisted, Config};
-use onetdns_core::signal::{self, Signal};
-use onetdns_core::{MutexExt, SnapshotCell};
-use onetdns_edge::{dhcp, dhcp6};
-
-use crate::cluster::{raft_restart, RaftProcessCleanup};
-use crate::config::auto::{apply_web_defaults, start_config, start_without_web};
-use crate::config::{
-    backend_uses_forward, install_restart, HotConfigApply, RestartHook, RestartHooks,
-};
-use crate::control_api::{issue_setup_code, JobRegistry};
-use crate::edge::{lease_sync_restart, start_edge_services};
-use crate::error::{BoxResult, Context};
-use crate::native::config::{build_policy_engine, telemetry_consumed, NativeHotState};
-use crate::os::shutdown::install_shutdown_handler;
-use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
-use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path};
-use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
-use crate::threads::ServiceCleanup;
-use crate::tls_material::install_upstream_tls_policy;
-use crate::transport::listeners::{ListenerSet, ListenerSlot};
-use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, TlsSlots};
-use crate::zones::signing::rollover_restart;
-use crate::zones::{spawn_zone_watch, ZoneState};
-use crate::{
-    cache, control_api, filters, native, os::mac, supervisor, tls_material, transport::doh, tui,
-    update, zones::tsig,
-};
 use handler::{build_native_server, NativeDeps};
 use hot_apply::slot_host_resolver;
 use jobs::singletons_restart;
+use onetdns_config::restart::RestartHook;
+use onetdns_config::{AclUnlisted, Config};
+use onetdns_core::error::{BoxResult, Context};
+use onetdns_core::jobs::ServiceCleanup;
+use onetdns_core::signal::{self, Signal};
+use onetdns_core::{anyhow, MutexExt, SnapshotCell};
+use onetdns_edge::{dhcp, dhcp6, mac};
+use onetdns_resolver::host::{
+    blocklist_host_resolver, bootstrap_host_resolver, revocation_host_resolver,
+};
+use onetdns_resolver::upstream::stats::{load_upstream_stats, upstream_stats_path};
+use onetdns_resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
+use onetdns_server::config::{build_policy_engine, NativeHotState};
+use onetdns_zones::signing::rollover_restart;
+use onetdns_zones::{spawn_zone_watch, ZoneState};
+
+use crate::apply::{HotConfigApply, StartFailure, StartFailureSlot};
+use crate::cluster::{raft_restart, RaftProcessCleanup};
+use crate::config::auto::{apply_web_defaults, start_config, start_without_web};
+use crate::config::ConfigTextSlot;
+use crate::control_api::{self, issue_setup_code, JobRegistry};
+use crate::edge::{lease_sync_restart, start_edge_services};
+use crate::generation::restart::{install_restart, RestartHooks};
+use crate::os::shutdown::install_shutdown_handler;
+use crate::tls_material::slots::{spawn_tls_cert_watch, TlsSlots};
+use crate::tls_material::{self, install_upstream_tls_policy};
+use crate::transport::listeners::{ListenerSet, ListenerSlot};
+use crate::transport::{doh, reconcile_listeners};
+use crate::{supervisor, tui, update};
+
+pub(crate) use control::{build_user_creds, control_proxy_policy, ControlListeners};
+pub(crate) use jobs::GenerationJobs;
 
 pub(crate) fn serve_directly(config: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     if !update::install::supervised_child() {
         match update::trial::on_start(&mut || {}) {
             update::trial::Startup::Normal => {}
-            update::trial::Startup::Trial(trial) => update::trial::hold(trial),
+            update::trial::Startup::Trial(trial) => update::own_trial::hold(trial),
             update::trial::Startup::Reverted => update::launch::start_reverted(),
         }
     }
     let result = run(config, no_web);
     if let Err(error) = &result {
-        if update::trial::revert_after_error(error) {
+        if update::own_trial::revert_after_error(error) {
             update::launch::start_reverted();
         }
     }
     if result.is_ok() && update::launch::restart_requested() {
-        return Err(crate::anyhow!(update::launch::start_installed()));
+        return Err(anyhow!(update::launch::start_installed()));
     }
     result
 }
@@ -73,7 +75,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         config_path = start_config(config_path, no_web)?;
     }
     let stop = install_shutdown_handler();
-    update::launch::register(stop.clone());
+    update::launch::register(stop.clone(), supervisor::successor());
 
     let shared = ServeShared::default();
     let joined = supervisor::join(&shared.links)?;
@@ -90,11 +92,11 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         &shared.start_failure,
         &shared.control,
         |mut cfg, start_file| {
-            apply_web_defaults(&mut cfg, config_path.as_deref());
+            tui::print_block(&apply_web_defaults(&mut cfg, config_path.as_deref()));
             let session_checkpoint = shared.sessions.checkpoint();
             let ready_slot = ready_callback.clone();
             let attempt_ready: Box<dyn FnOnce() + Send> = Box::new(move || {
-                update::trial::commit_active();
+                update::own_trial::commit();
                 if let Some(callback) = ready_slot.lock_recover().take() {
                     callback();
                 }
@@ -154,7 +156,7 @@ fn run_generations(
             }
             Err(error) => {
                 if let Some((first_error, _)) = recovery {
-                    break Err(crate::anyhow!(format!(
+                    break Err(anyhow!(format!(
                         "Could not apply the new configuration, and could not recover the service with the last working configuration either: new configuration error={first_error}; recovery configuration error={error}"
                     )));
                 }
@@ -227,18 +229,9 @@ pub(crate) struct ServeShared {
     previous_config_text: ConfigTextSlot,
     start_failure: StartFailureSlot,
 
-    pub(crate) links: Arc<handoff::Links>,
+    pub(crate) links: Arc<crate::link::Links>,
     mac_cache: Arc<mac::MacCache>,
 }
-
-pub(crate) type ConfigTextSlot = Arc<Mutex<Option<onetdns_core::SecretString>>>;
-
-pub(crate) struct StartFailure {
-    pub(crate) text: onetdns_core::SecretString,
-    pub(crate) error: String,
-}
-
-pub(crate) type StartFailureSlot = Arc<Mutex<Option<StartFailure>>>;
 
 impl ServeShared {
     /// A successor saves nothing until its predecessor has handed its counts over.
@@ -332,7 +325,7 @@ pub(crate) fn serve(
 
 fn prepare_process(cfg: &Config) -> BoxResult<()> {
     cfg.validate()?;
-    ensure_resolution_sources_not_self(cfg).map_err(|error| crate::anyhow!(error))?;
+    ensure_resolution_sources_not_self(cfg).map_err(|error| anyhow!(error))?;
     onetdns_core::log::set_level_or_default(cfg.log_level.as_deref());
     onetdns_dnssec::set_accept_expired(cfg.dnssec_accept_expired);
     onetdns_forward::set_query_source(cfg.query_source, cfg.query_source_v6);
@@ -341,7 +334,7 @@ fn prepare_process(cfg: &Config) -> BoxResult<()> {
     if let Some(user) = cfg.run_as_user.as_deref() {
         // Every generation, so one that changed `run_as_user` does not run as the previous user.
         if let Err(e) = crate::os::privdrop::drop_privileges(user, cfg.run_as_group.as_deref()) {
-            return Err(crate::anyhow!(format!(
+            return Err(anyhow!(format!(
                 "Could not start this configuration because process privileges could not be dropped: {e}"
             )));
         }
@@ -352,7 +345,7 @@ fn prepare_process(cfg: &Config) -> BoxResult<()> {
         );
     }
     // After privileges are dropped, as the threads would otherwise keep them.
-    update::trial::start_deadline_timer();
+    update::own_trial::start_deadline_timer();
     tui::start_drawing();
     Ok(())
 }
@@ -369,8 +362,8 @@ struct Generation {
     shutdown: Arc<Signal>,
     reload: Arc<Signal>,
     external_stop: Option<Arc<Signal>>,
-    exclusive: handoff::Exclusive,
-    predecessor: Option<handoff::PredecessorLink>,
+    exclusive: restart::Exclusive,
+    predecessor: Option<crate::link::PredecessorLink>,
     jobs: GenerationJobs,
     restarts: RestartHooks,
 }
@@ -378,12 +371,12 @@ struct Generation {
 #[derive(Default)]
 struct Slots {
     tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    forward: native::ForwardSlot,
+    forward: onetdns_resolver::backend::ForwardSlot,
     dhcp: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
-    cache: Arc<cache::CacheSlot>,
-    query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
+    cache: Arc<onetdns_resolver::cache::CacheSlot>,
+    query_handler: Arc<std::sync::OnceLock<std::sync::Weak<onetdns_server::NativeServer>>>,
     listeners: ListenerSlot,
     console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
 }
@@ -400,13 +393,12 @@ struct Parts {
     blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     blocklist_resolver: onetdns_http::HostResolver,
     revocation_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
-    filters: filters::runtime::FilterState,
+    filters: onetdns_lists::runtime::FilterState,
     vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     mac_cache: Arc<mac::MacCache>,
-    admission: native::Admission,
+    admission: onetdns_server::Admission,
     zones: ZoneState,
-    notify_kick: Arc<native::NotifyKick>,
-    policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
+    policy_engine: Arc<onetdns_server::GatedSwap<onetdns_policy::PolicyEngine>>,
     recorder: onetdns_control::Recorder,
     stats: onetdns_control::Stats,
 }
@@ -421,7 +413,7 @@ impl Generation {
     ) -> Self {
         let jobs = GenerationJobs::new(shared.control.clone());
         let predecessor = shared.links.predecessor.lock_recover().take();
-        let exclusive = handoff::Exclusive::new(jobs.clone(), predecessor.is_some());
+        let exclusive = restart::Exclusive::new(jobs.clone(), predecessor.is_some());
         onetdns_core::info!(event = "serve.starting", mode = ?cfg.mode, backend = ?cfg.backend, "Starting DNS server");
         let shutdown = Arc::<Signal>::default();
         let slots = Slots::default();
@@ -457,7 +449,7 @@ impl Generation {
         let blocklist_resolver_slot = Arc::new(Mutex::new(blocklist_host_resolver(&self.cfg)));
         let blocklist_resolver = slot_host_resolver(&blocklist_resolver_slot);
         let revocation_resolver_slot = Arc::new(Mutex::new(revocation_host_resolver(&self.cfg)));
-        let filters = filters::runtime::FilterState::start(
+        let filters = onetdns_lists::runtime::FilterState::start(
             &self.runtime_cfg,
             self.config_path.as_deref(),
             &blocklist_resolver,
@@ -466,16 +458,16 @@ impl Generation {
         )?;
         let vendor_db = self.start_edge(shared, &blocklist_resolver)?;
         install_upstream_tls_policy(&self.cfg, slot_host_resolver(&revocation_resolver_slot));
-        let admission = native::Admission::new(&self.cfg);
+        let admission = onetdns_server::Admission::new(&self.cfg);
         log_generation_settings(&self.cfg, admission.limiters.len());
-        let (zones, notify_kick) = self.start_zones(&filters, &blocklist_resolver)?;
-        let policy_engine = Arc::new(native::GatedSwap::new(Arc::new(
+        let zones = self.start_zones(&filters, &blocklist_resolver)?;
+        let policy_engine = Arc::new(onetdns_server::GatedSwap::new(Arc::new(
             build_policy_engine(&self.cfg).map_err(std::io::Error::other)?,
         )));
         let config_path = self.config_path.as_deref();
         let (recorder, stats) =
             shared.open_metrics(&self.cfg, config_path, self.exclusive.deferred())?;
-        recorder.set_collecting(telemetry_consumed(&self.cfg, config_path));
+        recorder.set_collecting(hot_apply::telemetry_consumed(&self.cfg, config_path));
         self.exclusive
             .install(
                 &Arc::default(),
@@ -493,7 +485,6 @@ impl Generation {
             mac_cache: shared.mac_cache.clone(),
             admission,
             zones,
-            notify_kick,
             policy_engine,
             recorder,
             stats,
@@ -501,11 +492,10 @@ impl Generation {
     }
 
     fn start_forward(&self) -> BoxResult<Vec<onetdns_forward::UpstreamStatReport>> {
-        if !backend_uses_forward(self.cfg.backend) {
+        if !self.cfg.backend.forwards() {
             return Ok(Vec::new());
         }
-        let forwarder =
-            build_forward_backend(&self.cfg, None).map_err(|error| crate::anyhow!(error))?;
+        let forwarder = build_forward_backend(&self.cfg, None).map_err(|error| anyhow!(error))?;
         let mut upstream_seed = Vec::new();
         if let Some(path) = upstream_stats_path(self.config_path.as_deref()) {
             upstream_seed = load_upstream_stats(&path);
@@ -533,7 +523,7 @@ impl Generation {
         }
         shared
             .mac_cache
-            .follow(cfg)
+            .follow(cfg.matches_by_mac(), &cfg.edns_mac_trusted)
             .with_context(|| "Could not start the MAC neighbor refresh thread")?;
         let edge_restart: RestartHook = {
             let services = self.jobs.edge.clone();
@@ -566,16 +556,15 @@ impl Generation {
 
     fn start_zones(
         &mut self,
-        filters: &filters::runtime::FilterState,
+        filters: &onetdns_lists::runtime::FilterState,
         blocklist_resolver: &onetdns_http::HostResolver,
-    ) -> BoxResult<(ZoneState, Arc<native::NotifyKick>)> {
+    ) -> BoxResult<ZoneState> {
         let cfg = &self.cfg;
         let config_path = self.config_path.as_deref();
-        let tsig_keys = tsig::keys(cfg).map_err(|error| crate::anyhow!(error))?;
         let zones = ZoneState::start(
             cfg,
             config_path,
-            &tsig_keys,
+            bootstrap_host_resolver,
             &self.shutdown,
             &self.service_cleanup,
         )?;
@@ -604,8 +593,7 @@ impl Generation {
         self.exclusive
             .install(&self.restarts.singletons, singletons, cfg)
             .map_err(std::io::Error::other)?;
-        let reload_store =
-            zones.reload_from_config(&self.runtime_cfg, &self.slots.native_hot_state);
+        let reload_store = zones.reload_from_config(&self.runtime_cfg);
         self.service_cleanup.track(
             spawn_zone_watch(
                 zones.clone(),
@@ -623,12 +611,11 @@ impl Generation {
         self.exclusive
             .install_staged(&self.restarts.zsk_rollover, rollover, cfg)
             .map_err(std::io::Error::other)?;
-        let notify_kick = Arc::new(native::NotifyKick::default());
-        let transfer = zones.transfer_restart(self.jobs.zone_transfer.clone(), notify_kick.clone());
+        let transfer = zones.transfer_restart(self.jobs.zone_transfer.clone());
         self.exclusive
             .install_staged(&self.restarts.zone_transfer, transfer, cfg)
-            .map_err(|error| crate::anyhow!(error))?;
-        Ok((zones, notify_kick))
+            .map_err(|error| anyhow!(error))?;
+        Ok(zones)
     }
 
     fn start_control(&mut self, shared: &ServeShared, parts: &Parts) -> BoxResult<Control> {
@@ -760,7 +747,7 @@ impl Generation {
         Ok(())
     }
 
-    fn start_native(&self, parts: &Parts) -> BoxResult<Arc<native::NativeServer>> {
+    fn start_native(&self, parts: &Parts) -> BoxResult<Arc<onetdns_server::NativeServer>> {
         let (native_handler, native_state) = build_native_server(NativeDeps {
             cfg: &self.cfg,
             chain_restart: &self.restarts.chain,
@@ -774,7 +761,6 @@ impl Generation {
             admission: parts.admission.clone(),
             mac_cache: parts.mac_cache.clone(),
             policy_engine: parts.policy_engine.clone(),
-            notify_kick: parts.notify_kick.clone(),
             shutdown: self.shutdown.clone(),
             threads: self.service_cleanup.tracker(),
         })?;
@@ -791,7 +777,7 @@ impl Generation {
         shared: &ServeShared,
         parts: &Parts,
         control: Control,
-        native_handler: Arc<native::NativeServer>,
+        native_handler: Arc<onetdns_server::NativeServer>,
     ) -> BoxResult<Running> {
         let Control {
             auth,
@@ -827,7 +813,7 @@ impl Generation {
                 {
                     self.shutdown.raise();
                     listeners.close_all();
-                    return Err(crate::anyhow!(error));
+                    return Err(anyhow!(error));
                 }
                 issue_setup_code(&auth, self.config_path.as_deref());
                 // A change written while the previous process still served is applied by a reload.
@@ -855,7 +841,7 @@ impl Generation {
     fn listeners_restart(
         &self,
         listeners: &Arc<ListenerSet>,
-        handler: Arc<native::NativeServer>,
+        handler: Arc<onetdns_server::NativeServer>,
     ) -> RestartHook {
         let set = listeners.clone();
         let slots = self.slots.tls.clone();
@@ -877,7 +863,7 @@ struct Running {
     shutdown: Arc<Signal>,
     reload: Arc<Signal>,
     external_stop: Option<Arc<Signal>>,
-    predecessor: Option<handoff::PredecessorLink>,
+    predecessor: Option<crate::link::PredecessorLink>,
     _hot_apply: Arc<hot_apply::HotApplyDeps>,
 }
 
@@ -920,11 +906,11 @@ impl Running {
             blocklist_resolver,
         );
         if let Some(link) = self.predecessor.take() {
-            let _ = link.send(handoff::FromSuccessor::Ready);
+            let _ = link.send(crate::link::FromSuccessor::Ready);
         }
     }
 
-    fn wait_and_stop(self, links: &handoff::Links) -> bool {
+    fn wait_and_stop(self, links: &crate::link::Links) -> bool {
         let retry = || self.handover.exclusive.retry(&self.runtime_cfg);
         let stop = self.external_stop.as_deref();
         let (reloaded, stopped) = loop {
@@ -971,13 +957,13 @@ fn stop_requested(external_stop: Option<&Signal>) -> bool {
 enum Wake {
     Stop,
     Reload,
-    Successor(handoff::SuccessorLink),
+    Successor(crate::link::SuccessorLink),
 }
 
 fn wait_for_wake(
     reload: &Signal,
     external_stop: Option<&Signal>,
-    links: &handoff::Links,
+    links: &crate::link::Links,
     between: &dyn Fn() -> Option<Instant>,
 ) -> Wake {
     loop {
@@ -1090,5 +1076,5 @@ pub(crate) fn warn_advisories(advisories: Vec<String>) {
 #[path = "../tests/unit/generation/testing.rs"]
 pub(crate) mod testing;
 #[cfg(test)]
-#[path = "../tests/unit/generation.rs"]
+#[path = "../tests/unit/generation/mod.rs"]
 mod tests;

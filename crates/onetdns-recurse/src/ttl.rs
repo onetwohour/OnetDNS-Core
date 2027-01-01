@@ -35,6 +35,10 @@ pub(crate) fn min_optional_ttl(left: Option<u32>, right: Option<u32>) -> Option<
     }
 }
 
+pub(crate) fn now_secs() -> u32 {
+    onetdns_core::unix_now() as u32
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/ttl.rs"]
 mod tests;

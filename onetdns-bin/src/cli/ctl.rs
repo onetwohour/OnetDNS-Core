@@ -1,11 +1,12 @@
 use std::net::{IpAddr, SocketAddr};
 
 use onetdns_config::Config;
+use onetdns_core::error::BoxResult;
 use onetdns_core::memory::Paid;
+use onetdns_core::{anyhow, bail};
+use onetdns_resolver::host::blocklist_host_resolver;
 
 use super::CtlArgs;
-use crate::error::BoxResult;
-use crate::resolver::host::blocklist_host_resolver;
 
 fn resolve_ctl(ctl: &CtlArgs) -> BoxResult<(String, String)> {
     let config = match (&ctl.config, &ctl.url) {
@@ -56,9 +57,9 @@ fn ctl_body(resp: onetdns_http::Resp) -> BoxResult<Paid<String>> {
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
         .unwrap_or_else(|| body.trim().to_owned());
     if message.is_empty() {
-        crate::bail!("The management API rejected the request (HTTP {status})");
+        bail!("The management API rejected the request (HTTP {status})");
     }
-    crate::bail!("The management API rejected the request (HTTP {status}): {message}")
+    bail!("The management API rejected the request (HTTP {status}): {message}")
 }
 
 /// The server is silent while it works, as long as that takes.
@@ -69,7 +70,7 @@ fn call(ctl: &CtlArgs, request: impl FnOnce(&str) -> onetdns_http::Req) -> BoxRe
         .header("Authorization", &format!("Bearer {token}"))
         .resolver(blocklist_host_resolver(&Config::default()))
         .call()
-        .map_err(|e| crate::anyhow!("Management API request failed: {e}"))?;
+        .map_err(|e| anyhow!("Management API request failed: {e}"))?;
     ctl_body(resp)
 }
 
@@ -86,7 +87,7 @@ pub(crate) fn ctl_top(ctl: &CtlArgs) -> BoxResult<()> {
         onetdns_http::get(&format!("{base}/v1/top"), None)
     })?;
     let v = onetdns_core::json::parse(&body)
-        .map_err(|e| crate::anyhow!("Could not parse the management API response: {e}"))?;
+        .map_err(|e| anyhow!("Could not parse the management API response: {e}"))?;
     let show = |label: &str, key: &str| {
         println!("[{label}]");
         if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
@@ -122,10 +123,6 @@ pub(crate) fn ctl_add(kind: &str, domain: &str, ctl: &CtlArgs) -> BoxResult<()> 
     })?;
     println!("Added {domain} to the {kind} rules: {}", *body);
     Ok(())
-}
-
-pub(crate) fn counts((block, allow): (usize, usize)) -> onetdns_control::ListCounts {
-    onetdns_control::ListCounts { block, allow }
 }
 
 #[cfg(test)]

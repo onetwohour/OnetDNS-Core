@@ -1,38 +1,42 @@
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_config::effects::ApplyGroup;
+use onetdns_config::restart::{RestartHook, Start};
 use onetdns_config::Config;
 use onetdns_control::FilterApply;
+use onetdns_core::jobs::JobGroup;
 use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_edge::{dhcp, dhcp6, mac};
+use onetdns_lists::runtime::FilterState;
+use onetdns_lists::{validate_filter_config, BuiltFilter};
+use onetdns_resolver::chain::Chains;
+use onetdns_resolver::host::{
+    blocklist_host_resolver, bootstrap_host_resolver, revocation_host_resolver,
+};
+use onetdns_resolver::upstream::build_forward_backend;
+use onetdns_resolver::PreparedChains;
+use onetdns_server::config::{
+    build_native_features, build_policy_engine, build_views, NativeHotState,
+};
+use onetdns_zones::notify::NotifyTargets;
+use onetdns_zones::{
+    check_zone_files, read_sources, AuthoritySettings, Basis, SourceRead, ZoneBuild, ZoneState,
+};
 
 use super::build_user_creds;
-use crate::config::keys::ApplyGroup;
-use crate::config::{
-    backend_uses_forward, config_changed_keys, hot_reload_groups, normalize_config_for_comparison,
-    runtime_config_update_lock, service_restart_keys, HotConfigApply, LOCAL_ONLY_CONFIG_KEYS,
+use crate::apply::{
+    config_changed_keys, hot_reload_groups, normalize_config_for_comparison, service_restart_keys,
+    HotConfigApply,
 };
-use crate::config::{RestartHook, RestartHooks, Start};
 use crate::edge::{reconcile_edge_services, EdgeRollback};
-use crate::filters::runtime::FilterState;
-use crate::filters::{validate_filter_config, BuiltFilter};
-use crate::native::config::{
-    build_authority_settings, build_native_features, build_policy_engine, build_views,
-    telemetry_consumed, NativeHotState,
-};
-use crate::resolver::chain::Chains;
-use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
-use crate::resolver::upstream::build_forward_backend;
-use crate::resolver::PreparedChains;
-use crate::threads::JobGroup;
+use crate::generation::restart::{runtime_config_update_lock, RestartHooks};
 use crate::tls_material::install_upstream_tls_policy;
-use crate::transport::{listeners::ListenerSlot, PreparedTls, TicketKeys, TlsSlots};
-use crate::zones::notify::NotifyTargets;
-use crate::zones::signing::ZoneSigners;
-use crate::zones::{check_zone_files, read_sources, Basis, SourceRead, ZoneBuild, ZoneState};
-use crate::{cache, native, os::mac, resolver};
-use onetdns_edge::{dhcp, dhcp6};
+use crate::tls_material::slots::{PreparedTls, TicketKeys, TlsSlots};
+use crate::transport::listeners::ListenerSlot;
 
 /// Register a step before causing its effect, as one that fails may have half-applied it.
 #[derive(Default)]
@@ -110,7 +114,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) control_proxy: Arc<SnapshotCell<onetdns_control::ProxyPolicy>>,
     pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
     pub(crate) recorder: onetdns_control::Recorder,
-    pub(crate) forward_slot: native::ForwardSlot,
+    pub(crate) forward_slot: onetdns_resolver::backend::ForwardSlot,
     pub(crate) native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     pub(crate) stats: onetdns_control::Stats,
     pub(crate) edge_services: Arc<JobGroup>,
@@ -123,7 +127,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) mac_cache: Arc<mac::MacCache>,
     pub(crate) blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     pub(crate) revocation_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
-    pub(crate) cache_slot: Arc<cache::CacheSlot>,
+    pub(crate) cache_slot: Arc<onetdns_resolver::cache::CacheSlot>,
     pub(crate) config_path: Option<std::path::PathBuf>,
 }
 
@@ -131,7 +135,7 @@ pub(crate) struct HotApplyDeps {
 struct Prepared {
     native_state: Option<NativeHotState>,
     reopen: Reopen,
-    chains: Option<Arc<resolver::ChainBuilder>>,
+    chains: Option<Arc<onetdns_resolver::ChainBuilder>>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<BuiltFilter>,
     forward: Option<Arc<onetdns_forward::Forwarder>>,
@@ -244,13 +248,13 @@ fn raft_released(previous: &Config, next: &Config) -> Option<Config> {
 }
 
 struct PreparedNative {
-    features: Option<native::NativeFeatures>,
+    features: Option<onetdns_server::NativeFeatures>,
     policy: Option<Arc<onetdns_policy::PolicyEngine>>,
-    views: Option<native::Views>,
+    views: Option<onetdns_server::Views>,
 }
 
 struct PreparedAuthority {
-    settings: native::AuthoritySettings,
+    settings: AuthoritySettings,
     sources: Vec<SourceRead>,
     basis: Basis,
     build: ZoneBuild,
@@ -552,8 +556,8 @@ impl HotApplyDeps {
         next: &Config,
         groups: &[ApplyGroup],
     ) -> Result<Option<Arc<onetdns_forward::Forwarder>>, String> {
-        let rebuilt = backend_uses_forward(next.backend)
-            && (groups.contains(&ApplyGroup::Forward) || !backend_uses_forward(previous.backend));
+        let rebuilt = next.backend.forwards()
+            && (groups.contains(&ApplyGroup::Forward) || !previous.backend.forwards());
         if !rebuilt {
             return Ok(None);
         }
@@ -570,20 +574,13 @@ impl HotApplyDeps {
             return Ok(None);
         }
         let zones = &self.zones;
-        let signers = Arc::new(ZoneSigners::load(&next.zones)?);
-        let settings = build_authority_settings(next, signers)?;
+        let settings = AuthoritySettings::new(next)?;
         let notify_targets = NotifyTargets::from_config(&next.notify, &settings.tsig_keys)?;
         // Reading and signing may take seconds, which zone changes do not wait for.
         let running = zones.ledger.lock_recover().running();
-        let sources = read_sources(next, &running, &zones.shutdown)?;
+        let sources = read_sources(next, &running, &zones.shutdown, bootstrap_host_resolver)?;
         let basis = zones.basis(&zones.ledger.lock_recover());
-        let build = zones.build(
-            &basis,
-            next,
-            &settings.tsig_keys,
-            &settings.zone_signers,
-            &sources,
-        )?;
+        let build = zones.build(&basis, next, &settings, &sources)?;
         Ok(Some((
             PreparedAuthority {
                 settings,
@@ -627,7 +624,7 @@ impl HotApplyDeps {
         let mut undo = Undo::default();
         let follow_mac = |cfg: &Config| {
             mac_cache
-                .follow(cfg)
+                .follow(cfg.matches_by_mac(), &cfg.edns_mac_trusted)
                 .map_err(|error| format!("Could not start reading the neighbor table: {error}"))
         };
         undo.push(move || follow_mac(previous));
@@ -651,7 +648,9 @@ impl HotApplyDeps {
         }
         // The chain reads the DHCP lease pool.
         let chains = match &prepared.chains {
-            Some(builder) => Some(undo.check(builder.prepare(&resolver::ChainPlan::new(next)))?),
+            Some(builder) => {
+                Some(undo.check(builder.prepare(&onetdns_resolver::ChainPlan::new(next)))?)
+            }
             None => None,
         };
         prepared.reopen.run(previous, next, &mut undo)?;
@@ -678,28 +677,15 @@ impl HotApplyDeps {
             build,
         } = authority;
         let zones = &self.zones;
-        let native = self.native_hot_state.lock_recover().clone();
         let mut ledger = zones.ledger.lock_recover();
         let now = zones.basis(&ledger);
         let build = if now == basis {
             build
         } else {
             // A dynamic update, a transfer or a source changed a zone since.
-            zones.build(
-                &now,
-                next,
-                &settings.tsig_keys,
-                &settings.zone_signers,
-                &sources,
-            )?
+            zones.build(&now, next, &settings, &sources)?
         };
-        let saved = build.save()?;
-        // Under one lock, so an update never signs a zone with another config's keys.
-        let signers = settings.zone_signers.clone();
-        if let Some(native) = native {
-            native.authority.store(Arc::new(settings));
-        }
-        Ok(zones.install(&mut ledger, saved, signers))
+        Ok(zones.install(&mut ledger, build.save()?, settings))
     }
 
     /// Cannot fail.
@@ -900,7 +886,7 @@ impl HotApplyDeps {
         let lanes = features.wire.lanes;
         state.features.store(Arc::new(features));
         if let Some(listeners) = self.listeners.get() {
-            listeners.wake();
+            listeners.sockets.wake();
         }
         if rechained {
             onetdns_core::info!(
@@ -938,6 +924,18 @@ pub(crate) fn slot_host_resolver(
         inner(host, timeout)
     })
 }
+
+pub(crate) fn telemetry_consumed(cfg: &Config, config_path: Option<&Path>) -> bool {
+    let persist = persist_opts(cfg, config_path);
+    cfg.control_listen.is_some()
+        || cfg.control_listen_https.is_some()
+        || crate::tui::showing()
+        || persist.stats_file.is_some()
+        || (cfg.querylog && persist.querylog_store.is_some())
+}
+
+/// Decided below the response cache, so changing them must clear it.
+const LOCAL_ONLY_CONFIG_KEYS: &[&str] = &["domain_needed", "bogus_priv", "empty_zones"];
 
 #[cfg(test)]
 #[path = "../../tests/unit/generation/hot_apply.rs"]

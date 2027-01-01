@@ -1,8 +1,8 @@
 use std::net::IpAddr;
 
-use super::formats::valid_dns_name;
 use super::invalid;
-use super::load::ConfigError;
+use crate::error::ConfigError;
+use crate::formats::valid_dns_name;
 use crate::keys::Config;
 
 impl Config {

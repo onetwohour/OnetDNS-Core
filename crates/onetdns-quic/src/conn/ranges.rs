@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::memory::btree_retained_bytes;
+use onetdns_core::memory::tree_held_bytes;
 
 /// The kind bits go on top, so the numbers of one kind follow one another.
 pub(super) fn by_kind(id: u64) -> u64 {
@@ -50,7 +50,7 @@ impl StreamRanges {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        btree_retained_bytes::<u64, u64>(self.beyond.len())
+        tree_held_bytes::<u64, u64>(self.beyond.len())
     }
 }
 

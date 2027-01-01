@@ -1,7 +1,8 @@
 use super::*;
+
 use crate::der::tlv;
 use crate::testing::{ml_dsa_cert, ml_dsa_pkcs8};
-use crate::x509::SelfSigned;
+use crate::SelfSigned;
 
 const KEY: [u8; 32] = [7; 32];
 

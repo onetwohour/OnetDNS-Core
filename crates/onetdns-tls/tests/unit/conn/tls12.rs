@@ -25,27 +25,27 @@ fn tls12_server_hello_rejections_name_the_matching_alert() {
         validate_server_hello(&cfg, &ch, &changed)
     };
     assert!(
-        with(tls12::EXT_EC_POINT_FORMATS, vec![3, 2, 0, 1]).is_ok(),
+        with(EXT_EC_POINT_FORMATS, vec![3, 2, 0, 1]).is_ok(),
         "압축하지 않은 형식이 든 목록은 받아들여야 한다"
     );
     assert_eq!(
-        with(tls12::EXT_EC_POINT_FORMATS, vec![2, 1, 2]),
+        with(EXT_EC_POINT_FORMATS, vec![2, 1, 2]),
         Err(TlsError::IllegalParameter)
     );
     assert_eq!(
-        with(tls12::EXT_EC_POINT_FORMATS, vec![2, 0]),
+        with(EXT_EC_POINT_FORMATS, vec![2, 0]),
         Err(TlsError::Decode)
     );
     assert_eq!(
-        with(tls12::EXT_RENEGOTIATION_INFO, vec![1, 7]),
+        with(EXT_RENEGOTIATION_INFO, vec![1, 7]),
         Err(TlsError::HandshakeFailure)
     );
     assert_eq!(
-        with(tls12::EXT_RENEGOTIATION_INFO, vec![2, 7]),
+        with(EXT_RENEGOTIATION_INFO, vec![2, 7]),
         Err(TlsError::Decode)
     );
     assert_eq!(
-        with(tls12::EXT_EXTENDED_MASTER_SECRET, vec![0]),
+        with(EXT_EXTENDED_MASTER_SECRET, vec![0]),
         Err(TlsError::Decode)
     );
     assert_eq!(
@@ -78,7 +78,7 @@ fn tls12_hello_validation_rejects_downgrade_and_unsolicited_values() {
     );
 
     sh.extensions
-        .retain(|extension| extension.ext_type != tls12::EXT_EXTENDED_MASTER_SECRET);
+        .retain(|extension| extension.ext_type != EXT_EXTENDED_MASTER_SECRET);
     assert_eq!(
         validate_server_hello(&cfg, &ch, &sh),
         Err(TlsError::HandshakeFailure)
@@ -380,7 +380,7 @@ fn tls12_server_answers_point_formats_only_when_offered() {
 
     let reply = first_server_hello(&cfg, &hello).expect("정상 1.2 ClientHello 에는 답해야 한다");
     assert_eq!(
-        reply.ext(tls12::EXT_EC_POINT_FORMATS),
+        reply.ext(EXT_EC_POINT_FORMATS),
         Some(&tls12::ext_ec_point_formats()),
         "보낸 점 형식 확장에는 압축하지 않은 형식으로 답해야 한다"
     );
@@ -388,10 +388,10 @@ fn tls12_server_answers_point_formats_only_when_offered() {
     let mut omitted = hello.clone();
     omitted
         .extensions
-        .retain(|extension| extension.ext_type != tls12::EXT_EC_POINT_FORMATS);
+        .retain(|extension| extension.ext_type != EXT_EC_POINT_FORMATS);
     let reply = first_server_hello(&cfg, &omitted).expect("점 형식 확장이 없어도 답해야 한다");
     assert_eq!(
-        reply.ext(tls12::EXT_EC_POINT_FORMATS),
+        reply.ext(EXT_EC_POINT_FORMATS),
         None,
         "보내지 않은 확장으로 답하면 안 된다"
     );
@@ -400,8 +400,8 @@ fn tls12_server_answers_point_formats_only_when_offered() {
     *compressed_only
         .extensions
         .iter_mut()
-        .find(|extension| extension.ext_type == tls12::EXT_EC_POINT_FORMATS)
-        .unwrap() = Extension::new(tls12::EXT_EC_POINT_FORMATS, vec![1, 1]);
+        .find(|extension| extension.ext_type == EXT_EC_POINT_FORMATS)
+        .unwrap() = Extension::new(EXT_EC_POINT_FORMATS, vec![1, 1]);
     assert_eq!(
         answer(&cfg, &compressed_only).1,
         Some(TlsError::IllegalParameter),
@@ -430,7 +430,7 @@ fn tls12_server_marks_downgrade_and_accepts_rfc_variants() {
     compression.compression_methods = vec![1, 0];
     let mut scsv = hello.clone();
     scsv.extensions
-        .retain(|extension| extension.ext_type != tls12::EXT_RENEGOTIATION_INFO);
+        .retain(|extension| extension.ext_type != EXT_RENEGOTIATION_INFO);
     let no_renegotiation_info = scsv.clone();
     scsv.cipher_suites
         .push(tls12::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
@@ -438,8 +438,8 @@ fn tls12_server_marks_downgrade_and_accepts_rfc_variants() {
     *renegotiating
         .extensions
         .iter_mut()
-        .find(|extension| extension.ext_type == tls12::EXT_RENEGOTIATION_INFO)
-        .unwrap() = Extension::new(tls12::EXT_RENEGOTIATION_INFO, vec![1, 7]);
+        .find(|extension| extension.ext_type == EXT_RENEGOTIATION_INFO)
+        .unwrap() = Extension::new(EXT_RENEGOTIATION_INFO, vec![1, 7]);
     let mut ssl3 = hello.clone();
     ssl3.legacy_version = 0x0300;
     ssl3.extensions

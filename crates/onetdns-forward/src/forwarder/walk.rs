@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use onetdns_proto::Message;
 
 use super::{Forwarder, Strategy};
-use crate::classify::{observe_non_final, response_class, RespClass};
+use crate::classify::{response_class, RespClass};
 use crate::deadline::attempt_timeout;
-use crate::stats::Waited;
+use crate::stats::{UpstreamStat, Waited};
+use crate::upstream::Upstream;
 use crate::ForwardError;
 
 enum Order {
@@ -202,5 +203,39 @@ pub(crate) fn account(
             stat.record(elapsed, Waited::Behind, false);
             Err(error)
         }
+    }
+}
+
+/// Only powers of two are logged, so an upstream cannot turn the log into load.
+fn observe_non_final(
+    upstream: &Upstream,
+    stat: &UpstreamStat,
+    class: RespClass,
+    response: &Message,
+) {
+    let count = stat.note_non_final(class);
+    if count.is_power_of_two() {
+        let (qname, qtype) = response
+            .questions
+            .first()
+            .map(|question| {
+                (
+                    question.name.to_ascii_lower(),
+                    format!("{:?}", question.qtype),
+                )
+            })
+            .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
+        onetdns_core::warn!(event = "forward.upstream_response_anomaly",
+            upstream = %upstream.endpoint,
+            transport = ?upstream.transport,
+            response_class = ?class,
+            rcode = response.header.rcode,
+            answers = response.answers.len(),
+            authorities = response.authorities.len(),
+            qname = %qname,
+            qtype = %qtype,
+            count = count,
+            "Upstream DNS server returned a message that is not a final response"
+        );
     }
 }

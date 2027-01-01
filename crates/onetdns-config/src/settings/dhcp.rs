@@ -1,12 +1,27 @@
-use super::formats::valid_dns_name;
+use std::net::Ipv4Addr;
+
 use super::invalid;
-use super::load::ConfigError;
+use crate::error::ConfigError;
+use crate::formats::valid_dns_name;
 use crate::keys::Config;
 
 /// RFC 6980 forbids fragments: the minimum MTU less the headers and the other options.
 const MAX_RA_DNS: usize = (1280 - 40 - 16 - 8 - 8 - 32 - 8) / 16;
 
 impl Config {
+    pub fn dhcp_subnet(&self) -> Result<(Ipv4Addr, Ipv4Addr), String> {
+        let server = self.dhcp_server_ip.as_deref();
+        let server = server.ok_or("dhcp_server_ip is required")?;
+        let server = server.parse().map_err(|_| "dhcp_server_ip is malformed")?;
+        let mask = self.dhcp_subnet_mask.as_deref().unwrap_or("255.255.255.0");
+        let mask: Ipv4Addr = mask.parse().map_err(|_| "dhcp_subnet_mask is malformed")?;
+        let bits = u32::from(mask);
+        if bits == 0 || bits.leading_ones() + bits.trailing_zeros() != u32::BITS {
+            return Err("dhcp_subnet_mask must be a valid netmask with contiguous bits".into());
+        }
+        Ok((server, mask))
+    }
+
     /// Checked with the service off too, so turning it on cannot stop the server.
     pub(super) fn check_dhcp(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if !(1..=u64::from(u32::MAX)).contains(&self.dhcp_lease_secs) {
@@ -22,7 +37,7 @@ impl Config {
             ));
         }
         if let Some(server) = &self.dhcp_tftp_server {
-            if server.parse::<std::net::Ipv4Addr>().is_err() {
+            if server.parse::<Ipv4Addr>().is_err() {
                 return invalid(format!("dhcp_tftp_server needs an IPv4 address: {server}"));
             }
         }

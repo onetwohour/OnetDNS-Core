@@ -1,14 +1,14 @@
 //! A peer may still hold a copy of the lease, which this record outranks.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use onetdns_core::shrink_if_sparse;
+use onetdns_core::{shrink_if_sparse, state_line, Clocks};
 
 use super::message::ClientIdentity;
-use super::store::{ended_file_text, push_end_line, push_removal_line, read_ended};
+use super::store::push_removal_line;
 use super::Lease;
-use crate::lease_log::LeaseLog;
+use crate::lease_log::{corrupted, read_complete, LeaseLog};
 use crate::ordered_file::StagedWrite;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +171,77 @@ impl Ended {
     pub(super) fn shrink_if_sparse(&mut self) {
         shrink_if_sparse(&mut self.by_identity);
     }
+}
+
+/// A file of its own: releases without it would refuse a lease file with such lines.
+const ENDED_HEADER: &str = "ONETDNS-DHCP4-ENDED-V1\n";
+
+pub fn ended_file(lease_file: &Path) -> PathBuf {
+    let mut name = lease_file.as_os_str().to_owned();
+    name.push(".ended");
+    name.into()
+}
+
+pub(super) fn write_ended(save: &StagedWrite) {
+    if let Err(error) = save.write() {
+        onetdns_core::warn!(event = "dhcp4.ended_save_failed", path = ?save.path(), %error, "Could not save the records of DHCP leases that ended early");
+    }
+}
+
+pub(super) fn ended_file_text(clocks: Clocks, records: &HashMap<ClientIdentity, End>) -> String {
+    let mut text = String::with_capacity(ENDED_HEADER.len() + records.len() * 48);
+    text.push_str(ENDED_HEADER);
+    for (identity, end) in records.iter().filter(|(_, end)| end.until > clocks.uptime) {
+        push_end_line(&mut text, clocks, identity, *end);
+    }
+    text
+}
+
+/// `identity changed until`, the last in wall-clock seconds.
+pub(super) fn push_end_line(
+    text: &mut String,
+    clocks: Clocks,
+    identity: &ClientIdentity,
+    end: End,
+) {
+    use std::fmt::Write;
+    identity.push_text(text);
+    let _ = writeln!(text, " {} {}", end.changed, clocks.wall_of(end.until));
+}
+
+pub(super) fn read_ended(path: &Path) -> std::io::Result<Option<HashMap<ClientIdentity, End>>> {
+    let Some(bytes) = read_complete(path)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).unwrap_or_default();
+    let Some(text) = text.strip_prefix(ENDED_HEADER) else {
+        return Err(corrupted("the file does not match the current format"));
+    };
+    let clocks = Clocks::now();
+    let mut out = HashMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let malformed = || corrupted(format!("line {} is malformed", index + 2));
+        let mut toks = line.split_whitespace();
+        let identity = toks
+            .next()
+            .and_then(ClientIdentity::from_text)
+            .ok_or_else(malformed)?;
+        let Some(changed) = toks.next() else {
+            out.remove(&identity);
+            continue;
+        };
+        let (Ok(changed), Some(Ok(until)), Some([])) = (
+            changed.parse::<u64>(),
+            toks.next().map(str::parse::<u64>),
+            state_line::options(toks, []),
+        ) else {
+            return Err(malformed());
+        };
+        let until = clocks.uptime_of(until);
+        out.insert(identity, End { changed, until });
+    }
+    out.retain(|_, end| end.until > clocks.uptime);
+    Ok(Some(out))
 }
 
 #[cfg(test)]

@@ -193,7 +193,7 @@ impl Install {
     }
 
     pub(crate) fn write_record(&self, _lock: &UpdateLock, record: &Record) -> io::Result<()> {
-        crate::atomic_file::atomic_write(&self.record_path(), record.encode().as_bytes())
+        onetdns_core::fs::atomic_write(&self.record_path(), record.encode().as_bytes())
     }
 
     /// Succeeds when already absent.

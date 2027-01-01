@@ -1,9 +1,9 @@
 use super::*;
+
 use onetdns_tls::engine::Secret;
 use onetdns_tls::kdf::HashValue;
 use onetdns_tls::msg::consts::{TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256};
 
-use crate::conn::limits::PN_LEN;
 use crate::conn::testing::{
     client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet, pump,
     sent_frames, server_cfg,
@@ -11,6 +11,7 @@ use crate::conn::testing::{
 use crate::frame::{ftype, Frame};
 use crate::packet::ptype;
 use crate::params::TransportParams;
+use crate::sizes::PN_LEN;
 use crate::testing::{next_key, packet_keys, protect_long, protect_short};
 
 #[test]

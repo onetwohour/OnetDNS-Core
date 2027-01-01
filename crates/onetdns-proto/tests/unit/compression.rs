@@ -1,6 +1,8 @@
+use super::*;
+
 use std::collections::HashMap;
 
-use super::*;
+use crate::labels::POINTER;
 use crate::{Name, Reader, Writer};
 
 fn random(seed: &mut u64, below: usize) -> usize {

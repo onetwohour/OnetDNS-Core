@@ -2,9 +2,9 @@ use onetdns_core::canonical_client_id;
 use onetdns_core::mac::parse_mac;
 use onetdns_core::token::is_token_identity;
 
-use super::choices::AclUnlisted;
-use super::formats::{valid_client_id, valid_dns_name, TOKEN_IDENTITY_HINT};
-use super::load::ConfigError;
+use crate::choices::AclUnlisted;
+use crate::error::ConfigError;
+use crate::formats::{valid_client_id, valid_dns_name, TOKEN_IDENTITY_HINT};
 use crate::keys::Config;
 
 impl Config {

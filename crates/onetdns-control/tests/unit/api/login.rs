@@ -1,4 +1,5 @@
 use super::*;
+
 use std::sync::Arc;
 
 use onetdns_core::memory::Budget;
@@ -13,7 +14,7 @@ use crate::api::testing::{
     call, exchange, exchange_eventually, hash_eventually, login_eventually, proxied_policy,
     test_state, Sample, TEST_REQUEST_BYTES,
 };
-use crate::metrics::{channel, PersistOpts, RecorderOpts};
+use crate::recording::{channel, PersistOpts, RecorderOpts};
 
 const TEST_SETUP_CODE: &str = "test-setup-code";
 const TEST_SETUP_FILE: &str = "/etc/onetdns/setup-code.txt";

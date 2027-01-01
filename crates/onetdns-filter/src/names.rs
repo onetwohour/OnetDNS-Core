@@ -1,4 +1,5 @@
 mod edits;
+mod key;
 mod key_sort;
 mod prefilter;
 mod run;
@@ -6,6 +7,8 @@ mod source;
 mod trie;
 
 pub(crate) use edits::{Edit, NameEdits};
+pub(crate) use key::{covers, separates, suffixes, KEY_MAX};
+pub use key::{normalize_str, NameKey};
 pub(crate) use key_sort::KeySort;
 pub(crate) use run::{shared, Run};
 pub(crate) use source::SourceTable;
@@ -102,7 +105,7 @@ impl NameMap {
         if !self.prefilter.may_contain_suffix(bytes) {
             return None;
         }
-        let whole = |start| start == 0 || crate::engine::separates(bytes, start - 1);
+        let whole = |start| start == 0 || separates(bytes, start - 1);
         let takes = |index, start| whole(start) && takes(index);
         let (index, start) = self.trie.find_end(bytes, takes)?;
         self.found(name.get(start..)?, index)

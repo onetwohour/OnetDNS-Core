@@ -337,3 +337,13 @@ fn toml_quote_escapes_control_characters() {
         "[\"a\\nb\", \"c\\\"d\"]"
     );
 }
+
+#[test]
+fn stable_resource_ids_do_not_depend_on_array_position() {
+    let a1 = stable_resource_id("upstream", "https://dns.example/dns-query");
+    let a2 = stable_resource_id("upstream", "https://dns.example/dns-query");
+    let b = stable_resource_id("upstream", "1.1.1.1");
+    assert_eq!(a1, a2);
+    assert_ne!(a1, b);
+    assert!(a1.starts_with("upstream-"));
+}

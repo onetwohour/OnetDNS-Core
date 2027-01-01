@@ -11,7 +11,7 @@ use onetdns_core::{json, unix_now_ms, MutexExt};
 use super::auth::{credential_fingerprint, Auth, Role};
 use super::failures::{should_log_repeated_failure, RequestFailures};
 use super::openapi::LONGEST_PATH;
-use super::route::is_state_changing_request;
+use crate::api::request::is_state_changing_request;
 use crate::querylog::record::cut;
 
 fn audit_action(method: &str) -> &'static str {

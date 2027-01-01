@@ -1,3 +1,5 @@
+mod copied;
+mod event;
 pub(crate) mod recent;
 pub mod record;
 pub(crate) mod store;
@@ -12,12 +14,13 @@ use onetdns_core::ipnet::IpNet;
 use onetdns_core::{canonical_client_id, ClientSource, Transport};
 use onetdns_proto::{Name, RecordType};
 
-use crate::metrics::Action;
-
-pub use record::{flag, rcode_name, write_rdata_summary, Answers, EventDiag, Rcode};
-
+use crate::action::Action;
 use record::{RecordView, Tag, FLAG_NAMES};
 use store::Summary;
+
+pub(crate) use copied::{records, CopiedRecords};
+pub use event::QueryEvent;
+pub use record::{flag, rcode_name, write_rdata_summary, Answers, EventDiag, Rcode};
 
 const DEFAULT_LIMIT: usize = 100;
 const PARAMS: [&str; 17] = [

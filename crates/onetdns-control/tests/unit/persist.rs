@@ -19,7 +19,7 @@ fn carried(lines: &str, records: &[(u64, &str)]) -> Vec<u8> {
                 ts_us: 1_700_000_000_000_000,
                 latency_us: 120,
                 transport: Transport::DoH,
-                action: crate::metrics::Action::Resolved,
+                action: crate::action::Action::Resolved,
                 client: "192.0.2.1".parse().unwrap(),
                 qname: Some(name.as_uncompressed_wire()),
                 qtype: None,

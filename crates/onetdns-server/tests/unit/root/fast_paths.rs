@@ -1,0 +1,1138 @@
+use super::*;
+
+use onetdns_proto::{Name, Record};
+use onetdns_resolver::outcome::ResolveOutcome;
+use onetdns_resolver::testing::{over, zone_layer};
+
+#[test]
+fn ra_and_rcode_query_bits_share_the_normal_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting(Arc<AtomicUsize>);
+    impl Resolver for Counting {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut response = base_response(request);
+            let name = request.questions.first().unwrap().name.clone();
+            response
+                .answers
+                .push(Record::new(name, 300, RData::A(Ipv4Addr::new(1, 2, 3, 4))));
+            Some(response)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend = over(
+        Arc::new(Counting(calls.clone())),
+        onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        backend,
+        60,
+    )
+    .with_features(recursive());
+
+    let plain = Message::query(0x1001, Name::from_str("ra.example").unwrap(), RecordType::A);
+    server.handle(&plain, &ctx()).expect("정상 질의 응답");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "대조군: 첫 질의가 백엔드를 한 번 부릅니다"
+    );
+
+    let mut ra = Message::query(0x1002, Name::from_str("ra.example").unwrap(), RecordType::A);
+    ra.header.recursion_available = true;
+    let response = server.handle(&ra, &ctx()).expect("RA 질의 응답");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "RA 비트가 선 질의도 정상 질의가 담은 캐시를 써서 백엔드를 다시 부르지 않아야 합니다"
+    );
+    assert_eq!(response.answers.len(), 1, "캐시에서 답을 돌려받아야 합니다");
+    assert!(
+        response.header.recursion_available,
+        "응답의 RA 는 서버가 세웁니다"
+    );
+
+    let mut other = Message::query(
+        0x1003,
+        Name::from_str("other.example").unwrap(),
+        RecordType::A,
+    );
+    other.header.recursion_available = true;
+    server.handle(&other, &ctx()).expect("다른 이름 응답");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "대조군: 캐시에 없는 이름은 RA 질의라도 백엔드를 부릅니다"
+    );
+}
+
+#[test]
+fn wire_lane_hits_patch_id_and_respect_filter_generation() {
+    let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
+    let backend = fixed_answer_cache();
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        backend,
+        60,
+    );
+
+    let first_wire = Message::query(0x0101, Name::from_str("ok.example").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&first_wire, &ctx(), &mut out, onetdns_runtime::Now::read());
+    let first = Message::parse(&out.buf).expect("미스 경로 응답");
+    assert_eq!(first.header.id, 0x0101);
+    assert_eq!(first.answers.len(), 1);
+
+    let second_wire = Message::query(0x0202, Name::from_str("OK.EXAMPLE").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let mut out2 = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.handle_wire(
+            &second_wire,
+            &ctx(),
+            &mut out2,
+            onetdns_runtime::Now::read()
+        ),
+        WireDisposition::Respond
+    );
+    let second = Message::parse(&out2.buf).expect("히트 경로 응답");
+    assert_eq!(second.header.id, 0x0202);
+    assert_eq!(second.answers[0].rdata, first.answers[0].rdata);
+    assert_eq!(
+        second.questions[0].name.to_ascii_lower(),
+        "ok.example",
+        "질의 이름은 요청 케이스 구간으로 패치"
+    );
+
+    let blocked_wire = Message::query(
+        0x0303,
+        Name::from_str("blocked.example").unwrap(),
+        RecordType::A,
+    )
+    .try_encode()
+    .unwrap();
+    let mut out3 = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.handle_wire(
+            &blocked_wire,
+            &ctx(),
+            &mut out3,
+            onetdns_runtime::Now::read()
+        ),
+        WireDisposition::Respond,
+        "차단 응답은 빠른 경로가 직접 만듭니다"
+    );
+    let blocked = Message::parse(&out3.buf).unwrap();
+    assert_eq!(blocked.header.id, 0x0303);
+    assert_eq!(blocked.header.rcode, ResponseCode::NXDomain.0);
+
+    server.filter.store(Arc::new(onetdns_filter::build_from_str(
+        "||other.example^",
+        "",
+        BlockResponse::NxDomain,
+    )));
+    let third_wire = Message::query(0x0404, Name::from_str("ok.example").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let mut out4 = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.handle_wire(&third_wire, &ctx(), &mut out4, onetdns_runtime::Now::read()),
+        WireDisposition::Fallback,
+        "이전 필터가 통과시킨 답을 새 필터로 판정하지 않고 내보냈습니다"
+    );
+    server.answer_packet(&third_wire, &ctx(), &mut out4, onetdns_runtime::Now::read());
+    assert_eq!(Message::parse(&out4.buf).unwrap().header.id, 0x0404);
+
+    update_features(&server, |features| features.wire.lanes.wire = false);
+    let mut out5 = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.handle_wire(&third_wire, &ctx(), &mut out5, onetdns_runtime::Now::read()),
+        WireDisposition::Fallback,
+        "경로 조건이 닫히면 담아 둔 답이 있어도 내보내지 않습니다"
+    );
+}
+
+#[test]
+fn wire_answers_are_timed_from_the_datagram_arrival() {
+    let cases = [
+        (BlockEngine::empty(BlockResponse::NxDomain), "ok.example"),
+        (
+            onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain),
+            "blocked.example",
+        ),
+    ];
+    for (engine, name) in cases {
+        let (recorder, stats) = onetdns_control::channel(
+            64,
+            64,
+            3600,
+            onetdns_control::RecorderOpts {
+                querylog: true,
+                anonymize: None,
+                ignored: vec![],
+                stats_retention_secs: 3600,
+            },
+            onetdns_control::PersistOpts::default(),
+        );
+        let backend = fixed_answer_cache();
+        let server = NativeServer::over(
+            shared_filter(SnapshotCell::from_pointee(engine)),
+            backend,
+            60,
+        )
+        .with_recorder(Some(recorder));
+        let wire = Message::query(0x0303, Name::from_str(name).unwrap(), RecordType::A)
+            .try_encode()
+            .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.answer_packet(&wire, &ctx(), &mut out, onetdns_runtime::Now::read());
+
+        std::thread::sleep(Duration::from_millis(5));
+        let arrived = onetdns_runtime::Now::read();
+        std::thread::sleep(Duration::from_millis(20));
+        out.clear();
+        assert_eq!(
+            server.handle_wire(&wire, &ctx(), &mut out, arrived),
+            WireDisposition::Respond
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let latest = loop {
+            let recent = stats.recent(8);
+            if recent.len() >= 2 || Instant::now() >= deadline {
+                break recent.first().cloned().expect("기록이 없습니다");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            latest.latency_us >= 20_000,
+            "{name}: 처리 시간을 받은 시각이 아니라 답을 찾은 뒤부터 쟀습니다: {} us",
+            latest.latency_us
+        );
+    }
+}
+
+#[test]
+fn wire_lane_long_key_falls_back_to_structured_response() {
+    let server = shaped_server(true);
+    let name = Name::from_str(&"a".repeat(58)).expect("정상 58바이트 라벨");
+    let request = Message::query(0x5151, name.clone(), RecordType::A);
+    let packet = request.try_encode().expect("정상 DNS 질의");
+    let mut output = onetdns_proto::Writer::with_limit(1232);
+
+    assert_eq!(
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        WireDisposition::Fallback,
+        "긴 키는 할당 없는 wire 레인 대신 구조화 경로가 맡습니다"
+    );
+    let response = server.handle(&request, &ctx()).expect("구조화 응답");
+    assert_eq!(response.header.id, 0x5151);
+    assert!(response
+        .answers
+        .iter()
+        .any(|record| record.name.eq_ignore_case(&name) && record.rtype == RecordType::A));
+}
+
+#[test]
+fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
+    for response in [
+        BlockResponse::NxDomain,
+        BlockResponse::ZeroIp,
+        BlockResponse::Refused,
+        BlockResponse::NoData,
+    ] {
+        let layer = over(
+            Arc::new(ShapedAnswer),
+            onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+        );
+        let cache = layer.handle().clone();
+        let server = NativeServer::over(
+            shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
+                "||target.example^",
+                "",
+                response,
+            ))),
+            layer,
+            60,
+        );
+        let packet = Message::query(
+            0x61,
+            Name::from_str("alias.example").unwrap(),
+            RecordType::A,
+        )
+        .try_encode()
+        .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.answer_packet(&packet, &ctx(), &mut out, onetdns_runtime::Now::read());
+        let answer = Message::parse(&out.buf).unwrap();
+        assert!(
+            !answer
+                .answers
+                .iter()
+                .any(|record| record.rdata == RData::A(Ipv4Addr::new(192, 0, 2, 20))),
+            "{response:?}: CNAME 뒤의 이름이 막혀야 합니다"
+        );
+
+        let tag = server.conditions().tag();
+        let scanned = onetdns_resolver::cache::wire::scan_query(&packet).unwrap();
+        let key = cache.hashed(scanned.key());
+        assert!(
+            cache
+                .wire_get(key, tag, onetdns_core::Uptime::now())
+                .is_none(),
+            "{response:?}: CNAME 뒤에서 막힌 답이 빠른 경로 캐시에 담겼습니다"
+        );
+    }
+}
+
+#[test]
+fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
+    let ttl = Arc::new(AtomicU32::new(17));
+    let addresses = Arc::new(
+        onetdns_resolver::layers::LocalAddressTable::new(
+            &[("router.lan".to_string(), Ipv4Addr::new(192, 168, 0, 1))],
+            &[],
+            ttl.clone(),
+        )
+        .unwrap(),
+    );
+    let cache = over(
+        Arc::new(FixedAnswer),
+        onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let handle = cache.handle().clone();
+    let local = over(
+        cache,
+        onetdns_resolver::layers::LocalAddressLayer::new(addresses, handle.clone()),
+    );
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        local,
+        60,
+    )
+    .with_ttl_sources(Arc::new(AtomicU32::new(60)), ttl.clone());
+
+    let request = Message::query(0x1234, Name::from_str("router.lan").unwrap(), RecordType::A);
+    let packet = request.try_encode().unwrap();
+    let now = onetdns_runtime::Now::read();
+    let later = |secs| onetdns_runtime::Now {
+        instant: now.instant + Duration::from_secs(secs),
+        uptime: now.uptime + Duration::from_secs(secs),
+    };
+    let mut output = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&packet, &ctx(), &mut output, now);
+    assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 17);
+    let kept = |request| {
+        let stored = handle.stored_outcome(request);
+        stored.and_then(|stored| stored.ticket())
+    };
+    let old = kept(&request).expect("고정 로컬 답");
+
+    assert_eq!(
+        server.handle_wire(&packet, &ctx(), &mut output, later(3_600),),
+        WireDisposition::Respond
+    );
+    assert_eq!(
+        Message::parse(&output.buf).unwrap().answers[0].ttl,
+        17,
+        "로컬 설정 TTL은 캐시 나이만큼 감소하지 않음"
+    );
+
+    ttl.store(0, Ordering::Release);
+    update_features(&server, |features| features.wire.epoch += 1);
+    let late = Message::parse(&output.buf).unwrap();
+    assert_eq!(handle.keep_local(&request, late).ticket(), Some(old));
+    server.answer_packet(&packet, &ctx(), &mut output, later(7_200));
+    assert_eq!(
+        Message::parse(&output.buf).unwrap().answers[0].ttl,
+        0,
+        "늦게 삽입된 이전 세대 wire가 TTL 0 핫 변경을 가리면 안 됨"
+    );
+    let zero = kept(&request);
+    assert!(zero.is_some() && zero != Some(old));
+
+    assert_eq!(
+        server.handle_wire(&packet, &ctx(), &mut output, later(86_400),),
+        WireDisposition::Respond
+    );
+    assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 0);
+    assert_eq!(kept(&request), zero);
+
+    ttl.store(u32::MAX, Ordering::Release);
+    update_features(&server, |features| features.wire.epoch += 1);
+    server.answer_packet(&packet, &ctx(), &mut output, later(172_800));
+    assert_eq!(
+        Message::parse(&output.buf).unwrap().answers[0].ttl,
+        u32::MAX
+    );
+
+    let txt = Message::query(
+        0x2345,
+        Name::from_str("router.lan").unwrap(),
+        RecordType::TXT,
+    );
+    let txt_packet = txt.try_encode().unwrap();
+    server.answer_packet(&txt_packet, &ctx(), &mut output, later(172_801));
+    assert_eq!(
+        server.handle_wire(&txt_packet, &ctx(), &mut output, later(172_801)),
+        WireDisposition::Respond
+    );
+    assert!(Message::parse(&output.buf).unwrap().answers.is_empty());
+    assert!(
+        kept(&txt).is_some(),
+        "빈 로컬 NODATA도 업스트림으로 떨어뜨리지 않고 wire 재사용"
+    );
+}
+
+#[test]
+fn outer_override_is_not_mislabeled_as_local_wire() {
+    let ttl = Arc::new(AtomicU32::new(17));
+    let addresses = Arc::new(
+        onetdns_resolver::layers::LocalAddressTable::new(
+            &[("router.lan".to_string(), Ipv4Addr::new(192, 168, 0, 1))],
+            &[],
+            ttl,
+        )
+        .unwrap(),
+    );
+    let cache = over(
+        Arc::new(FixedAnswer),
+        onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let handle = cache.handle().clone();
+    let local = over(
+        cache,
+        onetdns_resolver::layers::LocalAddressLayer::new(addresses, handle.clone()),
+    );
+    let zones = vec![(
+        "router.lan".to_string(),
+        onetdns_resolver::testing::zone_over(Arc::new(FixedAnswer)),
+    )];
+    let stubs = onetdns_resolver::chain::StubLayer::new(zones).unwrap();
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        over(local, stubs),
+        60,
+    );
+
+    let request = Message::query(0x3456, Name::from_str("router.lan").unwrap(), RecordType::A);
+    let packet = request.try_encode().unwrap();
+    let mut output = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&packet, &ctx(), &mut output, onetdns_runtime::Now::read());
+    let response = Message::parse(&output.buf).unwrap();
+    assert_eq!(response.answers[0].ttl, 300, "바깥 Stub 응답이 우선");
+    assert!(
+        handle.stored_outcome(&request).is_none(),
+        "실제 로컬 합성 계층을 지나지 않은 응답은 고정 TTL로 저장하지 않음"
+    );
+}
+
+#[test]
+fn wire_fast_path_answers_match_the_normal_path() {
+    let mut compared = 0usize;
+    for name in [
+        "ok.example",
+        "multi.example",
+        "alias.example",
+        "nodata.example",
+    ] {
+        let wire_server = shaped_server(true);
+        let plain_server = shaped_server(false);
+        let request = Message::query(0x51, Name::from_str(name).unwrap(), RecordType::A);
+        let packet = request.try_encode().unwrap();
+
+        let mut warm = onetdns_proto::Writer::with_limit(1232);
+        wire_server.answer_packet(&packet, &ctx(), &mut warm, onetdns_runtime::Now::read());
+        plain_server
+            .handle(&request, &ctx())
+            .expect("일반 경로 미스");
+
+        let mut hit = onetdns_proto::Writer::with_limit(1232);
+        let disposition =
+            wire_server.handle_wire(&packet, &ctx(), &mut hit, onetdns_runtime::Now::read());
+        let plain = plain_server
+            .handle(&request, &ctx())
+            .expect("일반 경로 히트");
+        if disposition != WireDisposition::Respond {
+            continue;
+        }
+        let fast = Message::parse(&hit.buf).expect("wire 히트 응답");
+        compared += 1;
+
+        assert_eq!(
+            fast.header.rcode, plain.header.rcode,
+            "{name}: rcode 불일치"
+        );
+        assert_eq!(fast.header.id, request.header.id, "{name}: 요청 ID 에코");
+        assert_eq!(
+            (
+                fast.header.authentic_data,
+                fast.header.authoritative,
+                fast.header.truncated,
+                fast.header.recursion_available,
+            ),
+            (
+                plain.header.authentic_data,
+                plain.header.authoritative,
+                plain.header.truncated,
+                plain.header.recursion_available,
+            ),
+            "{name}: 헤더 비트 불일치"
+        );
+        assert_eq!(
+            record_keys(&fast.answers),
+            record_keys(&plain.answers),
+            "{name}: 답변 구획 불일치"
+        );
+        assert_eq!(
+            record_keys(&fast.authorities),
+            record_keys(&plain.authorities),
+            "{name}: 권한 구획 불일치"
+        );
+        assert_eq!(
+            record_keys(&fast.additionals),
+            record_keys(&plain.additionals),
+            "{name}: 부가 구획 불일치"
+        );
+    }
+
+    assert_eq!(compared, 4, "wire 고속 경로로 실제 대조한 형태 수");
+}
+
+#[test]
+fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
+    let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
+    assert!(engine.is_trivially_allow(), "빈 필터는 자명-허용");
+    let backend = fixed_answer_cache();
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        backend,
+        60,
+    );
+
+    let miss = Message::query(0x0111, Name::from_str("ok.example").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&miss, &ctx(), &mut out, onetdns_runtime::Now::read());
+    let first = Message::parse(&out.buf).expect("미스 응답");
+    assert_eq!(first.answers.len(), 1);
+
+    let hit = Message::query(0x0222, Name::from_str("OK.EXAMPLE").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let mut out2 = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.handle_wire(&hit, &ctx(), &mut out2, onetdns_runtime::Now::read()),
+        WireDisposition::Respond
+    );
+    let second = Message::parse(&out2.buf).expect("히트 응답");
+    assert_eq!(second.header.id, 0x0222);
+    assert_eq!(second.answers[0].rdata, first.answers[0].rdata);
+    assert_eq!(second.questions[0].name.to_ascii_lower(), "ok.example");
+}
+
+#[test]
+fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
+    let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
+    let cache_layer = over(
+        Arc::new(FixedAnswer),
+        onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let response_cache = cache_layer.handle().clone();
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        cache_layer,
+        60,
+    );
+
+    let request = Message::query(
+        0x1111,
+        Name::from_str("shared.example").unwrap(),
+        RecordType::A,
+    );
+    let request_wire = request.try_encode().unwrap();
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(
+        &request_wire,
+        &ctx(),
+        &mut out,
+        onetdns_runtime::Now::read(),
+    );
+
+    let sent = out.buf.clone();
+    assert_eq!(
+        server.handle_wire(
+            &request_wire,
+            &ctx(),
+            &mut out,
+            onetdns_runtime::Now::read()
+        ),
+        WireDisposition::Respond
+    );
+    assert_eq!(out.buf, sent);
+
+    let Some(ResolveOutcome::Kept(parsed, _)) = response_cache.stored_outcome(&request) else {
+        panic!("일반 경로도 같은 항목을 읽어야 합니다");
+    };
+    assert_eq!(parsed.answers.len(), 1);
+    assert_eq!(
+        parsed.answers[0].rdata,
+        Message::parse(&out.buf).unwrap().answers[0].rdata
+    );
+}
+
+#[test]
+fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
+    let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
+
+    let engine =
+        onetdns_filter::build_from_str("", "", BlockResponse::NxDomain).with_clients(vec![
+            onetdns_filter::ClientPolicy::with_options(
+                vec!["10.0.0.0/8".parse().unwrap()],
+                vec![],
+                vec![],
+                &[],
+                &[],
+                false,
+                Some(true),
+            ),
+        ]);
+    let backend = fixed_answer_cache();
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        backend,
+        60,
+    )
+    .limited_by(vec![limiter.clone()]);
+
+    let miss = Message::query(0x1, Name::from_str("ok.example").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&miss, &ctx(), &mut out, onetdns_runtime::Now::read());
+
+    let safe = RequestCtx {
+        src: "10.0.0.1:5555".parse().unwrap(),
+        ..ctx()
+    };
+    for (limit, path) in [
+        (1232, WireDisposition::Respond),
+        (miss.len(), WireDisposition::Fallback),
+    ] {
+        let mut out = onetdns_proto::Writer::with_limit(limit);
+        let now = onetdns_runtime::Now::read();
+        assert_eq!(server.handle_wire(&miss, &safe, &mut out, now), path);
+        limiter.0.store(0, Ordering::Relaxed);
+        server.answer_packet(&miss, &safe, &mut out, now);
+        assert_eq!(limiter.0.load(Ordering::Relaxed), 1, "{path:?}");
+    }
+}
+
+fn udp_answer(server: &NativeServer, name: &str, ctx: &RequestCtx) -> Message {
+    let query = Message::query(0x1, Name::from_str(name).unwrap(), RecordType::A);
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    let wire = query.try_encode().unwrap();
+    match server.handle_wire(&wire, ctx, &mut out, onetdns_runtime::Now::read()) {
+        WireDisposition::Respond => Message::parse(&out.buf).unwrap(),
+        _ => server.handle(&query, ctx).unwrap(),
+    }
+}
+
+#[test]
+fn a_wire_hit_applies_the_answer_address_rules_of_the_client_it_reaches() {
+    let mut parts = onetdns_filter::EngineParts::default();
+    onetdns_filter::parse_rpz_text(
+        "32.4.3.2.1.rpz-ip CNAME .\n32.9.2.0.192.rpz-client-ip CNAME rpz-passthru.\n",
+        &mut parts,
+    );
+    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+    let backend = fixed_answer_cache();
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        backend,
+        60,
+    );
+    let exempt = RequestCtx {
+        src: "192.0.2.9:5555".parse().unwrap(),
+        ..ctx()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(
+            udp_answer(&server, "ok.example", &exempt).header.rcode,
+            ResponseCode::NoError.0,
+            "주소 트리거가 맞은 클라이언트는 답 주소 규칙에 막히지 않아야 합니다"
+        );
+    }
+    assert_eq!(
+        udp_answer(&server, "ok.example", &ctx()).header.rcode,
+        ResponseCode::NXDomain.0,
+        "다른 클라이언트에게 간 답을 wire 적중으로 받아도 답 주소 규칙이 막아야 합니다"
+    );
+}
+
+#[test]
+fn a_wire_hit_applies_the_alias_rules_of_the_client_it_reaches() {
+    struct Cloaked;
+    impl Resolver for Cloaked {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            let mut response = base_response(request);
+            let name = request.questions.first().unwrap().name.clone();
+            let tracker = Name::from_str("tracker.example").unwrap();
+            response
+                .answers
+                .push(Record::new(name, 300, RData::Cname(tracker.clone())));
+            response.answers.push(Record::new(
+                tracker,
+                300,
+                RData::A(Ipv4Addr::new(1, 2, 3, 4)),
+            ));
+            Some(response)
+        }
+    }
+
+    let engine = onetdns_filter::build_from_str("||tracker.example^", "", BlockResponse::NxDomain)
+        .with_clients(vec![onetdns_filter::ClientPolicy::with_options(
+            vec!["192.0.2.9/32".parse().unwrap()],
+            vec![],
+            vec![],
+            &[],
+            &[],
+            true,
+            None,
+        )]);
+    let layer = over(
+        Arc::new(Cloaked),
+        onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+    );
+    let server = NativeServer::over(shared_filter(SnapshotCell::from_pointee(engine)), layer, 60);
+    let unfiltered = RequestCtx {
+        src: "192.0.2.9:5555".parse().unwrap(),
+        ..ctx()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(
+            udp_answer(&server, "cloak.example", &unfiltered)
+                .answers
+                .len(),
+            2,
+            "필터를 끈 클라이언트는 CNAME 대상 규칙에 막히지 않아야 합니다"
+        );
+    }
+    assert_eq!(
+        udp_answer(&server, "cloak.example", &ctx()).header.rcode,
+        ResponseCode::NXDomain.0,
+        "다른 클라이언트에게 간 답을 wire 적중으로 받아도 CNAME 대상 규칙이 막아야 합니다"
+    );
+}
+
+#[test]
+fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
+    let mut zone_text = String::from(
+        "$ORIGIN wide.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n",
+    );
+    for index in 1..=60 {
+        zone_text.push_str(&format!("many IN A 198.51.100.{index}\n"));
+    }
+    let server = zone_server("wide.test", &zone_text);
+
+    let request = Message::query(
+        0x5150,
+        Name::from_str("many.wide.test").unwrap(),
+        RecordType::A,
+    );
+    let packet = request.try_encode().unwrap();
+
+    let mut output = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+        WireDisposition::Fallback,
+        "512바이트를 넘는 답을 EDNS 없는 UDP 로 그대로 내보냈습니다"
+    );
+    assert!(output.buf.is_empty(), "물러설 때 절반 쓴 응답을 남겼습니다");
+
+    let tcp = tcp_ctx();
+    let mut tcp_output = onetdns_proto::Writer::with_limit(65535);
+    assert_eq!(
+        server.handle_wire(&packet, &tcp, &mut tcp_output, onetdns_runtime::Now::read()),
+        WireDisposition::Respond,
+        "TCP 에는 512바이트 상한이 없습니다"
+    );
+    assert!(tcp_output.buf.len() > 512);
+}
+
+#[test]
+fn wire_fast_path_stops_answering_a_cached_name_that_gets_noresponse() {
+    let server = shaped_server(true);
+    let request = Message::query(
+        0x0606,
+        Name::from_str("multi.example").unwrap(),
+        RecordType::A,
+    );
+    let wire = request.try_encode().unwrap();
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&wire, &ctx(), &mut out, onetdns_runtime::Now::read());
+    assert_eq!(
+        server.handle_wire(&wire, &ctx(), &mut out, onetdns_runtime::Now::read()),
+        WireDisposition::Respond
+    );
+
+    server.filter.store(Arc::new(onetdns_filter::build_from_str(
+        "||multi.example^$dnsrewrite=NORESPONSE",
+        "",
+        BlockResponse::NxDomain,
+    )));
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    assert_ne!(
+        server.handle_wire(&wire, &ctx(), &mut out, onetdns_runtime::Now::read()),
+        WireDisposition::Respond,
+        "무응답 규칙을 건 이름에 고속 경로가 답했습니다"
+    );
+    assert!(
+        server.handle(&request, &ctx()).is_none(),
+        "무응답 규칙을 건 이름에 보통 경로가 답했습니다"
+    );
+}
+
+#[test]
+fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
+    let backend = fixed_answer_cache();
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        backend,
+        60,
+    );
+    let send = |name: &str, qtype: RecordType| {
+        let packet = Message::query(9, Name::from_str(name).unwrap(), qtype)
+            .try_encode()
+            .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.answer_packet(&packet, &ctx(), &mut out, onetdns_runtime::Now::read());
+        server.handle_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read())
+    };
+    assert_eq!(send("printer.lan", RecordType::A), WireDisposition::Respond);
+
+    update_features(&server, |features| {
+        features.wire.lease_names = Some(lan_lease_scope())
+    });
+    assert_eq!(
+        send("Printer.LAN", RecordType::A),
+        WireDisposition::Fallback,
+        "담아 둔 답이 있어도 임대 이름은 DHCP 계층이 답해야 합니다"
+    );
+    assert_eq!(
+        send("9.1.168.192.in-addr.arpa", RecordType::PTR),
+        WireDisposition::Fallback
+    );
+    assert_eq!(send("ok.example", RecordType::A), WireDisposition::Respond);
+
+    assert_eq!(
+        send("cdn.video.example", RecordType::A),
+        WireDisposition::Respond
+    );
+    update_features(&server, |features| {
+        features.wire.ipset_names = Some(video_names())
+    });
+    assert_eq!(
+        send("cdn.Video.example", RecordType::A),
+        WireDisposition::Fallback,
+        "담아 둔 답이 있어도 ipset을 채울 이름은 체인을 거쳐야 합니다"
+    );
+    assert_eq!(send("ok.example", RecordType::A), WireDisposition::Respond);
+}
+
+#[test]
+fn wire_lane_block_answers_match_the_normal_path() {
+    let blocks = [
+        BlockResponse::NxDomain,
+        BlockResponse::NoData,
+        BlockResponse::Refused,
+        BlockResponse::ZeroIp,
+        BlockResponse::Custom {
+            v4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            v6: None,
+        },
+        BlockResponse::Custom {
+            v4: None,
+            v6: Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        },
+    ];
+    for block in blocks {
+        let (recorder, stats) = logging();
+        let backend = fixed_answer_cache();
+        let engine = onetdns_filter::build_from_str("||blocked.example^", "", block);
+        let server = NativeServer::over(
+            shared_filter(SnapshotCell::from_pointee(engine)),
+            backend,
+            60,
+        )
+        .with_recorder(Some(recorder));
+        refuses_alike_on_both_paths(&server, &stats, &format!("{block:?}"));
+    }
+}
+
+#[test]
+fn wire_lane_throttled_answers_match_the_normal_path() {
+    for list in ["", "||blocked.example^"] {
+        let (recorder, stats) = logging();
+        let engine = onetdns_filter::build_from_str(list, "", BlockResponse::NxDomain);
+        let server = NativeServer::over(
+            shared_filter(SnapshotCell::from_pointee(engine)),
+            fixed_answer_cache(),
+            60,
+        )
+        .limited_by(vec![Arc::new(AlwaysThrottle)])
+        .with_recorder(Some(recorder));
+        refuses_alike_on_both_paths(&server, &stats, list);
+        let refused = |event: &onetdns_control::QueryEvent| {
+            (event.action, &*event.rcode) == ("throttled", "SERVFAIL")
+        };
+        assert!(stats.recent(64).iter().all(refused), "{list}");
+    }
+}
+
+fn logging() -> (onetdns_control::Recorder, onetdns_control::Stats) {
+    onetdns_control::channel(
+        64,
+        64,
+        3600,
+        onetdns_control::RecorderOpts {
+            querylog: true,
+            anonymize: None,
+            ignored: vec![],
+            stats_retention_secs: 3600,
+        },
+        onetdns_control::PersistOpts::default(),
+    )
+}
+
+fn refuses_alike_on_both_paths(server: &NativeServer, stats: &onetdns_control::Stats, by: &str) {
+    update_features(server, |features| features.recursion_offered = true);
+    let mut logged = 0;
+    for qtype in [RecordType::A, RecordType::AAAA, RecordType::TXT] {
+        for (edns, rd, name) in [
+            (None, true, "blocked.example"),
+            (Some(false), true, "Ads.Blocked.EXAMPLE"),
+            (Some(true), false, "blocked.example"),
+        ] {
+            let mut query = Message::query(0x4242, Name::from_str(name).unwrap(), qtype);
+            query.header.recursion_desired = rd;
+            query.header.checking_disabled = !rd;
+            if let Some(dnssec_ok) = edns {
+                let opt = Edns {
+                    dnssec_ok,
+                    ..Edns::default()
+                };
+                query.additionals.push(opt.try_to_record().unwrap());
+            }
+            let wire = query.try_encode().unwrap();
+            let case = format!("{by} {qtype:?} {name} edns={edns:?} rd={rd} cd={}", !rd);
+
+            let mut fast = onetdns_proto::Writer::with_limit(1232);
+            assert_eq!(
+                server.handle_wire(&wire, &ctx(), &mut fast, onetdns_runtime::Now::read()),
+                WireDisposition::Respond,
+                "{case}"
+            );
+            let request = Message::parse(&wire).unwrap();
+            let response = server.handle(&request, &ctx()).unwrap();
+            let mut normal = onetdns_proto::Writer::with_limit(1232);
+            onetdns_runtime::encode_for(
+                onetdns_runtime::Transport::Do53Udp,
+                &request,
+                &response,
+                &mut normal,
+            );
+            assert_eq!(
+                format!("{:?}", Message::parse(&fast.buf).unwrap()),
+                format!("{:?}", Message::parse(&normal.buf).unwrap()),
+                "{case}"
+            );
+
+            logged += 2;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let recent = loop {
+                if stats.recent(64).len() >= logged || Instant::now() >= deadline {
+                    break stats.recent(2);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let entry = |event: &onetdns_control::QueryEvent| {
+                (
+                    event.name.clone(),
+                    event.qtype.clone(),
+                    event.action,
+                    event.rcode.clone(),
+                    event.reason.clone(),
+                    event.stage.clone(),
+                    event.rule.clone(),
+                    event.list.clone(),
+                )
+            };
+            assert_eq!(recent.len(), 2, "{case}");
+            assert_eq!(entry(&recent[1]), entry(&recent[0]), "{case}");
+        }
+    }
+}
+
+#[test]
+fn the_local_wire_path_answers_what_needs_no_upstream() {
+    let backend = fixed_answer_cache();
+    let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
+    let server = NativeServer::over(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        backend,
+        60,
+    );
+    let query = |name: &str| {
+        Message::query(0x4242, Name::from_str(name).unwrap(), RecordType::A)
+            .try_encode()
+            .unwrap()
+    };
+    let answer = |packet: &[u8]| {
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.handle_wire(packet, &ctx(), &mut out, onetdns_runtime::Now::read())
+    };
+
+    assert_eq!(
+        answer(&query("blocked.example")),
+        WireDisposition::Respond,
+        "차단한 이름을 spare 에 넘겼습니다"
+    );
+    let miss = query("ok.example");
+    for _ in 0..2 {
+        assert_eq!(
+            answer(&miss),
+            WireDisposition::Fallback,
+            "상위 서버를 기다릴 미스를 읽는 워커가 직접 풀었습니다"
+        );
+    }
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    server.answer_packet(&miss, &ctx(), &mut out, onetdns_runtime::Now::read());
+    assert_eq!(
+        answer(&miss),
+        WireDisposition::Respond,
+        "캐시 적중을 spare 에 넘겼습니다"
+    );
+}
+
+#[test]
+fn an_engine_built_in_freed_memory_gets_its_own_wire_tag() {
+    let server = cached_wire_server(false);
+    let engine = || Arc::new(onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain));
+    let (first_tag, freed) = {
+        let first = server.conditions();
+        (first.tag(), Arc::as_ptr(first.filter.as_arc()))
+    };
+    server.filter.store(engine());
+    let second = server.conditions();
+    assert_ne!(
+        second.tag(),
+        first_tag,
+        "새 엔진이 이전 엔진의 태그를 받았습니다(같은 주소: {})",
+        std::ptr::eq(Arc::as_ptr(second.filter.as_arc()), freed)
+    );
+}
+
+fn cached_wire_server(beside_zone: bool) -> NativeServer {
+    let zone = onetdns_authority::parse_zone(
+        "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n",
+        "fast.test",
+    )
+    .unwrap();
+    let zone = beside_zone.then_some(zone);
+    server_over("", over(fixed_answer_cache(), zone_layer(zone)))
+}
+
+fn ok_example_wire() -> Vec<u8> {
+    Message::query(0x1234, Name::from_str("ok.example").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap()
+}
+
+#[test]
+fn a_query_beside_an_authority_zone_is_scanned_once() {
+    let server = cached_wire_server(true);
+    let packet = ok_example_wire();
+    for round in ["미스", "적중"] {
+        onetdns_resolver::cache::testing::SCANS.set(0);
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.answer_packet(&packet, &ctx(), &mut out, onetdns_runtime::Now::read());
+        assert_eq!(
+            onetdns_resolver::cache::testing::SCANS.get(),
+            1,
+            "{round}: 두 경로가 패킷을 한 번만 스캔해야 합니다"
+        );
+    }
+}
+
+#[test]
+fn a_tcp_query_hits_what_a_udp_one_stored() {
+    let server = cached_wire_server(false);
+    let packet = ok_example_wire();
+    let tcp = tcp_ctx();
+    let mut out = onetdns_proto::Writer::new();
+    let mut local = |ctx| {
+        out.clear();
+        let answered = server.handle_wire(&packet, ctx, &mut out, onetdns_runtime::Now::read());
+        (answered == WireDisposition::Respond).then(|| Message::parse(&out.buf).unwrap())
+    };
+    assert!(
+        local(&tcp).is_none(),
+        "대조군이 무효입니다. 이미 담겨 있습니다"
+    );
+    udp_answer(&server, "ok.example", &ctx());
+    let hit = local(&tcp).expect("UDP 가 담은 답을 TCP 가 쓰지 못했습니다");
+    let address = RData::A(Ipv4Addr::new(1, 2, 3, 4));
+    assert_eq!((hit.header.id, &hit.answers[0].rdata), (0x1234, &address));
+}
+
+#[test]
+#[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+fn bench_cached_wire_hit_beside_an_authority_zone() {
+    const ITERS: u32 = 2_000_000;
+    let packet = ok_example_wire();
+    for round in 0..3 {
+        for (label, beside_zone) in [("cached-wire", false), ("cached-wire-beside-zone", true)] {
+            let server = cached_wire_server(beside_zone);
+            let mut output = onetdns_proto::Writer::with_limit(1232);
+            assert_eq!(
+                server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+                WireDisposition::Respond
+            );
+            let started = Instant::now();
+            for _ in 0..ITERS {
+                assert_eq!(
+                    server.handle_wire(
+                        std::hint::black_box(&packet),
+                        &ctx(),
+                        &mut output,
+                        onetdns_runtime::Now::read(),
+                    ),
+                    WireDisposition::Respond
+                );
+                std::hint::black_box(&output.buf);
+            }
+            println!(
+                "round {round} {label}: {:.2} ns/query",
+                started.elapsed().as_nanos() as f64 / f64::from(ITERS)
+            );
+        }
+    }
+}

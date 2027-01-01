@@ -1,10 +1,10 @@
 use std::ops::Range;
 
 use super::{address, InstData, Linked, State};
-use crate::wasmrt::module::{self, MemType};
 use crate::wasmrt::op::Op;
+use crate::wasmrt::types::MemType;
 use crate::wasmrt::value::Value;
-use crate::wasmrt::{simd, Error};
+use crate::wasmrt::{module, simd, Error};
 
 const PAGE: usize = 4096;
 const PAGES_PER_UNIT: u64 = module::PAGE / PAGE as u64;

@@ -1,4 +1,5 @@
 use super::*;
+
 use std::sync::Arc;
 
 use onetdns_tls::ClientConfig;
@@ -7,7 +8,6 @@ use crate::conn::error::{
     CONNECTION_ID_LIMIT_ERROR, CRYPTO_ERROR, FINAL_SIZE_ERROR, FRAME_ENCODING_ERROR,
     PROTOCOL_VIOLATION, STREAM_STATE_ERROR,
 };
-use crate::conn::limits::MAX_DATAGRAM;
 use crate::conn::recv::PacketKind;
 use crate::conn::testing::{
     client_after_longest_retry, client_cfg, encode_frames, established_doq_pair, forge_packet,
@@ -15,6 +15,7 @@ use crate::conn::testing::{
 };
 use crate::frame;
 use crate::params::TransportParams;
+use crate::sizes::MAX_DATAGRAM;
 
 #[test]
 fn closing_tells_the_peer_why() {

@@ -16,7 +16,7 @@ test-session = []
 libc.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["fuzz", "test-workers"] }
+onetdns-core = { workspace = true, features = ["fuzz", "test-time", "test-workers"] }
 
 [lints]
 workspace = true

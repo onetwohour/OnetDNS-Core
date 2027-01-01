@@ -1,7 +1,8 @@
 use std::net::SocketAddr;
 
 use onetdns_core::memory::CountedMap;
-use onetdns_http2::server::{self, Reply, MAX_DNS_MESSAGE};
+use onetdns_http2::media::MAX_DNS_MESSAGE;
+use onetdns_http2::server::{self, Reply};
 use onetdns_quic::h3::{self, encode_response, H3Error};
 use onetdns_quic::{Connection, H3Connection, H3Request};
 use onetdns_runtime::stream::{Ending, Next};

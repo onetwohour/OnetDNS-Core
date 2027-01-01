@@ -12,15 +12,16 @@ use super::audit::audit_actor;
 use super::auth::Role;
 use super::caller::Caller;
 use super::failures::record_control_error;
-use super::http::{Outcome, Response};
-use super::serve::ControlServer;
 use super::stats::{metrics_json, stats_history_json, top_json};
 use super::websocket::{
     close_frame, write_text, Handshake, CLOSE_GOING_AWAY, CLOSE_INTERNAL_ERROR, CLOSE_NORMAL,
     CLOSE_POLICY_VIOLATION,
 };
 use super::AppState;
-use crate::metrics::{CopiedRecords, EventCount, GraphRange, LastRead, QuerySubscription};
+use crate::api::response::Response;
+use crate::metrics::GraphRange;
+use crate::querylog::CopiedRecords;
+use crate::recording::{EventCount, LastRead, QuerySubscription};
 
 /// How often a graph with wider bins is sent, as its last bin fills.
 const HISTORY_SECS: u64 = 5;
@@ -44,11 +45,11 @@ pub(super) fn subscribe(
     caller: &Caller,
     paid: Share,
     st: &AppState,
-) -> Outcome {
-    let refuse = |status, reason| Outcome::Response(Response::text(status, reason));
+) -> Result<Subscriber, Response> {
+    let refuse = |status, reason| Err(Response::text(status, reason));
     let Some(offered) = handshake.accepted_protocols() else {
         let refused = Response::text("400 Bad Request", "WebSocket handshake failed");
-        return Outcome::Response(refused.with("sec-websocket-version", "13"));
+        return Err(refused.with("sec-websocket-version", "13"));
     };
     if offered.iter().any(|value| value.starts_with("bearer64.")) {
         return refuse(
@@ -78,7 +79,7 @@ pub(super) fn subscribe(
         return refuse("401 Unauthorized", "Authentication required");
     };
     audit(Some(role), 101);
-    Outcome::Dashboard(Subscriber {
+    Ok(Subscriber {
         switching: handshake.switch_protocols(),
         credentials: Credentials {
             token: token.to_string(),
@@ -115,17 +116,33 @@ impl Viewer {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Dashboards(Mutex<Option<Vec<Follower>>>);
+pub(super) struct Dashboards {
+    state: Arc<AppState>,
+    retired: AtomicBool,
+    new: Mutex<Option<Vec<Follower>>>,
+}
 
 impl Dashboards {
+    pub(super) fn new(state: Arc<AppState>) -> Self {
+        Self {
+            state,
+            retired: AtomicBool::new(false),
+            new: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.state.stats.arrived.advance();
+    }
+
     pub(super) fn join(
-        server: &Arc<ControlServer>,
+        self: &Arc<Self>,
         subscriber: Subscriber,
         promise: Promise,
         tell: impl FnOnce(Arc<Viewer>),
     ) {
-        let events = &server.state.stats.arrived;
+        let events = &self.state.stats.arrived;
         let viewer = Arc::new(Viewer {
             promise,
             credentials: subscriber.credentials,
@@ -142,14 +159,14 @@ impl Dashboards {
             shown: [None; 3],
             graph: Graph::default(),
         };
-        let mut new = server.dashboards.0.lock_recover();
+        let mut new = self.new.lock_recover();
         if let Some(new) = new.as_mut() {
             new.push(follower);
         } else {
-            let publisher = server.clone();
+            let dashboards = self.clone();
             let spawned = std::thread::Builder::new()
                 .name("onetdns-dashboards".to_string())
-                .spawn(move || publish(&publisher));
+                .spawn(move || dashboards.publish());
             if let Err(error) = spawned {
                 record_control_error("thread_spawn", None, error);
                 viewer.send(close_frame(CLOSE_INTERNAL_ERROR));
@@ -162,7 +179,7 @@ impl Dashboards {
     }
 
     fn take_up(&self, followers: &mut Vec<Follower>) -> bool {
-        let mut new = self.0.lock_recover();
+        let mut new = self.new.lock_recover();
         if let Some(new) = new.as_mut() {
             followers.append(new);
         }
@@ -171,21 +188,21 @@ impl Dashboards {
         }
         !followers.is_empty()
     }
-}
 
-fn publish(server: &ControlServer) {
-    let mut publisher = Publisher::default();
-    let mut seen = 0;
-    while server.dashboards.take_up(&mut publisher.followers) {
-        if catch_request(|| publisher.round(server)).is_err() {
-            for follower in publisher.followers.drain(..) {
-                follower.close(CLOSE_INTERNAL_ERROR);
+    fn publish(&self) {
+        let mut publisher = Publisher::default();
+        let mut seen = 0;
+        while self.take_up(&mut publisher.followers) {
+            if catch_request(|| publisher.round(self)).is_err() {
+                for follower in publisher.followers.drain(..) {
+                    follower.close(CLOSE_INTERNAL_ERROR);
+                }
             }
-        }
-        if !publisher.followers.is_empty() {
-            let left = 1000 - unix_now_ms() % 1000;
-            let next_second = Instant::now() + Duration::from_millis(left);
-            server.state.stats.arrived.wait(&mut seen, next_second);
+            if !publisher.followers.is_empty() {
+                let left = 1000 - unix_now_ms() % 1000;
+                let next_second = Instant::now() + Duration::from_millis(left);
+                self.state.stats.arrived.wait(&mut seen, next_second);
+            }
         }
     }
 }
@@ -211,12 +228,12 @@ impl Default for Publisher {
 }
 
 impl Publisher {
-    fn round(&mut self, server: &ControlServer) {
-        let (st, now_sec) = (&server.state, unix_now());
+    fn round(&mut self, dashboards: &Dashboards) {
+        let (st, now_sec) = (&*dashboards.state, unix_now());
         for topic in &mut self.topics {
             topic.renew(st, now_sec);
         }
-        let retired = server.is_retired();
+        let retired = dashboards.retired.load(Ordering::Acquire);
         let (topics, copied) = (&self.topics, &mut self.copied);
         self.followers.retain_mut(|follower| {
             let Some(viewer) = follower.viewer.upgrade() else {

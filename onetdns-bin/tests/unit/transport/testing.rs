@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{readable, Poller};
 use onetdns_core::tcp::DeadlineTcp;
+use onetdns_core::test_sockets::upstream_answering;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::{test_alloc, udp, upstream, BlockResponse, MutexExt, SnapshotCell};
 use onetdns_filter::build_from_str;
 use onetdns_forward::ohttp::PendingRequest;
@@ -17,11 +19,13 @@ use onetdns_proto::{Message, Name, RecordType, Writer};
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
 use onetdns_quic::{h3, qpack, varint, Connection};
+use onetdns_resolver::backend::Base;
 use onetdns_runtime::stream::{
     PlainDns, QueryService, Service, StreamConfig, StreamListener, Streams, TestSession,
 };
 use onetdns_runtime::{Handler, Lane, LaneDisposition, Now, Relay, RequestCtx, Tag};
 use onetdns_security::IpAcl;
+use onetdns_server::NativeServer;
 use onetdns_tls::{
     client_handshake, ClientConfig, InsecureVerifier, SelfSigned, ServerConfig, TlsConnection,
     TlsError, TrustStore,
@@ -31,8 +35,6 @@ use super::http::HttpService;
 use super::oblivious::ObliviousDoh;
 use super::quic::{self, QuicService};
 use super::tls::{Protocol, TlsService};
-use crate::native::{Base, NativeServer};
-use crate::testing::{upstream_answering, WAIT};
 
 pub(super) const ANSWER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(9, 9, 9, 9);
 

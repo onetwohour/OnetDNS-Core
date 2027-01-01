@@ -56,7 +56,7 @@ fn long_records_count_by_their_size_too() {
                 ts_us: id,
                 latency_us: 0,
                 transport: onetdns_core::Transport::Do53Udp,
-                action: crate::metrics::Action::Blocked,
+                action: crate::action::Action::Blocked,
                 client: "192.0.2.1".parse().unwrap(),
                 qname: None,
                 qtype: None,

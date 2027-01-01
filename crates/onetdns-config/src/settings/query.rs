@@ -2,9 +2,9 @@ use std::net::Ipv6Addr;
 
 use onetdns_runtime::{MAX_UDP_REQUEST, NON_EDNS_UDP_MAX};
 
-use super::choices::EcsMode;
 use super::invalid;
-use super::load::ConfigError;
+use crate::choices::EcsMode;
+use crate::error::ConfigError;
 use crate::keys::Config;
 
 impl Config {

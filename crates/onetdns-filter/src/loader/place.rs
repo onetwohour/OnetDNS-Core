@@ -3,15 +3,15 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 
-use onetdns_core::memory::{queue_entry_bytes, tree_bytes};
+use onetdns_core::memory::{queue_entry_bytes, tree_held_bytes};
 use onetdns_core::RewriteTarget;
 use onetdns_proto::heap_block;
 
 use crate::engine::{
-    normalize_str, ClientRule, DomainSet, EngineParts, RegexAction, RegexRule, RewriteException,
-    RewriteSet, SetEdits, TypeSet, TypedNames, NO_SOURCE,
+    ClientRule, DomainSet, EngineParts, RegexAction, RegexRule, RewriteException, RewriteSet,
+    SetEdits, TypeSet, TypedNames, NO_SOURCE,
 };
-use crate::names::{Edit, NameEdits};
+use crate::names::{normalize_str, Edit, NameEdits};
 
 #[derive(Default)]
 pub(super) struct Accum {
@@ -205,9 +205,8 @@ impl NameRules {
     }
 
     fn table(&self) -> usize {
-        let (first, each) = tree_bytes::<TypeSet, NameEdits>();
-        let trees = self.typed.iter().filter(|rules| !rules.is_empty());
-        let trees = trees.map(|rules| first + rules.len() * each);
+        let trees = self.typed.iter().map(BTreeMap::len);
+        let trees = trees.map(tree_held_bytes::<TypeSet, NameEdits>);
         trees.sum::<usize>() + self.types_held
     }
 

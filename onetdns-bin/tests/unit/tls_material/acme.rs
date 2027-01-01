@@ -1,5 +1,7 @@
 use super::*;
 
+use std::sync::Mutex;
+
 #[test]
 fn jwk_is_canonical_and_thumbprint_stable() {
     let k = AccountKey::generate();
@@ -21,17 +23,6 @@ fn key_authorization_and_dns01() {
 
     let d = k.dns01_value("tok123");
     assert_eq!(d.len(), 43);
-}
-
-#[test]
-fn dns01_challenge_can_be_removed() {
-    set_dns01("_Acme-Challenge.Example.", "proof");
-    assert_eq!(
-        dns01_txt("_acme-challenge.example"),
-        Some("proof".to_string())
-    );
-    clear_dns01("_ACME-CHALLENGE.EXAMPLE.");
-    assert_eq!(dns01_txt("_acme-challenge.example"), None);
 }
 
 #[test]

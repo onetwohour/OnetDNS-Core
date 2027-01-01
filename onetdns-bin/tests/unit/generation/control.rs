@@ -1,3 +1,5 @@
+use super::*;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -5,13 +7,13 @@ use std::time::{Duration, Instant};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
 use onetdns_core::test_threads::spawn;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::HttpsOrigin;
 use onetdns_runtime::stream::PlainDns;
 use onetdns_tls::{ClientConfig, InsecureVerifier, TlsStream};
 
 use super::super::testing::{control_request, Running};
-use super::*;
-use crate::testing::{error_count, WAIT};
+use crate::testing::error_count;
 
 #[test]
 /// Windows opens IPv6 sockets IPv6-only unless told otherwise.

@@ -1,3 +1,5 @@
+use super::*;
+
 use std::collections::HashSet;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5,21 +7,20 @@ use std::sync::{mpsc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::fuzz::Rng;
 use onetdns_core::poll::{Poller, Ready};
 use onetdns_core::tcp::DRAIN_LIMIT;
+use onetdns_core::test_time::wait_until;
 use onetdns_core::workers::Pool;
 use onetdns_proto::{Message, Writer};
 
-use super::*;
 use crate::stream::batch::Outgoing;
 use crate::stream::inbox::Inbox;
 use crate::stream::spare::Spare;
 use crate::stream::{EachQuery, Listener, PlainUdp, StreamListener, MAX_UDP_REQUEST, UDP_BATCH};
 use crate::testing::{
     datagram_loops, datagrams, echo, error_count, id, loopback_client, query_wire, seen,
-    unparsable, wait_until, EchoA, Finish, Rounds, Script, Spot, LOOPBACK,
+    unparsable, EchoA, Finish, Rounds, Script, Spot, LOOPBACK,
 };
 use crate::{Handler, Lane, LaneSink, Now, SERVER_UDP_MAX};
 
@@ -266,7 +267,7 @@ mod room {
         let poller = Poller::new().unwrap();
         let spare = Spare {
             handler: script.clone(),
-            inbox: Arc::new(Inbox::new().unwrap()),
+            answers: Arc::new(Inbox::new().unwrap()),
         };
         let spares = Pool::taking_turns("test-spare", spare, usize::MAX);
         let mut engine = Engine {
@@ -276,7 +277,7 @@ mod room {
         let mut cx = Context {
             poller: &poller,
             spares: &spares,
-            connections: ConnectionLimiter::of_process(),
+            connections: onetdns_core::quota::clients(),
             out: Vec::new(),
             landed: Vec::new(),
             outgoing: Outgoing::default(),

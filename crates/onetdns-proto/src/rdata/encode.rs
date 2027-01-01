@@ -1,6 +1,6 @@
 use super::{obsolete, validate_svcb_params, DnsClass, RData, Record, RecordType};
-use crate::name::{split_name, Name};
-use crate::walk::WireRecord;
+use crate::labels::split_name;
+use crate::name::Name;
 use crate::wire::Writer;
 use crate::ProtoError;
 
@@ -223,6 +223,15 @@ fn fixed_fields(rtype: RecordType, class: u16, ttl: u32, len: u16) -> [u8; 10] {
     fixed[4..8].copy_from_slice(&ttl.to_be_bytes());
     fixed[8..].copy_from_slice(&len.to_be_bytes());
     fixed
+}
+
+/// Its names may point into the message it was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireRecord<'a> {
+    pub owner: &'a [u8],
+    pub rtype: RecordType,
+    pub ttl: u32,
+    pub rdata: &'a [u8],
 }
 
 impl WireRecord<'_> {

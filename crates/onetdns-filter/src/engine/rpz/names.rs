@@ -5,7 +5,7 @@ use onetdns_core::{BlockResponse, FilterVerdict, MatchStage};
 
 use super::RpzAction;
 use crate::engine::domain_set::{DomainSet, Matched};
-use crate::engine::name::suffixes;
+use crate::names::suffixes;
 
 const ROOT_WILDCARD: &str = "*";
 

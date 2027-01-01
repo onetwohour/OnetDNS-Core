@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use onetdns_core::{HttpsOrigin, IpNet};
 
-use super::load::ConfigError;
+use crate::error::ConfigError;
 use crate::keys::Config;
 
 impl Config {

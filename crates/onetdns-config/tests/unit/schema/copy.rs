@@ -2,7 +2,7 @@ use super::*;
 
 use std::collections::BTreeMap;
 
-use crate::key::Kind;
+use crate::value::Kind;
 use crate::KEYS;
 
 const GENERIC_PHRASES: &[&str] = &[

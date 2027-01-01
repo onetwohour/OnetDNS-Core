@@ -4,7 +4,7 @@ use onetdns_proto::heap_block;
 
 use super::client_rule::list_bytes;
 use super::domain_set::DomainSet;
-use super::report::RuleKind;
+use super::kind::RuleKind;
 use super::BlockEngine;
 
 #[derive(Debug)]

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use onetdns_core::admission::ConnectionGuard;
 use onetdns_core::poll::Waker;
 
+use super::answers::{Answers, Then};
 use super::crew::Crew;
 use super::intake::AnyQueryService;
 use super::{DatagramService, Listener, Service};
@@ -60,55 +61,6 @@ pub(super) struct Accepted {
     pub listener: Arc<Listener>,
 }
 
-pub(super) type Left = Box<dyn FnOnce() + Send>;
-
-pub(super) enum Then {
-    More(Left),
-    Done { paid: usize, close: bool },
-}
-
-/// The connection closes when it is dropped without an answer.
-pub struct Promise {
-    inbox: Arc<Inbox>,
-    tag: Tag,
-    paid: usize,
-    wire: Option<Vec<u8>>,
-}
-
-impl Promise {
-    pub(super) fn new(inbox: Arc<Inbox>, tag: Tag, paid: usize) -> Self {
-        Self {
-            inbox,
-            tag,
-            paid,
-            wire: None,
-        }
-    }
-
-    pub fn send(&self, wire: Vec<u8>, left: impl FnOnce() + Send + 'static) {
-        self.inbox.post(Event::Answer {
-            tag: self.tag,
-            wire,
-            then: Then::More(Box::new(left)),
-        });
-    }
-
-    pub fn keep(mut self, wire: Vec<u8>) {
-        self.wire = Some(wire);
-    }
-}
-
-impl Drop for Promise {
-    fn drop(&mut self) {
-        let then = Then::Done {
-            paid: self.paid,
-            close: self.wire.is_none(),
-        };
-        let (tag, wire) = (self.tag, self.wire.take().unwrap_or_default());
-        self.inbox.post(Event::Answer { tag, wire, then });
-    }
-}
-
 pub(super) struct Inbox {
     events: Mutex<Option<Vec<Event>>>,
     pub waker: Waker,
@@ -149,5 +101,11 @@ impl Inbox {
 
     fn lock(&self) -> MutexGuard<'_, Option<Vec<Event>>> {
         self.events.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Answers for Inbox {
+    fn put(&self, tag: Tag, wire: Vec<u8>, then: Then) {
+        self.post(Event::Answer { tag, wire, then });
     }
 }

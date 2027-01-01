@@ -1,18 +1,11 @@
 use super::target::path_of;
-use super::{AppResponse, HttpReply, Media, STATUS_BAD_REQUEST};
-
-pub const ODOH_MEDIA_TYPE: &str = "application/oblivious-dns-message";
+use super::{AppResponse, HttpReply, STATUS_BAD_REQUEST};
+use crate::media::Media;
 
 pub const ODOH_CONFIGS_PATH: &str = "/.well-known/odohconfigs";
 
-/// A type byte and two fields with 16-bit lengths.
-pub const MAX_ODOH_MESSAGE: usize = 1 + 2 * (2 + u16::MAX as usize);
-
 /// RFC 9540.
 pub const OHTTP_GATEWAY_PATH: &str = "/.well-known/ohttp-gateway";
-pub const OHTTP_REQUEST_MEDIA_TYPE: &str = "message/ohttp-req";
-pub const OHTTP_RESPONSE_MEDIA_TYPE: &str = "message/ohttp-res";
-pub const OHTTP_KEYS_MEDIA_TYPE: &str = "application/ohttp-keys";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Oblivious<'a> {

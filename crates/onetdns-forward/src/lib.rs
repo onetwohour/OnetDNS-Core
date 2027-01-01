@@ -12,6 +12,8 @@ mod idle;
 pub mod odoh;
 pub mod ohttp;
 mod opportunistic;
+mod probe;
+mod protocol;
 mod quic;
 pub mod reactor;
 mod reply;

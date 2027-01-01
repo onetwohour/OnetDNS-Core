@@ -1,7 +1,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-use super::{Next, Queries};
+use super::queries::Queries;
+use super::Next;
 
 pub type Route = u64;
 

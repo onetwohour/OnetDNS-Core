@@ -1,4 +1,5 @@
 use super::*;
+
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use onetdns_core::memory::Budget;
 use onetdns_core::Transport;
 use onetdns_proto::{Name, RecordType};
 
-use crate::metrics::Action;
+use crate::action::Action;
 use crate::querylog::record::{self, Entry, EventDiag};
 
 impl Shard {

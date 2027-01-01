@@ -1,9 +1,10 @@
 //! Nothing is parsed before the signatures check out.
 
 use onetdns_core::ml_dsa::{self, MlDsa87};
+use onetdns_core::PRODUCT_NAME;
 
-use super::{decode_sha256, version::Version, CONTRACT};
-use crate::PRODUCT_NAME;
+use super::version::Version;
+use super::{decode_sha256, CONTRACT};
 
 pub(crate) const MANIFEST_FILE: &str = "OnetDNS-release.toml";
 

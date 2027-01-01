@@ -2,16 +2,17 @@ use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use onetdns_core::places::{Place, Places};
+use onetdns_core::places::{Place, Places, Room};
 use onetdns_core::poll::{self, handle, AsSocket, Handle, Interest, Poller, Watch};
-use onetdns_core::upstream::{self, Room};
+use onetdns_core::quota::EXCHANGES;
+use onetdns_core::upstream::IdleSockets;
 use onetdns_proto::Message;
 use onetdns_tls::TlsConnection;
 
 use crate::connect::outgoing_bind;
 use crate::deadline::{deadline_after, kept_try_until};
 use crate::framing::{carry, first, framed};
-use crate::idle::{self, Idle, SharedIdle};
+use crate::idle::{Idle, SharedIdle};
 use crate::opportunistic::{self, tickets, EncryptedRoute, Encryption};
 use crate::quic::{self, QuicConn};
 use crate::stream::Stream;
@@ -46,7 +47,7 @@ const HANDSHAKE_WEIGHT: usize = 4;
 
 static HANDSHAKES: Handshakes = Handshakes {
     under_way: Places::new(),
-    room: Room::new(),
+    room: Room::of(&EXCHANGES),
 };
 
 struct Handshakes {
@@ -169,14 +170,11 @@ impl Idle<Path> for Conn {
 
 fn pool() -> &'static SharedIdle<Path, Conn> {
     static POOL: OnceLock<SharedIdle<Path, Conn>> = OnceLock::new();
+    static SOCKETS: IdleSockets = IdleSockets::new(|| pool().close_one());
     POOL.get_or_init(|| {
-        upstream::on_shortage(idle::close_one);
+        SOCKETS.close_on_shortage();
         SharedIdle::new()
     })
-}
-
-pub(crate) fn close_idle() -> bool {
-    pool().close_one()
 }
 
 /// Some servers acknowledge a second query on a connection and never answer it.
@@ -222,12 +220,7 @@ impl ConnectionExchange {
         })?
     }
 
-    pub(crate) fn start(
-        path: Path,
-        wire: &[u8],
-        id: u16,
-        timeout: Duration,
-    ) -> Result<Self, ForwardError> {
+    fn start(path: Path, wire: &[u8], id: u16, timeout: Duration) -> Result<Self, ForwardError> {
         Self::begin(path, framed(wire)?, id, timeout)
             .inspect_err(|error| path.settle(timeout, Some(error)))
     }
@@ -431,16 +424,6 @@ fn read(message: &[u8], request: &Message, id: u16) -> Result<Message, ForwardEr
     let answer = Message::parse(message).map_err(|_| ForwardError::BadResponse)?;
     validate_response(request, &answer, Some(id))?;
     Ok(answer)
-}
-
-pub(crate) fn over_tcp(
-    server: SocketAddr,
-    wire: &[u8],
-    id: u16,
-    request: &Message,
-    timeout: Duration,
-) -> Result<Message, ForwardError> {
-    ConnectionExchange::start(Path::to(server, None), wire, id, timeout)?.run(request)
 }
 
 #[cfg(test)]

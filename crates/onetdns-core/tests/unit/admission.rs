@@ -48,10 +48,7 @@ fn a_place_passed_on_takes_or_returns_a_descriptor() {
         .try_acquire(Socket::Shared)
         .expect("넘기지 못한 자리를 잃었습니다");
 
-    let left = || {
-        let sockets = limiter.sockets.load(Ordering::Relaxed);
-        [limiter.places.held() / CONNECTION_BYTES, sockets]
-    };
+    let left = || [limiter.held() / CONNECTION_BYTES, limiter.sockets()];
     let own = own.pass_on(Socket::Own).unwrap();
     assert_eq!(left(), [3, 1]);
     let was_own = own.pass_on(Socket::Shared).unwrap();
@@ -92,38 +89,6 @@ fn connections_give_back_the_memory_that_others_come_to_need() {
     drop(second);
     assert!(!limiter.is_over());
     assert_eq!(lack(&limiter, Socket::Own), Some(Lack::Memory));
-}
-
-#[test]
-fn connections_borrow_what_other_holders_leave() {
-    use Holder::*;
-    for holder in [
-        SharedCacheWrites,
-        Connections,
-        ControlRequests,
-        ControlConnections,
-        UpstreamResponses,
-        HandshakeMessages,
-        QueryLogWrites,
-        ClusterState,
-    ] {
-        let lender = Share::new(holder.budget().clone());
-        let before = memory();
-        assert!(lender.resize(0, CONNECTION_BYTES));
-        assert_eq!(memory(), before - CONNECTION_BYTES, "{holder:?}");
-    }
-    let lent = memory() - OpenConnections.bytes();
-    assert_eq!(lent, 9 * OpenConnections.bytes());
-
-    let contents = ConnectionLimiter::of_process().share();
-    assert!(contents.resize(0, CONNECTION_BYTES));
-    assert_eq!(memory() - OpenConnections.bytes(), lent - CONNECTION_BYTES);
-
-    let managers = ConnectionLimiter::of_management();
-    let before = memory();
-    let _place = managers.try_acquire(Socket::Own).unwrap();
-    assert_eq!(memory(), before - 2 * CONNECTION_BYTES);
-    assert!(Arc::ptr_eq(&managers.contents, ControlConnections.budget()));
 }
 
 #[test]

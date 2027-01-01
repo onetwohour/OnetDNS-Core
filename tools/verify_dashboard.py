@@ -105,15 +105,15 @@ def scan_js_string_literals(source: str) -> list[str]:
 
 
 def app_files() -> list[Path]:
-    """The logic's files, in the order route.rs joins them into /app.js."""
-    route = (ROOT / "crates/onetdns-control/src/api/route.rs").read_text(encoding="utf-8")
-    joined = re.findall(r'include_str!\("\.\./\.\./dashboard/app/([^"]+)"\)', route)
+    """The logic's files, in the order public.rs joins them into /app.js."""
+    page = (ROOT / "crates/onetdns-control/src/api/public.rs").read_text(encoding="utf-8")
+    joined = re.findall(r'include_str!\("\.\./\.\./dashboard/app/([^"]+)"\)', page)
     app = DASHBOARD / "app"
     listed = Counter(joined)
     written = Counter(path.relative_to(app).as_posix() for path in app.rglob("*.js"))
     if listed != written:
         fail(
-            "route.rs must join every file of dashboard/app once: "
+            "public.rs must join every file of dashboard/app once: "
             + str(sorted((listed - written) | (written - listed)))
         )
     return [app / name for name in joined]

@@ -1,3 +1,8 @@
+use std::sync::atomic::Ordering;
+
+use onetdns_control::controls::Runtime;
+use onetdns_core::ChangeError;
+
 use super::query_explain::{backend_label, explain_query, simulate_policy};
 use super::subscriptions::error_response;
 use super::*;
@@ -5,9 +10,6 @@ use crate::cluster::{
     change_voters, peer_cluster_status_json, propose_config_patch, raft_handle,
     standalone_cluster_status_json, with_raft_identity,
 };
-use onetdns_control::controls::Runtime;
-use onetdns_control::ChangeError;
-use std::sync::atomic::Ordering;
 
 impl Runtime for ControlDeps {
     fn cache_flush(&self) -> String {
@@ -122,7 +124,7 @@ impl Runtime for ControlDeps {
                 "onetdns_transport_errors_total{{transport=\"{transport}\",stage=\"{stage}\"}} {count}"
             )?;
         }
-        let bogus = native::DNSSEC_BOGUS_TOTAL.load(Ordering::Relaxed)
+        let bogus = onetdns_resolver::DNSSEC_BOGUS_TOTAL.load(Ordering::Relaxed)
             + onetdns_recurse::validation_bogus_total();
         let (batches, datagrams) = onetdns_runtime::recv_batch_counters();
         for (name, help, count) in [
@@ -176,7 +178,7 @@ fn agreed(index: u64) -> String {
 
 /// In process: what intercepts port 53, such as a VPN, also takes queries to itself.
 fn resolve_probe(
-    handler: &native::NativeServer,
+    handler: &onetdns_server::NativeServer,
     listeners: &[SocketAddr],
     body: &str,
 ) -> Result<String, String> {
@@ -254,7 +256,7 @@ fn resolve_probe(
         escape(&qtype_text),
         escape(ctx.src.ip()),
         escape(onetdns_core::Transport::Do53Tcp.name()),
-        escape(native::rcode_str(onetdns_proto::ResponseCode(
+        escape(onetdns_server::rcode_str(onetdns_proto::ResponseCode(
             response.header.rcode
         ))),
         response.header.authentic_data,

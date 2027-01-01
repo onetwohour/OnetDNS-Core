@@ -2,7 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use onetdns_core::memory::{queue_room, Budget, Buffer, Holder, Share};
-use onetdns_http2::server::{LENGTH_VALUE, MAX_DNS_MESSAGE};
+use onetdns_http2::huffman::LENGTH_VALUE;
+use onetdns_http2::media::MAX_DNS_MESSAGE;
 use onetdns_http2::{After, Awaited, HttpResponse, Payload, ResponseHead};
 
 use super::control::Control;

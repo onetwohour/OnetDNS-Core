@@ -1,4 +1,4 @@
-use super::load::ConfigError;
+use crate::error::ConfigError;
 use crate::keys::Config;
 
 impl Config {

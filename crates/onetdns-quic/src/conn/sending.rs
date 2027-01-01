@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 
-use onetdns_core::memory::CountedMap;
+use onetdns_core::memory::{tree_held_bytes, CountedMap};
 
-use super::memory::btree_retained_bytes;
 use super::queue::StreamRange;
 use crate::frame;
 
@@ -105,12 +104,12 @@ impl SendStreams {
             + self
                 .over_limit
                 .iter()
-                .map(|ids| btree_retained_bytes::<u64, ()>(ids.len()))
+                .map(|ids| tree_held_bytes::<u64, ()>(ids.len()))
                 .sum::<usize>()
             + self
                 .abandoned
                 .iter()
-                .map(|ids| btree_retained_bytes::<u64, u64>(ids.len()))
+                .map(|ids| tree_held_bytes::<u64, u64>(ids.len()))
                 .sum::<usize>()
             + self.heap
     }

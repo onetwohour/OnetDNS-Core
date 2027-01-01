@@ -9,7 +9,7 @@ mod testing;
 mod wasm;
 pub mod wasmrt;
 
-pub use rules::{Rule, RuleEngine, TimeWindow};
+pub use rules::{Rule, RuleEngine};
 pub use wasm::{FailureMode, PluginMetrics, WasmPolicy};
 
 /// Plugins read these numbers, so they never change.

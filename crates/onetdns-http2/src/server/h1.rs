@@ -6,12 +6,13 @@ use super::headers::Content;
 use super::site::{ask, is_for_web, Need, Reply, Site};
 use super::target::{match_doh_path, path_of};
 use super::{
-    field_pairs, find_sub, AppResponse, DohCacheControl, Media, StackStr, ALLOWED_METHODS,
-    DNS_MEDIA_TYPE, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST,
-    STATUS_METHOD_NOT_ALLOWED,
+    field_pairs, find_sub, AppResponse, DohCacheControl, ALLOWED_METHODS, ODOH_CONFIGS_PATH,
+    OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
 use crate::decimal;
 use crate::line::Method;
+use crate::media::{Media, DNS_MEDIA_TYPE};
+use crate::text::StackStr;
 
 pub struct H1<E> {
     pace: Pace,

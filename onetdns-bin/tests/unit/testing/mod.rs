@@ -1,15 +1,13 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::memory::{Budget, Share};
 use onetdns_core::test_alloc::Counting;
-use onetdns_core::test_sockets::udp_server;
-use onetdns_core::{MutexExt, Uptime};
-use onetdns_proto::{Message, RData, Record};
+use onetdns_core::test_sockets::{query, upstream_answering};
+use onetdns_core::test_time::wait_until;
+use onetdns_core::MutexExt;
 use onetdns_runtime::observe;
 
 /// The allocator the release build uses.
@@ -20,12 +18,6 @@ type Inner = std::alloc::System;
 
 #[global_allocator]
 static ALLOCATOR: Counting<Inner> = Counting(Inner {});
-
-pub(crate) fn room(bytes: usize) -> Share {
-    let room = Share::new(Arc::new(Budget::firm(bytes)));
-    assert!(room.resize(0, bytes));
-    room
-}
 
 pub(crate) fn written(write: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result) -> String {
     let mut text = String::new();
@@ -43,44 +35,15 @@ pub(crate) fn error_count(transport: &str, stage: &str) -> u64 {
 
 const DESCRIBED_FAILURES: usize = 8;
 
-pub(crate) fn answer_for(request: &Message, rdata: RData) -> Message {
-    let mut reply = Message::default();
-    reply.header.id = request.header.id;
-    reply.header.response = true;
-    reply.header.recursion_available = true;
-    reply.questions = request.questions.clone();
-    let name = request.questions[0].name.clone();
-    reply.answers.push(Record::new(name, 60, rdata));
-    reply
-}
-
-pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
-    udp_server(([127, 0, 0, 1], 0), move |request| {
-        answer_for(request, RData::A(answer))
-    })
-}
-
-/// An upstream that answers each query only once told to.
-pub(crate) fn held_upstream(answer: Ipv4Addr) -> (SocketAddr, Receiver<()>, Sender<()>) {
-    let (asked, waiting) = channel();
-    let (release, released) = channel::<()>();
-    let upstream = udp_server(([127, 0, 0, 1], 0), move |request| {
-        asked.send(()).ok()?;
-        released.recv_timeout(WAIT).ok()?;
-        Some(answer_for(request, RData::A(answer)))
-    });
-    (upstream, waiting, release)
-}
-
-pub(crate) fn handler_answering(answer: Ipv4Addr) -> crate::native::NativeServer {
+pub(crate) fn handler_answering(answer: Ipv4Addr) -> onetdns_server::NativeServer {
     handler_over(upstream_answering(answer))
 }
 
-pub(crate) fn handler_over(upstream: SocketAddr) -> crate::native::NativeServer {
+pub(crate) fn handler_over(upstream: SocketAddr) -> onetdns_server::NativeServer {
     let engine = onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain);
-    crate::native::NativeServer::over(
+    onetdns_server::NativeServer::over(
         Arc::new(onetdns_core::SnapshotCell::from_pointee(engine)),
-        crate::native::Base::from(onetdns_forward::Forwarder::new(
+        onetdns_resolver::backend::Base::from(onetdns_forward::Forwarder::new(
             vec![upstream],
             Duration::from_secs(2),
         )),
@@ -128,8 +91,8 @@ impl CertifiedClients {
         Self { known, other, ca }
     }
 
-    pub(crate) fn server(&self) -> Arc<crate::native::NativeServer> {
-        let view = crate::native::NativeView {
+    pub(crate) fn server(&self) -> Arc<onetdns_server::NativeServer> {
+        let view = onetdns_server::NativeView {
             ids: [self.known.id.as_str()].into_iter().collect(),
             local_a: vec![(
                 onetdns_proto::Name::from_str(Self::VIEW_NAME)
@@ -140,7 +103,7 @@ impl CertifiedClients {
             ..Default::default()
         };
         let server = handler_answering(Self::UPSTREAM_ADDRESS)
-            .with_views(crate::native::Views::new(vec![view]));
+            .with_views(onetdns_server::Views::new(vec![view]));
         server.filter.store(PathTokens::filter());
         Arc::new(server)
     }
@@ -195,7 +158,7 @@ impl PathTokens {
         )
     }
 
-    pub(crate) fn server() -> Arc<crate::native::NativeServer> {
+    pub(crate) fn server() -> Arc<onetdns_server::NativeServer> {
         let server = handler_answering(CertifiedClients::UPSTREAM_ADDRESS);
         server.filter.store(Self::filter());
         Arc::new(server)
@@ -236,16 +199,6 @@ impl PathTokens {
             assert_eq!(post(&format!("/dns-query/{token}")).0, "403", "{why}");
         }
     }
-}
-
-pub(crate) fn query(id: u16, name: &str) -> Vec<u8> {
-    onetdns_proto::Message::query(
-        id,
-        onetdns_proto::Name::from_str(name).unwrap(),
-        onetdns_proto::RecordType::A,
-    )
-    .try_encode()
-    .unwrap()
 }
 
 fn answered_address(wire: &[u8], id: u16) -> Result<Ipv4Addr, String> {
@@ -332,63 +285,6 @@ pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Ve
     let signed = question.len() + 13 + 72;
     assert!(n >= signed + 40, "the certificate is cut short");
     reply[signed..signed + 40].to_vec()
-}
-
-pub(crate) fn ago(age: Duration) -> Uptime {
-    let then = Uptime::now().checked_sub(age);
-    then.unwrap_or_else(|| panic!("컴퓨터가 켜진 지 {age:?}가 되지 않았습니다"))
-}
-
-pub(crate) const WAIT: Duration = Duration::from_secs(30);
-
-pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !done() {
-        assert!(Instant::now() < deadline, "{failure}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-const CHILD: &str = "ONETDNS_TEST_CHILD";
-
-/// For a test that takes what the whole process shares, such as every descriptor.
-pub(crate) fn run_alone(name: &str) {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("test result: ok. 1 passed"),
-        "자식 프로세스의 시험이 통과하지 않았습니다:\n{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-pub(crate) fn in_child() -> bool {
-    std::env::var_os(CHILD).is_some()
-}
-
-pub(crate) fn settings_that_take_all_the_memory() -> Share {
-    assert!(
-        in_child(),
-        "자식 프로세스 밖에서 메모리 예산을 다 쓰려 했습니다"
-    );
-    let budget = onetdns_core::memory::settings();
-    let taken = Share::new(budget.clone());
-    assert!(taken.resize(0, budget.unused()));
-    taken
-}
-
-/// Only for a test `run_alone` started, as the limit is the whole process's.
-#[cfg(unix)]
-pub(crate) fn lower_descriptor_limit() {
-    assert!(
-        in_child(),
-        "자식 프로세스 밖에서 서술자 한도를 낮추려 했습니다"
-    );
-    onetdns_core::test_sockets::lower_descriptor_limit();
 }
 
 pub(crate) struct QueryLoad {

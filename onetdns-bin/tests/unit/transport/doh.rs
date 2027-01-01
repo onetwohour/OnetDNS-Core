@@ -1,6 +1,5 @@
 use super::*;
-use std::net::SocketAddr;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use onetdns_core::admission::CONNECTION_BYTES;
@@ -20,25 +19,25 @@ fn serve(tls: ServerConfig, handler: Arc<NativeServer>, oblivious: ObliviousDoh)
 use std::io::{Read, Write};
 
 use onetdns_config::{Config, OhttpRelay};
-use onetdns_core::BlockResponse;
-use onetdns_core::SnapshotCell;
+use onetdns_core::{BlockResponse, SnapshotCell};
 use onetdns_filter::build_from_str;
 use onetdns_forward::odoh::{proxy_request_path, PublicConfig, TargetKey};
 use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
 use onetdns_forward::{Forwarder, HttpServer, HttpVersion};
 use onetdns_http2::frame::{self, flags, frame_type, FrameHeader};
 use onetdns_http2::hpack;
-use onetdns_proto::{Message, Name as ApName, RData as ApRData, RecordType};
+use onetdns_proto::{Message, Name, RData, RecordType};
 use onetdns_security::IpAcl;
 use onetdns_tls::hpke::PrivateKey;
 use onetdns_tls::{client_handshake, ClientConfig, Identity, TlsStream, TrustStore};
 
 use crate::generation::testing::QueryHandler;
-use crate::native::testing::AlwaysThrottle;
-use crate::native::Base;
-use crate::native::NativeServer;
-use crate::testing::{upstream_answering, CertifiedClient, CertifiedClients, PathTokens};
+use crate::testing::{CertifiedClient, CertifiedClients, PathTokens};
 use crate::transport::oblivious::ObliviousDoh;
+use onetdns_core::test_sockets::upstream_answering;
+use onetdns_resolver::backend::Base;
+use onetdns_server::testing::AlwaysThrottle;
+use onetdns_server::NativeServer;
 
 fn native_handler() -> Arc<NativeServer> {
     native_handler_with(IpAcl::allow_all())
@@ -158,7 +157,7 @@ fn ask_h2(
 fn a_path_token_names_the_doh_client_only_while_a_client_entry_lists_it() {
     let (tls, trust) = self_signed();
     let l = serve(tls, PathTokens::server(), ObliviousDoh::default());
-    let query = crate::testing::query(0, PathTokens::BLOCKED);
+    let query = onetdns_core::test_sockets::query(0, PathTokens::BLOCKED);
     PathTokens::assert_checked(|path| {
         let (status, body) = doh_post(l.addr(), trust.clone(), path, None, &query);
         (
@@ -176,7 +175,7 @@ fn doh_h2_over_self_tls_resolves() {
 
     let query = Message::query(
         0x7777,
-        ApName::from_str("allowed.test").unwrap(),
+        Name::from_str("allowed.test").unwrap(),
         RecordType::A,
     );
     let (status, resp_bytes) = doh_post(
@@ -191,7 +190,7 @@ fn doh_h2_over_self_tls_resolves() {
     assert_eq!(resp.header.id, 0x7777);
     assert_eq!(resp.answers.len(), 1, "A 레코드 1개");
     match &resp.answers[0].rdata {
-        ApRData::A(ip) => assert_eq!(*ip, std::net::Ipv4Addr::new(9, 9, 9, 9)),
+        RData::A(ip) => assert_eq!(*ip, std::net::Ipv4Addr::new(9, 9, 9, 9)),
         o => panic!("A 기대, {o:?}"),
     }
     let started = Instant::now();
@@ -206,7 +205,7 @@ fn a_client_certificate_identifies_the_doh_client() {
     let tls = tls.with_client_ca(clients.ca.clone());
     let l = serve(tls, clients.server(), ObliviousDoh::default());
     let post = |path: &str, name: &str, client: &CertifiedClient| {
-        let query = Message::query(0, ApName::from_str(name).unwrap(), RecordType::A);
+        let query = Message::query(0, Name::from_str(name).unwrap(), RecordType::A);
         let query = query.try_encode().unwrap();
         doh_post(
             l.addr(),
@@ -320,7 +319,7 @@ fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Ve
 fn a_doh_connection_ends_with_close_notify() {
     let (tls, trust) = self_signed_alpn(vec![b"http/1.1".to_vec()]);
     let l = serve(tls, native_handler(), ObliviousDoh::default());
-    let query = Message::query(7, ApName::from_str("allowed.test").unwrap(), RecordType::A)
+    let query = Message::query(7, Name::from_str("allowed.test").unwrap(), RecordType::A)
         .try_encode()
         .unwrap();
     let mut req = format!(
@@ -361,7 +360,7 @@ fn odoh_queries_resolve_through_the_doh_listener() {
     let config = PublicConfig::from_configs(&configs).unwrap();
 
     let ask = |name: &str, id: u16| {
-        let query = Message::query(id, ApName::from_str(name).unwrap(), RecordType::A);
+        let query = Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
         let (message, pending) = config.seal_query(&query.try_encode().unwrap()).unwrap();
         let (head, body) = https_post_h1(
             l.addr(),
@@ -377,7 +376,7 @@ fn odoh_queries_resolve_through_the_doh_listener() {
     assert_eq!(allowed.header.id, 0x6161);
     assert!(matches!(
         allowed.answers[0].rdata,
-        ApRData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
+        RData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
     ));
     let blocked = ask("blocked.test", 0x6262);
     assert_eq!(
@@ -387,7 +386,7 @@ fn odoh_queries_resolve_through_the_doh_listener() {
 
     let other_key = TargetKey::new(PrivateKey::generate());
     let stale = PublicConfig::from_configs(&other_key.configs()).unwrap();
-    let query = Message::query(1, ApName::from_str("allowed.test").unwrap(), RecordType::A);
+    let query = Message::query(1, Name::from_str("allowed.test").unwrap(), RecordType::A);
     let (message, _) = stale.seal_query(&query.try_encode().unwrap()).unwrap();
     let (head, _) = https_post_h1(l.addr(), trust, onetdns_http2::ODOH_MEDIA_TYPE, &message);
     assert!(
@@ -438,7 +437,7 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
         answer_in_bhttp(&client, &body)
     };
     let ask = |name: &str, id: u16| {
-        let query = Message::query(id, ApName::from_str(name).unwrap(), RecordType::A);
+        let query = Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
         let (status, answer) = send("POST", "/dns-query".into(), query.try_encode().unwrap());
         assert_eq!(status, 200);
         Message::parse(&answer).unwrap()
@@ -447,7 +446,7 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
     assert_eq!(allowed.header.id, 0x7171);
     assert!(matches!(
         allowed.answers[0].rdata,
-        ApRData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
+        RData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
     ));
     let blocked = ask("blocked.test", 0x7272);
     assert_eq!(
@@ -457,7 +456,7 @@ fn ohttp_requests_resolve_through_the_doh_listener() {
 
     let query = Message::query(
         0x7373,
-        ApName::from_str("allowed.test").unwrap(),
+        Name::from_str("allowed.test").unwrap(),
         RecordType::A,
     );
     let by_get = send(
@@ -530,7 +529,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
 
     let query = Message::query(
         0x7171,
-        ApName::from_str("allowed.test").unwrap(),
+        Name::from_str("allowed.test").unwrap(),
         RecordType::A,
     );
     let relayed_path = format!(
@@ -557,7 +556,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
         assert_eq!(answer.header.id, 0x7171);
         assert!(matches!(
             answer.answers[0].rdata,
-            ApRData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
+            RData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
         ));
     }
 
@@ -598,7 +597,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
     assert_eq!(resolved.header.id, 0x7171);
     assert!(matches!(
         resolved.answers[0].rdata,
-        ApRData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
+        RData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
     ));
 
     let denying = serve_proxy(IpAcl::new(
@@ -640,7 +639,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
 
     let query = Message::query(
         0x7171,
-        ApName::from_str("allowed.test").unwrap(),
+        Name::from_str("allowed.test").unwrap(),
         RecordType::A,
     );
     let wire = query.try_encode().unwrap();
@@ -671,7 +670,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         assert_eq!(answer.header.id, 0x7171);
         assert!(matches!(
             answer.answers[0].rdata,
-            ApRData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
+            RData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
         ));
     }
 
@@ -690,7 +689,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
     assert_eq!(resolved.header.id, 0x7171);
     assert!(matches!(
         resolved.answers[0].rdata,
-        ApRData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
+        RData::A(ip) if ip == std::net::Ipv4Addr::new(9, 9, 9, 9)
     ));
 
     let (head, _, _) = send(relay.addr(), "/other", &keys);
@@ -729,7 +728,7 @@ fn doh_h1_over_self_tls_resolves() {
 
     let query = Message::query(
         0x4242,
-        ApName::from_str("allowed.test").unwrap(),
+        Name::from_str("allowed.test").unwrap(),
         RecordType::A,
     );
     let resp_bytes = doh_post_h1(l.addr(), trust, &query.try_encode().unwrap());
@@ -774,7 +773,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
     handler.set_acl(dropping());
     let query = Message::query(
         0x5151,
-        ApName::from_str("allowed.test").unwrap(),
+        Name::from_str("allowed.test").unwrap(),
         RecordType::A,
     )
     .try_encode()
@@ -810,7 +809,7 @@ fn what_has_no_answer_in_dns_is_a_bad_request_and_the_rest_a_dns_error() {
     let _alone = counting();
     let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     let l = serve(tls, native_handler(), ObliviousDoh::default());
-    let query = crate::testing::query(7, "allowed.test");
+    let query = onetdns_core::test_sockets::query(7, "allowed.test");
     let mut response = query.clone();
     response[2] |= 0x80;
     let mut malformed = query.clone();
@@ -974,7 +973,7 @@ fn doh_session(alpn: &[u8], lane: Taking) -> (TestSession, ClientConfig) {
 
 #[test]
 fn a_connection_fits_its_place_over_either_http() {
-    let query = crate::testing::query(7, "allowed.test");
+    let query = onetdns_core::test_sockets::query(7, "allowed.test");
     let block = hpack::encode_response(&[
         (":method", "POST"),
         (":scheme", "https"),
@@ -1050,7 +1049,7 @@ fn an_http1_query_without_an_answer_ends_its_connection() {
     let (mut session, config) = doh_session(b"http/1.1", lane);
     let mut client = client_handshake(&mut session, config).unwrap();
     session.out.clear();
-    let query = crate::testing::query(7, "allowed.test");
+    let query = onetdns_core::test_sockets::query(7, "allowed.test");
     let head = format!(
         "POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
         query.len()
@@ -1101,7 +1100,7 @@ fn a_sealed_query_without_an_answer_ends_only_its_stream() {
     let lanes: [(Arc<dyn Handler>, bool); 2] = [(dropping, false), (Arc::new(later), true)];
     for (lane, waits) in lanes {
         let (mut s, config) = target_session(lane);
-        let query = crate::testing::query(7, "allowed.test");
+        let query = onetdns_core::test_sockets::query(7, "allowed.test");
         let (message, _) = config.seal_query(&query).unwrap();
         s.write_all(&sealed_requests(&[(1, message)])).unwrap();
         let session = s.inner_mut();
@@ -1120,7 +1119,7 @@ fn a_sealed_query_without_an_answer_ends_only_its_stream() {
 
 #[test]
 fn a_sealed_message_that_is_no_query_is_a_bad_request() {
-    let mut answer = crate::testing::query(7, "allowed.test");
+    let mut answer = onetdns_core::test_sockets::query(7, "allowed.test");
     answer[2] |= 0x80;
     for sealed in [&[0; 11][..], &answer] {
         let (mut s, config) = target_session(native_handler());
@@ -1144,7 +1143,7 @@ fn a_sealed_message_that_is_no_query_is_a_bad_request() {
 #[test]
 fn a_transfer_behind_a_proxy_is_refused() {
     let (mut s, config) = target_session(native_handler());
-    let zone = ApName::from_str("allowed.test").unwrap();
+    let zone = Name::from_str("allowed.test").unwrap();
     let transfer = Message::query(7, zone, RecordType(252));
     let (message, pending) = config.seal_query(&transfer.try_encode().unwrap()).unwrap();
     s.write_all(&sealed_requests(&[(1, message)])).unwrap();
@@ -1222,7 +1221,7 @@ fn relays_pass_admission_before_anything_is_sent() {
 fn each_sealed_query_is_opened_once_and_in_a_turn_of_its_own() {
     let lane = Arc::new(Taking::default());
     let (mut s, config) = target_session(lane.clone());
-    let query = crate::testing::query(7, "allowed.test");
+    let query = onetdns_core::test_sockets::query(7, "allowed.test");
     let (messages, pending): (Vec<_>, Vec<_>) = [1, 3]
         .map(|sid| {
             let (message, pending) = config.seal_query(&query).unwrap();
@@ -1262,7 +1261,7 @@ fn a_turn_opens_only_one_sealed_query() {
     let lane = Arc::new(Taking::default());
     lane.room.store(2, std::sync::atomic::Ordering::Relaxed);
     let (mut s, config) = target_session(lane);
-    let query = crate::testing::query(7, "allowed.test");
+    let query = onetdns_core::test_sockets::query(7, "allowed.test");
     let messages = [1, 3].map(|sid| (sid, config.seal_query(&query).unwrap().0));
 
     s.inner_mut().queries.turn = true;

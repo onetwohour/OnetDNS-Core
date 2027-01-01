@@ -1,22 +1,22 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use onetdns_config::restart::RestartHook;
 use onetdns_config::Config;
+use onetdns_core::jobs::JobGroup;
 use onetdns_core::signal::Signal;
+use onetdns_resolver::backend::ForwardSlot;
+use onetdns_resolver::upstream;
+use onetdns_zones::{spawn_resign_timer, ZoneState};
 
 use super::ControlListeners;
-use crate::config::RestartHook;
-use crate::native::ForwardSlot;
-use crate::threads::JobGroup;
-use crate::zones::signing::spawn_resign_timer;
-use crate::zones::ZoneState;
-use crate::{filters, resolver::upstream, tls_material};
+use crate::tls_material;
 
 /// Joins the ones started before, so none of theirs still runs.
 pub(super) fn singletons_restart(
     jobs: Arc<JobGroup>,
     runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
-    filters: filters::runtime::FilterState,
+    filters: onetdns_lists::runtime::FilterState,
     zones: ZoneState,
     forward: ForwardSlot,
     stats_path: Option<PathBuf>,

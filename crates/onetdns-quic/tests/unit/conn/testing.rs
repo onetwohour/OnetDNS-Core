@@ -8,10 +8,11 @@ use onetdns_tls::{ClientConfig, Identity, ServerConfig};
 
 use crate::cid::Cid;
 use crate::conn::spaces::{SpaceState, Spaces, APP, HANDSHAKE, INITIAL};
-use crate::conn::{Connection, QuicError, MAX_RETRY_TOKEN};
+use crate::conn::{Connection, QuicError};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype, Header};
 use crate::params::TransportParams;
+use crate::sizes::MAX_RETRY_TOKEN;
 use crate::testing::{build_retry, parse_frames, protect};
 
 pub(super) fn server_cfg(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {

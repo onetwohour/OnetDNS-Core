@@ -13,7 +13,6 @@ use crate::testing::{
     identity, insecure_test_client, issued_certificate, record, replace_extension,
     self_signed_server,
 };
-use crate::tls12;
 use crate::trust::TrustStore;
 use crate::x509::X509;
 
@@ -312,7 +311,7 @@ fn a_client_requiring_a_hybrid_offers_and_takes_nothing_else() {
             .all(|suite| TLS13_SUITES.contains(suite)),
         "TLS 1.2 suite 는 보내지 않는다"
     );
-    assert_eq!(first.ext(tls12::EXT_EXTENDED_MASTER_SECRET), None);
+    assert_eq!(first.ext(EXT_EXTENDED_MASTER_SECRET), None);
 
     let retry = |hello: &ClientHello| {
         ServerHello {

@@ -4,15 +4,13 @@ use std::str::FromStr;
 use onetdns_core::ipnet::{IpNet, ParseIpNetError};
 use onetdns_proto::Name;
 
-use super::anonymize::AnonymizePrefixes;
-use super::Action;
-use crate::querylog::record::RecordView;
+use crate::anonymize::AnonymizePrefixes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientNet(IpNet);
 
 impl ClientNet {
-    fn of(client: IpAddr, masked: Option<AnonymizePrefixes>) -> Self {
+    pub(crate) fn of(client: IpAddr, masked: Option<AnonymizePrefixes>) -> Self {
         Self(match masked {
             Some(prefixes) => prefixes.network(client),
             None => IpNet::host(client),
@@ -84,12 +82,25 @@ impl TopCounters {
         self.clients_heap.clear();
     }
 
-    pub(super) fn mask_clients(&mut self, prefixes: AnonymizePrefixes) {
+    pub(crate) fn count(&mut self, client: &ClientNet, name: Option<&[u8]>, blocked: bool) {
+        if let Some(name) = name {
+            let misses = &mut self.domains_misses;
+            bump(&mut self.domains, &mut self.domains_heap, misses, name);
+            if blocked {
+                let misses = &mut self.blocked_misses;
+                bump(&mut self.blocked, &mut self.blocked_heap, misses, name);
+            }
+        }
+        let misses = &mut self.clients_misses;
+        bump(&mut self.clients, &mut self.clients_heap, misses, client);
+    }
+
+    pub(crate) fn mask_clients(&mut self, prefixes: AnonymizePrefixes) {
         self.clients = mask_counts(std::mem::take(&mut self.clients), prefixes);
         self.clients_heap.clear();
     }
 
-    pub(super) fn lists(&self, n: usize) -> TopLists {
+    pub fn lists(&self, n: usize) -> TopLists {
         TopLists {
             domains: top_n(&self.domains, n),
             blocked: top_n(&self.blocked, n),
@@ -233,46 +244,6 @@ pub struct TopLists {
     pub domains: Vec<(String, u64)>,
     pub blocked: Vec<(String, u64)>,
     pub clients: Vec<(String, u64)>,
-}
-
-pub(super) fn count_record(
-    record: &RecordView<'_>,
-    masked: Option<AnonymizePrefixes>,
-    top: &mut TopCounters,
-) {
-    let mut lower = [0u8; 255];
-    process_stat_values_locked(
-        &ClientNet::of(record.client(), masked),
-        record.lower_name_wire(&mut lower),
-        matches!(record.action(), Action::Blocked),
-        top,
-    );
-}
-
-fn process_stat_values_locked(
-    client: &ClientNet,
-    name: Option<&[u8]>,
-    blocked_action: bool,
-    t: &mut TopCounters,
-) {
-    let TopCounters {
-        domains,
-        blocked,
-        clients,
-        domains_heap,
-        blocked_heap,
-        clients_heap,
-        domains_misses,
-        blocked_misses,
-        clients_misses,
-    } = t;
-    if let Some(name) = name {
-        bump(domains, domains_heap, domains_misses, name);
-        if blocked_action {
-            bump(blocked, blocked_heap, blocked_misses, name);
-        }
-    }
-    bump(clients, clients_heap, clients_misses, client);
 }
 
 #[cfg(test)]

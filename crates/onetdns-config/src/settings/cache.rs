@@ -1,6 +1,6 @@
 use onetdns_core::bounded_map::MAX_CAPACITY;
 
-use super::load::ConfigError;
+use crate::error::ConfigError;
 use crate::keys::Config;
 
 impl Config {

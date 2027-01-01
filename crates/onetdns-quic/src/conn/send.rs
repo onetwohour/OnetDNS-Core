@@ -1,7 +1,6 @@
 use onetdns_tls::aead::TAG_LEN;
 
 use super::close::Cause;
-use super::limits::{MAX_DATAGRAM, MIN_INITIAL_DATAGRAM, PN_LEN};
 use super::queue::{FrameQueue, OutFrame, SentPackets};
 use super::recovery::{is_ack_eliciting, is_retransmittable};
 use super::sending::SendStreams;
@@ -9,6 +8,7 @@ use super::spaces::{SpaceState, APP, HANDSHAKE, INITIAL};
 use super::{Connection, Role};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype, Header, Unsealed};
+use crate::sizes::{MAX_DATAGRAM, MIN_INITIAL_DATAGRAM, PN_LEN};
 use crate::varint;
 
 impl Connection {

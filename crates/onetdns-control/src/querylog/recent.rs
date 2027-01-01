@@ -5,7 +5,8 @@ use onetdns_core::memory::{Budget, Share};
 
 use super::record::{self, RecordView};
 use super::writer;
-use crate::metrics::{AnonymizePrefixes, Metrics};
+use crate::anonymize::AnonymizePrefixes;
+use crate::metrics::Metrics;
 
 const CHUNK_TARGET: usize = 64 * 1024;
 

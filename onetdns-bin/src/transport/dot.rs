@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use onetdns_runtime::stream::Messages;
 use onetdns_runtime::Transport;
+use onetdns_server::NativeServer;
 use onetdns_tls::TlsConnection;
 
 use super::tls::Protocol;
-use crate::native::NativeServer;
 
 pub(super) struct Dot(pub Arc<NativeServer>);
 

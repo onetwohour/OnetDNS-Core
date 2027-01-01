@@ -7,9 +7,11 @@ use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::cert::{certificate_chain_is_valid, certificate_message};
+use crate::cert::{
+    certificate_chain_is_valid, certificate_message, certificate_verify_content, CertificateVerify,
+};
 use crate::der::{self, Der};
-use crate::handshake::HandshakeMsg;
+use crate::handshake::{HandshakeMsg, HandshakeType};
 use crate::msg::consts::*;
 use crate::x509::X509;
 
@@ -97,6 +99,14 @@ impl Identity {
 
     pub fn sign(&self, content: &[u8]) -> Vec<u8> {
         (self.sign)(content)
+    }
+
+    pub(crate) fn certificate_verify(&self, transcript_hash: &[u8], server: bool) -> HandshakeMsg {
+        let verify = CertificateVerify {
+            algorithm: self.scheme,
+            signature: self.sign(&certificate_verify_content(transcript_hash, server)),
+        };
+        HandshakeMsg::new(HandshakeType::CertificateVerify, verify.encode())
     }
 
     /// For keys that only the holder of this key may know and that must outlive a restart.

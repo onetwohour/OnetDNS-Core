@@ -8,7 +8,7 @@ use crate::trust::Resumption;
 
 /// Written by every exchange and read by every ranked query, so no lock but for a handshake.
 #[derive(Default)]
-pub(crate) struct UpstreamStat {
+pub struct UpstreamStat {
     latency: AtomicU64,
     resent_us: AtomicU32,
     pub(crate) failures: AtomicU32,

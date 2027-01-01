@@ -1,172 +1,20 @@
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-
 use onetdns_core::memory::Body;
 use onetdns_core::{json, MutexExt};
 
-use super::audit::{audit_actor, bearer_actor, AuditContext};
+use super::audit::{audit_actor, AuditContext};
 use super::caller::Caller;
-use super::controls::{ChangeError, ListCounts};
-use super::login::{auth_status_body, refusal_answer};
-use super::openapi::{openapi_json, unlisted_field};
+use super::login::refusal_answer;
+use super::openapi::unlisted_field;
 use super::reads::read;
 use super::{ApiResponse, AppState};
-
-static ACME_HTTP01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-static CONTROL_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-/// A handler exempt from the request lock takes this around its own save.
-pub fn control_mutation_lock() -> &'static Mutex<()> {
-    CONTROL_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
-}
-
-pub(super) fn is_state_changing_request(method: &str, path: &str) -> bool {
-    match method {
-        "PUT" | "PATCH" | "DELETE" => true,
-        "POST" => !matches!(
-            path,
-            "/v1/config/validate"
-                | "/v1/config/diff"
-                | "/v1/config/set/diff"
-                | "/v1/explain"
-                | "/v1/resolve"
-                | "/v1/policies/simulate"
-                | "/v1/tls/validate"
-                | "/v1/tls/revocation-check"
-                | "/v1/client-setup/stamps"
-                | "/v1/client-setup/apple-profile"
-                | "/v1/upstreams/test"
-        ),
-        _ => false,
-    }
-}
-
-/// Requests not locked here also skip cluster consensus.
-fn requires_control_mutation_lock(method: &str, path: &str) -> bool {
-    let locks_later = path.starts_with("/v1/cluster/")
-        || path.starts_with("/v1/system/update/")
-        || method == "POST"
-            && matches!(
-                path,
-                "/v1/filter/subscriptions" | "/v1/filter/subscriptions/refresh"
-            );
-    is_state_changing_request(method, path) && !locks_later
-}
-
-fn acme_http01() -> &'static Mutex<HashMap<String, String>> {
-    ACME_HTTP01.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn set_acme_http01(token: &str, key_authorization: &str) {
-    acme_http01()
-        .lock_recover()
-        .insert(token.to_string(), key_authorization.to_string());
-}
-
-pub fn clear_acme_http01(token: &str) {
-    acme_http01().lock_recover().remove(token);
-}
-
-#[cfg(feature = "dashboard")]
-const JAVASCRIPT: &str = "application/javascript; charset=utf-8";
-
-/// base.js comes first, since the others extend its classes.
-#[cfg(feature = "dashboard")]
-const APP: &str = concat!(
-    include_str!("../../dashboard/app/base.js"),
-    include_str!("../../dashboard/app/validate.js"),
-    include_str!("../../dashboard/app/language.js"),
-    include_str!("../../dashboard/app/overlays.js"),
-    include_str!("../../dashboard/app/toasts.js"),
-    include_str!("../../dashboard/app/api.js"),
-    include_str!("../../dashboard/app/session.js"),
-    include_str!("../../dashboard/app/stream.js"),
-    include_str!("../../dashboard/app/config.js"),
-    include_str!("../../dashboard/app/rules.js"),
-    include_str!("../../dashboard/app/updates.js"),
-    include_str!("../../dashboard/app/detail.js"),
-    include_str!("../../dashboard/app/views/dashboard.js"),
-    include_str!("../../dashboard/app/views/querylog.js"),
-    include_str!("../../dashboard/app/views/lists.js"),
-    include_str!("../../dashboard/app/views/services.js"),
-    include_str!("../../dashboard/app/views/clients.js"),
-    include_str!("../../dashboard/app/views/upstreams.js"),
-    include_str!("../../dashboard/app/views/encryption.js"),
-    include_str!("../../dashboard/app/views/zones.js"),
-    include_str!("../../dashboard/app/views/dhcp.js"),
-    include_str!("../../dashboard/app/views/explain.js"),
-    include_str!("../../dashboard/app/views/cluster.js"),
-    include_str!("../../dashboard/app/views/operations.js"),
-    include_str!("../../dashboard/app/views/settings.js"),
-    include_str!("../../dashboard/app/views/account.js"),
-    include_str!("../../dashboard/app/views/tokens.js"),
-    include_str!("../../dashboard/app/component.js"),
-);
-
-/// Unauthenticated: browsers request the icon on their own, and a 401 reads as a break-in.
-#[cfg(feature = "dashboard")]
-const PAGE_FILES: &[(&str, &str, &[u8])] = &[
-    (
-        "/",
-        "text/html; charset=utf-8",
-        include_bytes!("../../dashboard/index.html"),
-    ),
-    ("/app.js", JAVASCRIPT, APP.as_bytes()),
-    (
-        "/i18n/en.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/i18n/en.js"),
-    ),
-    (
-        "/i18n/ja.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/i18n/ja.js"),
-    ),
-    (
-        "/i18n/ko.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/i18n/ko.js"),
-    ),
-    (
-        "/i18n/zh.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/i18n/zh.js"),
-    ),
-    (
-        "/react.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/react.js"),
-    ),
-    (
-        "/react-dom.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/react-dom.js"),
-    ),
-    (
-        "/support.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/support.js"),
-    ),
-    (
-        "/favicon.ico",
-        "image/svg+xml",
-        include_bytes!("../../dashboard/favicon.svg"),
-    ),
-];
-#[cfg(not(feature = "dashboard"))]
-const PAGE_FILES: &[(&str, &str, &[u8])] = &[
-    (
-        "/",
-        "text/plain",
-        b"OnetDNS management API is running. The web dashboard is disabled.",
-    ),
-    (
-        "/favicon.ico",
-        "image/svg+xml",
-        include_bytes!("../../dashboard/favicon.svg"),
-    ),
-];
+use crate::api::answer::{
+    change_resp, conflict_resp, counts_resp, json_error, lookup_resp, method_not_allowed,
+    not_found, ok_json, result_resp, status_code, Answer,
+};
+use crate::api::public::public_route;
+use crate::api::request::{
+    control_mutation_lock, is_state_changing_request, requires_control_mutation_lock, Request,
+};
 
 pub(super) fn route(
     method: &str,
@@ -250,90 +98,6 @@ pub(super) fn unauthenticated(
     st.audit
         .record_actor(None, &actor, method, path, &caller.label(), 401);
     Answer::text("401 Unauthorized", "Authentication required")
-}
-
-fn public_route(
-    method: &str,
-    path: &str,
-    auth: &str,
-    session: &str,
-    caller: &Caller,
-    st: &AppState,
-) -> Option<Answer> {
-    if method == "GET" {
-        if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-            let key = acme_http01().lock_recover().get(token).cloned();
-            let answer = key.map_or_else(not_found, |key| ("200 OK", "text/plain", key));
-            return Some(answer.into());
-        }
-        if let Some(&(_, kind, body)) = PAGE_FILES.iter().find(|&&(at, ..)| at == path) {
-            return Some(Answer::new("200 OK", kind, Body::Fixed(body)));
-        }
-    }
-    Some(match (method, path) {
-        ("GET", "/healthz") => Answer::text("200 OK", "ok"),
-        ("GET", "/readyz") if st.readiness.load(std::sync::atomic::Ordering::Acquire) => {
-            Answer::text("200 OK", "ready")
-        }
-        ("GET", "/readyz") => Answer::text("503 Service Unavailable", "not ready"),
-        ("GET", "/openapi.json") => {
-            let document = Body::Fixed(openapi_json().as_bytes());
-            Answer::new("200 OK", "application/json", document)
-        }
-        ("GET", "/v1/auth") => {
-            let token = auth.strip_prefix("Bearer ").unwrap_or("");
-            let body = match st.auth.resolve(token, session) {
-                Some(role) => {
-                    let user = st
-                        .auth
-                        .session_name(session)
-                        .unwrap_or_else(|| bearer_actor(token));
-                    auth_status_body(st, caller, true, role.as_str(), &user)
-                }
-                None => auth_status_body(st, caller, false, "none", ""),
-            };
-            ok_json(body).into()
-        }
-        _ => return None,
-    })
-}
-
-pub(super) struct Request<'a> {
-    pub(super) method: &'a str,
-    pub(super) path: &'a str,
-    pub(super) query: &'a str,
-    session: &'a str,
-    body: &'a str,
-    pub(super) caller: &'a Caller,
-    pub(super) st: &'a AppState,
-}
-
-pub(super) struct Answer {
-    pub(super) status: &'static str,
-    pub(super) ctype: &'static str,
-    pub(super) body: Body<'static>,
-    pub(super) etag: Option<String>,
-}
-
-impl Answer {
-    pub(super) fn new(status: &'static str, ctype: &'static str, body: Body<'static>) -> Self {
-        Self {
-            status,
-            ctype,
-            body,
-            etag: None,
-        }
-    }
-
-    pub(super) fn text(status: &'static str, reason: &'static str) -> Self {
-        Self::new(status, "text/plain", Body::Fixed(reason.as_bytes()))
-    }
-}
-
-impl From<ApiResponse> for Answer {
-    fn from((status, ctype, text): ApiResponse) -> Self {
-        Self::new(status, ctype, Body::Owned(text.into_bytes()))
-    }
 }
 
 fn respond(r: &Request) -> Answer {
@@ -605,88 +369,12 @@ fn system_route(r: &Request) -> Option<ApiResponse> {
     })
 }
 
-pub(super) fn status_code(s: &str) -> u16 {
-    s.split(|c: char| !c.is_ascii_digit())
-        .next()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
-}
-
-pub(super) fn ok_json(body: String) -> ApiResponse {
-    ("200 OK", "application/json", body)
-}
-
-pub(super) fn json_error(status: &'static str, error: &str) -> ApiResponse {
-    (
-        status,
-        "application/json",
-        format!("{{\"error\":{}}}", json::escape(error)),
-    )
-}
-
-fn answer(r: Result<String, String>, failed: &'static str) -> ApiResponse {
-    match r {
-        Ok(body) => ok_json(body),
-        Err(error) => json_error(failed, &error),
-    }
-}
-
-pub(super) fn result_resp(r: Result<String, String>) -> ApiResponse {
-    answer(r, "400 Bad Request")
-}
-
 /// Whoever sent it expects something this version does not do.
 pub(super) fn refuse_unlisted_field(method: &str, path: &str, body: &str) -> Option<ApiResponse> {
     let field = unlisted_field(method, path, body)?;
     Some(result_resp(Err(format!(
         "`{field}` is not a field of this request"
     ))))
-}
-
-pub(super) fn lookup_resp(r: Result<String, String>) -> ApiResponse {
-    answer(r, "404 Not Found")
-}
-
-fn conflict_resp(r: Result<String, String>) -> ApiResponse {
-    answer(r, "409 Conflict")
-}
-
-fn change_resp(r: Result<String, ChangeError>) -> ApiResponse {
-    let error = match r {
-        Ok(body) => return ok_json(body),
-        Err(error) => error,
-    };
-    let status = match error {
-        ChangeError::Invalid(_) => "400 Bad Request",
-        ChangeError::Missing(_) => "404 Not Found",
-        ChangeError::Refused(_) => "409 Conflict",
-        ChangeError::Exists(_) => "412 Precondition Failed",
-        ChangeError::Failed(_) => "500 Internal Server Error",
-    };
-    json_error(status, &error.to_string())
-}
-
-fn counts_resp(r: Result<ListCounts, String>) -> ApiResponse {
-    match r {
-        Ok(c) => ok_json(format!("{{\"block\":{},\"allow\":{}}}", c.block, c.allow)),
-        Err(e) => ("400 Bad Request", "text/plain", e),
-    }
-}
-
-fn not_found() -> ApiResponse {
-    (
-        "404 Not Found",
-        "text/plain",
-        "Requested path not found".to_string(),
-    )
-}
-
-fn method_not_allowed() -> ApiResponse {
-    (
-        "405 Method Not Allowed",
-        "text/plain",
-        "Method not allowed on this path".to_string(),
-    )
 }
 
 fn update_version(body: &str) -> Result<String, String> {

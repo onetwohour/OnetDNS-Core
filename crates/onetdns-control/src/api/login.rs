@@ -4,9 +4,10 @@ use onetdns_core::{json, MutexExt};
 use super::audit::{audit_identity, bearer_actor, login_actor};
 use super::auth::{Refusal, Role, SESSION_ABSOLUTE_TTL_MS};
 use super::caller::Caller;
-use super::http::{session_cookie, Response};
-use super::route::{control_mutation_lock, status_code};
 use super::AppState;
+use crate::api::answer::status_code;
+use crate::api::request::control_mutation_lock;
+use crate::api::response::Response;
 
 fn respond(status: &'static str, body: String) -> Response {
     Response::new(status, "application/json", Body::Owned(body.into_bytes()))
@@ -111,7 +112,7 @@ pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Respon
 
     match st.auth.start_session_for(&name) {
         Some((token, role)) => {
-            let cookie = session_cookie(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
+            let cookie = caller.session_cookie(&token, SESSION_ABSOLUTE_TTL_MS / 1000);
             let resp = format!(
                 "{{\"ok\":true,\"user\":{},\"role\":{}}}",
                 json::escape(&name),
@@ -238,7 +239,7 @@ pub(super) fn handle_login(body: &str, caller: &Caller, st: &AppState) -> Respon
         &peer_s,
         200,
     );
-    let cookie = session_cookie(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
+    let cookie = caller.session_cookie(&token, SESSION_ABSOLUTE_TTL_MS / 1000);
     let resp = format!(
         "{{\"ok\":true,\"user\":{},\"role\":{}}}",
         json::escape(&name),
@@ -269,7 +270,7 @@ pub(super) fn handle_logout<'a>(
     for session in sessions {
         st.auth.logout(session);
     }
-    let clear = session_cookie(caller, "", 0);
+    let clear = caller.session_cookie("", 0);
     respond("200 OK", "{\"ok\":true}".to_string()).with("set-cookie", clear)
 }
 

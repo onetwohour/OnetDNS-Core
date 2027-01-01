@@ -3,9 +3,11 @@ mod ascii;
 mod base32hex;
 mod base64;
 pub mod bounded_map;
+mod change;
 pub mod client;
 mod counter;
 pub mod date;
+pub mod error;
 pub mod flight;
 pub mod fs;
 #[cfg(any(test, feature = "fuzz"))]
@@ -13,9 +15,11 @@ pub mod fuzz;
 mod hex;
 pub mod ipnet;
 pub mod isolation;
+pub mod jobs;
 pub mod json;
 mod key_counts;
 pub mod listen;
+pub mod localtime;
 pub mod lock;
 pub mod log;
 pub mod mac;
@@ -31,6 +35,7 @@ pub mod policy;
 pub mod poll;
 #[cfg(unix)]
 pub mod posix;
+pub mod quota;
 mod readers;
 pub mod rng;
 pub mod rsa;
@@ -39,18 +44,21 @@ pub mod sharded;
 pub mod signal;
 pub mod snapshot;
 pub mod state_line;
-pub mod system_log;
 #[cfg(unix)]
 pub mod talloc;
 pub mod tcp;
 #[cfg(feature = "test-alloc")]
 pub mod test_alloc;
+#[cfg(any(test, feature = "test-process"))]
+pub mod test_process;
 #[cfg(any(test, feature = "test-scratch"))]
 pub mod test_scratch;
 #[cfg(any(test, feature = "test-sockets"))]
 pub mod test_sockets;
 #[cfg(any(test, feature = "test-threads"))]
 pub mod test_threads;
+#[cfg(any(test, feature = "test-time"))]
+pub mod test_time;
 pub mod timers;
 pub mod token;
 pub mod udp;
@@ -67,6 +75,7 @@ pub use base64::{
     from_base64, from_base64url, push_base64, read_base64, read_base64url, to_base64, to_base64url,
 };
 pub use bounded_map::{BoundedMap, Prehashed};
+pub use change::ChangeError;
 pub use client::{
     canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, ClientSource, Transport,
 };
@@ -90,6 +99,11 @@ pub use snapshot::{slot_count, thread_slot, Snapshot, SnapshotCell};
 
 use std::collections::HashMap;
 use std::hash::Hash;
+
+/// Crate names cannot use it: mixed case trips `non_snake_case`.
+pub const PRODUCT_NAME: &str = "OnetDNS";
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const ALLOC_SIZE_CLASSES: [usize; 12] =
     [16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048];

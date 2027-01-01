@@ -1,4 +1,5 @@
 use super::*;
+
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -6,7 +7,8 @@ use std::time::{Duration, Instant};
 use onetdns_core::{MutexExt, Transport};
 use onetdns_proto::RecordType;
 
-use crate::metrics::{channel, PersistOpts, RecorderOpts};
+use crate::action::Action;
+use crate::recording::{channel, PersistOpts, RecorderOpts};
 
 fn process_stat_values(
     client: &ClientNet,
@@ -15,13 +17,8 @@ fn process_stat_values(
     top: &Arc<Mutex<TopCounters>>,
 ) {
     let name = name.map(Name::to_ascii_lower_name);
-    let mut t = top.lock_recover();
-    process_stat_values_locked(
-        client,
-        name.as_deref().map(Name::as_uncompressed_wire),
-        blocked_action,
-        &mut t,
-    );
+    let name = name.as_deref().map(Name::as_uncompressed_wire);
+    top.lock_recover().count(client, name, blocked_action);
 }
 
 #[test]
@@ -49,12 +46,7 @@ fn bench_stat_top_batch_lock() {
         for _ in 0..BATCHES {
             let mut top = top.lock_recover();
             for _ in 0..PER_BATCH {
-                process_stat_values_locked(
-                    &client,
-                    Some(name.as_uncompressed_wire()),
-                    false,
-                    &mut top,
-                );
+                top.count(&client, Some(name.as_uncompressed_wire()), false);
             }
         }
         std::hint::black_box(top);

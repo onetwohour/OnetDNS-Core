@@ -1,11 +1,12 @@
+use onetdns_control::controls::Dhcp;
+use onetdns_core::ChangeError;
+use onetdns_edge::dhcp::LeasePool;
+
 use super::*;
 use crate::edge::{
     apply_lease_sync, apply_static_add, apply_static_remove, write_leases,
     write_static_reservations,
 };
-use onetdns_control::controls::Dhcp;
-use onetdns_control::ChangeError;
-use onetdns_edge::dhcp::LeasePool;
 
 impl ControlDeps {
     fn dhcp_pool(&self) -> Result<Arc<Mutex<LeasePool>>, String> {

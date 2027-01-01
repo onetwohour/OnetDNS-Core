@@ -8,7 +8,7 @@ use onetdns_proto::{ede_code, Message, Record, RecordType, ResponseCode};
 use super::{Call, Completion, Key, Reactor, Root, Session, SessionEnd, Slot, SlotKind, Wait};
 use crate::alias::{alias_hop, AliasHop};
 use crate::keys::FetchedKeys;
-use crate::resolve::{NameServers, Resolved};
+use crate::reactor::{NameServers, Resolved};
 use crate::response::{sanitize_terminal_response, Terminal};
 use crate::trace::rtrace;
 use crate::validate::{bogus_servfail, SecurityStatus, Validated};

@@ -1,12 +1,12 @@
-use super::*;
-use crate::config::{
-    config_changed_keys, config_status_json, normalize_config_for_comparison, saved_config_etag,
-    service_restart_keys, write_saved_config, ConfigApplyMode, SavedText,
-};
 use onetdns_control::controls::Settings;
 use onetdns_control::FilterApply;
 use onetdns_core::json::{Field, Json};
 
+use super::*;
+use crate::apply::{
+    config_changed_keys, config_status_json, normalize_config_for_comparison, saved_config_etag,
+    service_restart_keys, write_saved_config, ConfigApplyMode, SavedText,
+};
 use crate::config::edit::{
     edit_config_keys, json_to_toml_literal, materialize_mode_acl_patch, merge_config_snippet,
     validate_config_patch_values,
@@ -19,7 +19,7 @@ impl Settings for ControlDeps {
         let merged = merge_config_snippet(&current, toml)?;
         let cfg = onetdns_config::Config::from_toml_str(&merged).map_err(|e| e.to_string())?;
         runtime_preflight(&cfg)?;
-        crate::zones::check_zone_files(&cfg)
+        onetdns_zones::check_zone_files(&cfg)
     }
 
     fn config_diff(&self, proposed: &str) -> Result<String, String> {
@@ -74,7 +74,7 @@ impl Settings for ControlDeps {
             "{{\"count\":{},\"keys\":{},\"hot_reload_keys\":{},\"fields\":{},\"note\":\"Settings in hot_reload_keys apply without restarting the DNS service.\"}}",
             onetdns_config::KEYS.len(),
             strings(keys()),
-            strings(keys().filter(|key| keys::is_hot(key))),
+            strings(keys().filter(|key| effects::is_hot(key))),
             onetdns_config::schema::Schema
         )
     }

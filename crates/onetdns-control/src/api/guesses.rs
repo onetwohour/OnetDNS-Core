@@ -28,7 +28,7 @@ struct Tables {
 }
 
 #[derive(Default)]
-struct Tally {
+pub struct Tally {
     failures: u8,
     known: Vec<[u8; 32]>,
 }

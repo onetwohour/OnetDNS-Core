@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Share};
-use onetdns_core::test_alloc::kept;
+use onetdns_core::test_alloc::{kept, kept_blocks};
 use onetdns_core::{BlockResponse, ClientInfo, RewriteTarget};
 use onetdns_proto::{RData, RecordType};
 
@@ -66,7 +66,7 @@ type Build = fn(&[String]) -> BlockEngine;
 
 fn assert_counts_the_most_it_holds(cases: &[(Build, &str, f64)]) {
     for (build, rule, most) in cases {
-        let empty = kept(|| build(&[]));
+        let empty = [kept(|| build(&[])), kept_blocks(|| build(&[]))];
         for count in [1, 1 << 10] {
             let names = branching_names(count).zip(0..);
             let rules = names.map(|(name, n)| {
@@ -75,10 +75,11 @@ fn assert_counts_the_most_it_holds(cases: &[(Build, &str, f64)]) {
             });
             let rules: Vec<_> = rules.collect();
             let counted = build(&rules).held();
-            let kept = kept(|| build(&rules)) - empty;
+            let kept = kept(|| build(&rules)) - empty[0];
+            let blocks = kept_blocks(|| build(&rules)) - empty[1];
             assert!(
-                kept <= counted && (count == 1 || counted as f64 <= most * kept as f64),
-                "{rule:?} {count}: {counted} 바이트로 셌지만 {kept} 바이트를 쥡니다"
+                kept <= counted && (count == 1 || counted as f64 <= most * blocks as f64),
+                "{rule:?} {count}: {counted} 바이트로 셌지만 {kept} 바이트를 {blocks} 바이트에 쥡니다"
             );
         }
     }
@@ -107,19 +108,19 @@ fn an_engine_counts_the_most_that_its_rules_hold() {
         (list, "||HOST^", 1.1),
         (list, "@@||HOST^$important", 1.1),
         (list, "||HOST^$dnstype=A", 1.1),
-        (list, "||HOST^$client=192.0.2.1", 4.0),
-        (list, "/^x?HOST$/$client=~kids", 3.0),
-        (list, "||HOST^$dnsrewrite=192.0.2.1", 1.6),
-        (list, "@@||HOST^$dnsrewrite=192.0.2.1", 2.0),
-        (list, "/^x?HOST$/", 2.1),
+        (list, "||HOST^$client=192.0.2.1", 3.4),
+        (list, "/^x?HOST$/$client=~kids", 2.5),
+        (list, "||HOST^$dnsrewrite=192.0.2.1", 1.3),
+        (list, "@@||HOST^$dnsrewrite=192.0.2.1", 1.6),
+        (list, "/^x?HOST$/", 1.8),
         (rpz, "HOST CNAME .", 1.1),
-        (rpz, "HOST CNAME walled.HOST.", 1.4),
+        (rpz, "HOST CNAME walled.HOST.", 1.1),
         (rpz, "HOST.rpz-nsdname CNAME .", 1.1),
-        (rpz, "32.BYTES.0.10.rpz-ip CNAME .", 1.7),
-        (rpz, "32.BYTES.0.10.rpz-nsip CNAME .", 1.7),
-        (rpz, "32.BYTES.0.10.rpz-client-ip CNAME .", 1.7),
-        (sources, "HOST", 1.5),
-        (modifiers, "HOST", 1.5),
+        (rpz, "32.BYTES.0.10.rpz-ip CNAME .", 1.4),
+        (rpz, "32.BYTES.0.10.rpz-nsip CNAME .", 1.4),
+        (rpz, "32.BYTES.0.10.rpz-client-ip CNAME .", 1.4),
+        (sources, "HOST", 1.1),
+        (modifiers, "HOST", 1.2),
     ]);
 }
 
@@ -140,11 +141,11 @@ fn an_engine_counts_the_most_that_its_clients_hold() {
         BlockEngine::empty(BlockResponse::NxDomain).with_clients(policies.collect())
     };
     assert_counts_the_most_it_holds(&[
-        (|nets| one(nets, &[], &[], &[]), "10.0.BYTES/32", 2.8),
-        (|ids| one(&[], ids, &[], &[]), "HOST", 2.5),
-        (|tags| one(&[], &[], tags, &[]), "HOST", 1.6),
+        (|nets| one(nets, &[], &[], &[]), "10.0.BYTES/32", 2.7),
+        (|ids| one(&[], ids, &[], &[]), "HOST", 1.7),
+        (|tags| one(&[], &[], tags, &[]), "HOST", 1.1),
         (|names| one(&[], &[], &[], names), "HOST", 1.1),
-        (many, "HOST", 2.5),
+        (many, "HOST", 1.8),
     ]);
 }
 
@@ -171,18 +172,18 @@ fn an_engine_counts_the_most_that_its_local_zones_hold() {
         RewriteTarget::Records(vec![RData::Txt(vec![vec![b'x'; 255]; 4])])
     }
     assert_counts_the_most_it_holds(&[
-        (|names| acting(names, &LocalZoneAction::Refuse), "HOST", 2.4),
+        (|names| acting(names, &LocalZoneAction::Refuse), "HOST", 2.2),
         (
             |names| acting(names, &LocalZoneAction::Rewrite(long_text())),
             "HOST",
-            1.5,
+            1.3,
         ),
-        (|names| listing(names, &address()), "www.HOST", 2.2),
-        (|names| listing(names, &long_text()), "www.HOST", 1.3),
+        (|names| listing(names, &address()), "www.HOST", 1.7),
+        (|names| listing(names, &long_text()), "www.HOST", 1.2),
         (
             |names| listing(names, &address()),
             "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.HOST",
-            2.2,
+            1.6,
         ),
     ]);
 }

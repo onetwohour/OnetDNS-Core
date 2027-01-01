@@ -1,6 +1,6 @@
 //! The layer list is pinned on purpose, not computed.
 
-const CHAIN_RS: &str = include_str!("../src/resolver/chain.rs");
+const CHAIN_RS: &str = include_str!("../../crates/onetdns-resolver/src/chain.rs");
 const HOT_APPLY_RS: &str = include_str!("../src/generation/hot_apply.rs");
 
 #[test]

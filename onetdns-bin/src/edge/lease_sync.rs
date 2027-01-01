@@ -1,18 +1,16 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_config::restart::RestartHook;
 use onetdns_config::Config;
-use onetdns_control::ChangeError;
+use onetdns_core::jobs::JobGroup;
 use onetdns_core::json::{self, Json};
 use onetdns_core::mac::{parse_mac, MacText};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::SUSPECT_AFTER;
-use onetdns_core::MutexExt;
+use onetdns_core::{ChangeError, MutexExt};
 use onetdns_edge::dhcp;
 use onetdns_http::json_of;
-
-use crate::config::RestartHook;
-use crate::threads::JobGroup;
 
 fn spawn_lease_sync(
     pool: Arc<Mutex<dhcp::LeasePool>>,

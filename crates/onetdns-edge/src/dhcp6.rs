@@ -1,3 +1,4 @@
+mod binding;
 mod message;
 mod pool;
 mod reply;

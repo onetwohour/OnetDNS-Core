@@ -1,11 +1,12 @@
 use std::net::IpAddr;
 
 use onetdns_core::mac::parse_mac;
+use onetdns_core::BlockResponse;
 
-use super::choices::BlockResponseKind;
-use super::entries::LocalZoneKind;
-use super::formats::{normalized_dns_name, valid_dns_name};
-use super::load::ConfigError;
+use crate::choices::BlockResponseKind;
+use crate::entries::LocalZoneKind;
+use crate::error::ConfigError;
+use crate::formats::{normalized_dns_name, valid_dns_name};
 use crate::keys::Config;
 
 impl Config {
@@ -25,7 +26,7 @@ impl Config {
     fn check_dynamic_records(&self) -> Result<(), ConfigError> {
         let mut records = std::collections::HashSet::new();
         for (index, record) in self.dynamic_records.iter().enumerate() {
-            let key = super::configured_name_key(&record.name).ok_or_else(|| {
+            let key = crate::formats::configured_name_key(&record.name).ok_or_else(|| {
                 ConfigError::Invalid(format!(
                     "dynamic_records[{index}].name is not a valid DNS name"
                 ))
@@ -37,6 +38,18 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    pub fn blocked_answer(&self) -> BlockResponse {
+        match self.block_response {
+            BlockResponseKind::Nxdomain => BlockResponse::NxDomain,
+            BlockResponseKind::ZeroIp => BlockResponse::ZeroIp,
+            BlockResponseKind::Refused => BlockResponse::Refused,
+            BlockResponseKind::Custom => BlockResponse::Custom {
+                v4: self.block_ipv4,
+                v6: self.block_ipv6,
+            },
+        }
     }
 
     pub(super) fn check_filtering(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {

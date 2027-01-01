@@ -1,9 +1,12 @@
 use super::*;
+
 use std::net::Shutdown;
+
+use onetdns_core::MutexExt;
+use onetdns_http2::ObliviousMedia;
 
 use crate::reactor::Relayed;
 use crate::testing::relay::{reversed, target, LIMIT};
-use onetdns_core::MutexExt;
 
 #[test]
 fn a_connection_its_server_closed_is_not_taken_from_the_pool() {

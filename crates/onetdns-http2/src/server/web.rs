@@ -5,8 +5,9 @@ use onetdns_core::memory::{Body, Budget};
 
 use super::oblivious::{ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
 use super::target::{get_dns_param, match_doh_path, path_of};
-use super::{find_sub, AppResponse, HttpReply, Media, STATUS_BAD_GATEWAY};
+use super::{find_sub, AppResponse, HttpReply, STATUS_BAD_GATEWAY};
 use crate::line::{Kind, Line, Method};
+use crate::media::Media;
 use crate::{scratch, Fields};
 
 pub trait Web {

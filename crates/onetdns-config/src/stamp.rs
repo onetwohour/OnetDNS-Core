@@ -26,7 +26,7 @@ pub fn dnscrypt_upstream(text: &str) -> Option<DnscryptUpstream> {
     let public_key = take_lp(&mut rest)?.try_into().ok()?;
     let provider_name = std::str::from_utf8(take_lp(&mut rest)?)
         .ok()
-        .filter(|name| crate::settings::valid_dns_name(name))?
+        .filter(|name| crate::formats::valid_dns_name(name))?
         .trim_end_matches('.')
         .to_string();
     Some(DnscryptUpstream {

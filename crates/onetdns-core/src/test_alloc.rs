@@ -2,9 +2,15 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::LocalKey;
 
 use onetdns_proto::heap_block;
+
+use crate::memory::{Budget, Share};
+
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Blocks from other threads can make it negative.
@@ -16,6 +22,9 @@ thread_local! {
 
 // A layout's size never exceeds isize::MAX.
 fn hold(bytes: usize) {
+    if !INSTALLED.load(Ordering::Relaxed) {
+        INSTALLED.store(true, Ordering::Relaxed);
+    }
     let held = HELD.get() + bytes as isize;
     HELD.set(held);
     IN_BLOCKS.set(IN_BLOCKS.get() + heap_block(bytes) as isize);
@@ -67,16 +76,22 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     }
 }
 
+fn read<T: Copy>(count: &'static LocalKey<Cell<T>>) -> T {
+    let installed = INSTALLED.load(Ordering::Relaxed);
+    assert!(installed, "this binary has no counting allocator");
+    count.get()
+}
+
 pub fn held() -> isize {
-    HELD.get()
+    read(&HELD)
 }
 
 pub fn allocations() -> u64 {
-    ALLOCATIONS.get()
+    read(&ALLOCATIONS)
 }
 
 pub fn peak<T>(run: impl FnOnce() -> T) -> usize {
-    let before = HELD.get();
+    let before = held();
     PEAK.set(before);
     let result = run();
     let peak = PEAK.get() - before;
@@ -93,9 +108,15 @@ pub fn kept_blocks<T>(run: impl FnOnce() -> T) -> usize {
 }
 
 fn grown<T>(held: &'static LocalKey<Cell<isize>>, run: impl FnOnce() -> T) -> usize {
-    let before = held.get();
+    let before = read(held);
     let result = run();
     let kept = held.get() - before;
     drop(result);
     usize::try_from(kept).unwrap_or(0)
+}
+
+pub fn room(bytes: usize) -> Share {
+    let room = Share::new(Arc::new(Budget::firm(bytes)));
+    assert!(room.resize(0, bytes));
+    room
 }

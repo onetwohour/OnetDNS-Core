@@ -1,0 +1,40 @@
+[package]
+name = "onetdns-resolver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+testing = [
+    "onetdns-core/test-alloc",
+    "onetdns-core/test-sockets",
+    "onetdns-core/test-time",
+]
+
+[dependencies]
+hmac.workspace = true
+onetdns-authority.workspace = true
+onetdns-config.workspace = true
+onetdns-core.workspace = true
+onetdns-dnssec.workspace = true
+onetdns-edge.workspace = true
+onetdns-filter.workspace = true
+onetdns-forward.workspace = true
+onetdns-http.workspace = true
+onetdns-proto.workspace = true
+onetdns-recurse.workspace = true
+onetdns-runtime.workspace = true
+onetdns-security.workspace = true
+onetdns-tls.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["fuzz", "test-alloc", "test-process", "test-scratch", "test-sockets", "test-threads", "test-time"] }
+
+[lints]
+workspace = true

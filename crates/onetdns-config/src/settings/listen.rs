@@ -1,10 +1,10 @@
 use std::net::SocketAddr;
 
-use super::formats::{advertisable_doh_path, valid_dns_name, valid_doh_path};
 use super::invalid;
-use super::load::ConfigError;
-use super::upstream::valid_upstream_spec;
+use crate::error::ConfigError;
+use crate::formats::{advertisable_doh_path, valid_dns_name, valid_doh_path};
 use crate::keys::Config;
+use crate::url::valid_upstream_spec;
 
 impl Config {
     pub(super) fn check_listen(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {

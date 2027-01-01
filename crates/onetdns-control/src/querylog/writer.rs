@@ -4,18 +4,14 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use onetdns_core::memory::{Budget, Buffer, Holder, Share};
+use onetdns_core::memory::{Budget, Buffer, Share};
 use onetdns_core::{unix_now_us, MutexExt, Snapshot, SnapshotCell};
 
 use super::store::{Catalog, Limits, Store};
-use crate::metrics::{AnonymizePrefixes, Metrics};
+use crate::anonymize::AnonymizePrefixes;
+use crate::metrics::Metrics;
 
-/// Queries add these as fast as they arrive, and only a disk takes them.
-pub(crate) fn waiting() -> Arc<Budget> {
-    Holder::QueryLogWrites.budget().clone()
-}
-
-pub(crate) struct DiskLog {
+pub struct DiskLog {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
     catalog: Arc<SnapshotCell<Catalog>>,

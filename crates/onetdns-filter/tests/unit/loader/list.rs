@@ -804,7 +804,7 @@ fn of_subscriptions_that_do_not_fit_together_the_largest_is_named() {
     };
     let lists = few + many + few;
     for (order, largest) in [([&*large, &*small], 0), ([&*small, &*large], 1)] {
-        assert_eq!(load(&small, order, 2 * lists), Ok(550));
+        assert_eq!(load(&small, order, usize::MAX), Ok(550));
         for too_little in [lists, lists - 1] {
             assert_eq!(load(&small, order, too_little), Err(Some(largest)));
         }

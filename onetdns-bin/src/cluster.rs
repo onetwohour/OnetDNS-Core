@@ -8,25 +8,24 @@ use onetdns_cluster::transport::{
     ApplyError, Peer, ProposalError, RaftHandle, RaftServer, StateMachine,
 };
 use onetdns_cluster::{RaftNode, VoterChange};
-use onetdns_config::{Config, RaftPeer};
-use onetdns_control::ChangeError;
+use onetdns_config::write_lock::{config_write_lock, ConfigWriteGuard};
+use onetdns_config::{effects, Config, RaftPeer};
 use onetdns_core::json::{self, escape, nullable, Field, Json};
 use onetdns_core::memory::{Holder, Share};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::INITIAL_TIMEOUT;
-use onetdns_core::{to_hex, MutexExt};
+use onetdns_core::{to_hex, ChangeError, MutexExt};
 use sha2::{Digest, Sha256};
 
+use crate::apply::{
+    apply_config_edit_smart_locked, changed_config_keys, ConfigApplyMode, EditOrigin,
+    HotConfigApply,
+};
 use crate::config::edit::{
     copy_config_keys, edit_config_keys, json_to_raft_toml_literal, materialize_mode_acl_patch,
     toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
 };
-use crate::config::keys;
-use crate::config::{
-    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, write_config_text,
-    ConfigApplyMode, ConfigWriteGuard, EditOrigin, HotConfigApply,
-};
-use crate::generation::ConfigTextSlot;
+use crate::config::{write_config_text, ConfigTextSlot};
 
 #[derive(Clone, PartialEq, Eq)]
 struct RaftRuntimeIdentity {
@@ -73,7 +72,7 @@ impl RaftRuntimeIdentity {
         let node = RaftNode::new_persistent(
             self.node_id,
             self.peers.keys().copied().collect(),
-            onetdns_cluster::Config::new(state_bytes),
+            onetdns_cluster::Config::new(state_bytes, onetdns_cluster::PART_BYTES),
             self.state_path.clone(),
         )
         .map_err(|error| {
@@ -419,7 +418,7 @@ fn serve_raft(
     let listener = onetdns_core::listen::tcp(listen)
         .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
     let server = RaftServer {
-        version: crate::update::VERSION,
+        version: onetdns_core::VERSION,
         listener,
         peers: identity.peers.clone(),
         node,
@@ -461,12 +460,12 @@ pub(crate) fn raft_restart(
 /// Replicating per-node settings would give every node the same secret.
 fn validate_raft_patch_scope(patch: &[Field]) -> Result<(), String> {
     for (key, _) in patch {
-        if keys::node_local(key) {
+        if effects::node_local(key) {
             return Err(format!(
                 "{key} is a per-node setting and cannot be replicated through Raft; set it on each node"
             ));
         }
-        if !keys::shared(key) {
+        if !effects::shared(key) {
             return Err(format!("{key:?} is not a setting the cluster shares"));
         }
     }
@@ -488,12 +487,12 @@ fn cluster_follower_must_reject(path: &str, body: &str) -> bool {
         | "/v1/upstreams"
         | "/v1/config/rollback" => true,
         "/v1/config/set" => match json::parse(body) {
-            Ok(Json::Obj(fields)) => fields.iter().any(|(key, _)| !keys::node_local(key)),
+            Ok(Json::Obj(fields)) => fields.iter().any(|(key, _)| !effects::node_local(key)),
             _ => false,
         },
         "/v1/config/apply" => match onetdns_config::toml::parse(body) {
             Ok(onetdns_config::toml::Value::Table(fields)) => {
-                fields.keys().any(|key| !keys::node_local(key))
+                fields.keys().any(|key| !effects::node_local(key))
             }
             _ => false,
         },
@@ -526,7 +525,7 @@ fn cluster_not_leader_message(leader: Option<u64>) -> String {
 fn cluster_config_changes(before: &str, after: &str) -> Result<Vec<Field<'static>>, String> {
     let keys: Vec<String> = changed_config_keys(before, after)?
         .into_iter()
-        .filter(|key| !keys::node_local(key))
+        .filter(|key| !effects::node_local(key))
         .collect();
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -647,7 +646,7 @@ impl RequestRecord {
     /// The text holds secrets.
     fn record(config: &std::path::Path, before: &str) -> Result<Self, String> {
         let path = Self::path(config);
-        crate::atomic_file::atomic_write_private(&path, before.as_bytes()).map_err(|error| {
+        onetdns_core::fs::atomic_write_private(&path, before.as_bytes()).map_err(|error| {
             format!(
                 "Could not record the configuration before the request in {}: {error}",
                 path.display()
@@ -940,7 +939,7 @@ pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
     let _proposal = cluster_proposal_lock().lock_recover();
     Ok(handle.propose(&command, |entry| {
         let (config, snapshot_bytes) = context.after(entry)?;
-        crate::config::preflight::runtime_preflight(&config)
+        crate::apply::preflight::runtime_preflight(&config)
             .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
         Ok(snapshot_bytes)
     })?)
@@ -1031,7 +1030,7 @@ pub(crate) fn standalone_cluster_status_json(backend: &str, listeners: usize) ->
         "standalone",
         backend,
         listeners,
-        Some(crate::update::VERSION),
+        Some(onetdns_core::VERSION),
         "",
     )
 }
@@ -1094,7 +1093,7 @@ pub(crate) fn peer_cluster_status_json(
         "member",
         backend,
         listeners,
-        Some(crate::update::VERSION),
+        Some(onetdns_core::VERSION),
         &items.join(","),
     )
 }

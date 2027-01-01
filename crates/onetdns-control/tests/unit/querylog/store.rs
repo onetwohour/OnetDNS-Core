@@ -1,14 +1,17 @@
 use super::*;
-use crate::metrics::Action;
-use crate::querylog::record::{encode, Entry, EventDiag, Rcode};
-use crate::querylog::testing::give_later_action;
-use crate::querylog::LogQuery;
+
+use std::str::FromStr;
+use std::time::Instant;
+
 use onetdns_core::ipnet::IpNet;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::Transport;
 use onetdns_proto::{Name, RecordType};
-use std::str::FromStr;
-use std::time::Instant;
+
+use crate::action::Action;
+use crate::querylog::record::{encode, Entry, EventDiag, Rcode};
+use crate::querylog::testing::give_later_action;
+use crate::querylog::LogQuery;
 
 const T0: u64 = 1_700_000_000_000_000;
 const DAY_US: u64 = 86_400_000_000;

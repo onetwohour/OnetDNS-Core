@@ -5,11 +5,13 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{ClientSource, Transport};
-use onetdns_proto::name::MAX_NAME_LEN;
-use onetdns_proto::walk::{record_at, skip_questions, WireRecord};
+use onetdns_proto::labels::MAX_NAME_LEN;
+use onetdns_proto::rdata::WireRecord;
+use onetdns_proto::walk::{record_at, skip_questions};
 use onetdns_proto::{write_lower_labels, Name, RData, Reader, Record, RecordType};
 
-use crate::metrics::{Action, AnonymizePrefixes};
+use crate::action::Action;
+use crate::anonymize::AnonymizePrefixes;
 
 pub(crate) const HEADER_LEN: usize = 40;
 const MAX_RECORD: usize = u16::MAX as usize;
@@ -197,6 +199,7 @@ pub struct EventDiag<'a> {
     pub profile: Option<(&'a str, ClientSource)>,
     pub flags: u16,
     pub response_size: u16,
+    pub cache_lookups_and_hits: (u64, u64),
 }
 
 pub(crate) struct Entry<'a> {

@@ -8,9 +8,10 @@ use super::caller::{control_caller, Caller, HostRejection};
 use super::controls::FilterApply;
 use super::failures::record_control_error;
 use super::head::{session_cookies, Head};
-use super::http::{bad_request, overloaded, too_large, ConnInfo, Halt};
 use super::precondition::IfMatch;
 use super::AppState;
+use crate::api::caller::ConnInfo;
+use crate::api::halt::{bad_request, overloaded, too_large, Halt};
 
 pub fn request_budget() -> Arc<Budget> {
     Holder::ControlRequests.budget().clone()
@@ -222,7 +223,7 @@ fn identify(head: &Head, conn: ConnInfo, st: &AppState) -> Result<(Caller, Strin
         return bad_request("Transfer-Encoding requests are not supported");
     }
     let session = select_session_cookie(
-        session_cookies(&head.cookie, caller.session_cookie()),
+        session_cookies(&head.cookie, caller.cookie_name()),
         &st.auth,
     );
     let by_cookie = !session.is_empty() && head.bearer().is_empty();

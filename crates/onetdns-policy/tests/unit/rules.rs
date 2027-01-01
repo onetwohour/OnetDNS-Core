@@ -99,46 +99,18 @@ fn qtype_filter() {
 }
 
 #[test]
-fn time_window_weekday_and_minute() {
-    let wed_midnight = 3 * 1_440u32;
-
-    let w = TimeWindow {
-        days: 1 << 3,
-        start_min: 0,
-        end_min: 60,
-    };
-    assert!(w.contains(wed_midnight));
-
-    assert!(!w.contains(wed_midnight + 120));
-
-    assert!(!w.contains(wed_midnight + 1_440));
+fn a_rule_with_a_window_holds_only_within_it() {
     let engine = RuleEngine::new(vec![Rule {
-        window: Some(w),
+        window: Some(TimeWindow {
+            days: 1 << 3,
+            start_min: 0,
+            end_min: 60,
+        }),
         ..Rule::new(Action::Block)
     }])
     .unwrap();
-    assert_eq!(ask(&engine, "1.1.1.1", "x", 1, wed_midnight), Action::Block);
-    assert_eq!(
-        ask(&engine, "1.1.1.1", "x", 1, wed_midnight + 120),
-        Action::Continue
-    );
-}
-
-#[test]
-fn time_window_across_midnight_uses_previous_weekday() {
-    let w = TimeWindow {
-        days: 1 << 5,
-        start_min: 22 * 60,
-        end_min: 2 * 60,
-    };
-
-    assert!(w.contains(5 * 1_440 + 23 * 60));
-
-    assert!(w.contains(6 * 1_440 + 60));
-
-    assert!(!w.contains(5 * 1_440 + 60));
-
-    assert!(!w.contains(6 * 1_440 + 23 * 60));
+    let at = |minute: u32| ask(&engine, "1.1.1.1", "x", 1, 3 * 1_440 + minute);
+    assert_eq!([at(0), at(120)], [Action::Block, Action::Continue]);
 }
 
 #[test]

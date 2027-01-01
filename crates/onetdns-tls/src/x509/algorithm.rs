@@ -2,17 +2,18 @@ use onetdns_core::ml_dsa::{self, MlDsa44, MlDsa65, MlDsa87, ParameterSet};
 
 use crate::der::{self, Der};
 use crate::msg::consts;
+use crate::signature::rsa_public_key_components;
 use crate::TlsError;
 
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_X25519: &[u8] = &[0x2b, 0x65, 0x6e];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 /// The curve comes as a parameter.
-pub(super) const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-pub(super) const OID_EC_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+pub(crate) const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+pub(crate) const OID_EC_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_EC_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
-pub(super) const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+pub(crate) const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const OID_SHA256_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_SHA384_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
@@ -113,49 +114,6 @@ pub(super) fn public_key_encoding_valid(algorithm: PublicKeyAlgorithm, key: &[u8
             rsa_public_key_components(key).is_ok()
         }
     }
-}
-
-/// Only canonical forms, or one key could have several fingerprints.
-pub(crate) fn rsa_public_key_components(key: &[u8]) -> Result<(&[u8], &[u8]), TlsError> {
-    fn positive_integer(raw: &[u8]) -> Result<&[u8], TlsError> {
-        let (&first, rest) = raw.split_first().ok_or(TlsError::BadCert)?;
-        if first == 0 {
-            let (&next, _) = rest.split_first().ok_or(TlsError::BadCert)?;
-            if next & 0x80 == 0 {
-                return Err(TlsError::BadCert);
-            }
-            Ok(rest)
-        } else if first & 0x80 != 0 {
-            Err(TlsError::BadCert)
-        } else {
-            Ok(raw)
-        }
-    }
-
-    let mut outer = Der::new(key);
-    let mut sequence = Der::new(outer.expect(der::SEQUENCE)?);
-    if !outer.is_empty() {
-        return Err(TlsError::BadCert);
-    }
-    let modulus = positive_integer(sequence.expect(der::INTEGER)?)?;
-    let exponent = positive_integer(sequence.expect(der::INTEGER)?)?;
-    if !sequence.is_empty()
-        || modulus.len() < 256
-        || modulus.len() > 1024
-        || (modulus.len() == 256 && modulus[0] & 0x80 == 0)
-        || modulus.last().is_none_or(|byte| byte & 1 == 0)
-        || exponent.len() > 5
-    {
-        return Err(TlsError::BadCert);
-    }
-    let exponent_value = exponent
-        .iter()
-        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
-    // 3 is still used by older roots such as Go Daddy Class 2.
-    if !(3..=(1u64 << 33) - 1).contains(&exponent_value) || exponent_value & 1 == 0 {
-        return Err(TlsError::BadCert);
-    }
-    Ok((modulus, exponent))
 }
 
 pub fn scheme_from_sig_algid(algid: &[u8]) -> Result<u16, TlsError> {

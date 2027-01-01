@@ -5,8 +5,8 @@ use onetdns_core::{FilterVerdict, RewriteTarget};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::RData;
 
-use crate::engine::{DomainSet, RpzAction, RpzNames, KEY_MAX};
-use crate::names::{reversed, shared, KeySort, MapBuilder, Run};
+use crate::engine::{DomainSet, RpzAction, RpzNames};
+use crate::names::{reversed, shared, KeySort, MapBuilder, Run, KEY_MAX};
 
 /// What one message carries: 16 bytes an A record with a compressed owner, and the header.
 const MAX_OWNER_RECORDS: usize = (MAX_DNS_WIRE_LEN - 12) / 16;

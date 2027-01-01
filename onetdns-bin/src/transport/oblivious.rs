@@ -1,14 +1,17 @@
 use std::net::SocketAddr;
 
+use onetdns_config::Config;
 use onetdns_forward::odoh::{self, OdohError, TargetKey};
 use onetdns_forward::ohttp::{self, GatewayError, GatewayKey};
 use onetdns_http2::{bhttp, AppResponse, HttpReply, Oblivious, ObliviousMedia};
 use onetdns_proto::{Message, ResponseCode};
+use onetdns_resolver::answer::error_resp;
 use onetdns_runtime::{observe, Relay, RelayTo};
+use onetdns_server::Relays;
 use zeroize::Zeroizing;
 
-use super::http::http_freshness_secs;
-use crate::native::{error_resp, Relays};
+use super::freshness::http_freshness_secs;
+use crate::transport::key_file;
 
 #[derive(Default)]
 pub(super) struct ObliviousDoh {
@@ -159,6 +162,61 @@ pub(super) fn refused_unless_query(dns: &[u8]) -> Option<Result<Vec<u8>, &'stati
         let refused = error_resp(&request, ResponseCode::Refused).try_encode();
         refused.map_err(|_| "400")
     })
+}
+
+/// Clients and relays cache its public half, so it must not change on restart.
+fn load_or_create_hpke_key(
+    config_path: Option<&std::path::Path>,
+    file_name: &str,
+    key: &str,
+) -> Result<onetdns_tls::hpke::PrivateKey, String> {
+    let seed = key_file::load_or_create(config_path, file_name, key)?;
+    Ok(onetdns_tls::hpke::PrivateKey::from_bytes(&seed))
+}
+
+fn load_or_create_odoh_target(config_path: Option<&std::path::Path>) -> Result<TargetKey, String> {
+    let target = TargetKey::new(load_or_create_hpke_key(
+        config_path,
+        "odoh-target.key",
+        "Oblivious DoH target",
+    )?);
+    onetdns_core::info!(event = "odoh.target_key_loaded",
+        public_key = %onetdns_core::to_hex(&target.public_key()),
+        "Loaded the Oblivious DoH target key"
+    );
+    Ok(target)
+}
+
+fn load_or_create_ohttp_gateway(
+    config_path: Option<&std::path::Path>,
+) -> Result<GatewayKey, String> {
+    let gateway = GatewayKey::new(load_or_create_hpke_key(
+        config_path,
+        "ohttp-gateway.key",
+        "Oblivious HTTP gateway",
+    )?);
+    onetdns_core::info!(event = "ohttp.gateway_key_loaded",
+        public_key = %onetdns_core::to_hex(&gateway.public_key()),
+        "Loaded the Oblivious HTTP gateway key"
+    );
+    Ok(gateway)
+}
+
+pub(super) fn open_oblivious(
+    cfg: &Config,
+    config_path: Option<&std::path::Path>,
+) -> Result<ObliviousDoh, String> {
+    let target = if cfg.odoh_target {
+        Some(load_or_create_odoh_target(config_path)?)
+    } else {
+        None
+    };
+    let gateway = if cfg.ohttp_gateway {
+        Some(load_or_create_ohttp_gateway(config_path)?)
+    } else {
+        None
+    };
+    Ok(ObliviousDoh { target, gateway })
 }
 
 #[cfg(test)]

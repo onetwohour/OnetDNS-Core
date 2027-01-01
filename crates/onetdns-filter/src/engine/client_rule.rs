@@ -5,9 +5,9 @@ use onetdns_core::memory::{map_entry_bytes, queue_entry_bytes};
 use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, IpNet, NetIndex};
 use onetdns_proto::{heap_block, RecordType};
 
-use super::name::{covers, suffixes};
 use super::rewrite::RewriteValue;
 use super::typed::TypeSet;
+use crate::names::{covers, suffixes};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ClientCond {

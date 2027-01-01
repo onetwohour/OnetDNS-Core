@@ -143,3 +143,54 @@ tftp_writable = true
     )
     .unwrap();
 }
+
+#[test]
+fn the_subnet_is_that_of_the_server() {
+    let subnet = |server: Option<&str>, mask: Option<&str>| {
+        let cfg = Config {
+            dhcp_server_ip: server.map(Into::into),
+            dhcp_subnet_mask: mask.map(Into::into),
+            ..Config::default()
+        };
+        cfg.dhcp_subnet()
+            .map(|(server, mask)| format!("{server} {mask}"))
+    };
+    for (server, mask, expected) in [
+        (Some("10.0.0.1"), None, Ok("10.0.0.1 255.255.255.0")),
+        (
+            Some("10.0.0.1"),
+            Some("255.255.240.0"),
+            Ok("10.0.0.1 255.255.240.0"),
+        ),
+        (
+            Some("10.0.0.1"),
+            Some("255.255.255.255"),
+            Ok("10.0.0.1 255.255.255.255"),
+        ),
+        (None, None, Err("dhcp_server_ip is required")),
+        (Some("10.0.0"), None, Err("dhcp_server_ip is malformed")),
+        (
+            Some("10.0.0.1"),
+            Some("/24"),
+            Err("dhcp_subnet_mask is malformed"),
+        ),
+        (
+            Some("10.0.0.1"),
+            Some("0.0.0.0"),
+            Err("dhcp_subnet_mask must be a valid netmask with contiguous bits"),
+        ),
+        (
+            Some("10.0.0.1"),
+            Some("255.0.255.0"),
+            Err("dhcp_subnet_mask must be a valid netmask with contiguous bits"),
+        ),
+        (
+            Some("10.0.0.1"),
+            Some("0.0.0.255"),
+            Err("dhcp_subnet_mask must be a valid netmask with contiguous bits"),
+        ),
+    ] {
+        let expected = expected.map(str::to_string).map_err(str::to_string);
+        assert_eq!(subnet(server, mask), expected, "{server:?} {mask:?}");
+    }
+}

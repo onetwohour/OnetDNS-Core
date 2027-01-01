@@ -1,10 +1,10 @@
 use onetdns_config::{Config, Rewrite};
+use onetdns_lists::same_rewrite;
 
 use super::{
     line_start, rewrite_config_kv, splice_config_edits, toml_blocks, toml_key, toml_literal,
     toml_quote, toml_string_array, TomlEntry,
 };
-use crate::filters::same_rewrite;
 
 pub(crate) fn client_block_from_json(body: &str) -> Result<(String, String), String> {
     use onetdns_core::json;

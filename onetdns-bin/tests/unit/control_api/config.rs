@@ -5,7 +5,7 @@ use onetdns_config::Config;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::SecretString;
 
-use crate::config::{config_status_json, file_runs, saved_config_etag, write_saved_config};
+use crate::apply::{config_status_json, file_runs, saved_config_etag, write_saved_config};
 
 #[test]
 fn requests_reading_the_config_take_turns() {

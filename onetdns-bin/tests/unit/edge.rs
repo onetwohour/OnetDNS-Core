@@ -1,13 +1,15 @@
 use super::*;
-use crate::config::keys::{changed_keys, hot_group, ApplyGroup};
-use crate::testing::written;
-use onetdns_core::test_scratch::ScratchDir;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_config::effects::{changed_keys, hot_group, ApplyGroup};
 use onetdns_config::Config;
+use onetdns_core::test_scratch::ScratchDir;
 use testing::{lease_sync_pool, pool_saving_to};
+
+use crate::testing::written;
 
 #[test]
 fn dhcp_range_excludes_server_and_router_addresses() {
@@ -171,7 +173,7 @@ fn the_edge_part_lends_the_lease_file_of_a_stopped_pool_only() {
     let services = JobGroup::default();
     let slot = Arc::new(Mutex::new(Some(kept.clone())));
     let start = || {
-        let mac_cache = crate::os::mac::MacCache::default();
+        let mac_cache = onetdns_edge::mac::MacCache::default();
         start_edge_services(&cfg, &services, &slot, &Arc::default(), &mac_cache)
     };
     let reads_again = || {
@@ -217,7 +219,7 @@ fn an_undone_change_that_turned_dhcp_off_puts_the_same_pool_back() {
         .register(edge_service_keys(&on).remove(0), Arc::default());
     let slot = Arc::new(Mutex::new(Some(pool.clone())));
     let slot6: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>> = Arc::default();
-    let mac_cache = crate::os::mac::MacCache::default();
+    let mac_cache = onetdns_edge::mac::MacCache::default();
 
     let kept = EdgeRollback::keep(&slot, &slot6);
     let off = reconcile_edge_services(
@@ -368,7 +370,7 @@ fn a_stop_ends_the_tftp_server_waiting_for_a_request() {
     let server = start_tftp(&cfg, &root.display().to_string(), stop.clone()).unwrap();
     std::thread::sleep(Duration::from_millis(50));
     stop.raise();
-    crate::testing::wait_until(
+    onetdns_core::test_time::wait_until(
         "멈춤 신호가 TFTP 서버를 깨우지 않았습니다",
         || server.is_finished(),
     );
@@ -377,7 +379,9 @@ fn a_stop_ends_the_tftp_server_waiting_for_a_request() {
 #[cfg(unix)]
 fn first_block(server: std::net::SocketAddr) -> Vec<u8> {
     let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    client.set_read_timeout(Some(crate::testing::WAIT)).unwrap();
+    client
+        .set_read_timeout(Some(onetdns_core::test_time::WAIT))
+        .unwrap();
     client.send_to(b"\0\x01boot.img\0octet\0", server).unwrap();
     let mut block = [0; 516];
     let (length, from) = client
@@ -402,7 +406,7 @@ fn a_service_stops_only_when_the_new_ones_can_be_built_and_frees_its_port_first(
     };
     let services = JobGroup::default();
     let (dhcp_slot, dhcp6_slot) = (Arc::default(), Arc::default());
-    let mac_cache = crate::os::mac::MacCache::default();
+    let mac_cache = onetdns_edge::mac::MacCache::default();
     let reconcile = |cfg: &Config| {
         reconcile_edge_services(
             cfg,
@@ -466,7 +470,7 @@ fn a_service_has_ended_before_the_ones_that_replace_it_start() {
     running.register(key, stop);
     drop(running);
     let (dhcp_slot, dhcp6_slot) = (Arc::default(), Arc::default());
-    let macs = crate::os::mac::MacCache::default();
+    let macs = onetdns_edge::mac::MacCache::default();
     let nothing = Config::default();
     let announce = Arc::default();
     reconcile_edge_services(

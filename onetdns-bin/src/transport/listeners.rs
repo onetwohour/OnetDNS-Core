@@ -1,178 +1,17 @@
 use std::io;
-use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, OnceLock, Weak};
 
 use onetdns_config::Config;
-use onetdns_core::{MutexExt, Transport};
-use onetdns_runtime::stream::{StreamConfig, StreamListener, Streams};
-use onetdns_runtime::{bind_tcp, bind_udp};
+use onetdns_core::Transport;
+use onetdns_runtime::stream::StreamListener;
 
 use super::dnscrypt::{self, DnscryptIdentity};
 use super::doh::DashboardSlot;
+use super::group::{stop_together, Closed, Group, Listeners};
 use super::plain::PlainListener;
-use super::TicketKeys;
-use crate::generation::handoff::{SocketPool, SocketRole};
-use crate::native::NativeServer;
-
-/// Everything fixed when a listener opens, so a change to any of it opens another.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Key {
-    pub(super) addr: SocketAddr,
-    pub(super) settings: String,
-}
-
-impl Key {
-    pub(super) fn each(addrs: &[SocketAddr], settings: &str) -> Vec<Self> {
-        let keys = addrs.iter().map(|addr| Self {
-            addr: *addr,
-            settings: settings.into(),
-        });
-        keys.collect()
-    }
-}
-
-pub(super) trait Listener: Send + 'static {
-    /// Does not wait, so the waits of listeners stopped together overlap.
-    fn signal_stop(&mut self);
-    fn stop_reading(&mut self);
-    fn drained(&self) -> bool;
-    fn drain(&mut self);
-}
-
-impl<S: Send + Sync + 'static> Listener for StreamListener<S> {
-    fn signal_stop(&mut self) {
-        self.signal_stop();
-    }
-
-    fn stop_reading(&mut self) {
-        self.stop_reading();
-    }
-
-    fn drained(&self) -> bool {
-        self.drained()
-    }
-
-    fn drain(&mut self) {
-        self.drain();
-    }
-}
-
-/// The open listeners of one protocol. Never locked while one opens or closes.
-pub(super) struct Listeners<L>(Mutex<Vec<(Key, L)>>);
-
-impl<L> Default for Listeners<L> {
-    fn default() -> Self {
-        Self(Mutex::default())
-    }
-}
-
-impl<L> Listeners<L> {
-    pub(super) fn hold(&self, wanted: &[Key]) -> bool {
-        let open = self.0.lock_recover();
-        wanted
-            .iter()
-            .all(|key| open.iter().any(|(held, _)| held == key))
-    }
-
-    /// Opens every new address or none, before an address left out closes.
-    pub(super) fn sync(
-        &self,
-        wanted: &[Key],
-        open: impl FnMut(SocketAddr) -> Result<L, String>,
-    ) -> Result<(), String> {
-        self.open(wanted, open)?;
-        self.keep(wanted);
-        Ok(())
-    }
-
-    pub(super) fn open(
-        &self,
-        wanted: &[Key],
-        mut open: impl FnMut(SocketAddr) -> Result<L, String>,
-    ) -> Result<(), String> {
-        let mut opened = Vec::new();
-        for key in wanted {
-            if self.hold(std::slice::from_ref(key)) {
-                continue;
-            }
-            drop(self.take(|held, _| held.addr == key.addr));
-            opened.push((key.clone(), open(key.addr)?));
-        }
-        self.0.lock_recover().extend(opened);
-        Ok(())
-    }
-
-    pub(super) fn keep(&self, wanted: &[Key]) {
-        drop(self.take(|held, _| !wanted.contains(held)));
-    }
-
-    fn close(&self, gone: impl Fn(&L) -> bool) {
-        drop(self.take(|_, listener| gone(listener)));
-    }
-
-    fn take(&self, taken: impl Fn(&Key, &L) -> bool) -> Vec<(Key, L)> {
-        let mut open = self.0.lock_recover();
-        open.extract_if(.., |(key, listener)| taken(key, listener))
-            .collect()
-    }
-
-    fn try_each(&self, mut each: impl FnMut(&L) -> io::Result<()>) -> io::Result<()> {
-        let open = self.0.lock_recover();
-        open.iter().try_for_each(|(_, listener)| each(listener))
-    }
-
-    /// The configured address and the bound one, which differ for port 0.
-    fn addresses(&self, bound: impl Fn(&L) -> Option<SocketAddr>) -> Vec<(SocketAddr, SocketAddr)> {
-        let open = self.0.lock_recover();
-        let each = open.iter();
-        each.filter_map(|(key, listener)| Some((key.addr, bound(listener)?)))
-            .collect()
-    }
-}
-
-trait Group {
-    fn is_empty(&self) -> bool;
-    fn signal_stop(&self);
-    fn stop_reading(&self);
-    fn drained(&self) -> bool;
-    fn take_all(&self) -> Vec<Box<dyn Listener>>;
-}
-
-impl<L: Listener> Group for Listeners<L> {
-    fn is_empty(&self) -> bool {
-        self.0.lock_recover().is_empty()
-    }
-
-    fn signal_stop(&self) {
-        for (_, listener) in self.0.lock_recover().iter_mut() {
-            listener.signal_stop();
-        }
-    }
-
-    fn stop_reading(&self) {
-        for (_, listener) in self.0.lock_recover().iter_mut() {
-            listener.stop_reading();
-        }
-    }
-
-    fn drained(&self) -> bool {
-        let open = self.0.lock_recover();
-        open.iter().all(|(_, listener)| listener.drained())
-    }
-
-    fn take_all(&self) -> Vec<Box<dyn Listener>> {
-        let taken = std::mem::take(&mut *self.0.lock_recover()).into_iter();
-        taken
-            .map(|(_, listener)| Box::new(listener) as Box<dyn Listener>)
-            .collect()
-    }
-}
-
-/// All are told before any is waited for, so their waits overlap.
-fn stop_together(groups: &[&dyn Group]) {
-    groups.iter().for_each(|group| group.signal_stop());
-    groups.iter().for_each(|group| group.stop_reading());
-}
+use super::sockets::Sockets;
+use crate::link::{SocketPool, SocketRole};
 
 #[derive(Default)]
 pub(crate) struct ListenerSet {
@@ -182,21 +21,8 @@ pub(crate) struct ListenerSet {
     pub(super) doq: Listeners<StreamListener<UdpSocket>>,
     pub(super) doh3: Listeners<StreamListener<UdpSocket>>,
     pub(super) dnscrypt: Listeners<dnscrypt::Listener>,
-    udp_streams: Mutex<Option<(usize, Streams)>>,
-    streams: Mutex<Option<(usize, Streams)>>,
-    inherited: Mutex<SocketPool>,
+    pub(crate) sockets: Sockets,
     pub(super) dashboard: DashboardSlot,
-}
-
-/// Dropping them waits until their connections are idle, at most DRAIN_LIMIT.
-pub(crate) struct Closed(Vec<Box<dyn Listener>>);
-
-impl Drop for Closed {
-    fn drop(&mut self) {
-        for listener in &mut self.0 {
-            listener.drain();
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -258,16 +84,7 @@ impl ListenerSet {
     }
 
     pub(crate) fn dnscrypt_identity(&self) -> Option<DnscryptIdentity> {
-        let open = self.dnscrypt.0.lock_recover();
-        open.last().map(|(_, listener)| listener.identity())
-    }
-
-    pub(crate) fn wake(&self) {
-        for streams in [&self.udp_streams, &self.streams] {
-            if let Some((_, streams)) = &*streams.lock_recover() {
-                streams.wake();
-            }
-        }
+        self.dnscrypt.last(dnscrypt::Listener::identity)
     }
 
     pub(crate) fn stop_reading(&self) {
@@ -290,8 +107,8 @@ impl ListenerSet {
 
     pub(crate) fn take_all(&self) -> Closed {
         self.stop_reading();
-        self.udp_streams.lock_recover().take();
-        self.streams.lock_recover().take();
+        self.sockets.release_udp_streams();
+        self.sockets.release_streams();
         for group in self.quic() {
             drop(group.take_all());
         }
@@ -324,21 +141,6 @@ impl ListenerSet {
         });
     }
 
-    pub(crate) fn adopt(&self, pool: SocketPool) {
-        *self.inherited.lock_recover() = pool;
-    }
-
-    pub(crate) fn drop_unclaimed(&self) {
-        let unclaimed = std::mem::take(&mut *self.inherited.lock_recover());
-        if !unclaimed.is_empty() {
-            onetdns_core::info!(
-                event = "listener.handover_unclaimed",
-                sockets = %unclaimed.describe(),
-                "Closed handed-over listening sockets that the configuration no longer uses"
-            );
-        }
-    }
-
     pub(crate) fn export(&self) -> io::Result<SocketPool> {
         let mut pool = SocketPool::default();
         self.plain.try_each(|listener| listener.export(&mut pool))?;
@@ -356,84 +158,17 @@ impl ListenerSet {
         Ok(pool)
     }
 
-    pub(super) fn streams(&self, handler: &Arc<NativeServer>, loops: usize) -> io::Result<Streams> {
-        let config = StreamConfig {
-            loops,
-            ..Default::default()
-        };
-        running(&self.streams, handler, &config)
-    }
-
-    pub(super) fn udp_streams(
-        &self,
-        handler: &Arc<NativeServer>,
-        loops: usize,
-    ) -> io::Result<Streams> {
-        let config = StreamConfig {
-            loops,
-            ..StreamConfig::of_plain_udp()
-        };
-        running(&self.udp_streams, handler, &config)
-    }
-
     pub(super) fn release_streams(&self) {
         if self.plain.addresses(PlainListener::udp_addr).is_empty() {
-            self.udp_streams.lock_recover().take();
+            self.sockets.release_udp_streams();
         }
         let others: [&dyn Group; 5] = [&self.dot, &self.doh, &self.doq, &self.doh3, &self.dnscrypt];
         let unused = self.plain.addresses(PlainListener::tcp_addr).is_empty()
             && others.iter().all(|group| group.is_empty());
         if unused {
-            self.streams.lock_recover().take();
+            self.sockets.release_streams();
         }
     }
-
-    /// Those handed over keep what is queued on them.
-    pub(super) fn tcp_sockets(
-        &self,
-        role: SocketRole,
-        addr: SocketAddr,
-        loops: usize,
-    ) -> io::Result<Vec<TcpListener>> {
-        let adopted = self.inherited.lock_recover().take_tcp(role, addr);
-        if adopted.is_empty() {
-            bind_tcp(addr, loops)
-        } else {
-            Ok(adopted)
-        }
-    }
-
-    pub(super) fn udp_sockets(
-        &self,
-        role: SocketRole,
-        addr: SocketAddr,
-        loops: usize,
-    ) -> io::Result<Vec<UdpSocket>> {
-        let adopted = self.inherited.lock_recover().take_udp(role, addr);
-        if adopted.is_empty() {
-            bind_udp(addr, loops)
-        } else {
-            Ok(adopted)
-        }
-    }
-
-    pub(super) fn take_ticket_keys(&self) -> TicketKeys {
-        self.inherited.lock_recover().take_ticket_keys()
-    }
-}
-
-fn running(
-    streams: &Mutex<Option<(usize, Streams)>>,
-    handler: &Arc<NativeServer>,
-    config: &StreamConfig,
-) -> io::Result<Streams> {
-    let mut streams = streams.lock_recover();
-    if let Some((_, running)) = streams.as_ref().filter(|(count, _)| *count == config.loops) {
-        return Ok(running.clone());
-    }
-    let started = Streams::start(handler.clone(), config)?;
-    *streams = Some((config.loops, started.clone()));
-    Ok(started)
 }
 
 /// Weak, as the listeners hold the handler that the control API and the console outlive.
@@ -454,7 +189,3 @@ impl ListenerSlot {
         set.map_or_else(Vec::new, |set| set.open_addresses())
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/transport/listeners.rs"]
-mod tests;

@@ -1,9 +1,6 @@
 use onetdns_proto::alias::{answers_question, chain_end};
 use onetdns_proto::{Message, RecordType, ResponseCode};
 
-use crate::stats::UpstreamStat;
-use crate::upstream::Upstream;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RespClass {
     Final,
@@ -33,40 +30,6 @@ pub(crate) fn response_class(resp: &Message) -> RespClass {
         RespClass::Final
     } else {
         RespClass::Incomplete
-    }
-}
-
-/// Only powers of two are logged, so an upstream cannot turn the log into load.
-pub(crate) fn observe_non_final(
-    upstream: &Upstream,
-    stat: &UpstreamStat,
-    class: RespClass,
-    response: &Message,
-) {
-    let count = stat.note_non_final(class);
-    if count.is_power_of_two() {
-        let (qname, qtype) = response
-            .questions
-            .first()
-            .map(|question| {
-                (
-                    question.name.to_ascii_lower(),
-                    format!("{:?}", question.qtype),
-                )
-            })
-            .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
-        onetdns_core::warn!(event = "forward.upstream_response_anomaly",
-            upstream = %upstream.endpoint,
-            transport = ?upstream.transport,
-            response_class = ?class,
-            rcode = response.header.rcode,
-            answers = response.answers.len(),
-            authorities = response.authorities.len(),
-            qname = %qname,
-            qtype = %qtype,
-            count = count,
-            "Upstream DNS server returned a message that is not a final response"
-        );
     }
 }
 

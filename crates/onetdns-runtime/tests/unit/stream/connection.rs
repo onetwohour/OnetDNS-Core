@@ -1,24 +1,37 @@
-use std::cell::RefCell;
+use super::*;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 
-use onetdns_core::admission::Socket;
+use onetdns_core::admission::{ConnectionLimiter, Socket};
+use onetdns_core::poll::Poller;
 use onetdns_core::tcp::{DRAIN_IDLE, DRAIN_LIMIT};
+use onetdns_core::test_time::wait_until;
 use onetdns_core::workers::Pool;
 use onetdns_core::IpNet;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
+use onetdns_proto::Writer;
 
 use super::output::Output;
-use super::*;
-use crate::stream::inbox::{Event, Inbox};
+use crate::stream::answers::Answers;
+use crate::stream::batch::Outgoing;
 use crate::stream::spare::Spare;
 use crate::stream::{PlainDns, Service, MESSAGE_DEADLINE};
 use crate::testing::{
-    framed, query_wire, seen, v2_ipv4, wait_until, Commands, EchoA, Finish, Script, LOOPBACK,
+    framed, query_wire, seen, v2_ipv4, Commands, EchoA, Finish, Script, LOOPBACK,
 };
-use crate::Handler;
+use crate::{Handler, Now};
+
+#[derive(Default)]
+struct Kept(Mutex<Vec<(Tag, Vec<u8>, Then)>>);
+
+impl Answers for Kept {
+    fn put(&self, tag: Tag, wire: Vec<u8>, then: Then) {
+        self.0.lock().unwrap().push((tag, wire, then));
+    }
+}
 
 const IDLE: Duration = Duration::from_secs(4);
 
@@ -29,6 +42,7 @@ struct Driven<'a, 'b> {
     engine: &'b mut Engine<'a>,
     cx: &'b mut Context<'a>,
     script: &'b Script,
+    answers: Arc<Kept>,
 }
 
 impl Driven<'_, '_> {
@@ -116,9 +130,10 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
     };
     let connection = Connection::over_tcp(accepted, session, Tag::default(), now.instant);
     let script = Arc::new(Script::new(Finish::Never));
+    let answers = Arc::<Kept>::default();
     let spare = Spare {
         handler: script.clone(),
-        inbox: Arc::new(Inbox::new().unwrap()),
+        answers: answers.clone(),
     };
     let spares = Pool::taking_turns("test-spare", spare, usize::MAX);
     let poller = Poller::new().unwrap();
@@ -143,6 +158,7 @@ fn driven_by(service: impl Service, test: impl FnOnce(Driven<'_, '_>)) {
         engine: &mut engine,
         cx: &mut cx,
         script: &script,
+        answers,
     });
 }
 
@@ -406,7 +422,7 @@ fn what_the_pool_cannot_take_costs_no_memory() {
     driven(None, |driven| {
         let spare = Spare {
             handler: Arc::new(Script::new(Finish::Never)),
-            inbox: Arc::new(Inbox::new().unwrap()),
+            answers: Arc::<Kept>::default(),
         };
         let closed = Pool::taking_turns("test-closed", spare, usize::MAX);
         closed.close(None);
@@ -546,16 +562,11 @@ fn a_query_in_the_pool_takes_memory_until_it_is_answered() {
         assert!(driven.read(&framed(&query_wire(1, "miss.example")), 1));
         assert!(other.room() < room);
 
-        let events = RefCell::new(Vec::new());
+        let answers = driven.answers.clone();
         wait_until("풀이 답하지 않았습니다", || {
-            let inbox = &driven.cx.spares.work().inbox;
-            inbox.take(&mut events.borrow_mut());
-            !events.borrow().is_empty()
+            !answers.0.lock().unwrap().is_empty()
         });
-        for event in events.into_inner() {
-            let Event::Answer { tag, wire, then } = event else {
-                panic!("답이 아닌 사건을 받았습니다");
-            };
+        for (tag, wire, then) in answers.0.lock().unwrap().drain(..) {
             let now = driven.at(1);
             driven.answer(tag.stream, &wire, then, now);
         }

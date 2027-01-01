@@ -1,4 +1,5 @@
 use super::*;
+
 use std::sync::Arc;
 
 use onetdns_core::admission::ConnectionLimiter;
@@ -6,7 +7,7 @@ use onetdns_core::memory::Body;
 use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_runtime::stream::TestSession;
 
-use crate::api::serve::PlainControl;
+use crate::api::connection::PlainControl;
 use crate::api::testing::{test_state, NoQueries};
 use crate::api::AppState;
 
@@ -62,13 +63,9 @@ fn what_follows_a_request_is_not_part_of_it() {
 
 #[test]
 fn a_response_nobody_paid_for_is_held_by_its_connection() {
-    let conn = ConnInfo {
-        peer: ([127, 0, 0, 1], 1).into(),
-        local_port: 8553,
-        https: false,
-    };
+    let peer = ([127, 0, 0, 1], 1).into();
     let server = ControlServer::new(test_state("adm", "ro"));
-    let mut connection = ControlConnection::new(server, conn);
+    let mut connection = ControlConnection::new(server, peer, 8553, false);
     let body = vec![b'a'; 100_000];
     let response = Response::new("200 OK", "text/plain", Body::Owned(body));
     let mut out = Vec::new();

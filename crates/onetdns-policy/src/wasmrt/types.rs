@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use super::Error;
+
 pub type TypeId = u32;
 
 /// Deeper chains are rejected, as other engines do; casts index the chain by depth.
@@ -403,5 +405,76 @@ pub struct Registered;
 impl Types for Registered {
     fn get(&self, id: TypeId) -> &TypeInfo {
         lookup(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableType {
+    pub elem: RefType,
+    pub is64: bool,
+    pub min: u64,
+    pub max: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemType {
+    pub is64: bool,
+    pub min: u64,
+    pub max: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalType {
+    pub ty: ValType,
+    pub mutable: bool,
+}
+
+pub(crate) struct TypeMap {
+    pub by_index: Vec<&'static TypeInfo>,
+    by_id: HashMap<TypeId, &'static TypeInfo>,
+}
+
+impl TypeMap {
+    pub(crate) fn new() -> Self {
+        TypeMap {
+            by_index: Vec::new(),
+            by_id: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, info: &'static TypeInfo) {
+        self.by_id.entry(info.id).or_insert(info);
+        self.by_index.push(info);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.by_index.len()
+    }
+
+    pub(crate) fn info(&self, index: u32) -> Result<&'static TypeInfo, Error> {
+        self.by_index
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| Error::invalid("unknown type"))
+    }
+
+    pub(crate) fn def(&self, id: TypeId) -> Option<&'static TypeInfo> {
+        self.by_id.get(&id).copied()
+    }
+
+    pub(crate) fn heap(&self, index: u32) -> Result<HeapType, Error> {
+        Ok(HeapType::Def(self.info(index)?.id))
+    }
+
+    pub(crate) fn func(&self, index: u32) -> Result<&'static FuncType, Error> {
+        self.info(index)?
+            .func()
+            .ok_or_else(|| Error::invalid("type mismatch: not a function type"))
+    }
+}
+
+impl Types for TypeMap {
+    fn get(&self, id: TypeId) -> &TypeInfo {
+        self.by_id.get(&id).copied().unwrap_or_else(|| lookup(id))
     }
 }

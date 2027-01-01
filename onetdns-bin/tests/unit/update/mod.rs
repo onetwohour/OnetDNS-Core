@@ -1,10 +1,13 @@
 //! If this breaks, the contract changed: bump CONTRACT unless older versions may skip it.
 
+use super::*;
+
+use ed25519_dalek::{Signer, SigningKey};
+
 use super::manifest::{self, Scheme};
 use super::record::{Record, State};
-use super::*;
-use crate::cli::{parse_argv, version_line, Command, ServiceAction};
-use ed25519_dalek::{Signer, SigningKey};
+use crate::cli::{parse_argv, Command, ServiceAction};
+use crate::update::version_line;
 
 const MANIFEST: &str = "format = 1
 product = \"OnetDNS\"

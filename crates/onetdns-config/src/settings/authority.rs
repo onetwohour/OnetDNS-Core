@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use super::entries::SecondaryZone;
-use super::formats::{valid_base64_secret, valid_dns_name};
 use super::invalid;
-use super::load::ConfigError;
+use crate::entries::SecondaryZone;
+use crate::error::ConfigError;
+use crate::formats::{valid_base64_secret, valid_dns_name};
 use crate::keys::Config;
 
 impl Config {

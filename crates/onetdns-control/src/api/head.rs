@@ -1,5 +1,5 @@
-use super::http::{bad_request, Halt};
 use super::websocket::Handshake;
+use crate::api::halt::{bad_request, Halt};
 
 /// Any other gets 501, as RFC 9110 asks.
 const METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];

@@ -2,8 +2,10 @@ use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use super::source::Outlet;
+use super::Listener;
+
 #[cfg(not(target_os = "linux"))]
 use crate::sys::{recv_from_now, send_datagram};
 
@@ -188,6 +190,12 @@ impl Headers {
             header.msg_hdr.msg_iovlen = 1;
         }
     }
+}
+
+pub(super) struct Outlet {
+    pub socket: Arc<UdpSocket>,
+    pub listener: Arc<Listener>,
+    pub batch: usize,
 }
 
 #[cfg(test)]

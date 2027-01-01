@@ -79,7 +79,7 @@ fn a_public_origin_is_accepted_only_through_a_trusted_proxy() {
     .expect("프록시를 거친 공개 출처가 거절됨");
     assert!(matches!(caller.route, Route::Proxied { .. }));
     assert_eq!(caller.login_source(), "198.51.100.7");
-    assert_eq!(caller.session_cookie(), SECURE_SESSION_COOKIE);
+    assert_eq!(caller.cookie_name(), SECURE_SESSION_COOKIE);
 
     assert_eq!(
         control_caller(&policy, Some(other), 8553, host, origin, "", false).err(),
@@ -142,7 +142,7 @@ fn a_public_origin_is_accepted_only_through_a_trusted_proxy() {
         matches!(local.route, Route::Local),
         "루프백 Host 요청에서 X-Forwarded-For를 읽음"
     );
-    assert_eq!(local.session_cookie(), SESSION_COOKIE);
+    assert_eq!(local.cookie_name(), SESSION_COOKIE);
 }
 
 #[test]

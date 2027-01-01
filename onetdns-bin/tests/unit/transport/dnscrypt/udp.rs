@@ -1,20 +1,21 @@
+use super::*;
+
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use onetdns_core::test_sockets::udp_server;
+use onetdns_core::test_sockets::{answer_for, udp_server, upstream_answering};
 use onetdns_dnscrypt::client::Session as Sealer;
 use onetdns_dnscrypt::relay::{Relay, MAX_PACKET};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::{Message, RData, Writer};
+use onetdns_resolver::backend::Base;
+use onetdns_resolver::testing::over;
 use onetdns_runtime::stream::StreamListener;
 use onetdns_runtime::{Now, RequestCtx};
 use onetdns_security::IpAcl;
+use onetdns_server::testing::WireDisposition;
+use onetdns_server::NativeServer;
 
-use super::*;
-use crate::native::testing::WireDisposition;
-use crate::native::{Base, NativeServer};
-use crate::resolver::testing::over;
-use crate::testing::{answer_for, upstream_answering};
 use crate::transport::dnscrypt::testing::{certificate_lookup, provider, query, sealer, server};
 use crate::transport::testing::{handler, handler_with, listen_queries, ANSWER};
 
@@ -55,7 +56,7 @@ impl Client {
     fn receive(&self) -> Vec<u8> {
         let mut packet = [0; MAX_PACKET];
         self.socket
-            .set_read_timeout(Some(crate::testing::WAIT))
+            .set_read_timeout(Some(onetdns_core::test_time::WAIT))
             .unwrap();
         let len = self.socket.recv(&mut packet).expect("리스너의 답");
         packet[..len].to_vec()
@@ -188,10 +189,10 @@ fn an_answer_that_no_datagram_carries_is_not_sealed() {
 }
 
 fn caching(upstream: SocketAddr) -> Arc<NativeServer> {
-    let forwarder = onetdns_forward::Forwarder::new(vec![upstream], crate::testing::WAIT);
+    let forwarder = onetdns_forward::Forwarder::new(vec![upstream], onetdns_core::test_time::WAIT);
     let layer = over(
         Base::from(forwarder),
-        crate::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
+        onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
     );
     Arc::new(NativeServer::over(
         Arc::new(onetdns_core::SnapshotCell::from_pointee(

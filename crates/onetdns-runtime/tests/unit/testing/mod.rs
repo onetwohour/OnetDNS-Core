@@ -91,14 +91,6 @@ pub(crate) fn loopback_client() -> UdpSocket {
     client
 }
 
-pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done() {
-        assert!(Instant::now() < deadline, "{failure}");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 pub(crate) fn error_count(transport: &str, stage: &str) -> u64 {
     let counts = crate::observe::snapshot();
     let found = counts

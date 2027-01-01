@@ -1,7 +1,8 @@
-use onetdns_core::test_alloc;
-use onetdns_http2::server::MAX_DNS_MESSAGE;
-
 use super::*;
+
+use onetdns_core::test_alloc;
+use onetdns_http2::media::MAX_DNS_MESSAGE;
+
 use crate::conn::limits::StreamWindows;
 use crate::conn::queue::{OutFrame, StreamRange};
 use crate::conn::recovery::is_retransmittable;
@@ -9,7 +10,8 @@ use crate::conn::spaces::APP;
 use crate::conn::testing::{
     client_cfg, established_doq_pair, forge_packet, keyed_server, pump, server_cfg,
 };
-use crate::doq::{DoqClient, DoqResponse, MAX_STREAM_BYTES};
+use crate::doq::MAX_STREAM_BYTES;
+use crate::doq_client::{DoqClient, DoqResponse};
 use crate::frame;
 use crate::h3::H3Client;
 use crate::params::TransportParams;

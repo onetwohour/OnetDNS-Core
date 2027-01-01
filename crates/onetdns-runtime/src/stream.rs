@@ -11,6 +11,7 @@ use onetdns_core::tcp::DRAIN_LIMIT;
 
 use crate::{observe, sys, Handler};
 
+mod answers;
 mod batch;
 mod connection;
 mod crew;
@@ -21,22 +22,24 @@ mod intake;
 mod messages;
 mod networks;
 mod plain;
+mod queries;
+mod round;
 mod source;
 mod spare;
 
+pub use answers::Promise;
 #[cfg(any(test, feature = "test-session"))]
 pub use connection::{answer_with, Answering, EachQuery, TestQueries, TestSession};
-pub use connection::{Asked, Queries};
 use crew::Crew;
 pub use datagram::{DatagramService, DatagramSession, Ending, Greeting, Route};
 use event_loop::Setup;
-pub use inbox::Promise;
 use inbox::{Event, Inbox, Listen, ListenSocket};
 use intake::AnyQueryService;
 pub use intake::{recv_batch_counters, Opened, QueryService};
 pub use messages::{refusal, Messages};
 pub use onetdns_core::pace::MESSAGE_DEADLINE;
 pub use plain::{PlainDns, PlainUdp, MAX_UDP_REQUEST};
+pub use queries::{Asked, Queries};
 
 pub trait Service: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -124,7 +127,7 @@ impl Default for StreamConfig {
             loops: 0,
             pin_cores: true,
             input: 16 << 10,
-            connections: ConnectionLimiter::of_process().clone(),
+            connections: onetdns_core::quota::clients().clone(),
         }
     }
 }

@@ -9,10 +9,9 @@ use onetdns_core::isolation::catch_request;
 use onetdns_core::memory::{queue_room, shrink};
 use onetdns_core::Counter;
 
-use super::batch::Incoming;
-use super::connection::{Context, Engine};
-use super::inbox::Promise;
-use super::source::Outlet;
+use super::answers::Promise;
+use super::batch::{Incoming, Outlet};
+use super::round::{Context, Engine};
 use crate::{LaneDisposition, RequestCtx, Tag, Transport};
 
 static RECV_BATCHES: LazyLock<Counter> = LazyLock::new(Counter::default);
@@ -136,8 +135,8 @@ impl<S: QueryService> Queue<S> {
             Opened::Elsewhere(envelope, pass_on) => {
                 let stream = self.asked.next();
                 self.asked.put(stream, (client, envelope));
-                let inbox = cx.spares.work().inbox.clone();
-                return pass_on(Promise::new(inbox, Tag { stream, ..self.tag }, 0));
+                let answers = cx.spares.work().answers.clone();
+                return pass_on(Promise::new(answers, Tag { stream, ..self.tag }, 0));
             }
         };
         let query = Query {

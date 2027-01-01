@@ -1,19 +1,22 @@
 use super::*;
+
 use std::net::UdpSocket;
 use std::sync::Arc;
 
 use onetdns_config::{Config, OhttpRelay};
+use onetdns_core::test_sockets::query;
+use onetdns_core::test_time::WAIT;
 use onetdns_forward::odoh::{proxy_request_path, PublicConfig, TargetKey};
 use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
 use onetdns_forward::{Forwarder, HttpServer, HttpVersion, Upstream};
 use onetdns_http2::{OHTTP_GATEWAY_PATH, OHTTP_REQUEST_MEDIA_TYPE};
 use onetdns_proto::{Message, RData};
 use onetdns_runtime::stream::StreamListener;
+use onetdns_server::NativeServer;
 use onetdns_tls::hpke::PrivateKey;
 use onetdns_tls::{ClientConfig, ServerConfig};
 
-use crate::native::NativeServer;
-use crate::testing::{error_count, query, CertifiedClient, CertifiedClients, PathTokens, WAIT};
+use crate::testing::{error_count, CertifiedClient, CertifiedClients, PathTokens};
 use crate::transport::doh::Doh;
 use crate::transport::oblivious::{ObliviousDoh, Sealed};
 use crate::transport::testing::{

@@ -1,5 +1,6 @@
 use super::*;
-use crate::settings::entries::SecondaryZone;
+
+use crate::entries::SecondaryZone;
 use crate::settings::testing::saved_with_advisory;
 
 #[test]

@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use onetdns_config::Config;
 use onetdns_runtime::stream::{PlainDns, PlainUdp, StreamListener};
+use onetdns_server::NativeServer;
 
-use super::listeners::{Listener, ListenerSet};
-use super::open_when_free;
-use crate::generation::handoff::{SocketPool, SocketRole};
-use crate::native::NativeServer;
+use super::group::Listener;
+use super::sockets::{open_when_free, Sockets};
+use crate::link::{SocketPool, SocketRole};
 
 pub(super) struct PlainListener {
     udp: Option<StreamListener<UdpSocket>>,
@@ -19,24 +19,24 @@ impl PlainListener {
     /// Every socket opens before any is served, so an address that cannot open answers nothing.
     pub(super) fn open(
         cfg: &Config,
-        set: &ListenerSet,
+        sockets: &Sockets,
         handler: &Arc<NativeServer>,
         addr: SocketAddr,
         workers: usize,
     ) -> io::Result<Self> {
-        let udp = || set.udp_sockets(SocketRole::Do53, addr, workers);
+        let udp = || sockets.udp(SocketRole::Do53, addr, workers);
         let udp = cfg.do_udp.then(|| open_when_free(udp)).transpose()?;
-        let tcp = || set.tcp_sockets(SocketRole::Do53, addr, workers);
+        let tcp = || sockets.tcp(SocketRole::Do53, addr, workers);
         let tcp = cfg.do_tcp.then(|| open_when_free(tcp)).transpose()?;
 
-        let udp = udp.map(|sockets| {
-            let streams = set.udp_streams(handler, workers)?;
-            streams.listen_queries(sockets, PlainUdp)
+        let udp = udp.map(|bound| {
+            let streams = sockets.udp_streams(handler, workers)?;
+            streams.listen_queries(bound, PlainUdp)
         });
         let proxied = cfg.proxy_protocol_ports.contains(&addr.port());
         let trusted_proxies = proxied.then(|| cfg.proxy_protocol_trusted.clone());
         let service = PlainDns::new(trusted_proxies);
-        let tcp = tcp.map(|sockets| set.streams(handler, workers)?.listen(sockets, service));
+        let tcp = tcp.map(|bound| sockets.streams(handler, workers)?.listen(bound, service));
         Ok(Self {
             udp: udp.transpose()?,
             tcp: tcp.transpose()?,

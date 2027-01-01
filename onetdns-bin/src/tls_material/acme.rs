@@ -1,44 +1,17 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use onetdns_core::json::{self, Json};
 use onetdns_core::signal::Signal;
-use onetdns_core::{to_base64url, MutexExt};
+use onetdns_core::to_base64url;
 use onetdns_http::{json_of, Resp};
-use onetdns_tls::x509::{certificate_request, generate_p256};
+use onetdns_resolver::layers::acme_challenge::{publish, withdraw};
+use onetdns_tls::issue::{certificate_request, generate_p256};
 use onetdns_tls::{p256_from_pem, p256_to_pem};
-
-static DNS01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-fn dns01_store() -> &'static Mutex<HashMap<String, String>> {
-    DNS01.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn set_dns01(name: &str, txt: &str) {
-    dns01_store().lock_recover().insert(
-        name.trim_end_matches('.').to_ascii_lowercase(),
-        txt.to_string(),
-    );
-}
-
-pub fn dns01_txt(name: &str) -> Option<String> {
-    dns01_store()
-        .lock_recover()
-        .get(&name.trim_end_matches('.').to_ascii_lowercase())
-        .cloned()
-}
-
-/// Run once the challenge ends, or the name keeps answering the value.
-pub(crate) fn clear_dns01(name: &str) {
-    dns01_store()
-        .lock_recover()
-        .remove(&name.trim_end_matches('.').to_ascii_lowercase());
-}
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -365,7 +338,7 @@ impl AcmeClient {
             .post(&url, "{}", false, &failed)
             .and_then(|_| self.poll_authz(authz_url));
         match provision {
-            Provision::Dns01(_) => clear_dns01(&format!("_acme-challenge.{domain}")),
+            Provision::Dns01(_) => withdraw(&format!("_acme-challenge.{domain}")),
             Provision::Http01(_) => onetdns_control::clear_acme_http01(&token),
         }
         result
@@ -530,7 +503,7 @@ pub fn run_issue(
     let cert_key_pem = cert_key.to_pem();
 
     let http01 = |token: &str, keyauth: &str| onetdns_control::set_acme_http01(token, keyauth);
-    let dns01 = |name: &str, txt: &str| set_dns01(name, txt);
+    let dns01 = |name: &str, txt: &str| publish(name, txt);
     let provision = match p.challenge.as_str() {
         "dns01" => Provision::Dns01(&dns01),
         "http01" => Provision::Http01(&http01),

@@ -150,7 +150,8 @@ fn every_control_plane_safeguard_is_present() {
     require(
         &sources(&[
             "crates/onetdns-control/src/metrics.rs",
-            "crates/onetdns-control/tests/unit/metrics",
+            "crates/onetdns-control/src/recording.rs",
+            "crates/onetdns-control/tests/unit/recording",
         ]),
         METRICS_REQUIRED,
         "통계 수명 주기",

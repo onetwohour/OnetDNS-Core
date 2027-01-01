@@ -1,8 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use crate::rdata::give_one_ttl;
-use crate::{Name, Record};
+use crate::{Name, Record, MAX_TTL};
 
 pub fn same_owner(left: &Record, right: &Record) -> bool {
     left.name.eq_ignore_case(&right.name)
@@ -71,6 +70,17 @@ pub fn canonicalize(records: &mut Vec<Record>) -> usize {
     // RFC 2181: the TTLs of an RRset are equal, so duplicates show only after this.
     records.chunk_by_mut(same_rrset).for_each(give_one_ttl);
     drop_duplicates(records)
+}
+
+pub(crate) fn give_one_ttl(rrset: &mut [Record]) {
+    let lifetime = |record: &Record| Some(record.ttl).filter(|&ttl| ttl <= MAX_TTL);
+    let lowest = rrset
+        .iter()
+        .map(|record| lifetime(record).unwrap_or(0))
+        .min();
+    for record in rrset {
+        record.ttl = lowest.unwrap_or(0);
+    }
 }
 
 /// RFC 2181: servers suppress duplicates; one kept would break the RRset's signature.

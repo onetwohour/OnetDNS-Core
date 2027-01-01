@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use crate::server::MAX_DNS_MESSAGE;
+use crate::media::MAX_DNS_MESSAGE;
 
 pub fn lend<T>(with: impl FnOnce(&mut Vec<u8>) -> T) -> T {
     thread_local! {

@@ -1,13 +1,15 @@
+use super::*;
+
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::mpsc::{self, TryRecvError};
 
 use onetdns_core::memory::{Holder, Share};
+use onetdns_core::test_time::wait_until;
 
-use super::*;
 use crate::stream::inbox::ListenSocket;
 use crate::stream::{PlainDns, PlainUdp, Queries, Received, Session, StreamConfig};
-use crate::testing::{error_count, wait_until, Correspondent, EchoA, Letters, LOOPBACK};
+use crate::testing::{error_count, Correspondent, EchoA, Letters, LOOPBACK};
 
 fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
     let handler: Arc<dyn Handler> = Arc::new(EchoA::default());
@@ -22,7 +24,7 @@ fn by_hand(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &Inbox)) {
     let poller = Poller::new().unwrap();
     let spare = Spare {
         handler: handler.clone(),
-        inbox: inbox.clone(),
+        answers: inbox.clone(),
     };
     let spares = Pool::taking_turns("test-spare", spare, usize::MAX);
     let mut engine = Engine {

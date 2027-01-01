@@ -12,7 +12,7 @@ use onetdns_core::SnapshotCell;
 use onetdns_security::siphash::SipHasher13;
 
 use super::record::{self, Frame, RecordView};
-use crate::metrics::AnonymizePrefixes;
+use crate::anonymize::AnonymizePrefixes;
 
 mod search;
 pub(crate) use search::search;
@@ -775,7 +775,7 @@ pub(crate) struct Unsaved {
 
 impl Store {
     pub(crate) fn open(dir: &Path, limits: Limits) -> io::Result<(Self, Vec<String>)> {
-        crate::persist::create_dir_private(dir)?;
+        onetdns_core::fs::create_dir_private(dir)?;
         let lock = FileLock::try_new(&dir.join(LOCK_FILE))?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::ResourceBusy,

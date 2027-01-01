@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::{psk_binder, Common, Keys, Level, Output, Secret, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::cert::{
-    certificate_request_message, certificate_verify_content, certificate_verify_message,
-    CertificateList, CertificateVerify, REQUESTED_SIGNATURE_SCHEMES,
+    certificate_request_message, certificate_verify_content, CertificateList, CertificateVerify,
+    REQUESTED_SIGNATURE_SCHEMES,
 };
 use crate::config::ServerConfig;
 use crate::handshake::{HandshakeMsg, HandshakeType};
@@ -296,10 +296,7 @@ impl Server {
         if !common.resumed {
             keys.send(&cfg.identity.message, common);
             let hash = keys.transcript.hash();
-            keys.send(
-                &certificate_verify_message(&hash, true, &cfg.identity),
-                common,
-            );
+            keys.send(&cfg.identity.certificate_verify(&hash, true), common);
         }
         keys.send(&keys.finished(&keys.handshake.server), common);
         let application = keys.application_secrets();

@@ -1,5 +1,6 @@
 use onetdns_core::memory::CountedMap;
-use onetdns_http2::server::{target_to_keep, Content, Media, RequestHead, STATUS_BAD_REQUEST};
+use onetdns_http2::media::Media;
+use onetdns_http2::server::{target_to_keep, Content, RequestHead, STATUS_BAD_REQUEST};
 use onetdns_http2::AppResponse;
 
 use super::control::{send_critical, Control};

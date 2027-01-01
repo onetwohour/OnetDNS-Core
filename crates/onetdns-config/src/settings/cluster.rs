@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use onetdns_core::from_hex_array;
 
-use super::load::ConfigError;
+use crate::error::ConfigError;
 use crate::keys::Config;
 
 pub struct RaftPeer {

@@ -11,11 +11,11 @@ use super::client::{ClientPolicy, FilterClient};
 use super::client_rule::{rule_key, ClientAction};
 use super::domain_set::{DomainSet, Matched, NO_SOURCE};
 use super::local_zone::{LocalZoneAction, LocalZoneEntry, StaticAnswer};
-use super::name::NameKey;
 use super::pattern::{RegexAction, RegexRule};
 use super::rewrite::RewriteValue;
 use super::rpz::RpzTrigger;
 use super::BlockEngine;
+use crate::names::NameKey;
 
 impl BlockEngine {
     pub fn verdict(&self, name: &Name, qtype: RecordType, client: &ClientInfo) -> FilterVerdict {

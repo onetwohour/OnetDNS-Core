@@ -12,8 +12,7 @@ mod status;
 mod testing;
 mod threads;
 
-pub(crate) use codec::PART_BYTES;
-pub use codec::{decode_msg, encode_msg};
+pub use codec::{decode_msg, encode_msg, PART_BYTES};
 pub use frame::node_public_key;
 pub use proposal::ProposalError;
 

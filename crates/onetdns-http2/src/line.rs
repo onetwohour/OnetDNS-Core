@@ -1,6 +1,6 @@
-use crate::huffman;
-use crate::server::Media;
-use crate::{token_byte, valid_field_value};
+use crate::media::Media;
+use crate::text::same_text;
+use crate::{huffman, token_byte, valid_field_value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -103,20 +103,6 @@ fn valid_name(name: &[u8]) -> bool {
         && name
             .iter()
             .all(|&byte| !byte.is_ascii_uppercase() && token_byte(byte))
-}
-
-pub(crate) const fn same_text(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut at = 0;
-    while at < a.len() {
-        if !a[at].eq_ignore_ascii_case(&b[at]) {
-            return false;
-        }
-        at += 1;
-    }
-    true
 }
 
 pub const fn position(table: &[Line<'_>], name: &str, value: &str) -> usize {

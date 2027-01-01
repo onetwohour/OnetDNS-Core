@@ -4,12 +4,13 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
+use onetdns_core::fs::create_dir_private;
 use onetdns_core::json::{self, Json};
 use onetdns_core::Transport;
-
 use onetdns_proto::Name;
 
-use crate::metrics::{AnonymizePrefixes, ClientNet, MetricBucket, Metrics, TopCounters, Totals};
+use crate::anonymize::AnonymizePrefixes;
+use crate::metrics::{ClientNet, MetricBucket, Metrics, TopCounters, Totals};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{Frame, RecordView};
 
@@ -50,7 +51,7 @@ const HANDOVER: &str = "handover";
 /// A name prints each wire byte as at most `\DDD`, and JSON escapes the backslash again.
 const MAX_STATS_LINE: usize = {
     let entry = r#"["",""],"#.len() + U64_DIGITS;
-    let name = entry + 5 * onetdns_proto::name::MAX_NAME_LEN;
+    let name = entry + 5 * onetdns_proto::labels::MAX_NAME_LEN;
     let client = entry + "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127".len();
     let count = r#""":"","#.len() + U64_DIGITS;
     let mut bytes =
@@ -75,21 +76,6 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
         create_dir_private(dir)?;
     }
     onetdns_core::fs::atomic_write_private(path, data)
-}
-
-#[cfg(unix)]
-pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-#[cfg(not(unix))]
-/// Windows keeps the folder's ACL here; each file is created private instead.
-pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
 }
 
 pub(crate) fn save_stats(
@@ -562,7 +548,7 @@ where
             .as_str()
             .ok_or_else(|| format!("top.{key}[{index}][0]: name must be a string"))?;
         // No name prints longer: each wire byte as at most `\DDD`.
-        if name.is_empty() || name.len() > 4 * onetdns_proto::name::MAX_NAME_LEN {
+        if name.is_empty() || name.len() > 4 * onetdns_proto::labels::MAX_NAME_LEN {
             return Err(format!(
                 "top.{key}[{index}][0]: name length is out of range"
             ));

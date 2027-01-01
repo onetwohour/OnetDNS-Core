@@ -1,7 +1,8 @@
 use std::ops::Range;
 
 use onetdns_core::memory::Body;
-use onetdns_http2::server::{Framing, DNS_MEDIA_TYPE, MAX_AGE_VALUE};
+use onetdns_http2::media::DNS_MEDIA_TYPE;
+use onetdns_http2::server::{Framing, MAX_AGE_VALUE};
 use onetdns_http2::{scratch, AppResponse, Line};
 
 use super::frames::{

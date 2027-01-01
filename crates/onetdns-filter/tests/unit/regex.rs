@@ -258,7 +258,7 @@ fn a_repeat_keeps_only_the_start_with_the_most_left() {
 #[test]
 fn all_that_the_rules_may_keep_fits_in_memory() {
     let patterns: Vec<(&str, u32)> = ["ads", "^trk[0-9]+", ""].into_iter().zip(0..).collect();
-    for memory in [1 << 16, SPARE_WORK, 1 << 40] {
+    for memory in [1 << 16, SPARE_WORK, usize::MAX] {
         let shares = Shares::new(&patterns, memory);
         let sum: usize = patterns.iter().map(|(pattern, _)| shares.of(pattern)).sum();
         let most = BUILDS_KEPT * sum;

@@ -33,16 +33,16 @@ fn connections_and_upstream_sockets_leave_descriptors_for_the_rest() {
         let connect = || limiter.try_acquire(Socket::Own).ok();
         std::iter::from_fn(connect).collect::<Vec<_>>()
     };
-    let clients = every_place(ConnectionLimiter::of_process());
+    let clients = every_place(onetdns_core::quota::clients());
     assert_eq!(clients.len(), descriptor_limit() / 2);
     let sockets = every_upstream_place();
     assert_eq!(sockets.len(), (descriptor_limit() - clients.len()) / 2);
-    let managers = every_place(ConnectionLimiter::of_management());
+    let managers = every_place(onetdns_core::quota::managers());
     let left = descriptor_limit() - clients.len() - sockets.len();
     assert_eq!(managers.len(), left / 2);
 
     drop(clients);
-    let clients = every_place(ConnectionLimiter::of_process());
+    let clients = every_place(onetdns_core::quota::clients());
     let left = descriptor_limit() - sockets.len() - managers.len();
     assert_eq!(clients.len(), left / 2);
 }

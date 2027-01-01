@@ -2,7 +2,7 @@ use super::*;
 
 use crate::api::auth::{Role, UserCred};
 use crate::api::http::{answer, Outcome};
-use crate::api::route::{clear_acme_http01, set_acme_http01};
+use crate::api::public::{clear_acme_http01, set_acme_http01};
 use crate::api::testing::{
     control_error_count, hash_eventually, login_eventually, test_state, written, TEST_REQUEST_BYTES,
 };

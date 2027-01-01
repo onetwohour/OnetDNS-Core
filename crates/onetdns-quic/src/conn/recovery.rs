@@ -1,10 +1,10 @@
 use super::close::{ClosePeriod, Closed};
 use super::error::QuicError;
-use super::limits::MAX_DATAGRAM;
 use super::queue::{OutFrame, SentPackets};
 use super::spaces::{APP, HANDSHAKE, INITIAL};
 use super::Connection;
 use crate::frame::Frame;
+use crate::sizes::MAX_DATAGRAM;
 
 /// RFC 9002 allows two.
 const PROBE_PACKETS: u8 = 2;

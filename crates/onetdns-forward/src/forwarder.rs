@@ -5,16 +5,16 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_core::poll::Poller;
 use onetdns_core::Hashed;
 use onetdns_proto::Message;
 use onetdns_tls::TrustStore;
 
-use crate::reactor::{self, ForwardReactor};
+use crate::protocol::LinkServer;
 use crate::sealed::Sealer;
 use crate::stats::{UpstreamStat, UpstreamStatReport};
 use crate::upstream::{Transport, Upstream};
 use crate::{next_id, with_query_wire, ForwardError};
+
 pub(crate) use walk::{account, Walk};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,7 +55,10 @@ impl Forwarder {
             labels: upstreams.iter().map(|up| up.label().into()).collect(),
             stats: upstreams.iter().map(|_| Arc::default()).collect(),
             sealers: upstreams.iter().map(Upstream::sealer).collect(),
-            link_keys: upstreams.iter().map(reactor::link_key).collect(),
+            link_keys: upstreams
+                .iter()
+                .map(|up| LinkServer::from(up).key())
+                .collect(),
             over_udp: upstreams.iter().filter_map(Upstream::udp_addr).count(),
             over_tcp: (0..upstreams.len()).filter(plain_tcp).collect(),
             upstreams,
@@ -164,13 +167,6 @@ impl Forwarder {
         upstreams
             .map(|((upstream, label), stat)| stat.report(label.to_string(), upstream.key()))
             .collect()
-    }
-
-    /// On connections of its own, for the caller that asks one question and can wait.
-    pub fn resolve(self: &Arc<Self>, request: &Message) -> Result<Message, ForwardError> {
-        let poller = Poller::new()?;
-        let answered = ForwardReactor::new(&poller).ask(self, request);
-        answered.map(|(answer, _)| answer)
     }
 
     /// Borrowed, so a caller per query does not write the shared count.

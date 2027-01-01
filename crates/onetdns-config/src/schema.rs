@@ -4,7 +4,8 @@ use std::fmt::{self, Display, Formatter};
 
 use onetdns_core::json::{self, array, escape, object, strings, Json};
 
-use crate::key::{Key, Kind};
+use crate::keys::Key;
+use crate::value::Kind;
 use crate::KEYS;
 use copy::{enum_labels, field_copy, group_i18n, LANGUAGES};
 

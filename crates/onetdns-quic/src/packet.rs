@@ -3,8 +3,8 @@ use std::ops::Range;
 use onetdns_tls::aead::TAG_LEN;
 
 use crate::cid::MAX_CID_LEN;
-use crate::conn::MAX_RETRY_TOKEN;
 use crate::protect::{PacketKey, PacketKeys};
+use crate::sizes::MAX_RETRY_TOKEN;
 use crate::varint;
 
 pub const VERSION_1: u32 = 0x0000_0001;

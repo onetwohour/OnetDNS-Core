@@ -3,17 +3,130 @@ use std::path::PathBuf;
 
 use onetdns_core::{HttpsOrigin, IpNet, SecretString};
 
-use crate::key::{keys, Problem, Setting, Shown};
-use crate::settings::{
-    parse_upstream_proxy, redact_url_credentials, valid_upstream_spec, AclUnlisted, BackendKind,
-    BlockResponseKind, ClientConfig, CookieMode, DynamicRecord, EcsMode, KeyExchange, LocalZone,
-    NotifyTarget, OhttpRelay, PolicyRule, Rewrite, ScheduleWindow, SecondaryZone, SplitTarget,
-    StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule, UpstreamStrategy, UserConfig,
-    ViewConfig, WasmPluginConfig, ZoneConfig, DEFAULT_UPSTREAM_URLS, UPSTREAM_FORMS,
-    WASM_FAIL_MODE_VALUES,
+use crate::choices::{
+    AclUnlisted, BackendKind, BlockResponseKind, CookieMode, EcsMode, KeyExchange, SplitTarget,
+    UpdateChannel, UpstreamStrategy,
 };
+use crate::entries::{
+    ClientConfig, DynamicRecord, LocalZone, NotifyTarget, OhttpRelay, PolicyRule, Rewrite,
+    ScheduleWindow, SecondaryZone, StubZone, TsigKeyConfig, UpdatePolicyRule, UserConfig,
+    ViewConfig, WasmPluginConfig, ZoneConfig, WASM_FAIL_MODE_VALUES,
+};
+use crate::error::ConfigError;
 use crate::toml::Value;
+use crate::url::{
+    parse_upstream_proxy, redact_url_credentials, valid_upstream_spec, DEFAULT_UPSTREAM_URLS,
+    UPSTREAM_FORMS,
+};
+use crate::value::{choose, Kind, Problem, Setting, Shown};
 use crate::Mode;
+
+pub struct Key {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub meta: &'static str,
+    pub(crate) values: &'static [&'static str],
+    pub(crate) kind: Kind,
+    pub(crate) secret: bool,
+    pub(crate) holds_secrets: bool,
+    pub(crate) read: fn(&Value, &mut Config) -> Result<(), Problem>,
+    pub(crate) show: fn(&Config, &mut Shown),
+}
+
+impl Key {
+    pub(crate) const fn new<T: Setting>(
+        name: &'static str,
+        group: &'static str,
+        read: fn(&Value, &mut Config) -> Result<(), Problem>,
+        show: fn(&Config, &mut Shown),
+    ) -> Self {
+        Key {
+            name,
+            group,
+            meta: "",
+            values: &[],
+            kind: T::KIND,
+            secret: T::SECRET,
+            holds_secrets: T::HOLDS_SECRETS,
+            read,
+            show,
+        }
+    }
+
+    pub fn kind(&self) -> Kind {
+        if self.values.is_empty() {
+            self.kind
+        } else {
+            Kind::Enum(self.values)
+        }
+    }
+
+    pub fn secret(&self) -> bool {
+        self.secret
+    }
+
+    pub fn sensitive(&self) -> bool {
+        self.secret || self.holds_secrets
+    }
+
+    pub(crate) fn read(&self, value: &Value, config: &mut Config) -> Result<(), ConfigError> {
+        if !self.values.is_empty() {
+            choose(value, self.values).map_err(|problem| self.invalid(problem))?;
+        }
+        (self.read)(value, config).map_err(|problem| self.invalid(problem))
+    }
+
+    fn invalid(&self, problem: Problem) -> ConfigError {
+        ConfigError::Invalid(format!("{}{}", self.name, problem.0))
+    }
+}
+
+/// A row is `field: Type = default`, then `meta`, `values`, `read` or `show` as needed.
+macro_rules! keys {
+    ($(
+        $group:ident {
+            $(
+                $(#[$doc:meta])*
+                $field:ident: $ty:ty = $default:expr $(, $option:ident: $value:expr)*;
+            )*
+        }
+    )*) => {
+        #[derive(Debug, Clone)]
+        pub struct Config {
+            $($(
+                $(#[$doc])*
+                pub $field: $ty,
+            )*)*
+        }
+
+        impl Default for Config {
+            fn default() -> Self {
+                Self {
+                    $($($field: $default,)*)*
+                }
+            }
+        }
+
+        pub static KEYS: &[Key] = &[
+            $($(
+                Key {
+                    $($option: $value,)*
+                    ..Key::new::<$ty>(
+                        stringify!($field),
+                        stringify!($group),
+                        |value, config| {
+                            config.$field = <$ty as $crate::value::Setting>::read(value)?;
+                            Ok(())
+                        },
+                        |config, out| {
+                            $crate::value::Setting::show(&config.$field, stringify!($field), out)
+                        },
+                    )
+                },
+            )*)*
+        ];
+    };
+}
 
 keys! {
     general {

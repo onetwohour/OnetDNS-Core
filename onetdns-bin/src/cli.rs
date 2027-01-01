@@ -3,7 +3,7 @@ pub(crate) mod ctl;
 
 use std::path::PathBuf;
 
-use crate::PRODUCT_NAME;
+use crate::update::version_line;
 
 pub(crate) enum Command {
     Run {
@@ -239,11 +239,6 @@ pub(crate) fn parse_args() -> Result<Command, String> {
     parse_argv(&argv)
 }
 
-/// The update preflight compares a new executable's output with this line.
-pub(crate) fn version_line(version: &str) -> String {
-    format!("{PRODUCT_NAME} {version}")
-}
-
 pub(crate) fn parse_argv(argv: &[String]) -> Result<Command, String> {
     if argv.first().map(String::as_str) == Some("--cli") {
         let sub = argv
@@ -288,7 +283,7 @@ fn parse_subcommand(sub: &str, rest: &[String]) -> Result<Command, String> {
             std::process::exit(0);
         }
         "-V" | "--version" | "version" => {
-            println!("{}", version_line(crate::update::VERSION));
+            println!("{}", version_line(onetdns_core::VERSION));
             std::process::exit(0);
         }
         "run" => Ok(Command::Run {

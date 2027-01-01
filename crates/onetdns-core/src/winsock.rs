@@ -164,9 +164,9 @@ fn sockaddr(addr: SocketAddr) -> (RawSockAddr, i32) {
     (raw, len)
 }
 
-pub(crate) fn listen(socket: usize) -> io::Result<()> {
+pub(crate) fn listen(socket: usize, backlog: i32) -> io::Result<()> {
     // SAFETY: a live, bound socket.
-    if unsafe { listen_socket(socket, crate::listen::BACKLOG) } != 0 {
+    if unsafe { listen_socket(socket, backlog) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

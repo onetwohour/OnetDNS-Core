@@ -1,4 +1,4 @@
-use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::labels::MAX_NAME_LEN;
 use onetdns_proto::{Name, Reader, Record, RecordType, ResponseCode};
 
 use crate::nsec::{

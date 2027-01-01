@@ -124,7 +124,7 @@ fn a_record_kept_as_wire_is_written_as_one_kept_in_parts() {
         on_wire.append_to(&mut kept);
         assert_eq!(kept.len() - before, on_wire.wire_bytes());
     }
-    let read = |record: crate::walk::WireRecord| {
+    let read = |record: crate::rdata::WireRecord| {
         let owner = Name::from_uncompressed_wire(record.owner).unwrap();
         let rdata = RData::from_uncompressed_wire(record.rtype, record.rdata).unwrap();
         Record::new(owner, record.ttl, rdata)

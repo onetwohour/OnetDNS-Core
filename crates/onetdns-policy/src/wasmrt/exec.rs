@@ -9,11 +9,12 @@ mod table;
 
 use std::sync::Arc;
 
-use super::module::{ExportKind, GlobalType, Module};
+use super::module::{ExportKind, Module};
 use super::op::Op;
 use super::types::TypeInfo;
 use super::value::{Ref, Value};
 use super::{num, simd, Error};
+use crate::wasmrt::types::GlobalType;
 use gc::Objects;
 use memory::{MemInst, Page, Shared};
 use table::TableInst;

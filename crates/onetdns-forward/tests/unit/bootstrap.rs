@@ -152,6 +152,17 @@ fn a_server_that_does_not_answer_leaves_the_next_one_time() {
 }
 
 #[test]
+fn an_answer_with_another_id_is_not_taken() {
+    let forger = onetdns_core::test_sockets::udp_server(([127, 0, 0, 1], 0), |request| {
+        let mut forged = crate::testing::answer_for(request, Ipv4Addr::new(192, 0, 2, 53));
+        forged.header.id ^= 1;
+        forged
+    });
+    let found = resolve_via("resolver.example", &[forger], Duration::from_millis(200));
+    assert_eq!(found, None);
+}
+
+#[test]
 fn bootstrap_timeout_is_an_overall_deadline() {
     let started = Instant::now();
     assert!(resolve_via_bootstrap(
@@ -161,4 +172,19 @@ fn bootstrap_timeout_is_an_overall_deadline() {
     )
     .is_none());
     assert!(started.elapsed() < Duration::from_millis(100));
+}
+
+#[test]
+fn a_truncated_answer_is_asked_again_over_tcp() {
+    let server = crate::testing::spawn_udp_tcp_upstream(|request| {
+        let mut cut = crate::testing::answer_for(request, Ipv4Addr::new(10, 0, 0, 5));
+        cut.header.truncated = true;
+        cut.try_encode().unwrap()
+    });
+    let found = resolve_via("resolver.example", &[server], Duration::from_secs(30));
+    assert_eq!(
+        found.map(|(address, _)| address),
+        Some("9.9.9.9".parse().unwrap()),
+        "잘린 UDP 답의 주소를 그대로 썼거나 TCP 로 다시 묻지 않았습니다"
+    );
 }

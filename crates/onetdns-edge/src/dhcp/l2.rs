@@ -6,7 +6,8 @@ mod linux;
 mod windows;
 
 use std::io;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
 pub fn send_initial_unicast(
     socket: &UdpSocket,
@@ -63,7 +64,7 @@ pub fn recv_request(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Op
     }
     #[cfg(not(target_os = "linux"))]
     {
-        super::recv_queued(socket, buf).map(|(n, _)| (n, None))
+        recv_queued(socket, buf).map(|(n, _)| (n, None))
     }
 }
 
@@ -182,6 +183,16 @@ fn build_frame(
         .to_be_bytes(),
     );
     Ok(frame)
+}
+
+pub(crate) fn recv_queued(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    if !onetdns_core::poll::readable(socket, Duration::ZERO)? {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    socket.recv_from(buf)
 }
 
 #[cfg(test)]

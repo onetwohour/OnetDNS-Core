@@ -1,0 +1,212 @@
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use onetdns_config::{Config, LocalZoneKind};
+use onetdns_core::fs::{atomic_write_with, open_regular};
+use onetdns_filter::EngineParts;
+use sha2::{Digest, Sha256};
+
+use super::sources::{Kind, ListCopy};
+
+/// Bump when rule parsing changes meaning.
+const FILTER_PARSE_FORMAT: &[u8] = b"onetdns-compiled-filter-input-v5";
+
+/// Must cover everything the engine is built from.
+pub(super) fn compiled_filter_fingerprint(
+    config: &Config,
+    service_rules: &[String],
+    lists: &[ListCopy],
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    fingerprint_bytes(&mut digest, b"format", FILTER_PARSE_FORMAT);
+    fingerprint_files(&mut digest, b"blocklists", &config.blocklists);
+    fingerprint_files(&mut digest, b"allowlists", &config.allowlists);
+    fingerprint_lists(&mut digest, lists);
+    fingerprint_strings(&mut digest, b"service-rules", service_rules);
+    fingerprint_strings(&mut digest, b"block-rules", &config.block_rules);
+    fingerprint_strings(&mut digest, b"allow-rules", &config.allow_rules);
+    fingerprint_header(&mut digest, b"rewrites", config.rewrites.len() as u64);
+    for rewrite in &config.rewrites {
+        fingerprint_bytes(&mut digest, b"domain", rewrite.domain.as_bytes());
+        fingerprint_bytes(&mut digest, b"answer", rewrite.answer.as_bytes());
+    }
+    fingerprint_header(&mut digest, b"local-zones", config.local_zones.len() as u64);
+    for zone in &config.local_zones {
+        fingerprint_bytes(&mut digest, b"name", zone.name.as_bytes());
+        let kind = match zone.kind {
+            LocalZoneKind::Deny => 0,
+            LocalZoneKind::Refuse => 1,
+            LocalZoneKind::Static => 2,
+            LocalZoneKind::Redirect => 3,
+            LocalZoneKind::AlwaysNull => 4,
+            LocalZoneKind::Transparent => 5,
+        };
+        fingerprint_bytes(&mut digest, b"kind", &[kind]);
+        fingerprint_strings(&mut digest, b"records", &zone.records);
+    }
+    fingerprint_strings(&mut digest, b"refused-domains", &config.refused_domains);
+    fingerprint_files(&mut digest, b"rpz-files", &config.rpz_files);
+    digest.finalize().into()
+}
+
+fn fingerprint_header(digest: &mut Sha256, label: &[u8], count: u64) {
+    digest.update((label.len() as u64).to_le_bytes());
+    digest.update(label);
+    digest.update(count.to_le_bytes());
+}
+
+fn fingerprint_bytes(digest: &mut Sha256, label: &[u8], bytes: &[u8]) {
+    fingerprint_header(digest, label, bytes.len() as u64);
+    digest.update(bytes);
+}
+
+fn fingerprint_strings(digest: &mut Sha256, label: &[u8], values: &[String]) {
+    fingerprint_header(digest, label, values.len() as u64);
+    for value in values {
+        fingerprint_bytes(digest, b"value", value.as_bytes());
+    }
+}
+
+fn fingerprint_files(digest: &mut Sha256, label: &[u8], paths: &[PathBuf]) {
+    fingerprint_header(digest, label, paths.len() as u64);
+    for path in paths {
+        fingerprint_bytes(digest, b"path", path.to_string_lossy().as_bytes());
+        fingerprint_content(digest, open_regular(path));
+    }
+}
+
+/// Without the header, whose fetch time changes on every refresh.
+fn fingerprint_lists(digest: &mut Sha256, lists: &[ListCopy]) {
+    fingerprint_header(digest, b"lists", lists.len() as u64);
+    for list in lists {
+        let kind = match list.source.kind {
+            Kind::Blocklist => b"subscription".as_slice(),
+            Kind::Rpz => b"rpz-feed".as_slice(),
+        };
+        fingerprint_bytes(digest, kind, list.source.url.as_bytes());
+        fingerprint_content(digest, list.open());
+    }
+}
+
+fn fingerprint_content(digest: &mut Sha256, file: std::io::Result<impl Read>) {
+    let mut content = Sha256::new();
+    match file.and_then(|mut file| std::io::copy(&mut file, &mut content)) {
+        Ok(length) => {
+            fingerprint_header(digest, b"content", length);
+            digest.update(content.finalize());
+        }
+        Err(_) => fingerprint_bytes(digest, b"content-missing", b"unreadable"),
+    }
+}
+
+pub(super) fn load_compiled_filter_cache(
+    path: &Path,
+    fingerprint: [u8; 32],
+    room: usize,
+) -> Option<EngineParts> {
+    let mut file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > room as u64 {
+        return None;
+    }
+    match onetdns_filter::read_engine_cache(&mut file, fingerprint) {
+        Ok(parts) => Some(parts).filter(|parts| parts.held() <= room),
+        Err(error) => {
+            onetdns_core::debug!(event = "filter.cache_unusable", path = %path.display(), %error, "Compiled filter cache is unusable; reprocessing the source rules");
+            None
+        }
+    }
+}
+
+pub(super) fn save_compiled_filter_cache(path: &Path, parts: &EngineParts, fingerprint: [u8; 32]) {
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            onetdns_core::warn!(event = "filter.cache_dir_failed", path = %path.display(), %error, "Could not create the compiled filter cache directory");
+            return;
+        }
+    }
+    if let Err(error) = atomic_write_with(path, false, |file| {
+        onetdns_filter::write_engine_cache(parts, fingerprint, file).map_err(std::io::Error::other)
+    }) {
+        onetdns_core::warn!(event = "filter.cache_save_failed", path = %path.display(), %error, "Could not save the compiled filter cache");
+    }
+}
+
+/// Entries are named by the rules they hold; unused ones are removed.
+pub(super) struct ParsedListDir {
+    dir: PathBuf,
+    used: std::collections::HashSet<std::ffi::OsString>,
+}
+
+impl ParsedListDir {
+    pub(super) fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            used: std::collections::HashSet::new(),
+        }
+    }
+
+    fn key(rules: &[u8; 32]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        fingerprint_bytes(&mut digest, b"format", FILTER_PARSE_FORMAT);
+        fingerprint_bytes(&mut digest, b"rules", rules);
+        digest.finalize().into()
+    }
+
+    fn entry_path(&mut self, key: &[u8; 32]) -> PathBuf {
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&key[..8]);
+        let name = format!("{:016x}.parsed", u64::from_be_bytes(prefix));
+        let path = self.dir.join(&name);
+        self.used.insert(name.into());
+        path
+    }
+
+    pub(super) fn remove_unused(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_entry = std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension == "parsed");
+            if is_entry && !self.used.contains(&name) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+impl onetdns_filter::ParsedListStore for ParsedListDir {
+    fn load(&mut self, rules: &[u8; 32]) -> Option<onetdns_filter::ParsedList> {
+        let key = Self::key(rules);
+        let path = self.entry_path(&key);
+        let mut file = std::fs::File::open(&path).ok()?;
+        match onetdns_filter::read_parsed_list(&mut file, key) {
+            Ok(list) => Some(list),
+            Err(error) => {
+                onetdns_core::debug!(event = "filter.parsed_list_unusable", path = %path.display(), %error, "Stored parsed list is unusable; parsing the list again");
+                None
+            }
+        }
+    }
+
+    fn save(&mut self, rules: &[u8; 32], list: &onetdns_filter::ParsedList) {
+        let key = Self::key(rules);
+        let path = self.entry_path(&key);
+        if let Err(error) = std::fs::create_dir_all(&self.dir) {
+            onetdns_core::warn!(event = "filter.cache_dir_failed", path = %self.dir.display(), %error, "Could not create the parsed list directory");
+            return;
+        }
+        if let Err(error) = atomic_write_with(&path, false, |file| {
+            onetdns_filter::write_parsed_list(list, key, file).map_err(std::io::Error::other)
+        }) {
+            onetdns_core::warn!(event = "filter.parsed_list_save_failed", path = %path.display(), %error, "Could not save a parsed list");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/compiled_cache.rs"]
+mod tests;

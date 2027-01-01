@@ -1,7 +1,7 @@
 use onetdns_core::SecretString;
 
 use super::nested::validate_nested_config;
-use crate::key::Problem;
+use crate::error::ConfigError;
 use crate::keys::{Config, KEYS};
 use crate::mode::Mode;
 use crate::toml::Value;
@@ -68,25 +68,6 @@ impl Config {
     }
 }
 
-#[derive(Debug)]
-pub enum ConfigError {
-    Parse(String),
-    Invalid(String),
-    Io(String),
-}
-
-impl std::fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConfigError::Parse(s) => write!(f, "Could not parse the configuration: {s}"),
-            ConfigError::Invalid(s) => write!(f, "Invalid configuration value: {s}"),
-            ConfigError::Io(s) => write!(f, "Could not read the configuration file: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for ConfigError {}
-
 fn reject_negative_ints(v: &Value, path: &str) -> Result<(), ConfigError> {
     match v {
         Value::Int(i) if *i < 0 => Err(ConfigError::Invalid(format!(
@@ -114,7 +95,7 @@ fn reject_negative_ints(v: &Value, path: &str) -> Result<(), ConfigError> {
     }
 }
 
-pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
+fn decode_config(root: &Value) -> Result<Config, ConfigError> {
     let resolved = crate::units::resolve(root)?;
     let root: &Value = &resolved;
     reject_negative_ints(root, "")?;
@@ -141,13 +122,6 @@ pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
         config.acl_allow.clear();
     }
     Ok(config)
-}
-
-pub(super) fn table(value: &Value) -> Result<&Value, Problem> {
-    match value {
-        Value::Table(_) => Ok(value),
-        _ => Err(Problem::new("must be a table")),
-    }
 }
 
 #[cfg(test)]

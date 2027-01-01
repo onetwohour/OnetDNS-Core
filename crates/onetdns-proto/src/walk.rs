@@ -1,15 +1,8 @@
 //! Reads a message in place, without building its names and records.
 
-use crate::RecordType;
+pub use crate::rdata::WireRecord;
 
-/// Its names may point into the message it was read from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WireRecord<'a> {
-    pub owner: &'a [u8],
-    pub rtype: RecordType,
-    pub ttl: u32,
-    pub rdata: &'a [u8],
-}
+use crate::RecordType;
 
 pub fn record_at(wire: &[u8], pos: usize) -> Option<(WireRecord<'_>, usize)> {
     let fixed_at = skip_name(wire, pos)?;

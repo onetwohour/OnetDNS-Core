@@ -11,10 +11,6 @@ pub(crate) fn server_table_bytes() -> usize {
     Holder::AuthorityServers.bytes() / 5
 }
 
-pub(crate) fn close_one() -> bool {
-    crate::exchange::close_idle() || crate::reactor::close_shared()
-}
-
 /// A part here and as much in the kernel.
 const IDLE_BYTES: usize = 2 * CONNECTION_BYTES;
 

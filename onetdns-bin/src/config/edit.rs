@@ -9,8 +9,8 @@ pub(crate) use tables::{
 use std::collections::{HashMap, HashSet};
 
 use onetdns_core::json::{Field, Json, MAX_SAFE_INTEGER};
-
-use crate::native::config::stable_resource_id;
+use onetdns_core::to_hex;
+use sha2::{Digest, Sha256};
 
 pub(crate) fn rewrite_config_string_array<T: AsRef<str>>(
     text: &str,
@@ -605,6 +605,15 @@ pub(crate) fn toml_string_array<T: AsRef<str>>(values: &[T]) -> String {
         .map(|value| toml_quote(value.as_ref()))
         .collect();
     format!("[{}]", items.join(", "))
+}
+
+pub(crate) fn stable_resource_id(namespace: &str, value: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(namespace.as_bytes());
+    digest.update([0]);
+    digest.update(value.as_bytes());
+    let digest = digest.finalize();
+    format!("{namespace}-{}", to_hex(&digest[..12]))
 }
 
 #[cfg(test)]

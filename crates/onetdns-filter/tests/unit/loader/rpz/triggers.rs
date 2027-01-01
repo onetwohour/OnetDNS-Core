@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use onetdns_core::fuzz::Rng;
-use onetdns_core::test_alloc::{kept, peak};
+use onetdns_core::test_alloc::{kept, kept_blocks, peak};
 use onetdns_core::BlockResponse;
 
 use super::*;
@@ -177,7 +177,7 @@ fn triggers_count_what_they_hold() {
     };
     const OWNERS: u32 = 60_000;
     let held = filled(OWNERS).held();
-    let kept = kept(|| filled(OWNERS));
+    let kept = kept_blocks(|| filled(OWNERS));
     assert!(
         held.abs_diff(kept) < kept / 8,
         "{held} 바이트로 셌지만 {kept} 바이트를 쥡니다"

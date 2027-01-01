@@ -1,0 +1,28 @@
+[package]
+name = "onetdns-zones"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+onetdns-authority.workspace = true
+onetdns-config.workspace = true
+onetdns-core.workspace = true
+onetdns-dnssec.workspace = true
+onetdns-http.workspace = true
+onetdns-proto.workspace = true
+onetdns-runtime.workspace = true
+onetdns-security.workspace = true
+onetdns-tls.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["fs-test-faults", "test-scratch", "test-sockets", "test-time"] }
+
+[lints]
+workspace = true

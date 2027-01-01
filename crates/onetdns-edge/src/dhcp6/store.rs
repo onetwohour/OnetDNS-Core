@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use onetdns_core::{from_hex, from_hex_array, push_hex, state_line, Clocks};
 
-use super::pool::{split_key, Binding, Ia};
+use crate::dhcp6::binding::{split_key, Binding, Ia};
 use crate::lease_log::{corrupted, read_complete, LeaseLog};
 use crate::ordered_file::StagedWrite;
 

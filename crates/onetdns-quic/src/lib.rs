@@ -1,6 +1,7 @@
 mod cid;
 pub mod conn;
 pub mod doq;
+mod doq_client;
 pub mod frame;
 pub mod h3;
 pub mod packet;
@@ -9,6 +10,7 @@ pub mod protect;
 pub mod qpack;
 pub mod reset;
 pub mod retry;
+mod sizes;
 pub mod varint;
 
 #[cfg(test)]
@@ -16,12 +18,10 @@ pub mod varint;
 mod testing;
 
 pub use cid::Cid;
-pub use conn::{
-    ClosePeriod, Connection, PeerClose, QuicDiagnostic, QuicError, Role, MAX_RECV_UDP_PAYLOAD,
-    MIN_INITIAL_DATAGRAM,
-};
-pub use doq::{DoqClient, DoqResponse};
+pub use conn::{ClosePeriod, Connection, PeerClose, QuicDiagnostic, QuicError, Role};
+pub use doq_client::{DoqClient, DoqResponse};
 pub use h3::{H3Client, H3Connection, H3Error, H3Request};
+pub use sizes::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
 
 use onetdns_tls::kdf::{Derived, Hash, Kdf};
 

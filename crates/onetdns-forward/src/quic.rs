@@ -20,7 +20,7 @@ use crate::{validate_response, ForwardError, Lost};
 const READS_PER_PUMP: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Protocol {
+pub enum Protocol {
     Doq,
     Http3(Option<ObliviousMedia>),
 }

@@ -71,6 +71,12 @@ impl<T> SnapshotCell<T> {
     }
 }
 
+impl<T: Default> Default for SnapshotCell<T> {
+    fn default() -> Self {
+        Self::from_pointee(T::default())
+    }
+}
+
 impl<T: ?Sized> SnapshotCell<T> {
     pub fn new(arc: Arc<T>) -> Self {
         Self {

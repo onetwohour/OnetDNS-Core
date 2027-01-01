@@ -1,6 +1,6 @@
 use super::*;
 use crate::msg::consts::TLS_AES_128_GCM_SHA256;
-use crate::testing::self_signed_server;
+use crate::testing::{insecure_test_client, self_signed_server};
 
 #[test]
 fn secure_resumption_default_refuses_early_data() {
@@ -13,8 +13,23 @@ fn secure_resumption_default_refuses_early_data() {
 
 #[test]
 fn a_client_trusts_nobody_until_it_is_told_whom() {
-    let client = ClientConfig::default();
-    assert!(client.verify_name && client.roots.is_none() && client.insecure_verifier.is_none());
+    let server = self_signed_server("dns.example");
+    let message = crate::cert::certificate_message(&server.identity.chain);
+    let trusts = |client: &ClientConfig| {
+        let certificates = CertificateList::tls13(&message.body).unwrap();
+        client.verified(certificates).is_ok()
+    };
+    let mut client = ClientConfig {
+        server_name: "dns.example".to_string(),
+        ..Default::default()
+    };
+    assert!(!trusts(&client));
+    client.insecure_verifier = insecure_test_client("").insecure_verifier;
+    assert!(trusts(&client));
+    client.server_name = "other.example".to_string();
+    assert!(!trusts(&client));
+    client.verify_name = false;
+    assert!(trusts(&client));
 }
 
 #[test]

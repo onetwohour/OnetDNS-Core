@@ -48,6 +48,12 @@ pub mod consts {
     /// Keeps forward secrecy.
     pub const PSK_DHE_KE: u8 = 1;
     pub const EXT_COOKIE: u16 = 44;
+    /// Only the uncompressed format is used.
+    pub const EXT_EC_POINT_FORMATS: u16 = 11;
+    /// RFC 7627, against session confusion.
+    pub const EXT_EXTENDED_MASTER_SECRET: u16 = 23;
+    /// Sent empty; this side never renegotiates.
+    pub const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 
     pub const TLS13: u16 = 0x0304;
     pub const TLS12: u16 = 0x0303;

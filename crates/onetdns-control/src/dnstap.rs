@@ -231,7 +231,7 @@ pub struct DnstapWriter {
 
 impl DnstapWriter {
     pub fn create(path: &Path, identity: &str) -> io::Result<Self> {
-        Self::create_with_budget(path, identity, &crate::querylog::writer::waiting())
+        Self::create_with_budget(path, identity, &crate::metrics::waiting())
     }
 
     fn create_with_budget(path: &Path, identity: &str, budget: &Arc<Budget>) -> io::Result<Self> {

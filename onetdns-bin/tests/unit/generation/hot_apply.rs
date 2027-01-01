@@ -34,7 +34,8 @@ fn failure_runs_every_undo_in_reverse() {
 
 #[test]
 fn ports_move_between_dns_raft_and_the_dashboard() {
-    use super::{Reopen, RestartHook};
+    use super::Reopen;
+    use onetdns_config::restart::RestartHook;
     use onetdns_config::Config;
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
@@ -160,4 +161,52 @@ fn the_store_stays_open_with_the_query_log_off() {
     cfg.querylog = false;
     let config = std::path::Path::new("/etc/onetdns/OnetDNS.toml");
     assert!(super::querylog_store(&cfg, Some(config)).is_some());
+}
+
+#[test]
+fn telemetry_is_collected_only_where_something_reads_it() {
+    let mut cfg = onetdns_config::Config::default();
+    cfg.control_listen = None;
+    cfg.stats_file = None;
+    assert!(
+        !super::telemetry_consumed(&cfg, None),
+        "볼 곳이 하나도 없는데 모으기로 했습니다"
+    );
+
+    cfg.control_listen = Some("127.0.0.1:8553".parse().unwrap());
+    assert!(
+        super::telemetry_consumed(&cfg, None),
+        "관리 수신 주소가 있으면 모아야 합니다"
+    );
+    cfg.control_listen = None;
+    cfg.control_listen_https = Some("127.0.0.1:8554".parse().unwrap());
+    assert!(
+        super::telemetry_consumed(&cfg, None),
+        "HTTPS 관리 수신 주소만 있어도 모아야 합니다"
+    );
+    cfg.control_listen_https = None;
+
+    cfg.stats_file = Some(std::path::PathBuf::from("/var/lib/onetdns/stats.json"));
+    assert!(
+        super::telemetry_consumed(&cfg, None),
+        "통계 저장 파일이 있으면 모아야 합니다"
+    );
+    cfg.stats_file = None;
+
+    let config = std::path::Path::new("/etc/onetdns/OnetDNS.toml");
+    assert!(
+        super::telemetry_consumed(&cfg, Some(config)),
+        "설정 파일 옆의 질의 로그 폴더를 세지 않았습니다"
+    );
+    cfg.querylog = false;
+    assert!(
+        !super::telemetry_consumed(&cfg, Some(config)),
+        "질의 로그가 꺼져 있는데 폴더 때문에 모으기로 했습니다"
+    );
+    cfg.querylog = true;
+    cfg.querylog_dir = Some(std::path::PathBuf::new());
+    assert!(
+        !super::telemetry_consumed(&cfg, Some(config)),
+        "질의 로그 폴더를 껐는데 모으기로 했습니다"
+    );
 }

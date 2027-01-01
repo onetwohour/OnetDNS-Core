@@ -1,163 +1,108 @@
-//! The data path never waits for the collector: a full shard drops the record.
-
-mod anonymize;
-mod collector;
-mod event;
-mod event_count;
 mod history;
-mod ignored;
-mod recorder;
-mod sampler;
-mod save;
 mod shard;
-mod stats;
-mod store;
-mod subscription;
-#[cfg(test)]
-#[path = "../tests/unit/metrics/testing.rs"]
-mod testing;
 mod top;
 mod totals;
 
-pub use anonymize::AnonymizePrefixes;
-pub use event::QueryEvent;
-pub(crate) use event_count::EventCount;
 pub use history::{GraphRange, MetricPoint};
 pub(crate) use history::{MetricBucket, MAX_MINUTES, MAX_SECONDS};
-pub use recorder::{QueryName, QueryRecord, Recorder, RecorderOpts};
-pub use save::PersistOpts;
-pub use stats::{PersistChange, Stats};
-pub use store::StoreOpts;
-pub(crate) use subscription::{CopiedRecords, LastRead, QuerySubscription};
+pub(crate) use shard::waiting;
 pub(crate) use top::{ClientNet, TOP_CAP};
 pub use top::{TopCounters, TopLists};
-pub use totals::{Metrics, Totals};
+pub(crate) use totals::Tally;
+pub use totals::Totals;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
-use crate::querylog::record::RecordView;
-use collector::CollectorEvent;
+use onetdns_core::{unix_now, MutexExt};
 
-#[derive(Debug, Clone, Copy)]
-pub enum Action {
-    Resolved,
-    Blocked,
-    Rewritten,
-    Denied,
-    Throttled,
-    ServFail,
-    Refused,
+use history::MetricHistory;
+use shard::{Shard, Shards};
+
+#[derive(Default)]
+pub struct Metrics {
+    /// Kept apart from what this process counts, or graphs would show a spike.
+    carried: Mutex<Totals>,
+    shards: Shards,
+    pub(crate) dropped_stream_events: AtomicU64,
+    pub(crate) dropped_store_events: AtomicU64,
+    pub(crate) persist_failures: AtomicU64,
+    history: Mutex<MetricHistory>,
 }
 
-impl Action {
-    /// Every query ends in exactly one of these, so the total equals their sum.
-    pub const ALL: [Action; 7] = [
-        Action::Resolved,
-        Action::Blocked,
-        Action::Rewritten,
-        Action::Denied,
-        Action::Throttled,
-        Action::ServFail,
-        Action::Refused,
-    ];
-
-    pub(crate) fn index(self) -> usize {
-        self as usize
+impl Metrics {
+    pub(crate) fn push(
+        &self,
+        record: &[u8],
+        tally: &Tally,
+        log: bool,
+        stat: bool,
+    ) -> Result<bool, u64> {
+        self.shards.push(record, tally, log, stat)
     }
 
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Action::Resolved => "resolved",
-            Action::Blocked => "blocked",
-            Action::Rewritten => "rewritten",
-            Action::Denied => "denied",
-            Action::Throttled => "throttled",
-            Action::ServFail => "servfail",
-            Action::Refused => "refused",
-        }
+    pub(crate) fn shards(&self) -> impl Iterator<Item = &Shard> {
+        self.shards.iter()
+    }
+
+    fn counted_with(&self, mut shards: Totals) -> Totals {
+        shards.dropped_stream_events = self.dropped_stream_events.load(Ordering::Relaxed);
+        shards.dropped_store_events = self.dropped_store_events.load(Ordering::Relaxed);
+        shards.persist_failures = self.persist_failures.load(Ordering::Relaxed);
+        shards
+    }
+
+    fn counted(&self) -> Totals {
+        self.counted_with(self.shards.totals())
+    }
+
+    pub fn snapshot(&self) -> Totals {
+        self.total_of(self.shards.totals())
+    }
+
+    pub(crate) fn total_of(&self, shards: Totals) -> Totals {
+        let mut totals = *self.carried.lock_recover();
+        totals.add(self.counted_with(shards));
+        totals
+    }
+
+    pub(crate) fn carry(&self, totals: Totals) {
+        self.carried.lock_recover().add(totals);
+    }
+
+    pub(crate) fn sample_now(&self) -> Totals {
+        let mut history = self.history.lock_recover();
+        let counted = self.counted();
+        history.sample(counted, unix_now());
+        counted
+    }
+
+    pub(crate) fn set_history_retention(&self, retention_secs: u64) {
+        self.history.lock_recover().retention_secs = retention_secs;
+    }
+
+    pub(crate) fn add_history(&self, seconds: Vec<MetricBucket>, minutes: Vec<MetricBucket>) {
+        self.history
+            .lock_recover()
+            .merge(seconds, minutes, unix_now());
+    }
+
+    pub fn history(&self, range: GraphRange, now_sec: u64) -> Vec<MetricPoint> {
+        self.sample_now();
+        self.history.lock_recover().points(range, now_sec)
+    }
+
+    pub(crate) fn with_history<R>(
+        &self,
+        f: impl FnOnce(&VecDeque<MetricBucket>, &VecDeque<MetricBucket>) -> R,
+    ) -> R {
+        let history = self.history.lock_recover();
+        let (seconds, minutes) = history.intervals();
+        f(seconds, minutes)
     }
 }
 
-struct RecorderRuntime {
-    stop: Arc<AtomicBool>,
-    sampler: Mutex<Option<std::thread::JoinHandle<()>>>,
-    collector_events: mpsc::SyncSender<CollectorEvent>,
-    collector: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl Drop for RecorderRuntime {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Waits only while the queue is full, which the collector empties.
-        let _ = self.collector_events.send(CollectorEvent::Stop);
-        if let Some(thread) = self
-            .sampler
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            thread.thread().unpark();
-            if thread.join().is_err() {
-                onetdns_core::error!(event = "metrics.sampler_panicked", "History sampling thread exited unexpectedly; hourly history has a gap for this period");
-            }
-        }
-        if let Some(thread) = self
-            .collector
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            if thread.join().is_err() {
-                onetdns_core::error!(
-                    event = "metrics.collector_panicked",
-                    "Statistics thread exited unexpectedly; query records have a gap for this period"
-                );
-            }
-        }
-    }
-}
-
-fn retention_cutoff_us(retention_ms: u64) -> u64 {
-    if retention_ms == 0 {
-        return 0;
-    }
-    onetdns_core::unix_now_us().saturating_sub(retention_ms.saturating_mul(1_000))
-}
-
-fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> + Clone {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let record = RecordView::parse(bytes.get(at..)?)?;
-        at += record.bytes().len();
-        Some(record)
-    })
-}
-
-pub fn channel(
-    queue: usize,
-    log_cap: usize,
-    retention_secs: u64,
-    opts: RecorderOpts,
-    persist: PersistOpts,
-) -> (Recorder, Stats) {
-    let (tx, rx) = mpsc::sync_channel(queue.max(1));
-    let stats = Stats::open(persist, log_cap, retention_secs, &opts, tx.clone());
-    let log_cap = Arc::new(AtomicUsize::new(log_cap.max(1)));
-    let idle = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let sampler = sampler::spawn(Arc::downgrade(&stats.metrics), stop.clone());
-    let collector = collector::spawn(stats.clone(), log_cap.clone(), idle.clone(), rx);
-    // The files may hold whole addresses from before.
-    if let Some(prefixes) = opts.anonymize {
-        let _ = tx.send(CollectorEvent::Anonymize(prefixes));
-    }
-    let runtime = Arc::new(RecorderRuntime {
-        stop,
-        sampler: Mutex::new(sampler),
-        collector_events: tx.clone(),
-        collector: Mutex::new(collector),
-    });
-    let recorder = Recorder::new(&stats, &opts, tx, idle, log_cap, runtime);
-    (recorder, stats)
-}
+#[cfg(test)]
+#[path = "../tests/unit/metrics.rs"]
+mod tests;

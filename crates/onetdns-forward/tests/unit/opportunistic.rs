@@ -1,4 +1,5 @@
 use super::*;
+
 use std::collections::HashSet;
 use std::hash::BuildHasher;
 use std::net::{Ipv4Addr, TcpListener};
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 
 use onetdns_core::test_sockets::free_addr;
-use onetdns_proto::RData;
+use onetdns_proto::{Message, RData};
 
 use crate::testing::quic::{quic_upstream, Act, Arrival, QuicUpstream};
 use crate::testing::tls::{dot_upstream, Script};

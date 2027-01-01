@@ -6,12 +6,13 @@ use onetdns_core::instant_after;
 use onetdns_http2::ObliviousMedia;
 use onetdns_tls::{TlsError, TrustStore};
 
-use super::link::{Destination, LinkServer, LinkTry, Links, Protocol, Reached};
 use super::Token;
 use crate::reply::Reply;
 use crate::stats::UpstreamStat;
 use crate::upstream::Endpoint;
 use crate::{ForwardError, Lost};
+
+pub use super::link::{Destination, LinkServer, LinkTry, Links, Protocol, Reached};
 
 pub struct RelayServer {
     name: String,

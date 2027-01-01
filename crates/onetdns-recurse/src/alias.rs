@@ -60,10 +60,6 @@ pub(crate) fn cname_target(resp: &Message, qname: &Name) -> Option<Name> {
     }
 }
 
-pub(crate) fn cname_owner_is_valid(resp: &Message, owner: &Name) -> bool {
-    next_alias(owner, DnsClass::IN, &resp.answers).is_ok()
-}
-
 pub(crate) fn dname_rewrite(resp: &Message, qname: &Name) -> Option<(Record, Name, Record)> {
     let Ok(Some(Alias::Dname { record, target })) = next_alias(qname, DnsClass::IN, &resp.answers)
     else {

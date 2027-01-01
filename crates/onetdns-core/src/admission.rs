@@ -1,9 +1,8 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::memory::{Budget, Holder, Share};
-use crate::{udp, upstream};
 
 /// What it takes in this process; the kernel takes about as much for a socket.
 pub const CONNECTION_BYTES: usize = 4 << 10;
@@ -41,57 +40,7 @@ pub struct ConnectionGuard {
     socket: Socket,
 }
 
-type Process = OnceLock<Arc<ConnectionLimiter>>;
-
-static CLIENTS: Process = OnceLock::new();
-
-static MANAGERS: Process = OnceLock::new();
-
-fn sockets_of(limiter: &Process) -> usize {
-    let sockets = |limiter: &Arc<ConnectionLimiter>| limiter.sockets.load(Ordering::Relaxed);
-    limiter.get().map_or(0, sockets)
-}
-
-pub(crate) fn sockets() -> usize {
-    sockets_of(&CLIENTS) + sockets_of(&MANAGERS)
-}
-
-/// Half of what the others leave, so some are always left for listeners and files.
-pub(crate) fn descriptors_beside(taken: usize) -> usize {
-    udp::descriptor_limit().saturating_sub(taken) / 2
-}
-
-pub(crate) fn client_bytes() -> usize {
-    CLIENTS.get().map_or(0, |clients| clients.places.held())
-}
-
-fn memory() -> usize {
-    Holder::OpenConnections.with_lent(Holder::Exchanges, upstream::bytes())
-}
-
 impl ConnectionLimiter {
-    pub fn of_process() -> &'static Arc<Self> {
-        CLIENTS.get_or_init(|| {
-            Arc::new(Self::paid_by(
-                || descriptors_beside(upstream::open() + sockets_of(&MANAGERS)),
-                Arc::new(Budget::following(memory)),
-                Holder::Connections.budget().clone(),
-            ))
-        })
-    }
-
-    /// Apart from the DNS clients', so those cannot keep the users out.
-    pub fn of_management() -> &'static Arc<Self> {
-        MANAGERS.get_or_init(|| {
-            let connections = Holder::ControlConnections.budget();
-            Arc::new(Self::paid_by(
-                || descriptors_beside(upstream::open() + sockets_of(&CLIENTS)),
-                connections.clone(),
-                connections.clone(),
-            ))
-        })
-    }
-
     pub fn new(
         max_sockets: impl Fn() -> usize + Send + Sync + 'static,
         memory: fn() -> usize,
@@ -101,7 +50,7 @@ impl ConnectionLimiter {
         Self::paid_by(max_sockets, Arc::new(places), Arc::new(contents))
     }
 
-    fn paid_by(
+    pub(crate) fn paid_by(
         max_sockets: impl Fn() -> usize + Send + Sync + 'static,
         places: Arc<Budget>,
         contents: Arc<Budget>,
@@ -112,6 +61,14 @@ impl ConnectionLimiter {
             places: Share::new(places),
             contents,
         }
+    }
+
+    pub(crate) fn sockets(&self) -> usize {
+        self.sockets.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        self.places.held()
     }
 
     pub fn share(&self) -> Share {

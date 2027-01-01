@@ -1,6 +1,6 @@
 use std::iter::once;
 
-use onetdns_proto::walk::WireRecord;
+use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::{Name, Record, RecordType};
 
 use super::budget::Records;

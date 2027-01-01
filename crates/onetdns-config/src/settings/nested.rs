@@ -6,14 +6,14 @@ use onetdns_core::mac::parse_mac;
 use onetdns_core::IpNet;
 
 use super::authority::validate_update_policy_values;
-use super::entries::{garr, listed_domain, LocalZoneKind, WhenDown};
-use super::formats::{
-    configured_suffix, parse_hhmm, valid_client_id, valid_qtype, validate_optional_time_pair,
-    TOKEN_IDENTITY_HINT,
+use crate::entries::{garr, listed_domain, LocalZoneKind, WhenDown};
+use crate::error::ConfigError;
+use crate::formats::{
+    configured_suffix, parse_hhmm, valid_client_id, valid_day, valid_qtype,
+    validate_optional_time_pair, TOKEN_IDENTITY_HINT,
 };
-use super::load::ConfigError;
-use super::upstream::{valid_upstream_spec, UPSTREAM_FORMS};
 use crate::toml::Value;
+use crate::url::{valid_upstream_spec, UPSTREAM_FORMS};
 
 type Check = fn(&Entry) -> Result<(), ConfigError>;
 
@@ -458,10 +458,6 @@ fn check_dynamic_record(entry: &Entry) -> Result<(), ConfigError> {
         }
     }
     Ok(())
-}
-
-fn valid_day(raw: &str) -> bool {
-    matches!(raw, "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")
 }
 
 struct Entry<'a> {

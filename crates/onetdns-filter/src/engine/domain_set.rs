@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::name::normalize_str;
-use crate::names::{Edit, Found, NameEdits, NameMap};
+use crate::names::{normalize_str, Edit, Found, NameEdits, NameMap};
 
 pub const NO_SOURCE: u32 = u32::MAX;
 

@@ -1,8 +1,10 @@
+use super::*;
+
+use onetdns_core::test_time::wait_until;
 use onetdns_proto::{RData, RecordType, ResponseCode};
 use onetdns_tls::ClientConfig;
 
-use super::*;
-use crate::testing::{error_count, wait_until, CertifiedClients};
+use crate::testing::{error_count, CertifiedClients};
 use crate::transport::testing::{
     certificate, client_config, counting, framed, handler, listen, listen_with, TlsClient, ANSWER,
 };

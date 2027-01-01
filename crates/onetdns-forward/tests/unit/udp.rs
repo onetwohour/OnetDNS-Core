@@ -1,21 +1,21 @@
 use super::*;
+
 use std::net::Ipv4Addr;
 
-use onetdns_proto::{Name, RData, RecordType};
+use onetdns_proto::{Message, Name, RData, RecordType};
 
-use crate::deadline::INITIAL_RTO;
+use crate::deadline::{deadline_after, INITIAL_RTO};
 use crate::testing::{answer_for, answer_once, assert_port_free, query};
+use crate::validate_response;
 
 fn ask(server: SocketAddr, request: &Message, timeout: Duration) -> Result<Message, ForwardError> {
     let wire = request.try_encode().unwrap();
-    udp_exchange(
-        server,
-        &wire,
-        request.header.id,
-        request,
-        timeout,
-        INITIAL_RTO,
-    )
+    let deadline = deadline_after(timeout);
+    udp_roundtrip(server, &wire, deadline, INITIAL_RTO, |bytes| {
+        let answer = Message::parse_udp_reply(bytes, None)?;
+        validate_response(request, &answer, Some(request.header.id)).ok()?;
+        Some(answer)
+    })
 }
 
 #[test]

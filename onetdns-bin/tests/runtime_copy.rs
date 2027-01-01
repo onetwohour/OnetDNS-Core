@@ -1,7 +1,8 @@
 mod common;
 
-use common::{production_files, read, rel, root, rust_sources, string_literals};
 use std::path::PathBuf;
+
+use common::{production_files, read, rel, root, rust_sources, string_literals, SERVER};
 
 const MIN_LOG_CALLS: usize = 400;
 
@@ -248,7 +249,7 @@ fn the_structured_logger_keeps_its_fixed_fields() {
         );
     }
 
-    let metrics = rust_sources(&["crates/onetdns-control/src/metrics.rs"]);
+    let metrics = rust_sources(&["crates/onetdns-control/src/recording.rs"]);
     assert!(
         metrics
             .iter()
@@ -260,15 +261,12 @@ fn the_structured_logger_keeps_its_fixed_fields() {
 #[test]
 fn user_facing_errors_avoid_implementation_wording() {
     let mut found = Vec::new();
-    let paths = production_files(&[
-        "onetdns-bin/src",
+    let messages = [
         "crates/onetdns-control/src/api.rs",
-        "crates/onetdns-config/src/settings.rs",
-        "crates/onetdns-config/src/key.rs",
-        "crates/onetdns-config/src/keys.rs",
+        "crates/onetdns-config/src",
         "crates/onetdns-filter/src/cache.rs",
-    ]);
-    for path in paths {
+    ];
+    for path in production_files(&[SERVER.as_slice(), &messages].concat()) {
         let name = rel(&path);
         let text = read(&path);
         for (line, value) in single_line_literals(&text) {

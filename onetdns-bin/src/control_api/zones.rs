@@ -1,14 +1,14 @@
 use std::fmt::{self, Write};
 
 use onetdns_authority::{Zone, ZoneStore};
-use onetdns_control::ChangeError;
+use onetdns_control::controls::Zones;
 use onetdns_core::json::{array, escape, parse, Json};
+use onetdns_core::ChangeError;
 use onetdns_dnssec::{validate_rrset_in_zone, Dnskey, Ds, Rrsig};
 use onetdns_proto::{Name, Record, RecordType};
+use onetdns_zones::{write_zone_record, Keeper, ZoneApplyResult};
 
 use super::ControlDeps;
-use crate::zones::{write_zone_record, Keeper, ZoneApplyResult};
-use onetdns_control::controls::Zones;
 
 /// By origin: the store keeps no order.
 fn write_zones(store: &ZoneStore, out: &mut dyn Write) -> fmt::Result {

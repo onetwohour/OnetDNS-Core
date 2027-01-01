@@ -1,6 +1,8 @@
 use super::*;
-use crate::transport::{PreparedTls, TicketKeys};
+
 use onetdns_core::test_scratch::ScratchDir;
+
+use crate::tls_material::slots::{PreparedTls, TicketKeys};
 
 #[test]
 fn a_self_signed_host_takes_precedence_over_certificate_files() {

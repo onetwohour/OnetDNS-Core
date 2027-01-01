@@ -78,7 +78,7 @@ pub(crate) fn open(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> 
     #[cfg(not(windows))]
     {
         if dual_stack {
-            crate::listen::dual_stack_udp(addr)
+            Ok(crate::posix::bound(addr, libc::SOCK_DGRAM, true, false)?.into())
         } else {
             UdpSocket::bind(addr)
         }

@@ -19,7 +19,6 @@ zeroize.workspace = true
 [dev-dependencies]
 onetdns-core = { workspace = true, features = ["fuzz", "test-alloc", "test-scratch", "test-sockets"] }
 rcgen = "0.13"
-p256.workspace = true
 
 [[bench]]
 name = "query"

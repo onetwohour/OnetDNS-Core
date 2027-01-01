@@ -1,40 +1,37 @@
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
+use onetdns_core::error::BoxResult;
+use onetdns_core::jobs::JobGroup;
 use onetdns_core::signal::Signal;
-use onetdns_core::MutexExt;
-
-use crate::error::BoxResult;
-use crate::native::config::{
-    build_authority_settings, build_native_features, build_views, evaluate_lane_gates,
-    NativeHotState,
+use onetdns_core::{anyhow, MutexExt};
+use onetdns_edge::{dhcp, mac};
+use onetdns_resolver::layers;
+use onetdns_server::config::{
+    build_native_features, build_views, evaluate_lane_gates, NativeHotState,
 };
-use crate::threads::JobGroup;
-use crate::zones::ZoneState;
-use crate::{cache, filters, native, os::mac, resolver, resolver::layers};
-use onetdns_edge::dhcp;
+use onetdns_zones::ZoneState;
 
 pub(super) struct NativeDeps<'a> {
     pub(super) cfg: &'a Config,
-    pub(super) chain_restart: &'a Mutex<Option<Arc<resolver::ChainBuilder>>>,
-    pub(super) forward_slot: native::ForwardSlot,
-    pub(super) filters: &'a filters::runtime::FilterState,
+    pub(super) chain_restart: &'a Mutex<Option<Arc<onetdns_resolver::ChainBuilder>>>,
+    pub(super) forward_slot: onetdns_resolver::backend::ForwardSlot,
+    pub(super) filters: &'a onetdns_lists::runtime::FilterState,
     pub(super) zones: &'a ZoneState,
     pub(super) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
-    pub(super) cache_slot: Arc<cache::CacheSlot>,
+    pub(super) cache_slot: Arc<onetdns_resolver::cache::CacheSlot>,
     pub(super) recursor_jobs: Arc<JobGroup>,
     pub(super) recorder: Option<onetdns_control::Recorder>,
-    pub(super) admission: native::Admission,
+    pub(super) admission: onetdns_server::Admission,
     pub(super) mac_cache: Arc<mac::MacCache>,
-    pub(super) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
-    pub(super) notify_kick: Arc<native::NotifyKick>,
+    pub(super) policy_engine: Arc<onetdns_server::GatedSwap<onetdns_policy::PolicyEngine>>,
     pub(super) shutdown: Arc<Signal>,
     pub(super) threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 pub(super) fn build_native_server(
     deps: NativeDeps<'_>,
-) -> BoxResult<(Arc<native::NativeServer>, NativeHotState)> {
+) -> BoxResult<(Arc<onetdns_server::NativeServer>, NativeHotState)> {
     let NativeDeps {
         cfg,
         chain_restart,
@@ -48,7 +45,6 @@ pub(super) fn build_native_server(
         admission,
         mac_cache,
         policy_engine,
-        notify_kick,
         shutdown,
         threads,
     } = deps;
@@ -60,10 +56,10 @@ pub(super) fn build_native_server(
     let block_ttl = Arc::new(std::sync::atomic::AtomicU32::new(cfg.blocked_response_ttl));
     let local_ttl = Arc::new(std::sync::atomic::AtomicU32::new(cfg.local_ttl));
 
-    let builder = Arc::new(resolver::ChainBuilder {
-        base: resolver::ResolverBase {
+    let builder = Arc::new(onetdns_resolver::ChainBuilder {
+        base: onetdns_resolver::ResolverBase {
             forward_slot: forward_slot.clone(),
-            recurse: resolver::RecursiveBase {
+            recurse: onetdns_resolver::RecursiveBase {
                 block_ttl: block_ttl.clone(),
                 filter: filters.filter.clone(),
                 local_ttl: local_ttl.clone(),
@@ -71,7 +67,7 @@ pub(super) fn build_native_server(
                 shutdown,
             },
         },
-        layers: resolver::ChainLayers {
+        layers: onetdns_resolver::ChainLayers {
             block_ttl: block_ttl.clone(),
             dhcp_slot: dhcp_slot.clone(),
             health_checks: Arc::default(),
@@ -82,10 +78,10 @@ pub(super) fn build_native_server(
         cache_slot,
         recursor_jobs,
     });
-    let chains = builder.prepare(&resolver::ChainPlan::new(cfg));
-    let chains = builder.install(chains.map_err(|error| crate::anyhow!(error))?);
+    let chains = builder.prepare(&onetdns_resolver::ChainPlan::new(cfg));
+    let chains = builder.install(chains.map_err(|error| anyhow!(error))?);
 
-    let views = build_views(cfg).map_err(|error| crate::anyhow!(error))?;
+    let views = build_views(cfg).map_err(|error| anyhow!(error))?;
 
     let lane_gates = evaluate_lane_gates(cfg);
     onetdns_core::debug!(
@@ -101,25 +97,18 @@ pub(super) fn build_native_server(
     features.chains = Arc::new(chains);
     *chain_restart.lock_recover() = Some(builder);
 
-    let mut native_server =
-        native::NativeServer::new(filters.filter.clone(), features, cfg.blocked_response_ttl)
-            .with_ttl_sources(block_ttl, local_ttl)
-            .with_recorder(recorder)
-            .with_mac_cache(mac_cache)
-            .with_safe_search(filters.safe_search.clone())
-            .with_policy(policy_engine)
-            .with_xfr(zones.store.clone(), Vec::new())
-            .with_notify_kick(notify_kick)
-            .with_ledger(zones.ledger.clone())
-            .with_views(views);
-    let authority = build_authority_settings(cfg, zones.signers.load_full());
-    native_server.replace_authority(authority.map_err(|error| crate::anyhow!(error))?);
-    {
-        let notify = zones.notify.clone();
-        native_server = native_server.with_update_notify(Arc::new(move |origin, serial| {
-            notify.enqueue(origin, serial)
-        }));
-    }
+    let native_server = onetdns_server::NativeServer::new(
+        filters.filter.clone(),
+        features,
+        cfg.blocked_response_ttl,
+    )
+    .with_ttl_sources(block_ttl, local_ttl)
+    .with_recorder(recorder)
+    .with_mac_cache(mac_cache)
+    .with_safe_search(filters.safe_search.clone())
+    .with_policy(policy_engine)
+    .with_zones(zones.clone())
+    .with_views(views);
     let native_server = Arc::new(native_server);
     let hot_state = NativeHotState {
         features: native_server.features.clone(),
@@ -128,7 +117,6 @@ pub(super) fn build_native_server(
         block_ttl: native_server.block_ttl.clone(),
         local_ttl: native_server.local_ttl.clone(),
         local_only_names,
-        authority: native_server.authority.clone(),
     };
     Ok((native_server, hot_state))
 }

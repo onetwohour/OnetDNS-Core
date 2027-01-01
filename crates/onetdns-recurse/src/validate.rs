@@ -2,9 +2,10 @@ use std::rc::Rc;
 
 use onetdns_proto::{ede_code, Edns, Message, Name, Record, RecordType, ResponseCode};
 
-use crate::keys::{FetchedKeys, NoTrust, ZoneTrust};
+use crate::chain::{NoTrust, ZoneStep};
+use crate::keys::{FetchedKeys, ZoneTrust};
 use crate::response::Terminal;
-use crate::walk::ZoneStep;
+use crate::ttl::now_secs;
 use crate::Recursor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,10 +198,6 @@ pub(crate) fn bogus_servfail(template: &Message, ede: u16) -> Message {
     e.push_ede(ede, ede_text_for(ede));
     sf.additionals.push(e.try_to_record().unwrap());
     sf
-}
-
-pub(crate) fn now_secs() -> u32 {
-    onetdns_core::unix_now() as u32
 }
 
 #[cfg(test)]

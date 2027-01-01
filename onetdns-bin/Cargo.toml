@@ -20,7 +20,6 @@ onetdns-proto.workspace = true
 onetdns-runtime.workspace = true
 onetdns-forward.workspace = true
 onetdns-recurse.workspace = true
-onetdns-security.workspace = true
 onetdns-tls.workspace = true
 onetdns-http2.workspace = true
 onetdns-quic.workspace = true
@@ -33,8 +32,11 @@ onetdns-cluster.workspace = true
 onetdns-edge.workspace = true
 onetdns-http.workspace = true
 onetdns-dnssec.workspace = true
+onetdns-lists.workspace = true
+onetdns-zones.workspace = true
+onetdns-resolver.workspace = true
+onetdns-server.workspace = true
 ed25519-dalek.workspace = true
-hmac.workspace = true
 p256.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
@@ -43,9 +45,15 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["fs-test-faults", "fuzz", "test-alloc", "test-scratch", "test-sockets", "test-threads", "test-workers"] }
+onetdns-core = { workspace = true, features = ["fs-test-faults", "fuzz", "test-alloc", "test-process", "test-scratch", "test-sockets", "test-threads", "test-time", "test-workers"] }
+onetdns-edge = { workspace = true, features = ["test-neighbors"] }
 onetdns-http = { workspace = true, features = ["resp-test-parse"] }
+onetdns-lists = { workspace = true, features = ["testing"] }
+onetdns-zones = { workspace = true, features = ["testing"] }
+onetdns-resolver = { workspace = true, features = ["testing"] }
 onetdns-runtime = { workspace = true, features = ["test-session"] }
+onetdns-security.workspace = true
+onetdns-server = { workspace = true, features = ["testing"] }
 onetdns-tls = { workspace = true, features = ["test-certs"] }
 wat = "1"
 

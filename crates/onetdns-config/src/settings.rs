@@ -1,13 +1,10 @@
 mod authority;
 mod cache;
-mod choices;
 mod cluster;
 mod control;
 mod dhcp;
 mod dnssec;
-mod entries;
 mod filtering;
-mod formats;
 mod listen;
 mod load;
 mod nested;
@@ -21,35 +18,17 @@ mod testing;
 mod tls;
 mod upstream;
 
-pub use authority::parse_update_rtype;
-pub use choices::{
-    AclUnlisted, BackendKind, BlockResponseKind, CookieMode, EcsMode, KeyExchange, SplitTarget,
-    UpdateChannel, UpstreamStrategy,
-};
-pub use cluster::RaftPeer;
-pub(crate) use entries::WASM_FAIL_MODE_VALUES;
-pub use entries::{
-    ClientConfig, DynamicRecord, LocalAnswer, LocalZone, LocalZoneKind, NotifyTarget, OhttpRelay,
-    PolicyRule, Rewrite, ScheduleWindow, SecondaryZone, StubZone, TsigKeyConfig, UpdatePolicyRule,
-    UserConfig, ViewConfig, WasmPluginConfig, WhenDown, ZoneConfig,
-};
-pub(crate) use formats::valid_dns_name;
-pub use formats::{configured_name_key, configured_suffix, parse_hhmm};
-pub use listen::{bind_overlap, dns_endpoint_conflicts, ListenAddrs};
-pub use load::{decode_config, ConfigError};
-pub use tls::validate_acme_request;
-pub use upstream::{
-    parse_oblivious_upstream_path, redact_url_credentials, ObliviousUpstreamPath, UpstreamScheme,
-};
-pub(crate) use upstream::{
-    parse_upstream_proxy, valid_upstream_spec, DEFAULT_UPSTREAM_URLS, UPSTREAM_FORMS,
-};
-
 use std::collections::HashSet;
 use std::fmt::Display;
 
-use crate::key::{Object, Shown};
+use crate::error::ConfigError;
 use crate::keys::{Config, KEYS};
+use crate::value::{Object, Shown};
+
+pub use authority::parse_update_rtype;
+pub use cluster::RaftPeer;
+pub use listen::{bind_overlap, dns_endpoint_conflicts, ListenAddrs};
+pub use tls::validate_acme_request;
 
 impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {

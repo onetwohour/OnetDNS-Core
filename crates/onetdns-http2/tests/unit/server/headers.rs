@@ -1,8 +1,9 @@
+use super::*;
+
 use onetdns_core::memory::Holder;
 
-use super::*;
+use crate::media::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
 use crate::server::testing::owned_headers;
-use crate::server::{MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE};
 
 fn judged(headers: &Fields, body_len: usize) -> Result<Option<Media>, &'static str> {
     let lines = headers.iter().map(|(name, value)| Line::new(name, value));

@@ -562,6 +562,16 @@ impl Default for Edns {
     }
 }
 
+pub const EMPTY_OPT_LEN: usize = 11;
+
+pub fn opt_head(udp_payload: u16, dnssec_ok: bool, options_len: usize) -> [u8; EMPTY_OPT_LEN] {
+    let [t0, t1] = RecordType::OPT.0.to_be_bytes();
+    let [p0, p1] = udp_payload.to_be_bytes();
+    let [l0, l1] = (options_len as u16).to_be_bytes();
+    let dnssec_ok = u8::from(dnssec_ok) << 7;
+    [0, t0, t1, p0, p1, 0, 0, dnssec_ok, 0, l0, l1]
+}
+
 impl Edns {
     fn record_parts(rec: &Record) -> Result<(u32, &[u8]), ProtoError> {
         if rec.rtype != RecordType::OPT {

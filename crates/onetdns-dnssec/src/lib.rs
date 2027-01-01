@@ -1,5 +1,6 @@
 pub mod anchor;
 mod chain;
+mod ds_absence;
 mod nsec;
 mod nsec3;
 mod p256fast;
@@ -14,11 +15,11 @@ mod verify;
 mod zonemd;
 
 pub use chain::{
-    classify_ds_absence, validate_dnskey_set, validate_ds_set, validate_rrset,
-    validate_rrset_in_zone, validate_rrset_in_zone_with, validate_rrset_in_zone_with_budget,
-    validate_rrset_in_zone_with_budget_and, DenialEvidence, DsAbsence, RootKeySentinel,
-    VerificationBudget,
+    validate_dnskey_set, validate_ds_set, validate_rrset, validate_rrset_in_zone,
+    validate_rrset_in_zone_with, validate_rrset_in_zone_with_budget,
+    validate_rrset_in_zone_with_budget_and, RootKeySentinel, VerificationBudget,
 };
+pub use ds_absence::{classify_ds_absence, DenialEvidence, DsAbsence};
 pub use nsec::{
     nsec_covers, nsec_name_nonexistent_proof, nsec_nodata_proof, nsec_wildcard_expansion_proof,
     prove_name_nonexistent, prove_nodata, prove_wildcard_expansion, Nsec,

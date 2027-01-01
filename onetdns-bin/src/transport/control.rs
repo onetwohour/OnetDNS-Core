@@ -23,7 +23,7 @@ impl Protocol for HttpsControl {
     }
 
     fn start(self: &Arc<Self>, client: SocketAddr, _tls: &TlsConnection) -> ControlConnection {
-        self.server.connect(client, self.port, true)
+        ControlConnection::new(self.server.clone(), client, self.port, true)
     }
 }
 

@@ -5,7 +5,7 @@ use onetdns_proto::heap_block;
 
 use super::client_rule::ClientRule;
 use super::domain_set::NO_SOURCE;
-use super::report::RuleKind;
+use super::kind::RuleKind;
 use super::rewrite::RewriteValue;
 use super::typed::TypeSet;
 use crate::regex::RegexSet;

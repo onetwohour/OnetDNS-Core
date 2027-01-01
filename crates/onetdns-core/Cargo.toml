@@ -15,11 +15,13 @@ zeroize.workspace = true
 rsa-test-sign = []
 fs-test-faults = []
 fuzz = []
-test-sockets = []
+test-sockets = ["test-time"]
 test-scratch = []
 test-threads = []
 test-workers = []
 test-alloc = []
+test-process = []
+test-time = []
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

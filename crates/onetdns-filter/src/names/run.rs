@@ -1,4 +1,4 @@
-use crate::engine::KEY_MAX;
+use super::KEY_MAX;
 
 /// Linux libraries return a freed block of this size to the system.
 const PIECE_BYTES: usize = 128 << 10;

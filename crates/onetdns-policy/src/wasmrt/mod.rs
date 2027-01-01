@@ -7,6 +7,7 @@ mod simd;
 #[cfg(test)]
 #[path = "../../tests/unit/wasmrt/mod.rs"]
 mod tests;
+mod type_codes;
 mod types;
 mod validate;
 mod value;
@@ -14,8 +15,8 @@ mod value;
 use std::fmt;
 
 pub use exec::{Call, Extern, Guest, HostFunc, Image, Store};
-pub use module::{Export, ExportKind, GlobalType, Import, ImportKind, MemType, Module, TableType};
-pub use types::{FuncType, HeapType, RefType, ValType};
+pub use module::{Export, ExportKind, Import, ImportKind, Module};
+pub use types::{FuncType, GlobalType, HeapType, MemType, RefType, TableType, ValType};
 pub use value::{Ref, Value};
 
 pub fn func_type(params: &[ValType], results: &[ValType]) -> &'static types::TypeInfo {

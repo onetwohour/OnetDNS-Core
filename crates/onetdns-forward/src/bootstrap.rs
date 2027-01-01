@@ -5,8 +5,9 @@ use onetdns_proto::alias::{next_alias, MAX_ALIASES};
 use onetdns_proto::Message;
 
 use crate::deadline::{deadline_after, INITIAL_RTO};
-use crate::udp::udp_exchange;
-use crate::{next_id, with_query_wire};
+use crate::exchange::ConnectionExchange;
+use crate::udp::udp_roundtrip;
+use crate::{next_id, validate_response, with_query_wire, ForwardError};
 
 /// Only addresses on the name's own alias chain, or the server could steer this one anywhere.
 pub fn resolve_via_bootstrap(
@@ -48,10 +49,7 @@ fn resolve_via(
                 let tries_left = (2 - round) * servers.len() - index;
                 let share = remaining / u32::try_from(tries_left).unwrap_or(u32::MAX);
                 q.header.id = next_id();
-                let asked = with_query_wire(&q, |wire| {
-                    udp_exchange(server, wire, q.header.id, &q, share, INITIAL_RTO)
-                });
-                let Ok(Ok(resp)) = asked else {
+                let Ok(resp) = ask(server, &q, share) else {
                     continue;
                 };
                 let (address, next) = bootstrap_answer(&resp, &current, qtype, aliases_left);
@@ -77,6 +75,23 @@ fn resolve_via(
         chain_ttl = Some(chain_ttl.map_or(ttl, |previous| previous.min(ttl)));
         current = next;
     }
+}
+
+fn ask(server: SocketAddr, query: &Message, timeout: Duration) -> Result<Message, ForwardError> {
+    // Opening a socket counts too, as it can take long.
+    let deadline = deadline_after(timeout);
+    let answer = with_query_wire(query, |wire| {
+        udp_roundtrip(server, wire, deadline, INITIAL_RTO, |bytes| {
+            let answer = Message::parse_udp_reply(bytes, None)?;
+            validate_response(query, &answer, Some(query.header.id)).ok()?;
+            Some(answer)
+        })
+    })??;
+    if !answer.header.truncated {
+        return Ok(answer);
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    ConnectionExchange::tcp(server, query, left)?.run(query)
 }
 
 fn bootstrap_answer(

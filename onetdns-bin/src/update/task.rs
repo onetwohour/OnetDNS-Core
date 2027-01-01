@@ -6,18 +6,15 @@ use std::time::Duration;
 
 use onetdns_config::{Config, UpdateChannel};
 use onetdns_core::json::{escape, nullable};
-use onetdns_core::{MutexExt, Uptime};
+use onetdns_core::{MutexExt, Uptime, VERSION};
 use onetdns_http::HostResolver;
 
 use super::apply::{self, Swapped};
-use super::install;
-use super::launch;
 use super::manifest::{self, TrustedKeys};
 use super::record::Record;
 use super::release::{self, Finding, Release};
 use super::version::Version;
-use super::{RELEASE_TARGET, VERSION};
-use crate::cli::UpdateAction;
+use super::{install, launch, RELEASE_TARGET};
 
 /// So a process in a crash loop does not call the GitHub API on every start.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(10 * 60);
@@ -90,7 +87,7 @@ pub(crate) fn participation() -> Result<(&'static str, TrustedKeys), String> {
     Ok((target, keys))
 }
 
-fn find(resolver: &HostResolver, channel: UpdateChannel) -> Result<Finding, String> {
+pub(crate) fn find(resolver: &HostResolver, channel: UpdateChannel) -> Result<Finding, String> {
     let (target, keys) = participation()?;
     let current = Version::parse(VERSION)
         .ok_or_else(|| format!("The version of this build ({VERSION}) is not a release version"))?;
@@ -263,7 +260,7 @@ pub(crate) fn status_json(cfg: &Config) -> String {
         reason.is_none(),
         nullable(reason.as_deref().map(escape)),
         launch::current().name(),
-        launch::current() == launch::Launch::SupervisedChild && crate::supervisor::successor_fits(),
+        launch::hands_over(),
         cfg.release_check,
         channel.as_str(),
         nullable(task.map(Task::name).map(escape)),
@@ -333,55 +330,6 @@ fn run_schedule(mut due: Uptime) {
         let _ = check(&running, &resolver, channel);
         due = Uptime::now() + CHECK_INTERVAL;
     }
-}
-
-/// Runs no server, so it leaves the restart to the operator.
-pub(crate) fn run_cli(action: UpdateAction, config: Option<&Path>) -> Result<(), String> {
-    let cfg = onetdns_config::Config::load_or_default(config)
-        .map_err(|error| format!("Could not read the configuration: {error}"))?;
-    let resolver = crate::resolver::host::blocklist_host_resolver(&cfg);
-    match action {
-        UpdateAction::Check => {
-            let _running = begin(Task::Check)?;
-            println!("{}", describe(&find(&resolver, cfg.update_channel)?));
-        }
-        UpdateAction::Apply { version } => {
-            let running = begin(Task::Apply)?;
-            let release = match find(&resolver, cfg.update_channel)? {
-                Finding::Available(release) => release,
-                Finding::UpToDate => {
-                    println!("{}", describe(&Finding::UpToDate));
-                    return Ok(());
-                }
-                manual @ Finding::Manual { .. } => return Err(describe(&manual)),
-            };
-            if let Some(version) = version.filter(|version| *version != release.version) {
-                return Err(format!(
-                    "The newest release is version {}, not {version}",
-                    release.version
-                ));
-            }
-            let swapped = install_release(&running, &release, &resolver, config, &|| Ok(()))?;
-            println!(
-                "Installed version {} in place of version {}.",
-                swapped.to, swapped.from
-            );
-            println!(
-                "Restart OnetDNS to start it. It is tried out when it starts, and version {} is put back if it does not become ready.",
-                swapped.from
-            );
-        }
-        UpdateAction::Rollback => {
-            let running = begin(Task::Rollback)?;
-            let swapped = rollback(&running, config)?;
-            println!(
-                "Reinstalled version {} in place of version {}.",
-                swapped.to, swapped.from
-            );
-            println!("Restart OnetDNS to start it.");
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,19 +1,26 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use onetdns_core::pace::Pace;
-use onetdns_runtime::stream::{Next, Promise, Queries, Received, Session};
+use onetdns_core::pace::{Pace, MESSAGE_DEADLINE};
+use onetdns_runtime::stream::{
+    Next, Promise, Queries, Received, Service, Session, StreamConfig, Streams,
+};
+use onetdns_runtime::Handler;
 
 use super::admission::{Arriving, Incoming};
-use super::http::{overloaded, ConnInfo, Halt, Outcome, Response};
-use super::live::{requested_graph, Dashboards, Viewer};
+use super::http::Outcome;
+use super::live::{requested_graph, Viewer};
 use super::serve::ControlServer;
 use super::websocket::{
     close_frame, is_close, read_frame, write_frame, BrowserFrame, CLOSE, CLOSE_GOING_AWAY,
     CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, PING, PONG, TEXT,
 };
+use crate::api::caller::ConnInfo;
+use crate::api::halt::{overloaded, Halt};
+use crate::api::response::Response;
 
 pub struct ControlConnection {
     server: Arc<ControlServer>,
@@ -38,7 +45,12 @@ enum Answered {
 }
 
 impl ControlConnection {
-    pub(super) fn new(server: Arc<ControlServer>, conn: ConnInfo) -> Self {
+    pub fn new(server: Arc<ControlServer>, peer: SocketAddr, local_port: u16, https: bool) -> Self {
+        let conn = ConnInfo {
+            peer,
+            local_port,
+            https,
+        };
         Self {
             server,
             conn,
@@ -88,7 +100,7 @@ impl ControlConnection {
                 promise.keep(Vec::new());
             }
             Outcome::Dashboard(subscriber) => {
-                Dashboards::join(&server, subscriber, promise, |viewer| {
+                server.dashboards.join(subscriber, promise, |viewer| {
                     let _ = tell.send(Answered::Dashboard(viewer));
                 });
             }
@@ -250,6 +262,51 @@ impl Session for ControlConnection {
         onetdns_core::debug!(event = "control.connection_closed", transport = "control", peer = %self.conn.peer, error = %std::io::Error::from(cut), "Closed dashboard connection");
     }
 }
+
+pub struct PlainControl {
+    server: Arc<ControlServer>,
+    port: u16,
+}
+
+impl PlainControl {
+    pub fn new(server: Arc<ControlServer>, port: u16) -> Self {
+        Self { server, port }
+    }
+}
+
+impl Service for PlainControl {
+    fn name(&self) -> &'static str {
+        "control"
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        MESSAGE_DEADLINE
+    }
+
+    fn open(&self, peer: SocketAddr) -> Option<Box<dyn Session>> {
+        Some(Box::new(ControlConnection::new(
+            self.server.clone(),
+            peer,
+            self.port,
+            false,
+        )))
+    }
+}
+
+/// Apart from the DNS listeners', so a flood there keeps no one off this API.
+pub fn control_streams() -> io::Result<Streams> {
+    let config = StreamConfig {
+        loops: 1,
+        pin_cores: false,
+        connections: onetdns_core::quota::managers().clone(),
+        ..StreamConfig::default()
+    };
+    Streams::start(Arc::new(NoQueries), &config)
+}
+
+struct NoQueries;
+
+impl Handler for NoQueries {}
 
 #[cfg(test)]
 #[path = "../../tests/unit/api/connection.rs"]

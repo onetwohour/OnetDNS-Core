@@ -1,11 +1,12 @@
 mod budget;
-mod children;
+pub mod children;
 mod memory;
 mod session;
 mod settle;
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -16,16 +17,36 @@ use onetdns_core::{Hashed, HashedMap};
 use onetdns_proto::name::Caseless;
 use onetdns_proto::{Message, Name, Record, RecordType};
 
+use crate::chain::ZoneStep;
 use crate::keys::FetchedKeys;
-use crate::resolve::Resolved;
 use crate::validate::SecurityStatus;
-use crate::walk::ZoneStep;
 use crate::{RecurseError, Recursor};
 use budget::{Budgets, QueryBudget};
 use memory::Memory;
 use session::{AddressWait, Place, Session, SessionEnd};
 
 pub type Token = u64;
+
+#[derive(Clone)]
+pub struct Resolved {
+    pub message: Message,
+    pub servers: NameServers,
+    pub answered_by: Option<SocketAddr>,
+}
+
+#[derive(Clone)]
+pub struct NameServers(pub(crate) Vec<ZoneStep>);
+
+impl NameServers {
+    pub fn names(&self) -> impl Iterator<Item = &Name> {
+        self.0.iter().flat_map(|step| &step.ns_names)
+    }
+
+    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        let servers = self.0.iter().flat_map(|step| &step.servers);
+        servers.map(|server| server.ip())
+    }
+}
 
 pub struct Completion {
     pub leader: Token,
@@ -173,7 +194,7 @@ impl<'a> Reactor<'a> {
             lookups: HashedMap::default(),
             key_fetches: HashMap::new(),
             extra: 0,
-            memory: Memory::default(),
+            memory: Memory::new(),
             budgets: Budgets::default(),
             ended: Vec::new(),
             done: Vec::new(),

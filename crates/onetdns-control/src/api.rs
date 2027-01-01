@@ -1,4 +1,5 @@
 mod admission;
+mod answer;
 mod audit;
 mod auth;
 mod body;
@@ -7,13 +8,17 @@ mod connection;
 pub mod controls;
 mod failures;
 mod guesses;
+mod halt;
 mod head;
 mod http;
 mod live;
 mod login;
 mod openapi;
 mod precondition;
+mod public;
 mod reads;
+mod request;
+mod response;
 mod route;
 mod serve;
 mod stats;
@@ -22,6 +27,10 @@ mod stats;
 mod testing;
 mod websocket;
 
+pub use crate::api::connection::{control_streams, PlainControl};
+pub use crate::api::public::{clear_acme_http01, set_acme_http01};
+pub use crate::api::request::control_mutation_lock;
+pub use crate::api::response::Response;
 pub use admission::request_budget;
 pub use audit::AuditLog;
 pub use auth::{
@@ -29,19 +38,17 @@ pub use auth::{
 };
 pub use caller::ProxyPolicy;
 pub use connection::ControlConnection;
-pub use controls::{cluster_status_without_raft, ChangeError, Controls, FilterApply, ListCounts};
+pub use controls::{cluster_status_without_raft, Controls, FilterApply, ListCounts};
 pub use guesses::PasswordGuesses;
-pub use http::Response;
 pub use precondition::config_etag;
-pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
-pub use serve::{control_streams, ControlRequest, ControlServer, PlainControl};
+pub use serve::{ControlRequest, ControlServer};
 
 use std::sync::Arc;
 
 use onetdns_core::memory::Budget;
 use onetdns_core::SnapshotCell;
 
-use crate::metrics::Stats;
+use crate::recording::Stats;
 
 pub type ApiResponse = (&'static str, &'static str, String);
 

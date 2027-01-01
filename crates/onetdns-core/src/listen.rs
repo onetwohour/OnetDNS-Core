@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
 /// Every system cuts it to the limit its operator sets, such as `net.core.somaxconn`.
-pub(crate) const BACKLOG: i32 = i32::MAX;
+const BACKLOG: i32 = i32::MAX;
 
 /// The listener stays readable while descriptors are out, so the loop would spin.
 pub const ACCEPT_RETRY: Duration = Duration::from_millis(2);
@@ -60,57 +60,22 @@ pub fn udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     crate::udp::open(addr, is_dual_stack(addr))
 }
 
-#[cfg(unix)]
-pub(crate) use sys::dual_stack_udp;
 #[cfg(target_os = "linux")]
 pub use sys::{shared_tcp, shared_udp};
 
 #[cfg(unix)]
 mod sys {
     use std::io;
-    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::os::fd::FromRawFd;
 
     use super::{is_dual_stack, BACKLOG};
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    use crate::posix::address;
-    use crate::posix::{bind, check, set_option as set};
-
-    /// Closes on exec, or the executable an update starts would inherit it.
-    fn bound(addr: SocketAddr, kind: libc::c_int, shared: bool) -> io::Result<OwnedFd> {
-        let family = match addr {
-            SocketAddr::V4(_) => libc::AF_INET,
-            SocketAddr::V6(_) => libc::AF_INET6,
-        };
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let kind = kind | libc::SOCK_CLOEXEC;
-        // SAFETY: every argument is a plain value.
-        let raw = unsafe { libc::socket(family, kind, 0) };
-        check(raw)?;
-        // SAFETY: the socket was just opened and nothing else owns it; `fd` closes it.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        // SAFETY: a live socket.
-        check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
-        #[cfg(target_vendor = "apple")]
-        set(&fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        if is_dual_stack(addr) {
-            set(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)?;
-        }
-        if kind & libc::SOCK_STREAM == libc::SOCK_STREAM {
-            // std sets it on Unix listeners so a restart can rebind at once.
-            set(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
-        }
-        if shared {
-            // Only this user can join these. SO_REUSEADDR would let any take their datagrams.
-            set(&fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
-        }
-        bind(&fd, addr)?;
-        Ok(fd)
-    }
+    use crate::posix::{self, check};
 
     fn listening(addr: SocketAddr, shared: bool) -> io::Result<TcpListener> {
-        let fd = bound(addr, libc::SOCK_STREAM, shared)?;
+        let fd = posix::bound(addr, libc::SOCK_STREAM, is_dual_stack(addr), shared)?;
         // SAFETY: a live, bound socket.
         check(unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) })?;
         Ok(TcpListener::from(fd))
@@ -120,22 +85,18 @@ mod sys {
         listening(addr, false)
     }
 
-    pub(crate) fn dual_stack_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
-        Ok(bound(addr, libc::SOCK_DGRAM, false)?.into())
-    }
-
     #[cfg(target_os = "linux")]
     pub fn shared_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
         listening(addr, true)
     }
 
     #[cfg(target_os = "linux")]
-    pub fn shared_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
-        Ok(bound(addr, libc::SOCK_DGRAM, true)?.into())
+    pub fn shared_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        Ok(posix::bound(addr, libc::SOCK_DGRAM, is_dual_stack(addr), true)?.into())
     }
 
     pub(super) fn set_nodelay(listener: &TcpListener) -> io::Result<()> {
-        set(listener, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)
+        posix::set_option(listener, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)
     }
 
     /// Linux does not hand the listener's mode down as the others do.
@@ -156,7 +117,7 @@ mod sys {
         check(raw)?;
         // SAFETY: the socket was just opened and nothing else owns it.
         let stream = unsafe { TcpStream::from_raw_fd(raw) };
-        let peer = address(&peer).ok_or(io::ErrorKind::Unsupported)?;
+        let peer = posix::address(&peer).ok_or(io::ErrorKind::Unsupported)?;
         Ok((stream, peer))
     }
 
@@ -172,7 +133,7 @@ mod sys {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
 
-    use super::is_dual_stack;
+    use super::{is_dual_stack, BACKLOG};
     use crate::winsock;
 
     pub(super) fn tcp(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -183,7 +144,7 @@ mod sys {
             winsock::set_option(handle, winsock::IPPROTO_IPV6, winsock::IPV6_V6ONLY, 0)?;
         }
         winsock::bind(handle, addr)?;
-        winsock::listen(handle)?;
+        winsock::listen(handle, BACKLOG)?;
         Ok(listener)
     }
 

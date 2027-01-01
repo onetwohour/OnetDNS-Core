@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{TcpListener, UdpSocket};
+use std::net::TcpListener;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use super::datagram::DatagramService;
 use super::inbox::{Listen, ListenSocket};
 use super::intake::Intake;
 use super::{Listener, Service};
+use crate::stream::batch::Outlet;
 use crate::Tag;
 
 pub(super) struct Source {
@@ -33,12 +34,6 @@ pub(super) struct Acceptor {
     pub service: Arc<dyn Service>,
     pub deal: bool,
     _reading: Sender<()>,
-}
-
-pub(super) struct Outlet {
-    pub socket: Arc<UdpSocket>,
-    pub listener: Arc<Listener>,
-    pub batch: usize,
 }
 
 pub(super) struct Endpoint {

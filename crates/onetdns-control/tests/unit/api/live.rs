@@ -1,4 +1,5 @@
 use super::*;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
@@ -6,11 +7,13 @@ use onetdns_core::test_sockets::deadline_connect;
 use onetdns_core::SecretString;
 use onetdns_runtime::stream::TestQueries;
 
+use crate::action::Action;
+use crate::api::serve::ControlServer;
 use crate::api::testing::{
     exchange, masked_frame, serve, state_over, test_state, NoQueries, Sample, Served,
 };
 use crate::api::websocket::{CLOSE, CLOSE_PROTOCOL_ERROR, PING, PONG, TEXT};
-use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
+use crate::recording::{channel, PersistOpts, RecorderOpts};
 
 fn open_dashboard(addr: SocketAddr, protocols: &str) -> TcpStream {
     let mut ws = deadline_connect(addr);
@@ -291,7 +294,7 @@ fn a_dashboard_gets_no_more_until_its_last_message_has_left() {
     publisher.followers.push(followed);
     let mut goes_out = || {
         viewer.show_graph(GraphRange::of(60));
-        publisher.round(&server);
+        publisher.round(&server.dashboards);
         viewer.asked.lock_recover().is_none()
     };
     assert!(goes_out());
@@ -413,10 +416,10 @@ fn dashboards_share_a_publisher_that_ends_with_the_last() {
             assert!(next_text(ws).contains("\"type\":\"hello\""));
             next_of(ws, "snapshot");
         }
-        assert!(served.server.dashboards.0.lock_recover().is_some());
+        assert!(served.server.dashboards.new.lock_recover().is_some());
         drop(both);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while served.server.dashboards.0.lock_recover().is_some() {
+        while served.server.dashboards.new.lock_recover().is_some() {
             assert!(
                 Instant::now() < deadline,
                 "보는 사람이 없는데 발행 스레드가 남았습니다"

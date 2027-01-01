@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use super::memory::span;
 use super::{address, units_for, InstData, Linked, State};
-use crate::wasmrt::module::TableType;
 use crate::wasmrt::op::Op;
+use crate::wasmrt::types::TableType;
 use crate::wasmrt::value::{Ref, Value};
 use crate::wasmrt::Error;
 

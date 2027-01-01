@@ -4,6 +4,7 @@ mod resting;
 mod sharing;
 
 use super::*;
+
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -24,6 +25,7 @@ use crate::testing::tls::{
 use crate::testing::{
     answer_for, mock_udp, query, spawn_tcp_answerer, tcp_upstream, AfterAnswer, TcpReply,
 };
+use crate::upstream::Upstream;
 
 fn encrypted_forwarder(
     upstream: Upstream,

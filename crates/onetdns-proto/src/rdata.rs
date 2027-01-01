@@ -1,14 +1,16 @@
 mod encode;
 pub mod obsolete;
-mod ttl;
+
+pub use encode::WireRecord;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::name::Name;
 use crate::wire::{Reader, Writer};
 use crate::ProtoError;
-pub(crate) use ttl::give_one_ttl;
-pub use ttl::{normalize_ttls, MAX_TTL};
+
+/// RFC 2181: a larger TTL counts as 0.
+pub const MAX_TTL: u32 = 0x7fff_ffff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordType(pub u16);
@@ -652,6 +654,17 @@ impl Record {
     pub(crate) fn encode_as(&self, w: &mut Writer, class: u16, ttl: u32) {
         self.name.encode(w);
         self.rdata.encode_after_owner(w, self.rtype, class, ttl);
+    }
+}
+
+impl Record {
+    pub(crate) fn covered_type(&self) -> u16 {
+        match &self.rdata {
+            RData::Unknown(_, raw) if self.rtype == RecordType::RRSIG => raw
+                .first_chunk()
+                .map_or(0, |&rtype| u16::from_be_bytes(rtype)),
+            _ => 0,
+        }
     }
 }
 

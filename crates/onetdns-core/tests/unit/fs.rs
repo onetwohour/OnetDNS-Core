@@ -1,6 +1,12 @@
 use super::*;
 use crate::test_scratch::ScratchDir;
 
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 fn temporaries_of(path: &Path) -> usize {
     let prefix = format!(
         ".{}.tmp.",
@@ -117,7 +123,6 @@ fn a_private_write_tightens_an_open_file_and_a_plain_one_keeps_its_mode() {
     let dir = ScratchDir::new();
     use std::os::unix::fs::PermissionsExt;
 
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     let path = dir.join("mode");
     std::fs::write(&path, b"old").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -288,10 +293,19 @@ fn a_replacement_copies_an_acl_that_does_not_inherit_automatically() {
 
 #[cfg(unix)]
 #[test]
+fn a_private_folder_and_those_made_above_it_are_mode_0700() {
+    let dir = ScratchDir::new();
+    let inner = dir.join("outer/inner");
+    create_dir_private(&inner).unwrap();
+    assert_eq!(mode(inner.parent().unwrap()), 0o700);
+    assert_eq!(mode(&inner), 0o700);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_new_private_file_is_mode_0600_and_appending_keeps_an_existing_mode() {
     let dir = ScratchDir::new();
     use std::os::unix::fs::PermissionsExt;
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
     let path = dir.join("new");
     drop(open_private(&path, PrivateOpen::CreateNew).unwrap());

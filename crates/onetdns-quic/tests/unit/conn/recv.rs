@@ -1,5 +1,5 @@
 use super::*;
-use crate::conn::limits::MIN_INITIAL_DATAGRAM;
+
 use crate::conn::testing::{
     client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet,
     forge_packet_with_bits, keyed_server, new_cid, peer_sequences, pump, server_cfg,
@@ -7,6 +7,7 @@ use crate::conn::testing::{
 use crate::frame;
 use crate::params::TransportParams;
 use crate::protect::{PacketKeys, Suite};
+use crate::sizes::MIN_INITIAL_DATAGRAM;
 use crate::testing::{build_retry, packet_keys, protect_long};
 
 impl Connection {

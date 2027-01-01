@@ -1,3 +1,5 @@
+use super::*;
+
 use std::collections::{HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -8,15 +10,15 @@ use std::thread::ThreadId;
 use onetdns_core::admission::{Socket, CONNECTION_BYTES};
 use onetdns_core::poll::Poller;
 use onetdns_core::tcp::{DRAIN_IDLE, DRAIN_LIMIT};
+use onetdns_core::test_time::wait_until;
 use onetdns_core::IpNet;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{Message, Writer};
 
 use super::inbox::Accepted;
-use super::*;
 use crate::testing::{
     echo, error_count, framed, id, loopback_client, query_wire, response_to, seen, unparsable,
-    v2_ipv4, wait_until, Commands, EchoA, Finish, Rounds, Script, Slow, Spot, LOOPBACK,
+    v2_ipv4, Commands, EchoA, Finish, Rounds, Script, Slow, Spot, LOOPBACK,
 };
 use crate::{Lane, LaneDisposition, RequestCtx, Transport, SERVER_UDP_MAX};
 

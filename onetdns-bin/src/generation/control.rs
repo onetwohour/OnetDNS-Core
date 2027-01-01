@@ -3,16 +3,17 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use onetdns_config::restart::RestartHook;
 use onetdns_config::Config;
 use onetdns_control::{control_streams, AppState, ControlServer, PlainControl};
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::error::BoxResult;
+use onetdns_core::{anyhow, MutexExt, SnapshotCell};
 use onetdns_runtime::stream::{Service, StreamListener, Streams};
 
-use super::handoff::{ListeningSocket, SocketPool, SocketRole};
 use super::ServeShared;
-use crate::config::RestartHook;
-use crate::error::BoxResult;
-use crate::transport::{self, doh, TlsSlots};
+use crate::link::{ListeningSocket, SocketPool, SocketRole};
+use crate::tls_material::slots::TlsSlots;
+use crate::transport::{self, doh};
 
 fn audit_log(config_path: Option<&Path>) -> onetdns_control::AuditLog {
     const ENTRIES: usize = 1000;
@@ -37,7 +38,7 @@ impl ServeShared {
             admin.push(cfg.control_token.clone());
         }
         let auth = onetdns_control::Auth::new(admin, cfg.control_readonly_tokens.clone())
-            .with_users(build_user_creds(cfg).map_err(|error| crate::anyhow!(error))?)
+            .with_users(build_user_creds(cfg).map_err(|error| anyhow!(error))?)
             .with_sessions(self.sessions.clone())
             .with_password_guesses(self.password_guesses.clone());
         let audit = self

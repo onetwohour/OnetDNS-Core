@@ -2,18 +2,18 @@ use super::*;
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::net::UdpSocket;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::quota::EXCHANGE_HEAP;
 use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::alias::{answers_question, MAX_ALIASES};
 use onetdns_proto::{RData, ResponseCode};
 
-use crate::resolve::MAX_NS_DEPTH;
+use crate::reactor::children::MAX_NS_DEPTH;
 use crate::testing::{a_answer, base, referral, spawn_authority, spawn_server, SignedZones, AMPLE};
 
 mod failover;
@@ -293,8 +293,9 @@ fn signed_zones(test: &str) -> Arc<SignedZones> {
         alias("alias.test", "host.test"),
         Record::new(name("host.test"), 300, RData::A(TARGET)),
     ];
-    records.extend((0..32).map(|host| {
-        let address = RData::A(Ipv4Addr::new(192, 0, 2, host));
+    let over_one_exchange = EXCHANGE_HEAP / size_of::<Record>() + 1;
+    records.extend((0..over_one_exchange).map(|host| {
+        let address = RData::A(Ipv4Addr::new(192, 0, 2, host as u8));
         Record::new(name("wide.test"), 300, address)
     }));
     Arc::new(SignedZones::new(

@@ -1,11 +1,13 @@
 //! The `event=` codes are a contract that alerts match on; messages may change.
 
+pub mod system;
+
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{OnceLock, PoisonError, RwLock};
 
 use crate::json;
-use crate::system_log::{self, SystemLog};
+use system::SystemLog;
 
 /// Lower is more severe; threshold checks rely on this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,7 +105,7 @@ pub fn init() {
         })
         .unwrap_or(false);
     FORMAT.store(u8::from(format), Ordering::Relaxed);
-    if system_log::stderr_discarded() {
+    if system::stderr_discarded() {
         if let Some(system) = SystemLog::open() {
             let _ = SYSTEM.set(system);
         }

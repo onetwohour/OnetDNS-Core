@@ -5,7 +5,7 @@ use std::time::Instant;
 use onetdns_core::memory::{settings, Share};
 use onetdns_core::snapshot::{slot_count, thread_slot};
 use onetdns_core::MutexExt;
-use onetdns_proto::name::write_lower_labels;
+use onetdns_proto::labels::write_lower_labels;
 use onetdns_proto::Name;
 
 use crate::wasmrt::{Error, ErrorKind, Extern, Guest, Image, Module, ValType, Value};

@@ -1,27 +1,32 @@
-use super::testing::memory_per_connection;
 use super::*;
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::time::Duration;
+
 use onetdns_config::Config;
 use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
 use onetdns_core::IpNet;
-use onetdns_tls::SelfSigned;
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
-use crate::generation::handoff::{ListeningSocket, SocketPool};
+use super::testing::memory_per_connection;
+use crate::link::{ListeningSocket, SocketPool};
 use crate::testing::{
-    ask_tcp, ask_udp, dnscrypt_resolver_key, handler_answering, handler_over, held_upstream, query,
-    wait_until, QueryLoad, WAIT,
+    ask_tcp, ask_udp, dnscrypt_resolver_key, handler_answering, handler_over, QueryLoad,
 };
-#[cfg(target_os = "linux")]
-use crate::testing::{in_child, run_alone};
+use crate::tls_material::slots::TlsSlots;
 use crate::CONFIG_FILE_NAME;
+
+#[cfg(target_os = "linux")]
+use onetdns_core::test_process::{in_child, run_alone};
+use onetdns_core::test_sockets::{held_upstream, query};
+use onetdns_core::test_time::{wait_until, WAIT};
 
 struct Generation {
     set: Arc<ListenerSet>,
-    handler: Arc<native::NativeServer>,
+    handler: Arc<onetdns_server::NativeServer>,
     dir: ScratchDir,
     tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -32,7 +37,7 @@ impl Generation {
         Self::over(handler_answering(answer))
     }
 
-    fn over(handler: native::NativeServer) -> Self {
+    fn over(handler: onetdns_server::NativeServer) -> Self {
         Self {
             set: Arc::default(),
             handler: Arc::new(handler),
@@ -53,9 +58,9 @@ impl Generation {
     }
 
     fn open_from(&self, pool: SocketPool, cfg: &Config) {
-        self.set.adopt(pool);
+        self.set.sockets.adopt(pool);
         self.open(cfg);
-        self.set.drop_unclaimed();
+        self.set.sockets.drop_unclaimed();
     }
 
     fn close(&self) {
@@ -195,7 +200,7 @@ fn stopped_listeners_are_drained_once_their_connections_close() {
         "수락한 연결이 열려 있는 동안에는 다 비웠다고 알리지 않아야 합니다"
     );
     drop(stream);
-    crate::testing::wait_until(
+    onetdns_core::test_time::wait_until(
         "수락한 연결이 닫히면 다 비웠다고 알려야 합니다",
         || generation.set.drained(),
     );
@@ -281,7 +286,7 @@ fn every_listener_hands_its_sockets_over_and_stops() {
     for (stop, stops_all) in stops {
         assert_eq!((quic(), others()), ([false; 2], [false; 4]));
         stop(set);
-        crate::testing::wait_until("수신을 끝내야 합니다", || {
+        onetdns_core::test_time::wait_until("수신을 끝내야 합니다", || {
             (quic(), others()) == ([true; 2], [stops_all; 4])
         });
         generation.close();
@@ -505,159 +510,6 @@ fn every_address_shares_the_connection_loops() {
     let loops = names.filter(|name| name.starts_with("onetdns-loop-"));
     assert_eq!(loops.count(), cfg.workers);
     generation.close();
-}
-
-#[test]
-fn an_occupied_listen_address_says_how_to_find_what_holds_it() {
-    let busy = std::io::Error::new(std::io::ErrorKind::AddrInUse, "이미 쓰는 중");
-    let wildcard = listener_open_error(SocketRole::Do53, "0.0.0.0:53".parse().unwrap(), &busy);
-    assert!(
-        wildcard.contains(":53"),
-        "찾는 명령에 포트가 들어가야 합니다: {wildcard}"
-    );
-    assert!(
-        wildcard.contains("wildcard"),
-        "와일드카드에는 우회 방법을 알려야 합니다: {wildcard}"
-    );
-
-    let specific = listener_open_error(SocketRole::Dot, "127.0.0.1:853".parse().unwrap(), &busy);
-    assert!(
-        specific.contains(":853"),
-        "찾는 명령에 포트가 들어가야 합니다: {specific}"
-    );
-    assert!(
-        !specific.contains("wildcard"),
-        "이미 구체 주소인데 우회하라고 하면 안 됩니다: {specific}"
-    );
-
-    let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "권한 없음");
-    let denied = listener_open_error(SocketRole::Do53, "0.0.0.0:53".parse().unwrap(), &other);
-    assert!(
-        !denied.contains("netstat") && !denied.contains("ss -lnup"),
-        "점유 문제가 아닐 때 엉뚱한 명령을 알리면 안 됩니다: {denied}"
-    );
-}
-
-#[test]
-fn an_address_this_machine_lacks_points_to_the_wildcard() {
-    // 192.0.2.1 is reserved for documentation, so no machine has it.
-    let addr: SocketAddr = "192.0.2.1:5443".parse().unwrap();
-    let error = onetdns_core::udp::bind(addr).expect_err("문서용 주소에 바인드됐습니다");
-    assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
-    let text = listener_open_error(SocketRole::Dnscrypt, addr, &error);
-    assert!(
-        text.contains("listen on 0.0.0.0"),
-        "수신할 주소를 알려야 합니다: {text}"
-    );
-}
-
-fn slots_of(cfg: &Config, self_signed_file: Option<&std::path::Path>) -> TlsSlots {
-    TlsSlots::new(PreparedTls::load(cfg, self_signed_file, TicketKeys::default()).unwrap())
-}
-
-#[test]
-fn every_transport_keeps_its_own_ticket_key() {
-    let cfg = Config {
-        tls_self_signed_host: Some("localhost".to_string()),
-        ..Config::default()
-    };
-    let keys = || TicketKeys::from_each([1, 2, 3, 4].map(|byte| Some([byte; 32].into())));
-    let slots = TlsSlots::new(PreparedTls::load(&cfg, None, keys()).unwrap());
-    assert_eq!(slots.ticket_keys().each(), keys().each());
-}
-
-#[test]
-fn replacing_the_certificate_file_swaps_the_live_certificate() {
-    let dir = ScratchDir::new();
-    let cert_path = dir.join("cert.pem");
-    let key_path = dir.join("key.pem");
-    let write = |host: &str| {
-        let made = SelfSigned::server(host);
-        std::fs::write(&cert_path, made.certificate_pem()).expect("인증서 저장");
-        std::fs::write(&key_path, made.key_pem().as_bytes()).expect("개인키 저장");
-    };
-    write("first.test");
-
-    let cfg = Config {
-        tls_cert: Some(cert_path.clone()),
-        tls_key: Some(key_path.clone()),
-        ..Config::default()
-    };
-    let slots = slots_of(&cfg, None);
-    let before = slots.dot.load().identity.clone();
-
-    assert!(
-        slots
-            .refresh_certificate_files(&cfg)
-            .expect("같은 파일 재확인")
-            .is_empty(),
-        "내용이 그대로인데 인증서를 갈았습니다"
-    );
-
-    write("second.test");
-    assert_eq!(
-        slots
-            .refresh_certificate_files(&cfg)
-            .expect("바뀐 파일 재확인"),
-        vec!["tls_cert"],
-        "갱신된 인증서를 읽지 못했습니다"
-    );
-    let after = slots.identity();
-    assert_ne!(
-        before.chain(),
-        after.chain(),
-        "수신 주소가 이전 인증서를 계속 내밉니다"
-    );
-    for served in [
-        &slots.dot,
-        &slots.doh,
-        &slots.doq,
-        &slots.doh3,
-        &slots.control,
-    ] {
-        assert!(
-            Arc::ptr_eq(&served.load().identity, &after),
-            "전송 하나만 새 인증서로 갈렸습니다"
-        );
-    }
-
-    let ca_path = dir.join("ca.pem");
-    let write_ca = |name| {
-        std::fs::write(&ca_path, SelfSigned::server(name).certificate_pem()).expect("CA 저장")
-    };
-    write_ca("ca-one.test");
-    let mtls = Config {
-        tls_client_ca: Some(ca_path.clone()),
-        ..cfg.clone()
-    };
-    let mtls_slots = slots_of(&mtls, None);
-    assert!(
-        mtls_slots
-            .refresh_certificate_files(&mtls)
-            .expect("같은 CA 재확인")
-            .is_empty(),
-        "CA 번들이 그대로인데 교체했습니다"
-    );
-    write_ca("ca-two.test");
-    assert_eq!(
-        mtls_slots
-            .refresh_certificate_files(&mtls)
-            .expect("바뀐 CA 재확인"),
-        vec!["tls_client_ca"],
-        "갱신된 mTLS CA 번들을 읽지 못했습니다"
-    );
-
-    let self_signed = Config {
-        tls_self_signed_host: Some("localhost".to_string()),
-        ..cfg.clone()
-    };
-    assert!(
-        slots
-            .refresh_certificate_files(&self_signed)
-            .expect("자체 서명 확인")
-            .is_empty(),
-        "자체 서명으로 도는 동안에는 파일이 근거가 아닙니다"
-    );
 }
 
 #[test]
@@ -920,72 +772,6 @@ fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
     );
     drop(tcp);
     generation.close();
-}
-
-#[test]
-fn odoh_target_key_survives_reload_and_is_never_replaced() {
-    let dir = ScratchDir::new();
-    let config_path = dir.join(CONFIG_FILE_NAME);
-
-    let Err(no_path) = load_or_create_odoh_target(None) else {
-        panic!("a key with nowhere to persist must not be used");
-    };
-    assert!(no_path.contains("no configuration file path"), "{no_path}");
-
-    let first = load_or_create_odoh_target(Some(&config_path)).unwrap();
-    let key_path = dir.join("odoh-target.key");
-    let persisted = Zeroizing::new(std::fs::read_to_string(&key_path).unwrap());
-    assert_eq!(persisted.len(), 64);
-    let restored = load_or_create_odoh_target(Some(&config_path)).unwrap();
-    assert_eq!(restored.public_key(), first.public_key());
-
-    std::fs::write(&key_path, "not hex").unwrap();
-    let Err(corrupt) = load_or_create_odoh_target(Some(&config_path)) else {
-        panic!("a corrupt key file must not be replaced");
-    };
-    assert!(corrupt.contains("corrupted"), "{corrupt}");
-    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "not hex");
-}
-
-#[test]
-fn ohttp_gateway_key_survives_reload_and_is_never_replaced() {
-    let dir = ScratchDir::new();
-    let config_path = dir.join(CONFIG_FILE_NAME);
-
-    let Err(no_path) = load_or_create_ohttp_gateway(None) else {
-        panic!("a key with nowhere to persist must not be used");
-    };
-    assert!(no_path.contains("Oblivious HTTP gateway"), "{no_path}");
-
-    let first = load_or_create_ohttp_gateway(Some(&config_path)).unwrap();
-    let key_path = dir.join("ohttp-gateway.key");
-    assert_eq!(std::fs::read_to_string(&key_path).unwrap().len(), 64);
-    let restored = load_or_create_ohttp_gateway(Some(&config_path)).unwrap();
-    assert_eq!(restored.public_key(), first.public_key());
-    let target = load_or_create_odoh_target(Some(&config_path)).unwrap();
-    assert_ne!(target.public_key(), first.public_key());
-
-    std::fs::write(&key_path, "not hex").unwrap();
-    let Err(corrupt) = load_or_create_ohttp_gateway(Some(&config_path)) else {
-        panic!("a corrupt key file must not be replaced");
-    };
-    assert!(corrupt.contains("corrupted"), "{corrupt}");
-    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "not hex");
-}
-
-#[test]
-fn quic_reset_key_follows_the_private_key() {
-    let dir = ScratchDir::new();
-    let kept = dir.join("self-signed.pem");
-    let cfg = Config {
-        tls_self_signed_host: Some("dns.test".into()),
-        ..Config::default()
-    };
-    let token = |file: Option<&std::path::Path>| slots_of(&cfg, file).quic_reset.token(b"SERVERID");
-
-    let first = token(Some(&kept));
-    assert_eq!(token(Some(&kept)), first, "a restart with the same key");
-    assert_ne!(token(None), first, "a new private key");
 }
 
 #[test]

@@ -20,8 +20,6 @@ pub(crate) mod testing;
 
 pub use close::{ClosePeriod, PeerClose};
 pub use error::{QuicDiagnostic, QuicError};
-pub(crate) use limits::MAX_RETRY_TOKEN;
-pub use limits::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
 
 use std::collections::VecDeque;
 use std::sync::Arc;

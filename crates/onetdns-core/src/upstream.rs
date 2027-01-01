@@ -1,4 +1,3 @@
-mod room;
 mod sockets;
 
 use std::borrow::Borrow;
@@ -7,34 +6,49 @@ use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 
-use crate::admission;
 use crate::places::{Place, Places};
+use crate::quota::{self, UPSTREAM_SOCKETS};
 
-pub(crate) use room::bytes;
-pub use room::{Pool, Room, EXCHANGE_BYTES, EXCHANGE_HEAP};
 pub use sockets::{Udp, UdpSockets};
 
-static OPEN: Places = Places::new();
-
-static CLOSE_IDLE: OnceLock<fn() -> bool> = OnceLock::new();
-
 pub fn limit() -> usize {
-    let descriptors = admission::descriptors_beside(admission::sockets());
-    crate::udp::ephemeral_ports().min(descriptors)
+    quota::upstream_sockets()
 }
 
 /// An owner that holds no more than this always leaves some for the others.
 pub fn left() -> usize {
-    OPEN.left(limit())
+    UPSTREAM_SOCKETS.left(limit())
 }
 
-pub(crate) fn open() -> usize {
-    OPEN.held()
+static IDLE: OnceLock<&'static IdleSockets> = OnceLock::new();
+
+pub struct IdleSockets {
+    close_one: fn() -> bool,
+    next: OnceLock<&'static IdleSockets>,
 }
 
-/// The first call decides.
-pub fn on_shortage(close_idle: fn() -> bool) {
-    let _ = CLOSE_IDLE.set(close_idle);
+impl IdleSockets {
+    pub const fn new(close_one: fn() -> bool) -> Self {
+        Self {
+            close_one,
+            next: OnceLock::new(),
+        }
+    }
+
+    pub fn close_on_shortage(&'static self) {
+        let mut place = &IDLE;
+        loop {
+            let listed = *place.get_or_init(|| self);
+            if std::ptr::eq(listed, self) {
+                return;
+            }
+            place = &listed.next;
+        }
+    }
+}
+
+fn close_idle() -> bool {
+    std::iter::successors(IDLE.get(), |idle| idle.next.get()).any(|idle| (idle.close_one)())
 }
 
 pub fn udp(source: SocketAddr) -> io::Result<Socket<UdpSocket>> {
@@ -63,9 +77,8 @@ impl<S> Socket<S> {
     /// `QuotaExceeded` means no server was asked.
     fn open(open: impl Fn() -> io::Result<S>) -> io::Result<Self> {
         loop {
-            match Self::open_in(&OPEN, limit(), &open) {
-                Err(error)
-                    if is_shortage(&error) && CLOSE_IDLE.get().is_some_and(|close| close()) => {}
+            match Self::open_in(&UPSTREAM_SOCKETS, limit(), &open) {
+                Err(error) if is_shortage(&error) && close_idle() => {}
                 opened => return opened,
             }
         }

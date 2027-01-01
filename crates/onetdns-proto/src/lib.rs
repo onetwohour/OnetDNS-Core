@@ -1,20 +1,24 @@
 pub mod alias;
 pub mod canonical;
 mod compression;
+pub mod labels;
 pub mod master_file;
 pub mod message;
 pub mod name;
 pub mod rdata;
 pub mod suffix_map;
+mod ttl;
 pub mod walk;
 pub mod wire;
 
+pub use labels::{write_lower_labels, Labels};
 pub use message::{
-    ede_code, Edns, Header, Message, Question, ResponseCode, EDE_OPTION, EDNS_CLIENT_MAC,
-    EDNS_CLIENT_SUBNET, EDNS_PADDING, EDNS_TCP_KEEPALIVE, UNFRAGMENTED_UDP_PAYLOAD,
+    ede_code, opt_head, Edns, Header, Message, Question, ResponseCode, EDE_OPTION, EDNS_CLIENT_MAC,
+    EDNS_CLIENT_SUBNET, EDNS_PADDING, EDNS_TCP_KEEPALIVE, EMPTY_OPT_LEN, UNFRAGMENTED_UDP_PAYLOAD,
 };
-pub use name::{write_lower_labels, Labels, Name};
-pub use rdata::{normalize_ttls, DnsClass, Naptr, RData, Record, RecordType, Soa, MAX_TTL};
+pub use name::Name;
+pub use rdata::{DnsClass, Naptr, RData, Record, RecordType, Soa, MAX_TTL};
+pub use ttl::normalize_ttls;
 pub use wire::{Reader, Writer};
 
 /// Allocators round up to 16 bytes and add a header.

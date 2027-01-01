@@ -1,4 +1,4 @@
-use onetdns_core::test_alloc::kept;
+use onetdns_core::test_alloc::{kept, kept_blocks};
 use onetdns_proto::RData;
 
 use super::*;
@@ -82,15 +82,17 @@ fn zones_count_the_most_their_nets_can_hold() {
         zones.build(&mut parts, usize::MAX).unwrap();
         BlockEngine::new(parts, BlockResponse::NxDomain)
     };
-    let empty = kept(|| engine(RpzZones::default()));
+    let empty = || engine(RpzZones::default());
+    let empty = [kept(empty), kept_blocks(empty)];
     for kind in ["rpz-ip", "rpz-client-ip", "rpz-nsip"] {
         let measured = [".", "walled.example."].map(|target| {
             let zone = nets(kind, target);
-            let kept = kept(|| engine(read_zone(&zone))) - empty;
+            let kept = kept(|| engine(read_zone(&zone))) - empty[0];
+            let blocks = kept_blocks(|| engine(read_zone(&zone))) - empty[1];
             let counted = read_zone(&zone).held();
             assert!(
-                kept <= counted && counted < kept + kept / 4,
-                "{kind} {target}: {counted} 바이트로 셌지만 {kept} 바이트를 쥡니다"
+                kept <= counted && counted < blocks + blocks / 4,
+                "{kind} {target}: {counted} 바이트로 셌지만 {kept} 바이트를 {blocks} 바이트에 쥡니다"
             );
             (counted, kept)
         });

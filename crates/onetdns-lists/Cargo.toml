@@ -1,0 +1,25 @@
+[package]
+name = "onetdns-lists"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+testing = ["onetdns-http/resp-test-parse"]
+
+[dependencies]
+onetdns-config.workspace = true
+onetdns-core.workspace = true
+onetdns-filter.workspace = true
+onetdns-http.workspace = true
+onetdns-proto.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["test-alloc", "test-process", "test-scratch", "test-threads", "test-time"] }
+onetdns-authority.workspace = true
+onetdns-http = { workspace = true, features = ["resp-test-parse"] }
+
+[lints]
+workspace = true

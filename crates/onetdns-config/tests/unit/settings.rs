@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::choices::CookieMode;
+
 #[test]
 fn a_change_reports_only_the_advisories_it_brings() {
     let before = Config::from_toml_str("block_response = \"custom\"\n").unwrap();
@@ -106,7 +108,7 @@ fn effective_json_is_valid_and_masks_secrets() {
 #[test]
 fn enum_values_are_shown_as_the_file_writes_them() {
     for key in KEYS {
-        let crate::key::Kind::Enum(names) = key.kind() else {
+        let crate::value::Kind::Enum(names) = key.kind() else {
             continue;
         };
         for &name in names {

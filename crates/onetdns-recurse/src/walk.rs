@@ -1,12 +1,13 @@
 use std::net::SocketAddr;
 
-use onetdns_proto::{DnsClass, Message, Name, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, RData, RecordType, ResponseCode};
 
+use crate::chain::{names_bytes, ZoneStep};
 use crate::keys::{DsEvidence, ValidatedKeyEntry};
 use crate::nameservers::{Glue, NsLookups};
 use crate::response::{
-    answer_zone_cut, hidden_zone_cut, is_authoritative_negative, is_closer, is_dname_yxdomain,
-    is_relevant_positive, is_terminal_response, is_within, referral_servers, referral_zone,
+    hidden_zone_cut, is_authoritative_negative, is_closer, is_dname_yxdomain, is_relevant_positive,
+    is_terminal_response, is_within, referral_servers, referral_zone,
     strip_out_of_bailiwick_dnames,
 };
 use crate::trace::rtrace;
@@ -86,11 +87,6 @@ impl PendingReferral {
             + self.lookups.footprint()
             + self.answer.as_ref().map_or(0, Message::footprint)
     }
-}
-
-fn names_bytes(names: &Vec<Name>) -> usize {
-    let text = names.iter().map(Name::heap_bytes);
-    names.capacity() * std::mem::size_of::<Name>() + text.sum::<usize>()
 }
 
 pub(crate) enum StepOutcome {
@@ -200,26 +196,6 @@ impl Walk {
             mname: self.qname.suffix(target),
             mtype: if is_final { self.qtype } else { RecordType::NS },
         }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ZoneStep {
-    pub(crate) zone: Name,
-    pub(crate) servers: Vec<SocketAddr>,
-
-    pub(crate) ns_names: Vec<Name>,
-    pub(crate) ds: DsEvidence,
-    pub(crate) start_trust: Option<ValidatedKeyEntry>,
-}
-
-impl ZoneStep {
-    pub(crate) fn footprint(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.zone.heap_bytes()
-            + self.servers.capacity() * std::mem::size_of::<SocketAddr>()
-            + names_bytes(&self.ns_names)
-            + self.ds.footprint()
     }
 }
 
@@ -463,6 +439,31 @@ fn stay_in_zone(walk: &mut Walk, resp: Message, plan: &NextQuery) -> StepOutcome
         walk.qname.to_ascii_lower()
     );
     StepOutcome::Failed(RecurseError::NoReachableNs)
+}
+
+/// RFC 9156: a server of both parent and child answers from the child, which is a cut too.
+fn answer_zone_cut(resp: &Message, plan: &NextQuery, zone: &Name) -> Option<Vec<Name>> {
+    if plan.is_final
+        || plan.mtype != RecordType::NS
+        || resp.header.rcode != ResponseCode::NoError.0
+        || !resp.header.authoritative
+        || !is_closer(&plan.mname, zone)
+    {
+        return None;
+    }
+    let ns: Vec<Name> = resp
+        .answers
+        .iter()
+        .filter_map(|record| match &record.rdata {
+            RData::Ns(target)
+                if record.class == DnsClass::IN && record.name.eq_ignore_case(&plan.mname) =>
+            {
+                Some(target.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    (!ns.is_empty()).then_some(ns)
 }
 
 #[cfg(test)]

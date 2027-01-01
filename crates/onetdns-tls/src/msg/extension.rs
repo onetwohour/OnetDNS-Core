@@ -1,5 +1,4 @@
 use super::consts::*;
-use crate::tls12::{EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO};
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
 

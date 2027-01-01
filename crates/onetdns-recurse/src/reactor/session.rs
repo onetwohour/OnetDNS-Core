@@ -9,8 +9,9 @@ use onetdns_forward::{ConnectionExchange, EncryptedRoute, ForwardError, Resend};
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::budget::QueryBudget;
+use crate::chain::keyed_steps;
 use crate::exchange::{answers_within, Asked, Over, Rung, MAX_EXCHANGES_PER_QUERY};
-use crate::keys::{keyed_steps, DsEvidence};
+use crate::keys::DsEvidence;
 use crate::nameservers::NsLookups;
 use crate::response::{is_within, response_usable_for_iteration};
 use crate::trace::rtrace;

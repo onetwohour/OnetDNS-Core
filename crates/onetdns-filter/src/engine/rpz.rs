@@ -10,8 +10,8 @@ use onetdns_core::{FilterVerdict, IpNet, NetIndex};
 use onetdns_proto::{heap_block, Name};
 
 use super::client::FilterClient;
-use super::name::NameKey;
 use super::BlockEngine;
+use crate::names::NameKey;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RpzAction {

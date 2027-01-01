@@ -218,6 +218,15 @@ pub const fn tree_bytes<K, V>() -> (usize, usize) {
     (first, (5 * leaf + inner).div_ceil(30))
 }
 
+/// Leaves out the root leaf that an emptied tree keeps.
+pub const fn tree_held_bytes<K, V>(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let (first, each) = tree_bytes::<K, V>();
+    first + len * each
+}
+
 /// Four slots; one with fewer than two entries may keep eight.
 pub const fn queue_entry_bytes<T>() -> usize {
     4 * size_of::<T>()

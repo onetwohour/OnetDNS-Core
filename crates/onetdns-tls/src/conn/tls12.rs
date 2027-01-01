@@ -4,7 +4,7 @@ use super::io::{
     alert_error, is_ccs, parse_exact_handshake, plain_data, seal, RecordLayer, CHANGE_CIPHER_SPEC,
 };
 use super::TlsConnection;
-use crate::cert::{server_certificate, CertificateList, CertificateVerify};
+use crate::cert::{CertificateList, CertificateVerify};
 use crate::config::{ClientConfig, ServerConfig};
 use crate::engine::Outcome;
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
@@ -119,7 +119,7 @@ impl Tls12 {
             tls12::ext_extended_master_secret(),
             tls12::ext_renegotiation_info(),
         ];
-        if hello.ext(tls12::EXT_EC_POINT_FORMATS).is_some() {
+        if hello.ext(EXT_EC_POINT_FORMATS).is_some() {
             extensions.push(tls12::ext_ec_point_formats());
         }
         extensions.extend(alpn.as_deref().map(|alpn| Extension::alpn(&[alpn])));
@@ -205,7 +205,7 @@ impl Tls12 {
             self.state = match std::mem::replace(&mut self.state, State::Failed) {
                 State::Certificate(cfg) => {
                     let certificates = CertificateList::tls12(&message.body)?;
-                    let chain = server_certificate(&cfg, certificates)?;
+                    let chain = cfg.verified(certificates)?;
                     State::ServerKeyExchange(cfg, chain)
                 }
                 State::ServerKeyExchange(cfg, chain) => {
@@ -440,13 +440,13 @@ fn validate_server_hello(
             return Err(TlsError::UnsupportedExtension);
         }
         match extension.ext_type {
-            tls12::EXT_EXTENDED_MASTER_SECRET | EXT_SERVER_NAME => {
+            EXT_EXTENDED_MASTER_SECRET | EXT_SERVER_NAME => {
                 if !extension.data.is_empty() {
                     return Err(TlsError::Decode);
                 }
             }
-            tls12::EXT_RENEGOTIATION_INFO => check_renegotiation_info(extension)?,
-            tls12::EXT_EC_POINT_FORMATS => {
+            EXT_RENEGOTIATION_INFO => check_renegotiation_info(extension)?,
+            EXT_EC_POINT_FORMATS => {
                 let formats = extension.as_ec_point_formats().ok_or(TlsError::Decode)?;
                 if !formats.contains(&tls12::EC_POINT_FORMAT_UNCOMPRESSED) {
                     return Err(TlsError::IllegalParameter);
@@ -456,8 +456,8 @@ fn validate_server_hello(
             _ => return Err(TlsError::IllegalParameter),
         }
     }
-    if reply.ext(tls12::EXT_EXTENDED_MASTER_SECRET).is_none()
-        || reply.ext(tls12::EXT_RENEGOTIATION_INFO).is_none()
+    if reply.ext(EXT_EXTENDED_MASTER_SECRET).is_none()
+        || reply.ext(EXT_RENEGOTIATION_INFO).is_none()
     {
         return Err(TlsError::HandshakeFailure);
     }
@@ -472,7 +472,7 @@ fn validate_client_hello(hello: &ClientHello, sign_scheme: u16) -> Result<(), Tl
     if !hello.compression_methods.contains(&0) {
         return Err(TlsError::IllegalParameter);
     }
-    let secure_renegotiation = match hello.ext(tls12::EXT_RENEGOTIATION_INFO) {
+    let secure_renegotiation = match hello.ext(EXT_RENEGOTIATION_INFO) {
         Some(extension) => {
             check_renegotiation_info(extension)?;
             true
@@ -483,13 +483,13 @@ fn validate_client_hello(hello: &ClientHello, sign_scheme: u16) -> Result<(), Tl
     };
     if !secure_renegotiation
         || !hello
-            .ext(tls12::EXT_EXTENDED_MASTER_SECRET)
+            .ext(EXT_EXTENDED_MASTER_SECRET)
             .is_some_and(|extension| extension.data.is_empty())
     {
         return Err(TlsError::HandshakeFailure);
     }
     if hello
-        .ext(tls12::EXT_EC_POINT_FORMATS)
+        .ext(EXT_EC_POINT_FORMATS)
         .and_then(Extension::as_ec_point_formats)
         .is_some_and(|formats| !formats.contains(&tls12::EC_POINT_FORMAT_UNCOMPRESSED))
     {

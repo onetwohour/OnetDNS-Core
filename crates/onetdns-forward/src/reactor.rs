@@ -12,7 +12,7 @@ use onetdns_core::poll::{handle, Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, Udp, UdpSockets};
 use onetdns_core::{Hashed, HashedMap};
-use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::labels::MAX_NAME_LEN;
 use onetdns_proto::{Message, Question};
 
 use crate::connect::outgoing_bind;
@@ -23,9 +23,9 @@ use crate::sealed::{KeyWait, Sealed};
 use crate::stats::{Late, Waited};
 use crate::{answers, ForwardError, Lost};
 use keys::{Keys, KEYS};
-pub(crate) use link::{close_shared, link_key};
-use link::{Destination, LinkServer, LinkTry, Links, LINK};
 use relay::Relay;
+
+pub use link::{Destination, LinkServer, LinkTry, Links, LINK};
 pub use relay::{RelayError, RelayRequest, RelayServer, Relayed};
 
 pub type Token = u64;
@@ -60,6 +60,15 @@ pub struct ForwardReactor<'a> {
     timers: Timers,
     pub done: Vec<Completion>,
     sockets: Sockets<'a>,
+}
+
+impl Forwarder {
+    /// On connections of its own, for the caller that asks one question and can wait.
+    pub fn resolve(self: &Arc<Self>, request: &Message) -> Result<Message, ForwardError> {
+        let poller = Poller::new()?;
+        let answered = ForwardReactor::new(&poller).ask(self, request);
+        answered.map(|(answer, _)| answer)
+    }
 }
 
 struct Sockets<'a> {

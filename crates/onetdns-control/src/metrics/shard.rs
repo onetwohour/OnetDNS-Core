@@ -1,17 +1,22 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use onetdns_core::memory::Share;
+use onetdns_core::memory::{Budget, Holder, Share};
 use onetdns_core::MutexExt;
 
-use super::totals::{Tally, Totals};
+use crate::metrics::{Tally, Totals};
 
 const SHARDS: usize = 16;
+
+/// Queries add these as fast as they arrive, and only a disk takes them.
+pub(crate) fn waiting() -> Arc<Budget> {
+    Holder::QueryLogWrites.budget().clone()
+}
 
 /// Aligned so that two shards never share a cache line.
 #[repr(align(128))]
 #[derive(Default)]
-pub(super) struct Shard {
+pub struct Shard {
     state: Mutex<ShardState>,
 }
 
@@ -54,11 +59,7 @@ impl ShardState {
 }
 
 impl Shard {
-    pub(super) fn take(
-        &self,
-        spare: &mut (Vec<u8>, Vec<u8>),
-        cut: Option<&mut Totals>,
-    ) -> Option<usize> {
+    pub fn take(&self, spare: &mut (Vec<u8>, Vec<u8>), cut: Option<&mut Totals>) -> Option<usize> {
         let mut state = self.state.lock_recover();
         if let Some(cut) = cut {
             cut.add(state.counted);
@@ -85,7 +86,7 @@ impl Default for Shards {
     fn default() -> Self {
         Self {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
-            share: Share::new(crate::querylog::writer::waiting()),
+            share: Share::new(waiting()),
         }
     }
 }

@@ -1,17 +1,14 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::error::BoxResult;
 use onetdns_core::signal::Signal;
-use onetdns_core::MutexExt;
+use onetdns_core::{anyhow, MutexExt, VERSION};
 
+use super::command::CHANNEL_ENV;
 use super::sys;
-use crate::error::BoxResult;
-use crate::generation::handoff::wire::{self, Frame, Reader, Stream, Writer, PROTOCOL};
-use crate::generation::handoff::LinkError;
-use crate::update::VERSION;
-
-/// A descriptor on Unix, a handle on Windows.
-pub(super) const CHANNEL_ENV: &str = "ONETDNS_SUPERVISOR_CHANNEL";
+use crate::link::wire::{self, Frame, Reader, Stream, Writer, PROTOCOL};
+use crate::link::LinkError;
 
 /// Its fixed fields are the same in every protocol.
 pub(super) const HELLO: u8 = 0x10;
@@ -90,23 +87,24 @@ pub(super) fn join() -> BoxResult<Option<Start>> {
     std::env::remove_var(CHANNEL_ENV);
     let stream = sys::adopt(&named)?;
     wire::send(&stream, &Hello::own()).map_err(|error| {
-        crate::anyhow!(format!(
+        anyhow!(format!(
             "Could not introduce this process to the supervisor: {error}"
         ))
     })?;
     let answer = wire::recv(&stream, Instant::now() + ANSWER_WAIT, &[])
-        .map_err(|error| crate::anyhow!(format!("The supervisor did not answer: {error}")))?;
-    let start = match answer.kind {
-        RUN if is_bare(&answer, RUN) => Start::Fresh,
-        TAKE_OVER => Start::Successor(sys::take_stream(answer).map_err(|error| {
-            crate::anyhow!(format!("The supervisor's answer is unreadable: {error}"))
-        })?),
-        _ => {
-            return Err(crate::anyhow!(
-                "The supervisor answered with a message this version does not know"
-            ))
-        }
-    };
+        .map_err(|error| anyhow!(format!("The supervisor did not answer: {error}")))?;
+    let start =
+        match answer.kind {
+            RUN if is_bare(&answer, RUN) => Start::Fresh,
+            TAKE_OVER => Start::Successor(sys::take_stream(answer).map_err(|error| {
+                anyhow!(format!("The supervisor's answer is unreadable: {error}"))
+            })?),
+            _ => {
+                return Err(anyhow!(
+                    "The supervisor answered with a message this version does not know"
+                ))
+            }
+        };
     let _ = CHANNEL.set(Mutex::new(stream));
     Ok(Some(start))
 }

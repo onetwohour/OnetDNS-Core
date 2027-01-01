@@ -1,5 +1,7 @@
 use crate::hpack::{encode_int, encode_literal, index_of, recent, Allowance};
-use crate::server::{DNS_MEDIA_TYPE, LENGTH_VALUE, MAX_AGE_VALUE};
+use crate::huffman::LENGTH_VALUE;
+use crate::media::DNS_MEDIA_TYPE;
+use crate::server::MAX_AGE_VALUE;
 use crate::table::entry_size;
 
 const STATUS_200: u8 = index_of(":status", "200");

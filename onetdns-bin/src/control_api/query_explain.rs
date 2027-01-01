@@ -7,15 +7,13 @@ use onetdns_authority::ZoneStore;
 use onetdns_config::{BackendKind, Config, StubZone};
 use onetdns_core::json::{self, escape, nullable, Json};
 use onetdns_core::{
-    canonical_client_id, BlockResponse, ClientId, ClientIndex, ClientInfo, FilterExplanation,
-    FilterVerdict, SnapshotCell, Transport,
+    canonical_client_id, localtime, BlockResponse, ClientId, ClientIndex, ClientInfo,
+    FilterExplanation, FilterVerdict, SnapshotCell, Transport,
 };
 use onetdns_filter::BlockEngine;
 use onetdns_policy::{Action, PolicyEngine, PolicyInput, QueryTransport};
 use onetdns_proto::{Name, RecordType};
-
-use crate::native::{self, config::qtype_numbers};
-use crate::os::localtime;
+use onetdns_server::config::qtype_numbers;
 
 pub(crate) fn simulate_policy(
     policy: &PolicyEngine,
@@ -205,7 +203,7 @@ impl Judged<'_> {
                     FilterVerdict::Block(response) if self.passed_policy() => response,
                     _ => default_block,
                 };
-                native::rcode_str(native::block_rcode(&response, qtype))
+                onetdns_server::rcode_str(onetdns_server::block_rcode(&response, qtype))
             }
             _ => "NOERROR".into(),
         }

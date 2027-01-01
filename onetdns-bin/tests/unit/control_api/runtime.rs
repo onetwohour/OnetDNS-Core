@@ -2,15 +2,15 @@ use super::*;
 
 use onetdns_core::SnapshotCell;
 
-fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
+fn probe_handler(acl: onetdns_security::IpAcl) -> onetdns_server::NativeServer {
     let engine = onetdns_filter::build_from_str(
         "||blocked.test^\n",
         "",
         onetdns_core::BlockResponse::NxDomain,
     );
-    native::NativeServer::over(
+    onetdns_server::NativeServer::over(
         Arc::new(SnapshotCell::from_pointee(engine)),
-        native::Base::from(onetdns_forward::Forwarder::new(
+        onetdns_resolver::backend::Base::from(onetdns_forward::Forwarder::new(
             vec![],
             Duration::from_secs(1),
         )),

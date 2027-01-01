@@ -5,8 +5,7 @@ use onetdns_config::ClientConfig;
 use onetdns_core::json::escape;
 use onetdns_core::mac::{parse_mac, MacText};
 use onetdns_edge::dhcp::{hostname_key, LeasePool, MAX_HOSTNAME};
-
-use crate::os::mac::VendorDb;
+use onetdns_edge::mac::VendorDb;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Rotation {

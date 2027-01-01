@@ -2,8 +2,9 @@ use super::message::{
     Kind, Reply, Request, ADVERTISE, OPT_CLIENT_ID, OPT_SERVER_ID, OPT_STATUS_CODE, REPLY,
     STATUS_NOT_ON_LINK, STATUS_NO_ADDRS_AVAIL, STATUS_NO_BINDING, STATUS_SUCCESS,
 };
-use super::pool::{Binding, Ia, Lease6Pool};
+use super::pool::Lease6Pool;
 use super::Dhcp6Config;
+use crate::dhcp6::binding::{Binding, Ia};
 
 /// RFC 9915.
 fn renewal_timers(lease: u32) -> (u32, u32) {

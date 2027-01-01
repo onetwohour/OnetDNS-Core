@@ -14,12 +14,14 @@ use self::streams::{
     Outgoing, ResetStreams, Stage, Stream, Streams, INITIAL_WINDOW, MAX_H2_STREAMS,
 };
 use super::site::{ask, ask_web, is_for_web, target_to_keep, Need, Reply, Site};
-use super::{AppResponse, Framing, RequestHead, StackStr, MAX_DNS_MESSAGE, STATUS_BAD_REQUEST};
+use super::{AppResponse, Framing, RequestHead, STATUS_BAD_REQUEST};
 use crate::frame::{
     error_code, flags, frame_type, settings, write_frame, write_frame_with, FrameHeader,
     DEFAULT_MAX_FRAME, FRAME_HEADER_LEN, PREFACE,
 };
 use crate::hpack::{encode_field, Decoder};
+use crate::media::MAX_DNS_MESSAGE;
+use crate::text::StackStr;
 use crate::wire::{payload_len, strip_headers, strip_padding};
 use crate::{scratch, H2Error, Line};
 

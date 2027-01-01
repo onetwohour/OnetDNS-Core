@@ -1,17 +1,18 @@
 use super::*;
+
 use std::net::UdpSocket;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use onetdns_core::test_sockets::udp_server;
+use onetdns_core::test_sockets::{answer_for, query, udp_server, upstream_answering};
 use onetdns_proto::{Edns, Message, RData, Record};
 use onetdns_runtime::stream::StreamListener;
 use onetdns_security::IpAcl;
+use onetdns_server::NativeServer;
 use onetdns_tls::{ClientConfig, ServerConfig};
 
-use crate::native::NativeServer;
-use crate::testing::{answer_for, query, upstream_answering, CertifiedClients};
+use crate::testing::CertifiedClients;
 use crate::transport::testing::{
     certificate, client_config, handler, handler_with, listen_quic, quic_client, QuicClient, ANSWER,
 };

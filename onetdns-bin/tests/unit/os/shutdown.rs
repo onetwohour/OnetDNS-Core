@@ -12,7 +12,7 @@ fn a_shutdown_signal_ends_a_wait_for_the_installed_stop() {
     handle_shutdown_signal(libc::SIGTERM);
     let errno = std::io::Error::last_os_error().raw_os_error();
     assert_eq!(errno, Some(libc::EDOM));
-    crate::testing::wait_until(
+    onetdns_core::test_time::wait_until(
         "종료 시그널이 기다리는 쪽을 깨우지 않았습니다",
         || waiter.is_finished(),
     );
