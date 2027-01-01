@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
@@ -27,7 +27,7 @@ use crate::resolver::upstream::build_forward_backend;
 use crate::resolver::PreparedChains;
 use crate::threads::JobGroup;
 use crate::tls_material::install_upstream_tls_policy;
-use crate::transport::{ListenerSet, PreparedTls, TicketKeys, TlsSlots};
+use crate::transport::{listeners::ListenerSlot, PreparedTls, TicketKeys, TlsSlots};
 use crate::zones::notify::NotifyTargets;
 use crate::zones::signing::ZoneSigners;
 use crate::zones::{check_zone_files, read_sources, Basis, SourceRead, ZoneBuild, ZoneState};
@@ -117,7 +117,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    pub(crate) listeners: Arc<OnceLock<Weak<ListenerSet>>>,
+    pub(crate) listeners: ListenerSlot,
     pub(crate) self_signed_tls: Option<std::path::PathBuf>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     pub(crate) mac_cache: Arc<mac::MacCache>,
@@ -899,7 +899,7 @@ impl HotApplyDeps {
         let features = current.reconfigured(next, groups, rebuilt, chains);
         let lanes = features.wire.lanes;
         state.features.store(Arc::new(features));
-        if let Some(listeners) = self.listeners.get().and_then(Weak::upgrade) {
+        if let Some(listeners) = self.listeners.get() {
             listeners.wake();
         }
         if rechained {

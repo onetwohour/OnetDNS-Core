@@ -93,29 +93,8 @@ impl Provider {
         hkdf::Hkdf::<sha2::Sha256>::new(None, seed)
             .expand(b"onetdns dnscrypt resolver key", &mut *rsk)
             .expect("32 bytes is a valid HKDF-SHA256 output length");
-        Self::from_keys(
-            SigningKey::from_bytes(seed),
-            StaticSecret::from(*rsk),
-            provider_name,
-            valid_secs,
-        )
-    }
-
-    pub fn with_resolver_secret(&self, resolver_secret: &[u8; 32], valid_secs: u32) -> Self {
-        Self::from_keys(
-            self.signing.clone(),
-            StaticSecret::from(*resolver_secret),
-            &self.provider_name,
-            valid_secs,
-        )
-    }
-
-    fn from_keys(
-        signing: SigningKey,
-        resolver_sk: StaticSecret,
-        provider_name: &str,
-        valid_secs: u32,
-    ) -> Self {
+        let signing = SigningKey::from_bytes(seed);
+        let resolver_sk = StaticSecret::from(*rsk);
         let resolver_pk = PublicKey::from(&resolver_sk).to_bytes();
 
         let mut client_magic = [0u8; CLIENT_MAGIC_LEN];
@@ -132,14 +111,6 @@ impl Provider {
             provider_name: provider_name.to_string(),
             shared_keys: Arc::new(Sharded::maps(shared_key_capacity())),
         }
-    }
-
-    pub fn signing_seed(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.signing.to_bytes())
-    }
-
-    pub fn resolver_secret(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.resolver_sk.to_bytes())
     }
 
     pub fn reissue_cert(&self, valid_secs: u32) {

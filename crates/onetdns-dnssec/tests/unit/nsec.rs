@@ -2,6 +2,7 @@ use super::*;
 use crate::testing::{nsec3_record, nsec_record};
 use crate::verify::owner_for_signing;
 use crate::Nsec3;
+use onetdns_proto::RData;
 
 #[test]
 fn wildcard_construction_preserves_raw_name_octets() {

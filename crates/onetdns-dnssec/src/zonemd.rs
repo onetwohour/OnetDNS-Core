@@ -1,7 +1,9 @@
 use std::ops::Range;
 
 use onetdns_proto::canonical::{canonicalize, order, push_rrset, same_rrset};
-use onetdns_proto::{Name, RData, Record};
+use onetdns_proto::{Name, RData, Record, RecordType};
+
+use crate::records::raw;
 
 pub const ZONEMD_TYPE: u16 = 63;
 
@@ -28,20 +30,13 @@ pub struct Zonemd {
 
 impl Zonemd {
     pub fn from_record(rec: &Record) -> Option<Zonemd> {
-        if rec.rtype.0 != ZONEMD_TYPE {
-            return None;
-        }
-        let RData::Unknown(_, raw) = &rec.rdata else {
-            return None;
-        };
-        if raw.len() < 6 {
-            return None;
-        }
+        let raw = raw(rec, RecordType::ZONEMD)?;
+        let (&[s0, s1, s2, s3, scheme, hash_alg], digest) = raw.split_first_chunk()?;
         Some(Zonemd {
-            serial: u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]),
-            scheme: raw[4],
-            hash_alg: raw[5],
-            digest: raw[6..].to_vec(),
+            serial: u32::from_be_bytes([s0, s1, s2, s3]),
+            scheme,
+            hash_alg,
+            digest: digest.to_vec(),
         })
     }
 

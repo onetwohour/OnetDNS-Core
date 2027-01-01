@@ -1,5 +1,6 @@
 use super::*;
 use crate::transport::client_setup::{parse_address, Endpoints, Served, Transport};
+use onetdns_control::controls::ClientSetup;
 use onetdns_core::json::Json;
 use onetdns_core::token::TokenIdentity;
 
@@ -24,10 +25,10 @@ impl ControlDeps {
             })
         };
         let served = Served {
-            listeners: self.listener_reg.lock_recover().clone(),
+            listeners: self.listeners.open_addresses(),
             chain_changes_on_restart: cfg.tls_self_signed_host.is_some() && !kept(),
             identity,
-            dnscrypt: self.dnscrypt_identity.lock_recover().clone(),
+            dnscrypt: (self.listeners.get()).and_then(|listeners| listeners.dnscrypt_identity()),
         };
         let endpoints = Endpoints::new(
             &cfg,
@@ -60,8 +61,10 @@ impl ControlDeps {
         }
         Ok(Some(token.to_ascii_lowercase()))
     }
+}
 
-    pub(super) fn client_stamps(&self, body: &str) -> Result<String, String> {
+impl ClientSetup for ControlDeps {
+    fn client_stamps(&self, body: &str) -> Result<String, String> {
         let request = parse_body(body)?;
         let endpoints = self.endpoints(&request)?;
         let stamps = endpoints.stamps()?;
@@ -91,7 +94,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn client_apple_profile(&self, body: &str) -> Result<Vec<u8>, String> {
+    fn client_apple_profile(&self, body: &str) -> Result<Vec<u8>, String> {
         let request = parse_body(body)?;
         let protocol = request
             .get("protocol")

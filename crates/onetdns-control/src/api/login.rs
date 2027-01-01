@@ -84,7 +84,7 @@ pub(super) fn handle_setup(body: &str, caller: &Caller, st: &AppState) -> Respon
         if st.auth.has_users() {
             return refuse_second_account();
         }
-        if let Err(error) = (st.controls.user_create)(&name, &hash) {
+        if let Err(error) = st.controls.user_create(&name, &hash) {
             st.audit
                 .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 500);
             return refuse("500 Internal Server Error", &error);

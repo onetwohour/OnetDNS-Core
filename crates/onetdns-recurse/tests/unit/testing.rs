@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
+use onetdns_dnssec::sign::{sign_zone, SignAlgorithm, ZoneSigner};
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use crate::keys::{DsEvidence, ValidatedKeyEntry, ZoneTrust};
@@ -319,75 +320,100 @@ pub(crate) fn trusted(
     }
 }
 
+pub(crate) struct SignedZone {
+    apex: Name,
+    records: Vec<Record>,
+    pub(crate) ds: onetdns_dnssec::Ds,
+}
+
+impl SignedZone {
+    pub(crate) fn new(apex: &str, seed: u8, records: &[Record]) -> Self {
+        Self::signed_with(SignAlgorithm::default(), apex, seed, records)
+    }
+
+    fn signed_with(algorithm: SignAlgorithm, apex: &str, seed: u8, records: &[Record]) -> Self {
+        let mut held = vec![soa(apex)];
+        held.extend_from_slice(records);
+        let apex = Name::from_str(apex).unwrap();
+        let signer = ZoneSigner::generate_with(apex.clone(), [seed; 32], algorithm);
+        Self {
+            apex,
+            records: sign_zone(&held, &signer, onetdns_core::unix_now()),
+            ds: signer.ds().unwrap(),
+        }
+    }
+
+    pub(crate) fn delegation(&self, server: Ipv4Addr) -> [Record; 3] {
+        let ns = Name::from_str(&format!("ns.{}", self.apex)).unwrap();
+        let ds = RData::Unknown(RecordType::DS.0, self.ds.rdata_bytes());
+        [
+            Record::new(self.apex.clone(), 3600, RData::Ns(ns.clone())),
+            Record::new(self.apex.clone(), 3600, ds),
+            Record::new(ns, 3600, RData::A(server)),
+        ]
+    }
+
+    pub(crate) fn answer(&self, req: &Message) -> Message {
+        let q = &req.questions[0];
+        let mut m = base(req);
+        let at = |owner: &Name, rtype| rrset_at(&self.records, owner, rtype);
+        let below_apex = self.apex.num_labels() + 1..=q.name.num_labels();
+        let cut = below_apex
+            .map(|labels| q.name.suffix(labels))
+            .find(|owner| !at(owner, RecordType::NS).is_empty())
+            .filter(|cut| q.qtype != RecordType::DS || *cut != q.name);
+        let Some(cut) = cut else {
+            m.header.authoritative = true;
+            answer_from_zone(&self.records, &self.apex, &q.name, q.qtype, &mut m);
+            return m;
+        };
+        m.authorities = at(&cut, RecordType::NS);
+        for record in &m.authorities {
+            if let RData::Ns(server) = &record.rdata {
+                m.additionals.extend(at(server, RecordType::A));
+            }
+        }
+        m.authorities.extend(at(&cut, RecordType::DS));
+        m
+    }
+}
+
 pub(crate) struct SignedZones {
-    root: Vec<Record>,
-    test: Vec<Record>,
-    ns: Record,
-    glue: Record,
+    root: SignedZone,
+    test: SignedZone,
     pub(crate) anchor: onetdns_dnssec::Ds,
 }
 
 impl SignedZones {
     pub(crate) fn new(
         test_ip: &str,
-        algorithm: onetdns_dnssec::sign::SignAlgorithm,
+        algorithm: SignAlgorithm,
         records: &[Record],
         stripped: &[Record],
     ) -> Self {
-        use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
-        let name = |text: &str| Name::from_str(text).unwrap();
-        let now = onetdns_core::unix_now();
-        let root = ZoneSigner::generate(Name::root(), [91; 32]);
-        let test = ZoneSigner::generate_with(name("test"), [92; 32], algorithm);
-        let ns = Record::new(name("test"), 3600, RData::Ns(name("ns.test")));
-        let glue = Record::new(name("ns.test"), 3600, RData::A(test_ip.parse().unwrap()));
-        let ds = test.ds().unwrap();
-        let ds = Record::new(
-            name("test"),
-            3600,
-            RData::Unknown(RecordType::DS.0, ds.rdata_bytes()),
-        );
-        let mut held = vec![soa("test"), ns.clone(), glue.clone()];
-        held.extend_from_slice(records);
-        let mut signed = sign_zone(&held, &test, now);
-        signed.extend_from_slice(stripped);
+        let mut test = SignedZone::signed_with(algorithm, "test", 92, records);
+        test.records.extend_from_slice(stripped);
+        let root = SignedZone::new(".", 91, &test.delegation(test_ip.parse().unwrap()));
         Self {
-            root: sign_zone(&[soa("."), ns.clone(), ds], &root, now),
-            test: signed,
-            ns,
-            glue,
-            anchor: root.ds().unwrap(),
+            anchor: root.ds.clone(),
+            root,
+            test,
         }
     }
 
     pub(crate) fn root_answer(&self, req: &Message) -> Message {
-        let q = &req.questions[0];
-        let mut m = base(req);
-        if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-            m.header.authoritative = true;
-            m.answers = rrset_at(&self.root, &Name::root(), RecordType::DNSKEY);
-        } else {
-            m.authorities.push(self.ns.clone());
-            m.authorities
-                .extend(rrset_at(&self.root, &self.ns.name, RecordType::DS));
-            m.additionals.push(self.glue.clone());
-        }
-        m
+        self.root.answer(req)
     }
 
     pub(crate) fn test_answer(&self, req: &Message) -> Message {
-        let q = &req.questions[0];
-        let mut m = base(req);
-        m.header.authoritative = true;
-        answer_from_zone(&self.test, &self.ns.name, &q.name, q.qtype, &mut m);
-        m
+        self.test.answer(req)
     }
 }
 
 pub(crate) fn spawn_signed_test_zone(
     port: u16,
     [root_ip, test_ip]: [&str; 2],
-    algorithm: onetdns_dnssec::sign::SignAlgorithm,
+    algorithm: SignAlgorithm,
     records: &[Record],
     stripped: &[Record],
 ) -> (SocketAddr, onetdns_dnssec::Ds) {

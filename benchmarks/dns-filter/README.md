@@ -162,7 +162,7 @@ O1/O2 차이가 작은 브래킷에서만 인용할 것.
 
 위 Linux 서비스 RSS 표와 별개로, `domain_memory` 벤치는 전역 추적 할당자를 사용해 DAWG
 pack과 캐시 인코딩 자체의 살아 있는 할당 바이트를 측정한다. 기본 순차 이름은 오토마톤이 지나치게
-합쳐지므로 `ONETDNS_DOMAIN_BENCH_WIDE=1`로 고정 xorshift 픽스처를 써야 한다.
+합쳐지므로 고정 xorshift 픽스처로 쟀다.
 
 | 규칙 | 기존 BFS pack + 메모리 캐시 | 현재 pack + 스트리밍 캐시 | 감소 |
 |---:|---:|---:|---:|
@@ -200,10 +200,9 @@ cache v3는 이름/offset payload가 없고 오토마톤 언어를 비재귀로 
 따라 v2 migration은 없으며 이전 버전은 즉시 거부한다. 240만 모델형 cache는 1.5 MiB,
 decode 405 ms, decode 추가 피크 2.4 MiB였다. wide v3 checksum은 `f00062cc552c4c50`이다.
 
-```powershell
-$env:ONETDNS_DOMAIN_BENCH_RULES='2400000'
-$env:ONETDNS_DOMAIN_BENCH_CACHE='1'
-$env:ONETDNS_DOMAIN_BENCH_WIDE='1'
-$env:ONETDNS_DOMAIN_BENCH_STREAM='1'
-cargo bench -p onetdns-filter --bench domain_memory
+이 절과 위 절의 표는 그때의 합성 픽스처로 잰 기록이다. 지금의 `domain_memory`는 인자로 받은 목록 파일을 재고,
+인자가 없으면 이름 100만 개를 만들어 잰다.
+
+```sh
+cargo bench -p onetdns-filter --bench domain_memory -- [LIST FILE]...
 ```

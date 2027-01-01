@@ -36,7 +36,6 @@ impl RaftNode {
         self.pre_votes = Some((term, HashSet::from([self.id])));
         self.ask_voters(&Msg::PreVote {
             term,
-            candidate: self.id,
             last_log_index: self.last_index(),
             last_log_term: self.last_log_term(),
         })
@@ -81,7 +80,6 @@ impl RaftNode {
         }
         self.ask_voters(&Msg::RequestVote {
             term: self.current_term,
-            candidate: self.id,
             last_log_index: self.last_index(),
             last_log_term: self.last_log_term(),
         })
@@ -153,8 +151,8 @@ impl RaftNode {
 
     pub(super) fn handle_request_vote(
         &mut self,
-        term: u64,
         candidate: NodeId,
+        term: u64,
         last_log_index: u64,
         last_log_term: u64,
     ) -> Vec<Output> {
@@ -204,8 +202,8 @@ impl RaftNode {
 
     pub(super) fn handle_pre_vote(
         &self,
-        term: u64,
         candidate: NodeId,
+        term: u64,
         last_log_index: u64,
         last_log_term: u64,
     ) -> Vec<Output> {

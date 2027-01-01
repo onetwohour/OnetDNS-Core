@@ -31,7 +31,11 @@ fn glue_goes_to_the_name_servers_that_it_names() {
     ]);
     let recursor = Recursor::new(vec![], Duration::from_secs(1));
     let zone = Name::from_str("zone.test").unwrap();
-    let (addrs, missing, ttl) = recursor.glue_addrs(&resp, &servers, &zone);
+    let Glue {
+        addrs,
+        missing,
+        ttl,
+    } = recursor.glue_addrs(&resp, &servers, &zone);
     let at = |last| SocketAddr::from(([9, 9, 9, last], recursor.port));
     assert_eq!(addrs, [at(1), at(2)]);
     let wanted = names(&["late.zone.test", "ns.elsewhere.test", "a.zone.test"]);

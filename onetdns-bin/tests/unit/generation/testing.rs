@@ -12,9 +12,10 @@ use onetdns_core::{MutexExt, SnapshotCell};
 use super::{control_proxy_policy, hot_apply, serve, Generation, Parts, ServeShared, StartFile};
 use crate::error::BoxResult;
 use crate::transport::doh::DashboardAt;
+use crate::transport::listeners::ListenerSlot;
 use crate::zones::ZoneState;
 
-pub(super) fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
+pub(crate) fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
     use std::io::{Read, Write};
     let content_type = match path {
         "/v1/config/apply" | "/v1/config/diff" | "/v1/config/validate" => "application/toml",
@@ -38,7 +39,7 @@ pub(super) fn control_request(addr: SocketAddr, method: &str, path: &str, body: 
     response
 }
 
-pub(super) struct Running {
+pub(crate) struct Running {
     shared: ServeShared,
     ready: Arc<AtomicBool>,
     stop: Arc<Signal>,
@@ -75,7 +76,7 @@ impl Running {
         }
     }
 
-    pub(super) fn serving(
+    pub(crate) fn serving(
         cfg: Config,
         file: Option<StartFile>,
         path: Option<PathBuf>,
@@ -106,7 +107,7 @@ impl Running {
         self.stop.raise();
     }
 
-    pub(super) fn stop(self) -> BoxResult<bool> {
+    pub(crate) fn stop(self) -> BoxResult<bool> {
         self.ask_to_stop();
         self.join()
     }
@@ -166,6 +167,10 @@ impl QueryHandler {
 
     pub(super) fn zones(&self) -> &ZoneState {
         &self.parts.zones
+    }
+
+    pub(super) fn listeners(&self) -> &ListenerSlot {
+        &self.generation.slots.listeners
     }
 
     pub(super) fn forward(&self) -> &crate::native::ForwardSlot {

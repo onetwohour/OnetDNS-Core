@@ -1,68 +1,41 @@
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::System;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetdns_authority::{parse_zone, record_to_master_line, Zone, ZoneStore};
+use onetdns_core::test_alloc::{held, peak, Counting};
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
-struct TrackingAllocator;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn add_allocation(size: usize) {
-    let current = CURRENT.fetch_add(size, Ordering::Relaxed) + size;
-    PEAK.fetch_max(current, Ordering::Relaxed);
-}
-
-// SAFETY: Only counts; every allocation is passed to the system allocator.
-unsafe impl GlobalAlloc for TrackingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            add_allocation(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        if !pointer.is_null() {
-            add_allocation(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(pointer, layout) };
-    }
-
-    /// A moved block keeps both buffers alive during the copy, which counts toward the peak.
-    unsafe fn realloc(&self, pointer: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
-        let new_pointer = unsafe { System.realloc(pointer, old, new_size) };
-        if new_pointer.is_null() {
-            return new_pointer;
-        }
-        if new_pointer == pointer {
-            if new_size >= old.size() {
-                add_allocation(new_size - old.size());
-            } else {
-                CURRENT.fetch_sub(old.size() - new_size, Ordering::Relaxed);
-            }
-        } else {
-            add_allocation(new_size);
-            CURRENT.fetch_sub(old.size(), Ordering::Relaxed);
-        }
-        new_pointer
-    }
-}
+const HOSTS: usize = 100_000;
+const ZONES: usize = 10_000;
+const LOOKUPS: usize = 1_000_000;
 
 #[global_allocator]
-static ALLOCATOR: TrackingAllocator = TrackingAllocator;
+static ALLOCATOR: Counting<System> = Counting(System);
+
+fn per_run(started: Instant, runs: usize) -> f64 {
+    started.elapsed().as_nanos() as f64 / runs as f64
+}
+
+/// `before` is what was held before the input was made.
+fn built<T>(label: &str, before: isize, build: impl FnOnce() -> T) -> T {
+    let (input, mut result, mut took) = (held() - before, None, Duration::ZERO);
+    let peak = input
+        + peak(|| {
+            let started = Instant::now();
+            result = Some(build());
+            took = started.elapsed();
+        }) as isize;
+    let mib = |bytes: isize| bytes as f64 / 1_048_576.0;
+    println!(
+        "{label}: retained={:.1} MiB peak={:.1} MiB {took:?}",
+        mib(held() - before),
+        mib(peak),
+    );
+    result.unwrap()
+}
 
 fn zone_records(origin: &Name, host_count: usize) -> Vec<Record> {
     let origin_text = origin.to_ascii_lower();
@@ -94,25 +67,20 @@ fn zone_records(origin: &Name, host_count: usize) -> Vec<Record> {
     records
 }
 
-fn measure_query(zone: &Zone, name: &Name, iterations: usize) -> f64 {
+fn measure_query(zone: &Zone, name: &Name) -> f64 {
     let started = Instant::now();
-    for _ in 0..iterations {
+    for _ in 0..LOOKUPS {
         black_box(zone.query(black_box(name), RecordType::A));
     }
-    started.elapsed().as_nanos() as f64 / iterations as f64
+    per_run(started, LOOKUPS)
 }
 
-fn measure_spread(zone: &Zone, names: &[Name], iterations: usize) -> f64 {
+fn measure_spread(zone: &Zone, names: &[Name]) -> f64 {
     let started = Instant::now();
-    let mut cursor = 0usize;
-    for _ in 0..iterations {
-        black_box(zone.query(black_box(&names[cursor]), RecordType::A));
-        cursor += 1;
-        if cursor == names.len() {
-            cursor = 0;
-        }
+    for name in names.iter().cycle().take(LOOKUPS) {
+        black_box(zone.query(black_box(name), RecordType::A));
     }
-    started.elapsed().as_nanos() as f64 / iterations as f64
+    per_run(started, LOOKUPS)
 }
 
 fn spread_names(origin_text: &str, owner_count: usize) -> Vec<Name> {
@@ -170,153 +138,85 @@ fn signed_zone_text(host_count: usize) -> String {
     text
 }
 
-fn measure_parse(label: &str, text: &str) {
-    let allocation_baseline = CURRENT.load(Ordering::Relaxed);
-    PEAK.store(allocation_baseline, Ordering::Relaxed);
-    let started = Instant::now();
-    let parsed = parse_zone(text, "parsed.test").unwrap();
-    let elapsed = started.elapsed();
-    let above = |bytes: &AtomicUsize| {
-        let bytes = bytes.load(Ordering::Relaxed);
-        bytes.saturating_sub(allocation_baseline) as f64 / 1_048_576.0
-    };
-    println!(
-        "{label}: text={:.1} MiB retained={:.1} MiB peak={:.1} MiB parse={elapsed:?}",
-        text.len() as f64 / 1_048_576.0,
-        above(&CURRENT),
-        above(&PEAK),
-    );
-    black_box(&parsed);
-}
-
-#[expect(clippy::too_many_lines)]
-fn main() {
-    let origin = Name::from_str("bench.test").unwrap();
-    let allocation_baseline = CURRENT.load(Ordering::Relaxed);
-    PEAK.store(allocation_baseline, Ordering::Relaxed);
-    // Outside the timer: making the fixture costs more than building the zone.
-    let records = zone_records(&origin, 100_000);
-    let build_started = Instant::now();
-    let zone = Zone::from_records(records).unwrap();
-    let build_elapsed = build_started.elapsed();
-    let retained = CURRENT
-        .load(Ordering::Relaxed)
-        .saturating_sub(allocation_baseline);
-    let peak = PEAK
-        .load(Ordering::Relaxed)
-        .saturating_sub(allocation_baseline);
-    println!(
-        "authority-memory(100k owners): retained={:.1} MiB peak={:.1} MiB build={build_elapsed:?}",
-        retained as f64 / 1_048_576.0,
-        peak as f64 / 1_048_576.0,
-    );
+fn measure_queries(zone: &Zone) {
     let exact = Name::from_str("host99999.bench.test").unwrap();
     let missing = Name::from_str("a.b.c.d.e.f.missing.bench.test").unwrap();
-
-    for _ in 0..10_000 {
-        black_box(zone.query(black_box(&exact), RecordType::A));
-        black_box(zone.query(black_box(&missing), RecordType::A));
+    let spread = spread_names("bench.test", HOSTS);
+    for (label, measure) in [
+        ("exact", &|| measure_query(zone, &exact)),
+        ("nxdomain", &|| measure_query(zone, &missing)),
+        ("shuffled", &|| measure_spread(zone, &spread)),
+    ] as [(&str, &dyn Fn() -> f64); 3]
+    {
+        black_box(measure());
+        println!("authority-query({label}): {:.1} ns/query", measure());
     }
-    let iterations = 500_000usize;
-    let started = Instant::now();
-    for _ in 0..iterations {
-        black_box(zone.query(black_box(&exact), RecordType::A));
-        black_box(zone.query(black_box(&missing), RecordType::A));
-    }
-    let elapsed = started.elapsed();
-    let query_count = iterations * 2;
-    let ns_per_query = elapsed.as_nanos() as f64 / query_count as f64;
-    println!(
-        "authority(100k owners, exact+NXDOMAIN): {query_count} queries / {elapsed:?} -> {ns_per_query:.1} ns/query"
-    );
-    println!(
-        "authority-query-split: exact={:.1} ns/query nxdomain={:.1} ns/query",
-        measure_query(&zone, &exact, iterations),
-        measure_query(&zone, &missing, iterations),
-    );
-    let spread = spread_names("bench.test", 100_000);
-    for index in 0..10_000 {
-        black_box(zone.query(black_box(&spread[index % spread.len()]), RecordType::A));
-    }
-    println!(
-        "authority-query-spread(100k owners, shuffled): {:.1} ns/query",
-        measure_spread(&zone, &spread, iterations),
-    );
     let started = Instant::now();
     for _ in 0..100 {
         black_box(zone.clone());
     }
-    println!(
-        "zone-clone(100k owners): {:?}/clone",
-        started.elapsed() / 100
-    );
+    println!("zone-clone: {:?}/clone", started.elapsed() / 100);
+}
 
-    measure_parse("authority-parse(100k owners)", &zone_text(100_000));
-    measure_parse(
-        "authority-parse(100k signed owners)",
-        &signed_zone_text(100_000),
-    );
-
-    let zones: Vec<Zone> = (0..10_000)
+fn measure_store() {
+    let zones: Vec<Zone> = (0..ZONES)
         .map(|index| {
             let origin = Name::from_str(&format!("z{index}.store.test")).unwrap();
             Zone::from_records(zone_records(&origin, 0)).unwrap()
         })
         .collect();
     let store: ZoneStore = zones.iter().cloned().collect();
-    let selected = Name::from_str("deep.z9999.store.test").unwrap();
-    let started = Instant::now();
-    for _ in 0..1_000_000 {
-        black_box(store.zone_for(black_box(&selected)).unwrap());
-    }
-    let elapsed = started.elapsed();
-    println!(
-        "zone-select(10k zones): 1000000 lookups / {elapsed:?} -> {:.1} ns/lookup",
-        elapsed.as_nanos() as f64 / 1_000_000.0
-    );
-
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut per_thread: Vec<f64> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let started = Instant::now();
-                    for _ in 0..1_000_000 {
-                        black_box(store.zone_for(black_box(&selected)).unwrap());
-                    }
-                    started.elapsed().as_nanos() as f64 / 1_000_000.0
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|worker| worker.join().unwrap())
-            .collect()
-    });
-    per_thread.sort_by(f64::total_cmp);
-    println!(
-        "zone-select(10k zones, {threads} threads): median {:.1} ns/lookup, slowest {:.1}",
-        per_thread[threads / 2],
-        per_thread[threads - 1]
-    );
+    measure_selection(&store);
 
     let started = Instant::now();
     for zone in &zones[..1000] {
         black_box(store.with_changes(&[], vec![zone.clone()]));
     }
-    println!(
-        "zone-store-replace-one(10k zones): {:?}",
-        started.elapsed() / 1000
-    );
+    println!("zone-store-replace-one: {:?}", started.elapsed() / 1000);
 
     let started = Instant::now();
-    let mut grown = ZoneStore::new();
-    for zone in &zones {
-        grown = grown.with_changes(&[], vec![zone.clone()]);
-    }
+    let grown = zones.iter().fold(ZoneStore::new(), |grown, zone| {
+        grown.with_changes(&[], vec![zone.clone()])
+    });
     black_box(&grown);
-    println!(
-        "zone-store-grow-one-at-a-time(10k zones): {:?}",
-        started.elapsed()
-    );
+    println!("zone-store-grow-one-at-a-time: {:?}", started.elapsed());
+}
+
+fn measure_selection(store: &ZoneStore) {
+    let selected = Name::from_str("deep.z9999.store.test").unwrap();
+    let select = || {
+        let started = Instant::now();
+        for _ in 0..LOOKUPS {
+            black_box(store.zone_for(black_box(&selected)).unwrap());
+        }
+        per_run(started, LOOKUPS)
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    for threads in [1, threads] {
+        let mut each: Vec<f64> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads).map(|_| scope.spawn(select)).collect();
+            let each = workers.into_iter().map(|worker| worker.join().unwrap());
+            each.collect()
+        });
+        each.sort_by(f64::total_cmp);
+        let (median, slowest) = (each[threads / 2], each[threads - 1]);
+        println!("zone-select({threads} threads): median {median:.1} ns, slowest {slowest:.1} ns");
+    }
+}
+
+fn main() {
+    let origin = Name::from_str("bench.test").unwrap();
+    let before = held();
+    let records = zone_records(&origin, HOSTS);
+    let zone = built("authority-build", before, || {
+        Zone::from_records(records).unwrap()
+    });
+    measure_queries(&zone);
+    for (label, text) in [
+        ("authority-parse", zone_text(HOSTS)),
+        ("authority-parse(signed)", signed_zone_text(HOSTS)),
+    ] {
+        built(label, held(), || parse_zone(&text, "parsed.test").unwrap());
+    }
+    measure_store();
 }

@@ -96,7 +96,6 @@ pub(crate) struct RecursivePlan {
     recurse_allow_server: Vec<onetdns_core::IpNet>,
     recurse_opportunistic_encryption: bool,
     qname_minimisation_strict: bool,
-    harden_referral_path: bool,
     root_key_sentinel: bool,
     val_nsec3_max_iterations: u16,
     ns_cache_size: usize,
@@ -128,12 +127,50 @@ struct ForwarderPlan {
     upstream_concurrency: usize,
 }
 
+impl ForwarderPlan {
+    fn new(cfg: &Config, servers: &[String], route: upstream::UpstreamRoute) -> Self {
+        Self {
+            servers: servers.to_vec(),
+            route,
+            listeners: upstream::dns_listeners(cfg),
+            query_timeout_secs: cfg.query_timeout_secs,
+            upstream_strategy: cfg.upstream_strategy,
+            upstream_concurrency: cfg.upstream_concurrency,
+        }
+    }
+
+    fn forwarding(cfg: &Config, servers: &[String]) -> Self {
+        Self::new(cfg, servers, upstream::UpstreamRoute::forwarding(cfg))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct RoutePlan {
     nets: Vec<IpNet>,
     ids: Vec<String>,
     /// Without one the default chain answers, but no later profile takes the client.
     upstreams: Option<usize>,
+}
+
+impl RoutePlan {
+    /// Also the upstreams that these point at.
+    fn each(cfg: &Config) -> (Vec<ForwarderPlan>, Vec<Self>) {
+        let mut upstreams = Vec::new();
+        let routes = cfg.routing_clients().iter().map(|client| Self {
+            nets: client.ids.clone(),
+            ids: client.matched_ids().map(String::from).collect(),
+            upstreams: (!client.upstreams.is_empty()).then(|| {
+                let plan = ForwarderPlan::forwarding(cfg, &client.upstreams);
+                let known = upstreams.iter().position(|known| *known == plan);
+                known.unwrap_or_else(|| {
+                    upstreams.push(plan);
+                    upstreams.len() - 1
+                })
+            }),
+        });
+        let routes = routes.collect();
+        (upstreams, routes)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +187,20 @@ struct ValidationPlan {
 }
 
 impl ValidationPlan {
+    fn new(cfg: &Config) -> Self {
+        Self {
+            dnssec_strict: cfg.dnssec_strict,
+            val_permissive_mode: cfg.val_permissive_mode,
+            ignore_cd_flag: cfg.ignore_cd_flag,
+            domain_insecure: cfg.domain_insecure.clone(),
+            root_key_sentinel: cfg.root_key_sentinel,
+            dnssec_anchor_file: cfg.dnssec_anchor_file.clone(),
+            val_nsec3_max_iterations: cfg.val_nsec3_max_iterations,
+            query_timeout_secs: cfg.query_timeout_secs,
+            max_ttl: cfg.max_ttl,
+        }
+    }
+
     fn anchors(&self) -> Result<TrustAnchors, String> {
         let anchors = forward_trust_anchors(self.dnssec_anchor_file.as_deref())
             .map_err(|error| error.to_string())?;
@@ -200,6 +251,27 @@ struct CacheDbPlan {
 }
 
 impl CacheDbPlan {
+    fn new(cfg: &Config, host: &str) -> Self {
+        let addresses = cfg.upstreams.iter().map(ToString::to_string);
+        let upstreams = addresses.chain(cfg.upstream_urls.iter().cloned());
+        Self {
+            host: host.into(),
+            port: cfg.cachedb_redis_port,
+            bootstrap: cfg.bootstrap.clone(),
+            expire_secs: cfg.cachedb_redis_expire_secs,
+            secret: cfg.cachedb_redis_secret.clone(),
+            username: cfg.cachedb_redis_username.clone(),
+            password: cfg.cachedb_redis_password.clone(),
+            tls: cfg.cachedb_redis_tls,
+            tls_ca: cfg.cachedb_redis_tls_ca.clone(),
+            upstreams: upstream_list(upstreams, cfg.upstream_strategy),
+            route: upstream::UpstreamRoute::forwarding(cfg),
+            domain_needed: cfg.domain_needed,
+            bogus_priv: cfg.bogus_priv,
+            empty_zones: cfg.empty_zones,
+        }
+    }
+
     fn start_client(&self) -> Result<redis::RedisClient, String> {
         let server = redis::RedisServer::new(self.host.clone(), self.port, self.bootstrap.clone())?;
         let tls = if self.tls {
@@ -233,83 +305,30 @@ struct DdrPlan {
 }
 
 impl ChainPlan {
-    #[expect(clippy::too_many_lines)]
     pub(crate) fn new(cfg: &Config) -> Self {
-        let recursive = || RecursivePlan::new(cfg);
         let base = match cfg.backend {
             BackendKind::Forward => BasePlan::Forward,
-            BackendKind::Recurse => BasePlan::Recurse(recursive()),
+            BackendKind::Recurse => BasePlan::Recurse(RecursivePlan::new(cfg)),
             BackendKind::Split => BasePlan::Split {
-                recurse: recursive(),
+                recurse: RecursivePlan::new(cfg),
                 default: cfg.split_default,
                 split_recurse: cfg.split_recurse.clone(),
                 split_forward: cfg.split_forward.clone(),
             },
         };
-        let forwarder = |servers: &[String], route: upstream::UpstreamRoute| ForwarderPlan {
-            servers: servers.to_vec(),
-            route,
-            listeners: upstream::dns_listeners(cfg),
-            query_timeout_secs: cfg.query_timeout_secs,
-            upstream_strategy: cfg.upstream_strategy,
-            upstream_concurrency: cfg.upstream_concurrency,
-        };
-        let mut client_upstreams = Vec::new();
-        let routes = cfg.routing_clients().iter().map(|client| RoutePlan {
-            nets: client.ids.clone(),
-            ids: client.matched_ids().map(String::from).collect(),
-            upstreams: (!client.upstreams.is_empty()).then(|| {
-                let route = upstream::UpstreamRoute::forwarding(cfg);
-                let plan = forwarder(&client.upstreams, route);
-                let known = client_upstreams.iter().position(|known| *known == plan);
-                known.unwrap_or_else(|| {
-                    client_upstreams.push(plan);
-                    client_upstreams.len() - 1
-                })
-            }),
+        let fallback = &cfg.fallback_upstreams;
+        let cachedb = cfg.cachedb_redis_host.as_deref();
+        let stub_zones = cfg.stub_zones.iter().map(|zone| {
+            let direct = upstream::UpstreamRoute::direct(cfg);
+            let servers = ForwarderPlan::new(cfg, &zone.servers, direct);
+            (zone.suffix.clone(), servers)
         });
-        let routes = routes.collect();
+        let (client_upstreams, routes) = RoutePlan::each(cfg);
         Self {
             base,
-            fallback: (!cfg.fallback_upstreams.is_empty()).then(|| {
-                forwarder(
-                    &cfg.fallback_upstreams,
-                    upstream::UpstreamRoute::forwarding(cfg),
-                )
-            }),
-            validation: cfg.dnssec_validation_active().then(|| ValidationPlan {
-                dnssec_strict: cfg.dnssec_strict,
-                val_permissive_mode: cfg.val_permissive_mode,
-                ignore_cd_flag: cfg.ignore_cd_flag,
-                domain_insecure: cfg.domain_insecure.clone(),
-                root_key_sentinel: cfg.root_key_sentinel,
-                dnssec_anchor_file: cfg.dnssec_anchor_file.clone(),
-                val_nsec3_max_iterations: cfg.val_nsec3_max_iterations,
-                query_timeout_secs: cfg.query_timeout_secs,
-                max_ttl: cfg.max_ttl,
-            }),
-            cachedb: cfg.cachedb_redis_host.as_ref().map(|host| CacheDbPlan {
-                host: host.clone(),
-                port: cfg.cachedb_redis_port,
-                bootstrap: cfg.bootstrap.clone(),
-                expire_secs: cfg.cachedb_redis_expire_secs,
-                secret: cfg.cachedb_redis_secret.clone(),
-                username: cfg.cachedb_redis_username.clone(),
-                password: cfg.cachedb_redis_password.clone(),
-                tls: cfg.cachedb_redis_tls,
-                tls_ca: cfg.cachedb_redis_tls_ca.clone(),
-                upstreams: upstream_list(
-                    cfg.upstreams
-                        .iter()
-                        .map(ToString::to_string)
-                        .chain(cfg.upstream_urls.iter().cloned()),
-                    cfg.upstream_strategy,
-                ),
-                route: upstream::UpstreamRoute::forwarding(cfg),
-                domain_needed: cfg.domain_needed,
-                bogus_priv: cfg.bogus_priv,
-                empty_zones: cfg.empty_zones,
-            }),
+            fallback: (!fallback.is_empty()).then(|| ForwarderPlan::forwarding(cfg, fallback)),
+            validation: (cfg.dnssec_validation_active()).then(|| ValidationPlan::new(cfg)),
+            cachedb: cachedb.map(|host| CacheDbPlan::new(cfg, host)),
             ecs_mode: cfg.ecs_mode,
             ecs_custom_ip: cfg.ecs_custom_ip,
             cache_enabled: cfg.cache_enabled,
@@ -332,14 +351,7 @@ impl ChainPlan {
             local_aaaa: cfg.local_aaaa.clone(),
             name_ratelimit_per_sec: cfg.name_ratelimit_per_sec,
             name_ratelimit_labels: cfg.name_ratelimit_labels,
-            stub_zones: cfg
-                .stub_zones
-                .iter()
-                .map(|zone| {
-                    let direct = upstream::UpstreamRoute::direct(cfg);
-                    (zone.suffix.clone(), forwarder(&zone.servers, direct))
-                })
-                .collect(),
+            stub_zones: stub_zones.collect(),
             dhcp_local_domain: cfg.dhcp_local_domain.clone(),
             ipset: ipset_layer_active(cfg).then(|| IpsetPlan {
                 name_v4: cfg.ipset_name_v4.clone(),
@@ -480,7 +492,6 @@ fn recursion_context(plan: &RecursivePlan) -> String {
         recurse_deny_server,
         recurse_allow_server,
         qname_minimisation_strict,
-        harden_referral_path,
         root_key_sentinel,
         val_nsec3_max_iterations,
         dnssec,
@@ -508,7 +519,7 @@ fn recursion_context(plan: &RecursivePlan) -> String {
     } = plan;
     format!(
         "roots={:?};insecure={:?};deny={:?};allow={:?};qname_min_strict={qname_minimisation_strict};\
-         harden_referral={harden_referral_path};sentinel={root_key_sentinel};\
+         sentinel={root_key_sentinel};\
          nsec3_iterations={val_nsec3_max_iterations};dnssec={dnssec};strict={dnssec_strict};\
          permissive={val_permissive_mode};ignore_cd={ignore_cd_flag};\
          below_nxdomain={harden_below_nxdomain};aggressive_nsec={aggressive_nsec}",
@@ -609,7 +620,6 @@ impl RecursivePlan {
             recurse_allow_server: cfg.recurse_allow_server.clone(),
             recurse_opportunistic_encryption: cfg.recurse_opportunistic_encryption,
             qname_minimisation_strict: cfg.qname_minimisation_strict,
-            harden_referral_path: cfg.harden_referral_path,
             root_key_sentinel: cfg.root_key_sentinel,
             val_nsec3_max_iterations: cfg.val_nsec3_max_iterations,
             ns_cache_size: cfg.ns_cache_size,
@@ -687,7 +697,6 @@ impl RecursivePlan {
                 self.recurse_opportunistic_encryption
                     .then(onetdns_forward::OpportunisticEncryption::default),
             )
-            .with_harden_referral_path(self.harden_referral_path)
             .with_domain_insecure(insecure)
             .with_root_key_sentinel(self.root_key_sentinel)
             .with_nsec3_max_iterations(self.val_nsec3_max_iterations)

@@ -1,5 +1,6 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +11,8 @@ use crate::exchange::Asked;
 use crate::keys::ZoneTrust;
 use crate::response::{is_authoritative_negative, sanitize_terminal_response, Terminal};
 use crate::testing::{
-    bare_step, base, dnskey_rec, ecdsa_key, nsec_rec, rrsig_rec, spawn_server,
-    spawn_signed_test_zone, trusted, AMPLE, BOGUS_ANSWERS,
+    a_answer, bare_step, base, ecdsa_key, nsec_rec, referral, rrsig_rec, soa, spawn_server,
+    spawn_signed_test_zone, trusted, SignedZone, AMPLE, BOGUS_ANSWERS,
 };
 
 #[test]
@@ -618,110 +619,26 @@ fn an_answer_with_a_forged_signature_becomes_servfail() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
     const PORT: u16 = 5400;
-    let (sk_root, k_root) = ecdsa_key(11);
-    let (sk_test, k_test) = ecdsa_key(12);
-
-    let root_owner = Name::from_str(".").unwrap();
-    let test_owner = Name::from_str("test").unwrap();
-    let root_anchor = onetdns_dnssec::Ds::from_dnskey(&k_root, &root_owner, 2).unwrap();
-    let test_ds = onetdns_dnssec::Ds::from_dnskey(&k_test, &test_owner, 2).unwrap();
-    let test_ds_rec = Record::new(test_owner, 3600, RData::Unknown(43, test_ds.rdata_bytes()));
-
-    {
-        let (sk, k) = (sk_root.clone(), k_root.clone());
-        let ds_rec = test_ds_rec.clone();
-        spawn_server("127.0.0.30", PORT, move |req| {
-            let q = req.questions.first().unwrap().clone();
-            let mut m = base(req);
-            if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-                m.header.authoritative = true;
-                let dk = dnskey_rec(".", &k);
-                let sig = rrsig_rec(&sk, &k, ".", RecordType::DNSKEY.0, &[dk.clone()]);
-                m.answers.push(dk);
-                m.answers.push(sig);
-            } else {
-                m.authorities.push(Record::new(
-                    Name::from_str("test").unwrap(),
-                    3600,
-                    RData::Ns(Name::from_str("ns.test").unwrap()),
-                ));
-                m.authorities.push(ds_rec.clone());
-                m.authorities
-                    .push(rrsig_rec(&sk, &k, ".", RecordType::DS.0, &[ds_rec.clone()]));
-                m.additionals.push(Record::new(
-                    Name::from_str("ns.test").unwrap(),
-                    3600,
-                    RData::A(Ipv4Addr::new(127, 0, 0, 31)),
-                ));
-            }
-            m
-        });
-    }
-
-    {
-        let (sk, k) = (sk_test.clone(), k_test.clone());
-        spawn_server("127.0.0.31", PORT, move |req| {
-            let q = req.questions.first().unwrap().clone();
-            let mut m = base(req);
-            m.header.authoritative = true;
-            if q.qtype == RecordType::DNSKEY && q.name.to_ascii_lower() == "test" {
-                let dk = dnskey_rec("test", &k);
-                let sig = rrsig_rec(&sk, &k, "test", RecordType::DNSKEY.0, &[dk.clone()]);
-                m.answers.push(dk);
-                m.answers.push(sig);
-            } else if q.name.to_ascii_lower() == "host.test" && q.qtype == RecordType::A {
-                let a = Record::new(
-                    Name::from_str("host.test").unwrap(),
-                    3600,
-                    RData::A(Ipv4Addr::new(10, 0, 0, 9)),
-                );
-                let sig = rrsig_rec(&sk, &k, "test", RecordType::A.0, &[a.clone()]);
-                m.answers.push(a);
-                m.answers.push(sig);
-            } else if q.name.to_ascii_lower() == "alias.test" {
-                let cn = Record::new(
-                    Name::from_str("alias.test").unwrap(),
-                    3600,
-                    RData::Cname(Name::from_str("host.test").unwrap()),
-                );
-                let sig = rrsig_rec(&sk, &k, "test", RecordType::CNAME.0, &[cn.clone()]);
-                m.answers.push(cn);
-                m.answers.push(sig);
-            } else if q.name.to_ascii_lower() == "host.test" {
-                let soa = Record::new(
-                    Name::from_str("test").unwrap(),
-                    3600,
-                    RData::soa(onetdns_proto::Soa {
-                        mname: Name::from_str("ns.test").unwrap(),
-                        rname: Name::from_str("hostmaster.test").unwrap(),
-                        serial: 1,
-                        refresh: 3600,
-                        retry: 600,
-                        expire: 86_400,
-                        minimum: 300,
-                    }),
-                );
-                let soa_sig = rrsig_rec(&sk, &k, "test", RecordType::SOA.0, &[soa.clone()]);
-                let ns = nsec_rec("host.test", "z.test", &[1, 46, 47]);
-                let sig = rrsig_rec(&sk, &k, "test", RecordType::NSEC.0, &[ns.clone()]);
-                m.authorities.push(soa);
-                m.authorities.push(soa_sig);
-                m.authorities.push(ns);
-                m.authorities.push(sig);
-            }
-            m
-        });
-    }
-
-    let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 30)), PORT);
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let address = RData::A(Ipv4Addr::new(10, 0, 0, 9));
+    let alias = RData::Cname(name("host.test"));
+    let (root_server, root_anchor) = spawn_signed_test_zone(
+        PORT,
+        ["127.0.0.30", "127.0.0.31"],
+        SignAlgorithm::default(),
+        &[
+            Record::new(name("host.test"), 3600, address),
+            Record::new(name("alias.test"), 3600, alias),
+        ],
+        &[],
+    );
 
     let rec = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
-        .with_trust_anchors(vec![root_anchor.clone()]);
+        .with_trust_anchors(vec![root_anchor]);
     let resp = rec
         .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
         .expect("해석 성공");
@@ -778,192 +695,99 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
             && onetdns_dnssec::Rrsig::from_record(record)
                 .is_some_and(|signature| signature.type_covered == RecordType::A.0)
     }));
-
-    let wrong_anchor =
-        onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_bad = Recursor::new(vec![root_server], AMPLE)
-        .with_port(PORT)
-        .with_test_loopback()
-        .with_trust_anchors(vec![wrong_anchor]);
-    let resp2 = rec_bad
-        .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
-        .expect("해석 시도");
-    assert_eq!(
-        resp2.header.rcode,
-        ResponseCode::ServFail.0,
-        "bogus는 SERVFAIL"
-    );
-    assert!(!resp2.header.authentic_data);
-
-    let opt = resp2.opt().expect("bogus 응답에 OPT");
-    let (code, _) = Edns::from_record(opt).unwrap().ede().expect("EDE");
-    assert_eq!(code, ede_code::DNSSEC_BOGUS);
-
-    let bogus_nodata = rec_bad
-        .resolve(&Name::from_str("host.test").unwrap(), RecordType::AAAA)
-        .expect("bogus NODATA도 DNS 응답으로 반환");
-    assert_eq!(
-        bogus_nodata.header.rcode,
-        ResponseCode::ServFail.0,
-        "DNSSEC 음성 증명 실패도 strict 플래그와 무관하게 fail-closed"
-    );
-    assert!(!bogus_nodata.header.authentic_data);
-
-    let bad_anchor2 =
-        onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_perm = Recursor::new(vec![root_server], AMPLE)
-        .with_port(PORT)
-        .with_test_loopback()
-        .with_trust_anchors(vec![bad_anchor2])
-        .with_dnssec_permissive(true);
-    let resp_perm = rec_perm
-        .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
-        .expect("permissive 해석");
-    assert_eq!(
-        resp_perm.header.rcode,
-        ResponseCode::NoError.0,
-        "permissive: bogus여도 SERVFAIL 아님"
-    );
-    assert!(!resp_perm.header.authentic_data, "permissive: AD=0");
-    assert!(
-        resp_perm
-            .answers
-            .iter()
-            .any(|r| matches!(r.rdata, RData::A(_))),
-        "permissive: 데이터 반환"
-    );
-    let permissive_nodata = rec_perm
-        .resolve(&Name::from_str("host.test").unwrap(), RecordType::AAAA)
-        .expect("permissive NODATA");
-    assert_eq!(permissive_nodata.header.rcode, ResponseCode::NoError.0);
-    assert!(!permissive_nodata.header.authentic_data);
-
-    let bad3 = onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_cd = Recursor::new(vec![root_server], AMPLE)
-        .with_port(PORT)
-        .with_test_loopback()
-        .with_trust_anchors(vec![bad3])
-        .with_ignore_cd(false);
-    let n = Name::from_str("host.test").unwrap();
-
-    let r_cd1 = rec_cd
-        .resolve_query(&n, RecordType::A, true)
-        .expect("cd 해석")
-        .message;
-    assert_eq!(
-        r_cd1.header.rcode,
-        ResponseCode::NoError.0,
-        "CD honor: 데이터"
-    );
-    assert!(!r_cd1.header.authentic_data, "CD honor: AD=0");
-
-    let r_cd0 = rec_cd
-        .resolve_query(&n, RecordType::A, false)
-        .expect("cd0 해석")
-        .message;
-    assert_eq!(
-        r_cd0.header.rcode,
-        ResponseCode::ServFail.0,
-        "CD=0: bogus SERVFAIL"
-    );
-
-    let bad4 = onetdns_dnssec::Ds::from_dnskey(&k_test, &Name::from_str(".").unwrap(), 2).unwrap();
-    let rec_ign = Recursor::new(vec![root_server], AMPLE)
-        .with_port(PORT)
-        .with_test_loopback()
-        .with_trust_anchors(vec![bad4]);
-    let r_ign = rec_ign
-        .resolve_query(&n, RecordType::A, true)
-        .expect("ign 해석")
-        .message;
-    assert_eq!(
-        r_ign.header.rcode,
-        ResponseCode::ServFail.0,
-        "ignore_cd=true: CD 무시 SERVFAIL"
-    );
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
-fn unsigned_delegation_is_insecure_not_servfail() {
-    const PORT: u16 = 5402;
-    let (sk_root, k_root) = ecdsa_key(21);
-    let root_owner = Name::from_str(".").unwrap();
-    let root_anchor = onetdns_dnssec::Ds::from_dnskey(&k_root, &root_owner, 2).unwrap();
-    let root_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-    {
-        let (sk, k) = (sk_root.clone(), k_root.clone());
-        let root_queries = root_queries.clone();
-        spawn_server("127.0.0.40", PORT, move |req| {
-            root_queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let q = req.questions.first().unwrap().clone();
-            let mut m = base(req);
-            if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-                m.header.authoritative = true;
-                let dk = dnskey_rec(".", &k);
-                let sig = rrsig_rec(&sk, &k, ".", RecordType::DNSKEY.0, &[dk.clone()]);
-                m.answers.push(dk);
-                m.answers.push(sig);
+fn a_chain_from_another_anchor_is_bogus_unless_told_to_pass_it() {
+    const PORT: u16 = 5495;
+    let host = Name::from_str("host.test").unwrap();
+    let address = RData::A(Ipv4Addr::new(10, 0, 0, 9));
+    let (root, _) = spawn_signed_test_zone(
+        PORT,
+        ["127.0.0.172", "127.0.0.173"],
+        SignAlgorithm::default(),
+        &[Record::new(host.clone(), 3600, address.clone())],
+        &[],
+    );
+    let other = SignedZone::new(".", 12, &[]).ds;
+    for (permissive, ignore_cd, cd, passed) in [
+        (false, true, false, false),
+        (false, true, true, false),
+        (false, false, false, false),
+        (false, false, true, true),
+        (true, true, false, true),
+    ] {
+        let rec = Recursor::new(vec![root], AMPLE)
+            .with_port(PORT)
+            .with_test_loopback()
+            .with_trust_anchors(vec![other.clone()])
+            .with_dnssec_permissive(permissive)
+            .with_ignore_cd(ignore_cd);
+        for qtype in [RecordType::A, RecordType::AAAA] {
+            let case =
+                format!("permissive {permissive}, ignore_cd {ignore_cd}, CD {cd}, {qtype:?}");
+            let answer = rec.resolve_query(&host, qtype, cd).unwrap().message;
+            assert!(!answer.header.authentic_data, "{case}");
+            let served = answer.answers.iter().any(|record| record.rdata == address);
+            assert_eq!(served, passed && qtype == RecordType::A, "{case}");
+            let edns = answer.opt().and_then(Edns::from_record);
+            let ede = edns.and_then(|edns| edns.ede().map(|(code, _)| code));
+            let told = if passed {
+                (ResponseCode::NoError.0, None)
             } else {
-                m.authorities.push(Record::new(
-                    Name::from_str("insecure.test").unwrap(),
-                    3600,
-                    RData::Ns(Name::from_str("ns.insecure.test").unwrap()),
-                ));
-                m.additionals.push(Record::new(
-                    Name::from_str("ns.insecure.test").unwrap(),
-                    3600,
-                    RData::A(Ipv4Addr::new(127, 0, 0, 41)),
-                ));
-            }
-            m
-        });
+                (ResponseCode::ServFail.0, Some(ede_code::DNSSEC_BOGUS))
+            };
+            assert_eq!((answer.header.rcode, ede), told, "{case}");
+        }
     }
+}
 
-    let child_key_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let key_queries = child_key_queries.clone();
-    spawn_server("127.0.0.41", PORT, move |req| {
-        let q = req.questions.first().unwrap().clone();
+const UNSIGNED: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
+
+fn spawn_unsigned_delegation(
+    port: u16,
+    [root_ip, zone_ip]: [&str; 2],
+) -> (SocketAddr, onetdns_dnssec::Ds, [Arc<AtomicUsize>; 2]) {
+    let signed = SignedZone::new(".", 21, &[]);
+    let anchor = signed.ds.clone();
+    let asked: [Arc<AtomicUsize>; 2] = Default::default();
+    let [root_asked, keys_asked] = asked.clone();
+    let glue = zone_ip.parse().unwrap();
+    let root = spawn_server(root_ip, port, move |req| {
+        root_asked.fetch_add(1, Ordering::SeqCst);
+        match req.questions[0].qtype {
+            RecordType::DNSKEY => signed.answer(req),
+            _ => referral(req, "insecure.test", "ns.insecure.test", glue),
+        }
+    });
+    spawn_server(zone_ip, port, move |req| {
+        let q = &req.questions[0];
         if q.qtype == RecordType::DNSKEY {
-            key_queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            keys_asked.fetch_add(1, Ordering::SeqCst);
+        }
+        if q.qtype == RecordType::A && q.name.to_ascii_lower() == "host.insecure.test" {
+            return a_answer(req, UNSIGNED);
         }
         let mut m = base(req);
         m.header.authoritative = true;
-        if q.name.to_ascii_lower() == "host.insecure.test" && q.qtype == RecordType::A {
-            m.answers.push(Record::new(
-                Name::from_str("host.insecure.test").unwrap(),
-                3600,
-                RData::A(Ipv4Addr::new(203, 0, 113, 5)),
-            ));
-        } else {
-            m.authorities.push(Record::new(
-                Name::from_str("insecure.test").unwrap(),
-                300,
-                RData::soa(onetdns_proto::Soa {
-                    mname: Name::from_str("ns.insecure.test").unwrap(),
-                    rname: Name::from_str("hostmaster.insecure.test").unwrap(),
-                    serial: 1,
-                    refresh: 300,
-                    retry: 60,
-                    expire: 3600,
-                    minimum: 60,
-                }),
-            ));
-        }
+        m.authorities.push(soa("insecure.test"));
         m
     });
+    (root, anchor, asked)
+}
 
-    let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 40)), PORT);
-    let rec = Recursor::new(vec![root_server], AMPLE)
+#[test]
+fn unsigned_delegation_is_insecure_not_servfail() {
+    const PORT: u16 = 5402;
+    let (root, anchor, [root_asked, keys_asked]) =
+        spawn_unsigned_delegation(PORT, ["127.0.0.40", "127.0.0.41"]);
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
-        .with_trust_anchors(vec![root_anchor.clone()]);
+        .with_trust_anchors(vec![anchor]);
+    let host = Name::from_str("host.insecure.test").unwrap();
     let resp = rec
-        .resolve(
-            &Name::from_str("host.insecure.test").unwrap(),
-            RecordType::A,
-        )
+        .resolve(&host, RecordType::A)
         .expect("비서명 영역도 해석 성공해야 함");
     assert_eq!(
         resp.header.rcode,
@@ -971,62 +795,49 @@ fn unsigned_delegation_is_insecure_not_servfail() {
         "비서명 답은 SERVFAIL 아님"
     );
     assert!(!resp.header.authentic_data, "비서명 = AD=0");
-    assert!(
-        resp.answers
-            .iter()
-            .any(|r| matches!(&r.rdata, RData::A(ip) if *ip == Ipv4Addr::new(203, 0, 113, 5))),
-        "비서명 A 답이 그대로 전달됨"
-    );
+    assert_eq!(resp.answers.len(), 1);
+    assert_eq!(resp.answers[0].rdata, RData::A(UNSIGNED));
     assert_eq!(
-        child_key_queries.load(std::sync::atomic::Ordering::SeqCst),
+        keys_asked.load(Ordering::SeqCst),
         0,
         "서명 없는 위임 아래 영역의 키는 검증에 쓰이지 않으므로 묻지 않아야 함"
     );
-    let insecure_zone = Name::from_str("insecure.test").unwrap();
+    let zone = Name::from_str("insecure.test").unwrap();
+    let anchors = rec.trust_anchors.load();
+    let known = rec.zone_trust(&zone.canonical_key(), anchors.as_arc());
     assert!(
-        matches!(
-            rec.zone_trust(
-                &insecure_zone.canonical_key(),
-                rec.trust_anchors.load().as_arc()
-            ),
-            Some(known) if known.is_insecure()
-        ),
+        known.is_some_and(|known| known.is_insecure()),
         "서명 없는 영역이라는 판정이 캐시에 남아야 함"
     );
-    assert!(rec
-        .cached_walk_start(
-            &Name::from_str("host.insecure.test").unwrap(),
-            RecordType::A,
-            true
-        )
-        .is_some_and(|start| start.zone.eq_ignore_case(&insecure_zone) && start.trust.is_some()));
-    let root_before = root_queries.load(std::sync::atomic::Ordering::SeqCst);
+    let start = rec.cached_walk_start(&host, RecordType::A, true);
+    assert!(start.is_some_and(|start| start.zone.eq_ignore_case(&zone) && start.trust.is_some()));
+    let root_before = root_asked.load(Ordering::SeqCst);
     let nodata = rec
-        .resolve(
-            &Name::from_str("host.insecure.test").unwrap(),
-            RecordType::AAAA,
-        )
+        .resolve(&host, RecordType::AAAA)
         .expect("비서명 영역의 NODATA도 허용");
     assert_eq!(nodata.header.rcode, ResponseCode::NoError.0);
     assert!(!nodata.header.authentic_data);
     assert_eq!(
-        root_queries.load(std::sync::atomic::Ordering::SeqCst),
+        root_asked.load(Ordering::SeqCst),
         root_before,
         "같은 비서명 영역의 다음 질의는 루트로 다시 가지 않아야 함"
     );
+}
 
-    let strict = Recursor::new(vec![root_server], AMPLE)
+#[test]
+fn a_strict_recursor_refuses_an_unproven_unsigned_delegation() {
+    const PORT: u16 = 5496;
+    let (root, anchor, _) = spawn_unsigned_delegation(PORT, ["127.0.0.174", "127.0.0.175"]);
+    let strict = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
-        .with_trust_anchors(vec![root_anchor])
+        .with_trust_anchors(vec![anchor])
         .with_dnssec_strict(true);
-    let stripped_ds = strict
-        .resolve(
-            &Name::from_str("host.insecure.test").unwrap(),
-            RecordType::A,
-        )
+    let host = Name::from_str("host.insecure.test").unwrap();
+    let answer = strict
+        .resolve(&host, RecordType::A)
         .expect("DS 부재 증명 실패는 SERVFAIL 응답");
-    assert_eq!(stripped_ds.header.rcode, ResponseCode::ServFail.0);
+    assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
 }
 
 #[test]

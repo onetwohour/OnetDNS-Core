@@ -202,6 +202,23 @@ mod edns_option {
 mod hardening {
     use super::super::*;
 
+    enum Section {
+        Answer,
+        Authority,
+        Additional,
+    }
+
+    fn holding(section: Section, record: Record) -> Message {
+        let mut message = Message::default();
+        let records = match section {
+            Section::Answer => &mut message.answers,
+            Section::Authority => &mut message.authorities,
+            Section::Additional => &mut message.additionals,
+        };
+        records.push(record);
+        message
+    }
+
     #[test]
     fn rejects_count_allocation_bomb() {
         let mut wire = vec![0u8; 12];
@@ -336,8 +353,44 @@ mod hardening {
         m.header.rcode = ResponseCode::BadCookie.0;
         m.additionals.push(Edns::default().try_to_record().unwrap());
         let wire = m.try_encode().unwrap();
-        let parsed = Message::parse(&wire).unwrap();
+        let mut parsed = Message::parse(&wire).unwrap();
         assert_eq!(parsed.header.rcode, ResponseCode::BadCookie.0);
+        parsed.header.rcode = 0;
+        let again = Message::parse(&parsed.try_encode().unwrap()).unwrap();
+        assert_eq!(again.header.rcode, 0, "the OPT kept an old rcode");
+    }
+
+    #[test]
+    fn a_reply_without_an_opt_gets_one_only_for_an_rcode_that_needs_it() {
+        let reply = |rcode: u16| {
+            let mut message = Message::query(7, Name::from_str("x.test").unwrap(), RecordType::A);
+            message.header.response = true;
+            message.header.rcode = rcode;
+            message
+        };
+        for (rcode, opts) in [(0x0f, 0), (0x10, 1), (0x0fff, 1)] {
+            let sent = Message::parse(&reply(rcode).try_encode().unwrap()).unwrap();
+            assert_eq!((sent.header.rcode, sent.additionals.len()), (rcode, opts));
+        }
+        let mut writer = Writer::new();
+        let wide = reply(ResponseCode::BadCookie.0);
+        wide.try_encode_without_opt_into(&mut writer).unwrap();
+        assert_eq!(
+            writer.buf,
+            reply(wide.header.rcode & 0xf).try_encode().unwrap()
+        );
+    }
+
+    #[test]
+    fn more_entries_than_a_count_holds_are_refused() {
+        let mut message = Message::default();
+        let smallest = Record::new(Name::root(), 0, crate::RData::Unknown(65_280, Vec::new()));
+        message.authorities = vec![smallest; usize::from(u16::MAX) + 1];
+        let error = message.try_encode().unwrap_err().to_string();
+        assert!(
+            error.contains("More than 65,535 DNS authority records"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -475,30 +528,42 @@ mod hardening {
         wire.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
         assert!(Message::parse(&wire).is_err());
 
-        let mut message = Message::default();
-        message
-            .answers
-            .push(Edns::default().try_to_record().unwrap());
-        assert!(message.try_encode().is_err());
+        let opt = Edns::default().try_to_record().unwrap();
+        for section in [Section::Answer, Section::Authority] {
+            assert!(holding(section, opt.clone()).try_encode().is_err());
+        }
+        assert!(holding(Section::Additional, opt.clone())
+            .try_encode()
+            .is_ok());
+        let named = Record {
+            name: Name::from_str("x.test").unwrap(),
+            ..opt
+        };
+        assert!(holding(Section::Additional, named).try_encode().is_err());
     }
 
     #[test]
     fn strict_encoder_rejects_out_of_range_opcode() {
         let mut message = Message::default();
+        message.header.opcode = 15;
+        let sent = Message::parse(&message.try_encode().unwrap()).unwrap();
+        assert_eq!(sent.header.opcode, 15);
         message.header.opcode = 16;
         assert!(message.try_encode().is_err());
     }
 
     #[test]
     fn strict_encoder_rejects_record_type_and_rdata_mismatch() {
-        let mut message = Message::default();
-        message.answers.push(Record {
+        let mismatched = Record {
             name: Name::root(),
             rtype: RecordType::A,
             class: DnsClass::IN,
             ttl: 0,
             rdata: crate::RData::Unknown(RecordType::TXT.0, vec![0]),
-        });
-        assert!(message.try_encode().is_err());
+        };
+        for section in [Section::Answer, Section::Authority, Section::Additional] {
+            let message = holding(section, mismatched.clone());
+            assert!(message.try_encode().is_err());
+        }
     }
 }

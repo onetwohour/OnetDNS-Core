@@ -277,7 +277,6 @@ pub static DOMAINS: &[Domain] = &[
     d!("prefer_ip4", [UNSET, "true"]),
     d!("prefer_ip6", [UNSET, "true"]),
     d!("qname_minimisation_strict", [UNSET, "true"]),
-    d!("harden_referral_path", [UNSET, "true"]),
     d!("use_caps_for_id", [UNSET, "false"]),
     d!("lowercase_outgoing", [UNSET, "true"]),
     d!("harden_large_queries", [UNSET, "true"]),

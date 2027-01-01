@@ -287,7 +287,6 @@ fn entry_term_reveals_overwritten_proposal() {
         2,
         Msg::AppendEntries {
             term: proposal_term + 1,
-            leader: 2,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: vec![
@@ -323,7 +322,6 @@ fn failed_append_uses_follower_tail_hint_without_skipping_backtracking() {
         3,
         Msg::AppendEntries {
             term: 1,
-            leader: 3,
             prev_log_index: 0,
             prev_log_term: 0,
             entries,
@@ -367,7 +365,6 @@ fn stale_term_append_rejected() {
         2,
         Msg::AppendEntries {
             term: 5,
-            leader: 2,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: Vec::new(),
@@ -378,7 +375,6 @@ fn stale_term_append_rejected() {
         3,
         Msg::AppendEntries {
             term: 2,
-            leader: 3,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: Vec::new(),
@@ -407,7 +403,6 @@ fn committed_log_conflict_fails_before_mutation() {
         2,
         Msg::AppendEntries {
             term,
-            leader: 2,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: vec![entry(term, 1, b"replacement".to_vec())],
@@ -488,7 +483,6 @@ fn malformed_appends_leave_the_log_alone() {
             2,
             Msg::AppendEntries {
                 term: 1,
-                leader: 2,
                 prev_log_index: 0,
                 prev_log_term: 0,
                 entries,
@@ -613,7 +607,6 @@ fn a_follower_takes_what_its_log_has_room_for() {
     let entry = |index| entry(1, index, vec![0; PART]);
     let offer = |prev_log_index, entries| Msg::AppendEntries {
         term: 1,
-        leader: 3,
         prev_log_index,
         prev_log_term: 1,
         entries,
@@ -649,7 +642,6 @@ fn a_leader_waits_for_the_heartbeat_when_nothing_new_was_taken() {
 fn append(term: u64, prev_log_index: u64, prev_log_term: u64, count: u64, commit: u64) -> Msg {
     Msg::AppendEntries {
         term,
-        leader: 3,
         prev_log_index,
         prev_log_term,
         entries: (prev_log_index + 1..=prev_log_index + count)

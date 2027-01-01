@@ -1,371 +1,383 @@
 use super::*;
-use onetdns_config::Config;
-use onetdns_core::test_scratch::ScratchDir;
+use onetdns_filter::{build_from_str, ClientPolicy};
+use onetdns_policy::{Rule, RuleEngine, WasmPolicy};
 
-#[test]
-fn explain_matches_block_response_and_local_zone() {
-    let scratch = ScratchDir::new();
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = |response| {
-        onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-            "||ads.example^",
-            "",
-            response,
-        ))
-    };
-    let dir = scratch.to_string_lossy().replace('\\', "/");
-    let cfg = |backend: &str| {
-        Config::from_toml_str(&format!(
-            "backend = \"{backend}\"\nupstreams = [\"192.0.2.1\"]\nzones_dir = \"{dir}\"\n"
-        ))
-        .unwrap()
-    };
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        "$ORIGIN d.test.\n@ 300 IN SOA ns1 h 1 3600 600 86400 300\n@ 300 IN NS ns1\nwww 300 IN A 192.0.2.10\n",
-        "d.test",
-    )
-    .unwrap()]);
-    let ask = |flt: &onetdns_core::SnapshotCell<onetdns_filter::BlockEngine>,
-               cfg: &Config,
-               qname: &str| {
-        let out = explain_query(
-            &policy,
-            flt,
-            cfg,
-            &zones,
-            &format!("{{\"qname\":\"{qname}\"}}"),
-        );
-        let j = onetdns_core::json::parse(&out).unwrap();
-        let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        (field("rcode"), field("route"))
-    };
-    let forward = cfg("forward");
+const FORWARD: &str = "backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n";
 
-    let zero = filter(onetdns_core::BlockResponse::ZeroIp);
-    assert_eq!(
-        ask(&zero, &forward, "ads.example"),
-        ("NOERROR".to_string(), "blocked".to_string())
-    );
-    let nx = filter(onetdns_core::BlockResponse::NxDomain);
-    assert_eq!(
-        ask(&nx, &forward, "ads.example"),
-        ("NXDOMAIN".to_string(), "blocked".to_string())
-    );
-    assert_eq!(ask(&nx, &forward, "www.d.test").1, "authority");
-    assert_eq!(ask(&nx, &forward, "other.example").1, "forward");
-    assert_eq!(ask(&nx, &cfg("recurse"), "other.example").1, "recurse");
+struct Preview {
+    policy: PolicyEngine,
+    filter: SnapshotCell<BlockEngine>,
+    cfg: Config,
+    zones: ZoneStore,
+}
+
+impl Preview {
+    fn new(config: &str) -> Self {
+        Self {
+            policy: PolicyEngine::new(RuleEngine::default(), vec![]),
+            filter: SnapshotCell::from_pointee(BlockEngine::empty(BlockResponse::NxDomain)),
+            cfg: Config::from_toml_str(config).unwrap(),
+            zones: ZoneStore::new(),
+        }
+    }
+
+    fn filtering(self, engine: BlockEngine) -> Self {
+        self.filter.store(std::sync::Arc::new(engine));
+        self
+    }
+
+    fn deciding(self, action: Action, suffix: &str) -> Self {
+        let rule = Rule {
+            suffixes: vec![Name::from_str(suffix).unwrap()],
+            ..Rule::new(action)
+        };
+        Self {
+            policy: PolicyEngine::new(RuleEngine::new(vec![rule]).unwrap(), vec![]),
+            ..self
+        }
+    }
+
+    fn explain(&self, body: &str) -> Shown {
+        Shown(explain_query(
+            &self.policy,
+            &self.filter,
+            &self.cfg,
+            &self.zones,
+            body,
+        ))
+    }
+
+    fn simulate(&self, body: &str) -> Shown {
+        Shown(simulate_policy(&self.policy, &self.filter, body))
+    }
+
+    fn both(&self, body: &str) -> [(&'static str, Shown); 2] {
+        [
+            ("simulate_policy", self.simulate(body)),
+            ("explain_query", self.explain(body)),
+        ]
+    }
+}
+
+struct Shown(String);
+
+impl Shown {
+    fn texts<const N: usize>(&self, keys: [&str; N]) -> [String; N] {
+        let shown = json::parse(&self.0).unwrap();
+        let text = |key| shown.get(key).and_then(Json::as_str).unwrap_or_default();
+        keys.map(|key| text(key).to_string())
+    }
+
+    fn text(&self, key: &str) -> String {
+        let [text] = self.texts([key]);
+        text
+    }
+
+    /// The stage of each step, with the action or the rule it matched.
+    fn matched(&self) -> Vec<[String; 2]> {
+        let shown = json::parse(&self.0).unwrap();
+        let Some(Json::Arr(steps)) = shown.get("matched") else {
+            panic!("{}", self.0);
+        };
+        let text = |step: &Json, key| step.get(key).and_then(Json::as_str).map(String::from);
+        let by = |step| text(step, "action").or_else(|| text(step, "rule"));
+        let steps = steps.iter();
+        steps
+            .map(|step| [text(step, "stage").unwrap(), by(step).unwrap_or_default()])
+            .collect()
+    }
+}
+
+fn answered(rcode: &str, route: &str) -> [String; 2] {
+    [rcode, route].map(String::from)
 }
 
 #[test]
-fn explain_names_the_upstreams_of_the_clients_profile() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-        "",
-        "",
-        onetdns_core::BlockResponse::NxDomain,
-    ));
-    let cfg = Config::from_toml_str(
-        "backend = \"recurse\"\n\
-         [[clients]]\nname = \"kids\"\nids = [\"192.0.2.0/25\"]\n\
-         [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n",
-    )
-    .unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    let ask = |client: &str| {
-        let out = explain_query(
-            &policy,
-            &filter,
-            &cfg,
-            &zones,
-            &format!("{{\"qname\":\"other.example\",\"client\":\"{client}\"}}"),
-        );
-        let j = onetdns_core::json::parse(&out).unwrap();
-        let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        (field("route"), field("resolution"))
-    };
-    assert_eq!(
-        ask("192.0.2.200"),
+fn a_preview_shows_what_the_policy_and_then_the_filter_decide() {
+    let rules = [
+        ("", "allow", "NOERROR", "forward"),
+        ("||q.example^", "block", "NXDOMAIN", "blocked"),
         (
-            "client_route".to_string(),
-            "forward to [198.51.100.53]".to_string()
+            "||q.example^$dnsrewrite=REFUSED",
+            "block",
+            "REFUSED",
+            "blocked",
         ),
-        "프로필에 업스트림이 있는 클라이언트는 그 업스트림으로 간다고 설명해야 합니다"
-    );
-    assert_eq!(
-        ask("192.0.2.1").0,
-        "recurse",
-        "업스트림이 없는 첫 프로필의 클라이언트는 서버의 방식으로 해석한다고 설명해야 합니다"
-    );
-}
-
-#[test]
-fn explain_shows_aaaa_answered_before_the_policy() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-        "",
-        "",
-        onetdns_core::BlockResponse::NxDomain,
-    ));
-    let cfg = Config::from_toml_str("upstreams = [\"192.0.2.1\"]\nblock_aaaa = true\n").unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    let ask = |qtype: &str| {
-        let out = explain_query(
-            &policy,
-            &filter,
-            &cfg,
-            &zones,
-            &format!("{{\"qname\":\"other.example\",\"qtype\":\"{qtype}\"}}"),
-        );
-        let j = onetdns_core::json::parse(&out).unwrap();
-        let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        [field("decision"), field("rcode"), field("route")]
-    };
-    assert_eq!(ask("AAAA"), ["block", "NOERROR", "blocked"]);
-    assert_eq!(ask("A"), ["allow", "NOERROR", "forward"]);
-}
-
-#[test]
-fn explain_sends_names_under_a_stub_zone_to_its_servers() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-        "",
-        "",
-        onetdns_core::BlockResponse::NxDomain,
-    ));
-    let cfg = Config::from_toml_str(
-        "[[stub_zones]]\nsuffix = \"corp.test\"\nservers = [\"192.0.2.53\"]\n\
-         [[stub_zones]]\nsuffix = \"lab.corp.test\"\nservers = [\"192.0.2.54\"]\n\
-         [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n\
-         [[dynamic_records]]\nname = \"pool.corp.test\"\nvalues = [\"192.0.2.80\"]\n",
-    )
-    .unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    let ask = |qname: &str, qtype: &str| {
-        let out = explain_query(
-            &policy,
-            &filter,
-            &cfg,
-            &zones,
-            &format!("{{\"qname\":\"{qname}\",\"qtype\":\"{qtype}\",\"client\":\"192.0.2.1\"}}"),
-        );
-        let j = onetdns_core::json::parse(&out).unwrap();
-        let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        (field("route"), field("resolution"))
-    };
-    let route = |qname: &str| ask(qname, "A");
-    assert_eq!(
-        route("POOL.corp.test.").0,
-        "dynamic_record",
-        "동적 레코드가 stub 영역보다 먼저 답합니다"
-    );
-    assert_eq!(ask("pool.corp.test", "AAAA").0, "stub_zone");
-    assert_eq!(
-        route("host.corp.test"),
         (
-            "stub_zone".to_string(),
-            "forward to [192.0.2.53] for stub zone corp.test".to_string()
-        )
-    );
-    assert_eq!(
-        route("a.lab.corp.test").1,
-        "forward to [192.0.2.54] for stub zone lab.corp.test",
-        "가장 긴 접미사의 스텁 영역으로 간다고 설명해야 합니다"
-    );
-    assert_eq!(
-        route("notcorp.test").0,
-        "client_route",
-        "레이블 경계가 아닌 접미사는 스텁 영역이 아닙니다"
-    );
-}
-
-#[test]
-fn explain_reports_noresponse_as_dropped() {
-    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-        "||quiet.example^$dnsrewrite=NORESPONSE",
-        "",
-        onetdns_core::BlockResponse::NxDomain,
-    ));
-    let cfg =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    let ask = |policy: &onetdns_policy::PolicyEngine| {
-        let out = explain_query(
-            policy,
-            &filter,
-            &cfg,
-            &zones,
-            "{\"qname\":\"quiet.example\"}",
-        );
-        let j = onetdns_core::json::parse(&out).unwrap();
-        let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            "||q.example^$dnsrewrite=NORESPONSE",
+            "block",
+            "DROPPED",
+            "blocked",
+        ),
         (
-            field("decision"),
-            field("rcode"),
-            field("filter_stage"),
-            field("resolution"),
-        )
-    };
-
-    let open = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let (decision, rcode, stage, resolution) = ask(&open);
-    assert_eq!(decision, "block");
-    assert_eq!(rcode, "DROPPED");
-    assert_eq!(stage, "noresponse");
-    assert!(resolution.contains("without a response"), "{resolution}");
-    let simulated = simulate_policy(&open, &filter, "{\"qname\":\"quiet.example\"}");
-    assert!(
-        simulated.contains("\"filter\":\"block\"")
-            && simulated.contains("\"filter_stage\":\"noresponse\""),
-        "{simulated}"
-    );
-
-    let allowing = onetdns_policy::PolicyEngine::new(
-        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
-            suffixes: vec![onetdns_proto::Name::from_str("quiet.example").unwrap()],
-            ..onetdns_policy::Rule::new(onetdns_policy::Action::Allow)
-        }])
-        .unwrap(),
-        vec![],
-    );
-    let (decision, rcode, _, _) = ask(&allowing);
-    assert_eq!(decision, "allow");
-    assert_eq!(
-        rcode, "NOERROR",
-        "정책이 허용한 이름을 무응답으로 설명했습니다"
-    );
-}
-
-#[test]
-fn simulate_policy_normalizes_qname_like_live_path() {
-    let policy = onetdns_policy::PolicyEngine::new(
-        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
-            suffixes: vec![onetdns_proto::Name::from_str("blocked.example").unwrap()],
-            ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
-        }])
-        .unwrap(),
-        vec![],
-    );
-    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(
-        onetdns_core::BlockResponse::NxDomain,
-    ));
-    let out = simulate_policy(&policy, &filter, "{\"qname\":\"Sub.Blocked.EXAMPLE\"}");
-    assert!(
-        out.contains("\"policy\":\"block\""),
-        "대소문자 섞인 입력도 실경로처럼 소문자 정규화 후 평가: {out}"
-    );
-    let out = simulate_policy(&policy, &filter, "{\"qname\":\"\\\\255.blocked.example\"}");
-    assert!(
-        out.contains("\"policy\":\"block\""),
-        "UTF-8 이 아닌 이름도 정책을 거쳐야 합니다: {out}"
-    );
-}
-
-#[test]
-fn a_policy_block_is_explained_with_the_configured_block_response() {
-    let policy = onetdns_policy::PolicyEngine::new(
-        onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule {
-            suffixes: vec![onetdns_proto::Name::from_str("blocked.example").unwrap()],
-            ..onetdns_policy::Rule::new(onetdns_policy::Action::Block)
-        }])
-        .unwrap(),
-        vec![],
-    );
-    let cfg =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    for (response, rcode) in [
-        (onetdns_core::BlockResponse::ZeroIp, "NOERROR"),
-        (onetdns_core::BlockResponse::Refused, "REFUSED"),
-        (onetdns_core::BlockResponse::NxDomain, "NXDOMAIN"),
-    ] {
-        let filter =
-            onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(response));
-        let out = explain_query(
-            &policy,
-            &filter,
-            &cfg,
-            &zones,
-            "{\"qname\":\"blocked.example\"}",
-        );
-        let j = onetdns_core::json::parse(&out).unwrap();
-        assert_eq!(
-            j.get("rcode").and_then(|v| v.as_str()),
-            Some(rcode),
-            "{response:?}: 정책 차단을 실제로 나가는 응답과 다르게 설명했습니다: {out}"
-        );
+            "||q.example^$dnsrewrite=192.0.2.9",
+            "rewrite",
+            "NOERROR",
+            "rewrite",
+        ),
+    ];
+    let actions = [
+        (Action::Continue, "continue", "", ""),
+        (Action::Allow, "allow", "NOERROR", "forward"),
+        (Action::Block, "block", "NXDOMAIN", "blocked"),
+        (Action::Refuse, "refuse", "REFUSED", "refused"),
+        (
+            Action::Rewrite([192, 0, 2, 7].into()),
+            "rewrite:192.0.2.7",
+            "NOERROR",
+            "rewrite",
+        ),
+    ];
+    for (rule, filtered, rcode, route) in rules {
+        for (action, policy, policy_rcode, policy_route) in actions {
+            let preview = Preview::new(FORWARD)
+                .filtering(build_from_str(rule, "", BlockResponse::NxDomain))
+                .deciding(action, "q.example");
+            let case = format!("{policy} {rule}");
+            let shown = preview.explain("{\"qname\":\"q.example\"}");
+            let stage = format!("filter:{}", shown.text("filter_stage"));
+            let mut steps = vec![[stage, shown.text("filter_matched")]];
+            let (decision, expected) = if policy == "continue" {
+                (filtered, answered(rcode, route))
+            } else {
+                steps.insert(0, ["policy", policy].map(String::from));
+                (policy, answered(policy_rcode, policy_route))
+            };
+            assert_eq!(shown.texts(["rcode", "route"]), expected, "{case}");
+            assert_eq!(shown.matched(), steps, "{case}");
+            assert_eq!(shown.text("filter_matched").is_empty(), rule.is_empty());
+            let silent = shown.text("resolution").contains("without a response");
+            assert_eq!(silent, expected[0] == "DROPPED", "{case}");
+            for (preview, shown) in preview.both("{\"qname\":\"q.example\"}") {
+                assert_eq!(
+                    shown.texts(["policy", "filter", "decision"]),
+                    [policy, filtered, decision],
+                    "{preview}: {case}"
+                );
+            }
+        }
     }
 }
 
 #[test]
-fn policy_previews_find_a_client_however_its_id_is_typed() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_core::SnapshotCell::from_pointee(
-        onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain).with_clients(
-            vec![onetdns_filter::ClientPolicy::with_options(
-                vec![],
-                vec!["Kid".to_string(), "AA-BB-CC-DD-EE-0F".to_string()],
-                vec![],
-                &["tracker.example".to_string()],
-                &[],
-                false,
-                None,
-            )],
-        ),
-    );
-    let cfg =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    let previews: [(&str, &dyn Fn(&str) -> String); 2] = [
-        ("simulate_policy", &|body| {
-            simulate_policy(&policy, &filter, body)
-        }),
-        ("explain_query", &|body| {
-            explain_query(&policy, &filter, &cfg, &zones, body)
-        }),
-    ];
-    for (preview, run) in previews {
-        let without = run("{\"qname\":\"tracker.example\"}");
-        assert!(
-            !without.contains("\"filter\":\"block"),
-            "대조군이 무효입니다: ID 가 없으면 그 클라이언트 규칙은 적용되지 않아야 합니다({preview}): {without}"
-        );
-        for typed in ["kid", "KID", "aa:bb:cc:dd:ee:0f", "AA-BB-CC-DD-EE-0F"] {
-            let with_id = run(&format!(
-                "{{\"qname\":\"tracker.example\",\"client_id\":\"{typed}\"}}"
-            ));
-            assert!(
-                with_id.contains("\"filter\":\"block"),
-                "클라이언트 ID 를 어떻게 적든 그 클라이언트 규칙이 반영돼야 합니다({preview}): {typed}: {with_id}"
+fn a_block_is_shown_with_the_configured_block_response() {
+    for (response, rcode) in [
+        (BlockResponse::ZeroIp, "NOERROR"),
+        (BlockResponse::Refused, "REFUSED"),
+        (BlockResponse::NxDomain, "NXDOMAIN"),
+    ] {
+        let by_filter =
+            Preview::new(FORWARD).filtering(build_from_str("||q.example^", "", response));
+        let by_policy = Preview::new(FORWARD)
+            .filtering(BlockEngine::empty(response))
+            .deciding(Action::Block, "q.example");
+        for preview in [by_filter, by_policy] {
+            let shown = preview.explain("{\"qname\":\"q.example\"}");
+            let expected = answered(rcode, "blocked");
+            assert_eq!(
+                shown.texts(["rcode", "route"]),
+                expected,
+                "실제로 나가는 응답과 다르게 설명했습니다: {}",
+                shown.0
             );
         }
     }
 }
 
 #[test]
-fn policy_previews_answer_only_for_the_address_asked_about() {
-    let policy = onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![]);
-    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(
-        onetdns_core::BlockResponse::NxDomain,
+fn aaaa_is_shown_answered_before_the_policy() {
+    let silent = "||q.example^$dnsrewrite=NORESPONSE";
+    let preview = Preview::new(&format!("{FORWARD}block_aaaa = true\n")).filtering(build_from_str(
+        silent,
+        "",
+        BlockResponse::NxDomain,
     ));
-    let cfg =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    let explain = |body: &str| explain_query(&policy, &filter, &cfg, &zones, body);
-
-    let malformed = r#"{"qname":"tv.example","client":"192.0.2.300"}"#;
-    let refused = r#"{"error":"client is malformed"}"#;
-    assert_eq!(explain(malformed), refused);
-    assert_eq!(simulate_policy(&policy, &filter, malformed), refused);
-
-    let out = explain(r#"{"qname":"tv.example","client":"192.0.2.30"}"#);
-    let j = onetdns_core::json::parse(&out).unwrap();
-    let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    assert_eq!(field("client"), "192.0.2.30");
-    assert_eq!(field("transport"), "do53-udp");
+    let ask = |qname: &str, qtype: &str| {
+        let shown = preview.explain(&format!("{{\"qname\":\"{qname}\",\"qtype\":\"{qtype}\"}}"));
+        shown.texts(["decision", "rcode", "resolution"])
+    };
+    for qname in ["other.example", "q.example"] {
+        assert_eq!(
+            ask(qname, "AAAA"),
+            ["block", "NOERROR", "blocked before resolution"]
+        );
+    }
+    assert_eq!(ask("other.example", "A")[..2], ["allow", "NOERROR"]);
 }
 
 #[test]
-fn policy_previews_give_the_client_id_to_policy_plugins() {
+fn a_name_is_shown_going_where_the_chains_send_it() {
+    let zone = "@ IN SOA ns1 h 1 3600 600 86400 300\n@ IN NS ns1\nwww IN A 192.0.2.10\n";
+    let zone = onetdns_authority::parse_zone(zone, "d.test").unwrap();
+    let route = |config: &str, qname: &str| {
+        let preview = Preview {
+            zones: ZoneStore::from_iter([zone.clone()]),
+            ..Preview::new(config)
+        };
+        let shown = preview.explain(&format!("{{\"qname\":\"{qname}\"}}"));
+        shown.texts(["route", "resolution"])
+    };
+    let served = format!("{FORWARD}zones_dir = \"zones\"\n");
+    assert_eq!(
+        route(&served, "WWW.d.test"),
+        ["authority", "local authoritative zone d.test"]
+    );
+    assert_eq!(
+        route(FORWARD, "www.d.test"),
+        ["forward", "forward to [192.0.2.1]"],
+        "영역 원본이 없는 서버의 체인에는 영역 계층이 없습니다"
+    );
+    let urls = "backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n\
+                upstream_urls = [\"tls://192.0.2.2\"]\n";
+    assert_eq!(
+        route(urls, "other.example")[1],
+        "forward to [192.0.2.1, tls://192.0.2.2]"
+    );
+    assert_eq!(
+        route("backend = \"recurse\"\n", "other.example")[0],
+        "recurse"
+    );
+    let split = "backend = \"split\"\nupstreams = [\"192.0.2.1\"]\n";
+    assert_eq!(route(split, "other.example")[0], "split");
+}
+
+#[test]
+fn a_client_is_shown_the_upstreams_of_its_profile() {
+    let preview = Preview::new(
+        "backend = \"recurse\"\n\
+         [[clients]]\nname = \"kids\"\nids = [\"192.0.2.0/25\"]\n\
+         [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n",
+    );
+    let ask = |client: &str| {
+        let shown = preview.explain(&format!(
+            "{{\"qname\":\"other.example\",\"client\":\"{client}\"}}"
+        ));
+        shown.texts(["route", "resolution"])
+    };
+    assert_eq!(
+        ask("192.0.2.200"),
+        ["client_route", "forward to [198.51.100.53]"],
+        "프로필에 업스트림이 있는 클라이언트는 그 업스트림으로 간다고 설명해야 합니다"
+    );
+    assert_eq!(
+        ask("192.0.2.1")[0],
+        "recurse",
+        "업스트림이 없는 첫 프로필의 클라이언트는 서버의 방식으로 해석한다고 설명해야 합니다"
+    );
+}
+
+#[test]
+fn a_name_under_a_stub_zone_is_shown_going_to_its_servers() {
+    let preview = Preview::new(
+        "[[stub_zones]]\nsuffix = \"corp.test\"\nservers = [\"192.0.2.53\"]\n\
+         [[stub_zones]]\nsuffix = \"lab.corp.test\"\nservers = [\"192.0.2.54\"]\n\
+         [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n\
+         [[dynamic_records]]\nname = \"pool.corp.test\"\nvalues = [\"192.0.2.80\"]\n",
+    );
+    let ask = |qname: &str, qtype: &str| {
+        let shown = preview.explain(&format!(
+            "{{\"qname\":\"{qname}\",\"qtype\":\"{qtype}\",\"client\":\"192.0.2.1\"}}"
+        ));
+        shown.texts(["route", "resolution"])
+    };
+    assert_eq!(
+        ask("POOL.corp.test.", "A")[0],
+        "dynamic_record",
+        "동적 레코드가 stub 영역보다 먼저 답합니다"
+    );
+    assert_eq!(ask("pool.corp.test", "AAAA")[0], "stub_zone");
+    assert_eq!(
+        ask("host.corp.test", "A"),
+        [
+            "stub_zone",
+            "forward to [192.0.2.53] for stub zone corp.test"
+        ]
+    );
+    assert_eq!(
+        ask("a.lab.corp.test", "A")[1],
+        "forward to [192.0.2.54] for stub zone lab.corp.test",
+        "가장 긴 접미사의 스텁 영역으로 간다고 설명해야 합니다"
+    );
+    assert_eq!(
+        ask("notcorp.test", "A")[0],
+        "client_route",
+        "레이블 경계가 아닌 접미사는 스텁 영역이 아닙니다"
+    );
+}
+
+#[test]
+fn a_name_matches_policy_rules_however_it_is_written() {
+    let preview = Preview::new(FORWARD).deciding(Action::Block, "blocked.example");
+    for qname in ["Sub.Blocked.EXAMPLE", "\\\\255.blocked.example"] {
+        for (preview, shown) in preview.both(&format!("{{\"qname\":\"{qname}\"}}")) {
+            assert_eq!(shown.text("policy"), "block", "{preview}: {qname}");
+        }
+    }
+}
+
+#[test]
+fn a_client_is_found_however_its_id_is_typed() {
+    let client = ClientPolicy::with_options(
+        vec![],
+        vec!["Kid".to_string(), "AA-BB-CC-DD-EE-0F".to_string()],
+        vec![],
+        &["tracker.example".to_string()],
+        &[],
+        false,
+        None,
+    );
+    let preview = Preview::new(FORWARD)
+        .filtering(BlockEngine::empty(BlockResponse::NxDomain).with_clients(vec![client]));
+    for (typed, filtered) in [
+        ("", "allow"),
+        ("kid", "block"),
+        ("KID", "block"),
+        ("aa:bb:cc:dd:ee:0f", "block"),
+        ("AA-BB-CC-DD-EE-0F", "block"),
+    ] {
+        let id = format!("{{\"qname\":\"tracker.example\",\"client_id\":\"{typed}\"}}");
+        for (preview, shown) in preview.both(&id) {
+            assert_eq!(shown.text("filter"), filtered, "{preview}: {typed}");
+        }
+    }
+}
+
+#[test]
+fn a_preview_answers_only_for_what_was_asked() {
+    let preview = Preview::new(FORWARD);
+    for (body, refusal) in [
+        ("", "qname is required"),
+        (r#"{"qname":""}"#, "qname is required"),
+        (r#"{"qname":"a..b"}"#, "qname is malformed"),
+        (
+            r#"{"qname":"tv.example","qtype":"NOPE"}"#,
+            "qtype is malformed",
+        ),
+        (
+            r#"{"qname":"tv.example","client":"192.0.2.300"}"#,
+            "client is malformed",
+        ),
+    ] {
+        for (preview, shown) in preview.both(body) {
+            let expected = format!("{{\"error\":\"{refusal}\"}}");
+            assert_eq!(shown.0, expected, "{preview}: {body}");
+        }
+    }
+    let asked = ["client", "transport", "qname", "qtype"];
+    let shown = preview.explain(r#"{"qname":"tv.example"}"#);
+    assert_eq!(
+        shown.texts(asked),
+        ["127.0.0.1", "do53-udp", "tv.example", "A"]
+    );
+    let shown = preview.explain(r#"{"qname":"tv.example","client":"192.0.2.30","qtype":"mx"}"#);
+    assert_eq!(
+        shown.texts(asked),
+        ["192.0.2.30", "do53-udp", "tv.example", "MX"]
+    );
+}
+
+#[test]
+fn a_policy_plugin_is_given_the_client_id() {
     const BLOCK_WITH_ID: &str = r#"
             (module
               (memory (export "memory") 1)
@@ -381,34 +393,17 @@ fn policy_previews_give_the_client_id_to_policy_plugins() {
                   (then (i32.const 2))
                   (else (i32.const 0)))))
         "#;
-    let plugin =
-        onetdns_policy::WasmPolicy::from_wasm(&wat::parse_str(BLOCK_WITH_ID).unwrap()).unwrap();
-    let policy =
-        onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::default(), vec![plugin]);
-    let filter = onetdns_core::SnapshotCell::from_pointee(onetdns_filter::BlockEngine::empty(
-        onetdns_core::BlockResponse::NxDomain,
-    ));
-    let cfg =
-        Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
-    let zones = onetdns_authority::ZoneStore::new();
-    let previews: [(&str, &dyn Fn(&str) -> String); 2] = [
-        ("simulate_policy", &|body| {
-            simulate_policy(&policy, &filter, body)
-        }),
-        ("explain_query", &|body| {
-            explain_query(&policy, &filter, &cfg, &zones, body)
-        }),
-    ];
-    for (preview, run) in previews {
-        let without = run("{\"qname\":\"tv.example\"}");
-        let with_id = run("{\"qname\":\"tv.example\",\"client_id\":\"tv\"}");
-        assert!(
-            without.contains("\"policy\":\"continue\""),
-            "대조군이 무효입니다: ID 가 없으면 플러그인이 차단하지 않아야 합니다({preview}): {without}"
-        );
-        assert!(
-            with_id.contains("\"policy\":\"block\""),
-            "미리보기도 실제 질의처럼 클라이언트 ID 를 플러그인에 넘겨야 합니다({preview}): {with_id}"
-        );
+    let plugin = WasmPolicy::from_wasm(&wat::parse_str(BLOCK_WITH_ID).unwrap()).unwrap();
+    let preview = Preview {
+        policy: PolicyEngine::new(RuleEngine::default(), vec![plugin]),
+        ..Preview::new(FORWARD)
+    };
+    for (body, policy) in [
+        (r#"{"qname":"tv.example"}"#, "continue"),
+        (r#"{"qname":"tv.example","client_id":"tv"}"#, "block"),
+    ] {
+        for (preview, shown) in preview.both(body) {
+            assert_eq!(shown.text("policy"), policy, "{preview}: {body}");
+        }
     }
 }

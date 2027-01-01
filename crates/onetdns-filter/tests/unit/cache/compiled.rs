@@ -1,25 +1,15 @@
 use super::*;
-use onetdns_core::{
-    BlockResponse, ClientInfo, CnameTarget, FilterVerdict, RewriteTarget, Transport,
-};
+use onetdns_core::fuzz::Rng;
+use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, RewriteTarget};
 use onetdns_proto::{Name, RData};
 use sha2::{Digest, Sha256};
 
 use crate::cache::seal::tag_of;
-use crate::engine::testing::typed_names;
+use crate::engine::testing::{client, typed_names};
 use crate::engine::{
     ClientAction, ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RegexAction, RegexRule,
     RewriteValue, RpzIpRule, StaticZone, TypeSet,
 };
-
-fn client() -> ClientInfo<'static> {
-    ClientInfo {
-        source_ip: "127.0.0.1".parse().unwrap(),
-        client_id: None,
-        transport: Transport::Do53Udp,
-        authenticated: false,
-    }
-}
 
 fn verdict(parts: EngineParts, name: &str, rtype: RecordType) -> String {
     let engine = crate::BlockEngine::new(parts, BlockResponse::NxDomain);
@@ -35,6 +25,36 @@ fn written(parts: &EngineParts, fingerprint: [u8; 32]) -> Vec<u8> {
 
 fn read(encoded: &[u8], fingerprint: [u8; 32]) -> Result<EngineParts, CacheError> {
     read_engine_cache(&mut std::io::Cursor::new(encoded), fingerprint)
+}
+
+fn read_back(parts: &EngineParts) -> EngineParts {
+    read(&written(parts, [9; 32]), [9; 32]).unwrap()
+}
+
+fn ip(text: &str) -> RewriteTarget {
+    RewriteTarget::ip(text.parse::<std::net::IpAddr>().unwrap())
+}
+
+fn alias(name: &str) -> RewriteTarget {
+    RewriteTarget::cname(Name::from_str(name).unwrap())
+}
+
+fn loopback_rule() -> ClientRule {
+    ClientRule {
+        domain: "clients.example".into(),
+        clients: vec![ClientCond::Net {
+            negated: false,
+            net: "127.0.0.0/8".parse().unwrap(),
+        }],
+        ctags: vec![(false, "trusted".into())],
+        denyallow: vec!["deny.clients.example".into()],
+        ..ClientRule::default()
+    }
+}
+
+fn loopback_refused() -> RpzIpRule {
+    let refused = FilterVerdict::Block(BlockResponse::Refused);
+    RpzIpRule::new("127.0.0.0/8".parse().unwrap(), refused, 0)
 }
 
 #[test]
@@ -257,24 +277,76 @@ fn engine_cache_rejects_wrong_input_truncation_and_every_single_byte_corruption(
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
-fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
+fn rewrites_read_back_with_their_sources_and_exceptions() {
     let mut parts = EngineParts::default();
-    parts.rewrites.add_exact(
-        "rewrite.example",
-        RewriteTarget::ip("192.0.2.1".parse::<std::net::IpAddr>().unwrap()),
+    let rewrites = &mut parts.rewrites;
+    rewrites.add_exact("rewrite.example", ip("192.0.2.1"));
+    rewrites.add_suffix("under.example", ip("2001:db8::1"));
+    rewrites.add_rule("rule.example", ip("192.0.2.2"));
+    rewrites.add_rule_src("rule.example", ip("192.0.2.3"), 0);
+    let lifted = [None, Some(RewriteValue::Answer(ip("192.0.2.3")))];
+    parts.rewrite_exceptions = lifted
+        .map(|value| RewriteException {
+            domain: "rule.example".into(),
+            value,
+        })
+        .into();
+    parts.rewrite_nxdomain.add_suffix("nx.example");
+
+    let restored = read_back(&parts);
+    assert_eq!(
+        format!("{:?}", restored.rewrites),
+        format!("{:?}", parts.rewrites)
     );
-    parts.client_rules.push(ClientRule {
-        domain: "clients.example".into(),
-        types: Some(TypeSet::except(vec![RecordType::TXT])),
-        clients: vec![ClientCond::Net {
-            negated: false,
-            net: "127.0.0.0/8".parse().unwrap(),
+    assert_eq!(restored.rewrite_exceptions, parts.rewrite_exceptions);
+    let refused = restored.rewrite_nxdomain.entries();
+    assert_eq!(refused, parts.rewrite_nxdomain.entries());
+    assert_eq!(refused.len(), 1);
+}
+
+#[test]
+fn every_regex_action_and_type_condition_reads_back() {
+    let txt = || TypeSet::only(vec![RecordType::TXT]);
+    let not_a = || TypeSet::except(vec![RecordType::A]);
+    let answer = || RewriteValue::Answer(alias("target.example"));
+    let actions = [
+        RegexAction::Block,
+        RegexAction::BlockImportant,
+        RegexAction::BlockTyped(TypeSet::only(vec![RecordType::MX, RecordType::TXT])),
+        RegexAction::Allow,
+        RegexAction::AllowImportant,
+        RegexAction::AllowTyped(not_a()),
+        RegexAction::Rewrite(answer()),
+        RegexAction::Rewrite(RewriteValue::NxDomain),
+        RegexAction::LiftRewrite(None),
+        RegexAction::LiftRewrite(Some(answer())),
+    ];
+    let rule = |(source, action)| RegexRule {
+        source,
+        ..RegexRule::new(r"^alias\.", action)
+    };
+    let parts = EngineParts {
+        regexes: (0..).zip(actions).map(rule).collect(),
+        typed_allow: typed_names([(txt(), "txt.example", 0), (not_a(), "not-a.example", 1)]),
+        ..EngineParts::default()
+    };
+
+    let restored = read_back(&parts);
+    assert_eq!(restored.regexes, parts.regexes);
+    assert_eq!(restored.typed_allow.entries(), parts.typed_allow.entries());
+    assert_eq!(restored.typed_allow.entries().len(), 2);
+}
+
+#[test]
+fn client_rules_rpz_addresses_and_the_report_read_back() {
+    let mut parts = EngineParts {
+        client_rules: vec![ClientRule {
+            types: Some(TypeSet::except(vec![RecordType::TXT])),
+            ..loopback_rule()
         }],
-        ctags: vec![(false, "trusted".into())],
-        denyallow: vec!["deny.clients.example".into()],
-        ..ClientRule::default()
-    });
+        rpz_client_ip: vec![loopback_refused()],
+        ..EngineParts::default()
+    };
     for action in [
         ClientAction::Allow,
         ClientAction::Rewrite(RewriteValue::Refused),
@@ -289,125 +361,62 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
             ..ClientRule::default()
         });
     }
-    parts.rpz_client_ip.push(RpzIpRule::new(
-        "127.0.0.0/8".parse().unwrap(),
-        FilterVerdict::Block(BlockResponse::Refused),
-        0,
-    ));
     parts.report.unsupported_modifier.insert("foo".into(), 2);
-    let ip = |text: &str| RewriteTarget::ip(text.parse::<std::net::IpAddr>().unwrap());
-    parts.rewrites.add_rule("rule.example", ip("192.0.2.2"));
-    parts
-        .rewrites
-        .add_rule_src("rule.example", ip("192.0.2.3"), 0);
-    for value in [None, Some(RewriteValue::Answer(ip("192.0.2.3")))] {
-        parts.rewrite_exceptions.push(RewriteException {
-            domain: "rule.example".into(),
-            value,
-        });
-    }
-    parts.rewrite_nxdomain.add_suffix("nx.example");
-    let alias = RewriteTarget::cname(Name::from_str("target.example").unwrap());
-    for action in [
-        RegexAction::Block,
-        RegexAction::BlockImportant,
-        RegexAction::BlockTyped(TypeSet::only(vec![RecordType::MX, RecordType::TXT])),
-        RegexAction::Allow,
-        RegexAction::AllowImportant,
-        RegexAction::AllowTyped(TypeSet::except(vec![RecordType::A])),
-        RegexAction::Rewrite(RewriteValue::Answer(alias.clone())),
-        RegexAction::Rewrite(RewriteValue::NxDomain),
-        RegexAction::LiftRewrite(None),
-        RegexAction::LiftRewrite(Some(RewriteValue::Answer(alias))),
+
+    let restored = read_back(&parts);
+    assert_eq!(restored.client_rules, parts.client_rules);
+    let shown = |parts: &EngineParts| format!("{:?} {:?}", parts.rpz_client_ip, parts.report);
+    assert_eq!(shown(&restored), shown(&parts));
+}
+
+#[test]
+fn local_zones_read_back_with_the_names_they_list() {
+    let mut listed = StaticZone::new("hosts.example");
+    for (name, target) in [
+        (
+            "www.hosts.example",
+            RewriteTarget::Records(vec![RData::A("192.0.2.7".parse().unwrap())]),
+        ),
+        ("mail.dept.hosts.example", alias("www.hosts.example")),
     ] {
-        let source = parts.regexes.len() as u32;
-        parts.regexes.push(RegexRule {
-            source,
-            ..RegexRule::new(r"^alias\.", action)
-        });
+        listed.insert(name, target).unwrap();
     }
-    parts.typed_allow = typed_names([
-        (TypeSet::only(vec![RecordType::TXT]), "txt.example", 0),
-        (TypeSet::except(vec![RecordType::A]), "not-a.example", 1),
-    ]);
+    let mut parts = EngineParts::default();
+    let rewrite = LocalZoneAction::Rewrite(alias("target.example"));
     for (zone, action) in [
         ("corp.example", LocalZoneAction::Deny),
         ("api.corp.example", LocalZoneAction::Transparent),
         ("lan", LocalZoneAction::Refuse),
-        (
-            "static.example",
-            LocalZoneAction::Rewrite(RewriteTarget::cname(
-                Name::from_str("target.example").unwrap(),
-            )),
-        ),
+        ("static.example", rewrite),
+        ("hosts.example", LocalZoneAction::Static(listed)),
     ] {
         parts.local_zones.insert(zone, action).unwrap();
     }
-    let mut listed = StaticZone::new("hosts.example");
-    listed
-        .insert(
-            "www.hosts.example",
-            RewriteTarget::Records(vec![RData::A("192.0.2.7".parse().unwrap())]),
-        )
-        .unwrap();
-    listed
-        .insert(
-            "mail.dept.hosts.example",
-            RewriteTarget::cname(Name::from_str("www.hosts.example").unwrap()),
-        )
-        .unwrap();
-    parts
-        .local_zones
-        .insert("hosts.example", LocalZoneAction::Static(listed))
-        .unwrap();
 
-    let encoded = written(&parts, [9; 32]);
-    let restored = read(&encoded, [9; 32]).unwrap();
-    assert_eq!(restored.rewrites.len(), 3);
-    let rules = |parts: &EngineParts| -> Vec<(RewriteTarget, u32)> {
-        let rules = &parts.rewrites.rules["rule.example"];
-        rules.iter().map(|r| (r.target.clone(), r.source)).collect()
-    };
-    assert_eq!(rules(&restored), rules(&parts));
-    assert_eq!(restored.rewrite_exceptions, parts.rewrite_exceptions);
-    assert_eq!(restored.rewrite_nxdomain.len(), 1);
-    assert_eq!(restored.typed_allow.entries(), parts.typed_allow.entries());
-    assert_eq!(restored.typed_allow.entries().len(), 2);
-    assert_eq!(restored.regexes, parts.regexes);
-    assert_eq!(restored.client_rules, parts.client_rules);
-    assert_eq!(restored.rpz_client_ip.len(), 1);
-    assert_eq!(restored.report.unsupported_modifier.get("foo"), Some(&2));
+    let restored = read_back(&parts);
     // Static zones are a hash map, so Debug order varies.
-    let canonical = |set: &LocalZoneSet| {
-        let mut out: Vec<_> = set
-            .iter()
-            .map(|(zone, action)| {
-                let text = match action {
-                    LocalZoneAction::Static(data) => {
-                        let mut names: Vec<_> = data
-                            .iter()
-                            .map(|(name, target)| format!("{name}={target:?}"))
-                            .collect();
-                        names.sort();
-                        format!("Static{names:?}")
-                    }
-                    other => format!("{other:?}"),
-                };
-                (zone.to_string(), text)
-            })
-            .collect();
-        out.sort();
-        out
+    let shown = |set: &LocalZoneSet| {
+        let zones = set.iter().map(|(zone, action)| match action {
+            LocalZoneAction::Static(data) => {
+                let names = data
+                    .iter()
+                    .map(|(name, target)| format!("{name}={target:?}"));
+                let mut names: Vec<_> = names.collect();
+                names.sort();
+                format!("{zone} Static{names:?}")
+            }
+            other => format!("{zone} {other:?}"),
+        });
+        let mut zones: Vec<_> = zones.collect();
+        zones.sort();
+        zones
     };
-    let zones = canonical(&restored.local_zones);
-    assert_eq!(zones, canonical(&parts.local_zones));
-    assert_eq!(zones.len(), 5);
-    let Some((_, LocalZoneAction::Static(data))) = restored
-        .local_zones
-        .iter()
-        .find(|(zone, _)| *zone == "hosts.example")
-    else {
-        panic!("static 영역이 복원되지 않았습니다");
+    assert_eq!(shown(&restored.local_zones), shown(&parts.local_zones));
+    assert_eq!(restored.local_zones.iter().count(), 5);
+    let mut zones = restored.local_zones.iter();
+    let (_, hosts) = zones.find(|(zone, _)| *zone == "hosts.example").unwrap();
+    let LocalZoneAction::Static(data) = hosts else {
+        panic!("static 영역이 복원되지 않았습니다: {hosts:?}");
     };
     assert!(matches!(
         data.answer("dept.hosts.example"),
@@ -451,41 +460,32 @@ fn a_sealed_cache_with_bytes_left_over_is_rejected() {
     assert!(read(&reseal(&longer, [1; 32]), [1; 32]).is_err());
 }
 
-#[test]
-#[expect(clippy::too_many_lines)]
-fn cache_decoder_never_panics_on_resealed_mutations() {
-    let mut parts = EngineParts::default();
+fn a_rule_of_every_kind() -> EngineParts {
+    let mut parts = EngineParts {
+        regexes: vec![
+            RegexRule::new("^ad[0-9]+\\.", RegexAction::Block),
+            RegexRule::new("^safe\\.", RegexAction::Allow),
+            RegexRule::new(
+                "^alias\\.",
+                RegexAction::Rewrite(RewriteValue::Answer(alias("target.example"))),
+            ),
+        ],
+        typed_block: typed_names([
+            (TypeSet::only(vec![RecordType::AAAA]), "typed.example", 0),
+            (TypeSet::except(vec![RecordType::A]), "typed.example", 1),
+        ]),
+        client_rules: vec![ClientRule {
+            action: ClientAction::Allow,
+            ..loopback_rule()
+        }],
+        rpz_client_ip: vec![loopback_refused()],
+        sources: vec!["block.txt".into(), "allow.txt".into()],
+        ..EngineParts::default()
+    };
     parts.block.add_suffix_src("blocked.example", 0);
     parts.block.add_exact_src("exact.blocked.example", 1);
     parts.allow.add_exact_src("ok.blocked.example", 1);
-    let alias = RewriteTarget::cname(Name::from_str("target.example").unwrap());
-    parts.regexes = vec![
-        RegexRule::new("^ad[0-9]+\\.", RegexAction::Block),
-        RegexRule::new("^safe\\.", RegexAction::Allow),
-        RegexRule::new(
-            "^alias\\.",
-            RegexAction::Rewrite(RewriteValue::Answer(alias)),
-        ),
-    ];
-    parts.typed_block = typed_names([
-        (TypeSet::only(vec![RecordType::AAAA]), "typed.example", 0),
-        (TypeSet::except(vec![RecordType::A]), "typed.example", 1),
-    ]);
-    parts.rewrites.add_exact(
-        "rewrite.example",
-        RewriteTarget::ip("192.0.2.1".parse::<std::net::IpAddr>().unwrap()),
-    );
-    parts.client_rules.push(ClientRule {
-        domain: "clients.example".into(),
-        action: ClientAction::Allow,
-        clients: vec![ClientCond::Net {
-            negated: false,
-            net: "127.0.0.0/8".parse().unwrap(),
-        }],
-        ctags: vec![(false, "trusted".into())],
-        denyallow: vec!["deny.clients.example".into()],
-        ..ClientRule::default()
-    });
+    parts.rewrites.add_exact("rewrite.example", ip("192.0.2.1"));
     crate::parse_rpz_text(
         "rpz.example CNAME .
 *.rpz.example A 192.0.2.9
@@ -494,76 +494,71 @@ ns.example.rpz-nsdname CNAME rpz-passthru.
 ",
         &mut parts,
     );
-    parts.rpz_client_ip.push(RpzIpRule::new(
-        "127.0.0.0/8".parse().unwrap(),
-        FilterVerdict::Block(BlockResponse::Refused),
-        0,
-    ));
-    parts.sources = vec!["block.txt".into(), "allow.txt".into()];
     parts.report.rules_total = 9;
     parts.report.unsupported_modifier.insert("foo".into(), 2);
+    parts
+}
 
+fn ask_every_rule(parts: EngineParts) {
+    let engine = crate::BlockEngine::new(parts, BlockResponse::NxDomain);
+    for name in [
+        "blocked.example",
+        "deep.sub.blocked.example",
+        "ok.blocked.example",
+        "ad12.example",
+        "typed.example",
+        "rewrite.example",
+        "alias.example",
+        "clients.example",
+        "rpz.example",
+        "a.rpz.example",
+        "ok.rpz.example",
+    ] {
+        let name = Name::from_str(name).unwrap();
+        for rtype in [RecordType::A, RecordType::AAAA] {
+            let _ = engine.verdict(&name, rtype, &client());
+        }
+    }
+}
+
+/// One change a time: with several, few bodies would still be read.
+fn changed(rng: &mut Rng, body: &[u8]) -> Vec<u8> {
+    let mut body = body.to_vec();
+    let index = rng.below(body.len());
+    match rng.below(10) {
+        0..=4 => body[index] = rng.byte(),
+        5..=7 => body[index] ^= 1 << rng.below(8),
+        8 => body.insert(index, rng.byte()),
+        _ => body.truncate(index),
+    }
+    body
+}
+
+#[test]
+fn cache_decoder_never_panics_on_resealed_mutations() {
     let fingerprint = [0x33; 32];
-    let seed = written(&parts, fingerprint);
+    let seed = written(&a_rule_of_every_kind(), fingerprint);
 
     // Never below the default: a few mutations may all be rejected.
     let iters = std::env::var("ONETDNS_SWEEP_ITERS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| (value / 200).clamp(200, 20_000))
-        .unwrap_or(200);
-
-    let mut state = 0x243F_6A88_85A3_08D3u64;
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    let mut accepted = 0u64;
+        .map_or(200, |value| (value / 200).clamp(200, 20_000));
+    let mut rng = Rng::new(0x243F_6A88_85A3_08D3);
+    let mut accepted = 0;
     for _ in 0..iters {
-        let mut body = seed[HEADER_BYTES..].to_vec();
-
-        let index = (next() % body.len() as u64) as usize;
-        match next() % 10 {
-            0..=4 => body[index] = (next() & 0xff) as u8,
-            5..=7 => body[index] ^= 1 << (next() % 8),
-            8 => body.insert(index, (next() & 0xff) as u8),
-            _ => body.truncate(index),
-        }
-        let encoded = reseal(&body, fingerprint);
-        if let Ok(restored) = read(&encoded, fingerprint) {
+        let body = changed(&mut rng, &seed[HEADER_BYTES..]);
+        if let Ok(restored) = read(&reseal(&body, fingerprint), fingerprint) {
             accepted += 1;
-            let engine = crate::BlockEngine::new(restored, BlockResponse::NxDomain);
-            for name in [
-                "blocked.example",
-                "deep.sub.blocked.example",
-                "ok.blocked.example",
-                "ad12.example",
-                "typed.example",
-                "rewrite.example",
-                "alias.example",
-                "clients.example",
-                "rpz.example",
-                "a.rpz.example",
-                "ok.rpz.example",
-            ] {
-                let Ok(name) = Name::from_str(name) else {
-                    continue;
-                };
-                let _ = engine.verdict(&name, RecordType::A, &client());
-                let _ = engine.verdict(&name, RecordType::AAAA, &client());
-            }
+            ask_every_rule(restored);
         }
 
         let mut header_damaged = seed.clone();
-        let index = (next() % HEADER_BYTES as u64) as usize;
-        header_damaged[index] ^= 1 << (next() % 8);
+        header_damaged[rng.below(HEADER_BYTES)] ^= 1 << rng.below(8);
         assert!(read(&header_damaged, fingerprint).is_err());
     }
-
     assert!(
         accepted > 0,
-        "재봉인한 변형 {iters}건 중 {accepted}건 복원: 본문 파서 노출 확인"
+        "재봉인한 변형 {iters}건 중 하나도 본문 파서를 통과하지 못했습니다"
     );
 }

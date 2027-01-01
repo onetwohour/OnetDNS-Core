@@ -35,7 +35,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [workspace.lints.clippy]
-type_complexity = "allow"             # 콜백 구조체(Controls)·프로토콜 상태 맵
+type_complexity = "allow"             # 프로토콜 상태 맵
 should_implement_trait = "allow"      # Name::from_str / Der::next 등 의도적 고유 메서드
 result_unit_err = "allow"             # 내부 QPACK 등 Result<_, ()>
 while_let_loop = "allow"              # 전송 파서 루프 — 기계적 재작성이 비확정(회귀 위험)

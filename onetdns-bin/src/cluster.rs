@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_cluster::transport::{
     ApplyError, Peer, ProposalError, RaftHandle, RaftServer, StateMachine,
 };
-use onetdns_cluster::VoterChange;
+use onetdns_cluster::{RaftNode, VoterChange};
 use onetdns_config::{Config, RaftPeer};
 use onetdns_control::ChangeError;
 use onetdns_core::json::{self, escape, nullable, Field, Json};
@@ -37,6 +37,63 @@ struct RaftRuntimeIdentity {
     next_node_seed: Option<[u8; 32]>,
     secret_digest: [u8; 32],
     state_path: PathBuf,
+}
+
+impl RaftRuntimeIdentity {
+    fn of(cfg: &Config, config_path: Option<&Path>) -> Result<Self, String> {
+        let node_id = cfg.cluster_node_id;
+        let peers = cfg.raft_peers().map_err(|error| error.to_string())?;
+        let peers = peers.into_iter().map(|peer| {
+            let RaftPeer {
+                id,
+                address,
+                public_key,
+            } = peer;
+            let peer = Peer {
+                address,
+                public_key,
+            };
+            (id, peer)
+        });
+        let (node_seed, next_node_seed) =
+            cfg.raft_node_seeds().map_err(|error| error.to_string())?;
+        let config_path = config_path.unwrap_or(Path::new("onetdns")).display();
+        Ok(Self {
+            node_id,
+            listen: cfg.raft_listen().map_err(|error| error.to_string())?,
+            peers: peers.collect(),
+            node_seed,
+            next_node_seed,
+            secret_digest: Sha256::digest(cfg.cluster_raft_secret.as_bytes()).into(),
+            state_path: format!("{config_path}.raft-{node_id}.state").into(),
+        })
+    }
+
+    fn recover(&self, state_bytes: usize) -> Result<(RaftNode, RaftConfigSnapshot), String> {
+        let node = RaftNode::new_persistent(
+            self.node_id,
+            self.peers.keys().copied().collect(),
+            onetdns_cluster::Config::new(state_bytes),
+            self.state_path.clone(),
+        )
+        .map_err(|error| {
+            format!(
+                "Could not recover Raft state from disk ({}): {error}",
+                self.state_path.display()
+            )
+        })?;
+        let mut state = match node.snapshot() {
+            Some(snapshot) => {
+                RaftConfigSnapshot::of(&decode_raft_config_snapshot(snapshot.state())?)?
+            }
+            None => RaftConfigSnapshot::default(),
+        };
+        for change in node.applied_changes() {
+            let patch = decode_raft_command_patch(&change.data)?;
+            state.merge(RaftConfigSnapshot::of(&patch)?);
+        }
+        Ok((node, state))
+    }
 }
 
 #[derive(Clone)]
@@ -286,8 +343,6 @@ impl Drop for RaftProcessCleanup {
     }
 }
 
-/// A kept leader stays leader, which saves the cluster an election.
-#[expect(clippy::too_many_lines)]
 fn ensure_raft_runtime(
     slot: &RaftSlot,
     cfg: &Config,
@@ -301,95 +356,24 @@ fn ensure_raft_runtime(
         stop(slot);
         return Ok(());
     }
-    let listen = cfg.raft_listen().map_err(|error| error.to_string())?;
-    let mut peers = HashMap::new();
-    for peer in cfg.raft_peers().map_err(|error| error.to_string())? {
-        let RaftPeer {
-            id,
-            address,
-            public_key,
-        } = peer;
-        peers.insert(
-            id,
-            Peer {
-                address,
-                public_key,
-            },
+    let identity = RaftRuntimeIdentity::of(cfg, path.as_deref())?;
+    if let Some(apply) = running_as(slot, &identity) {
+        let changed_during_start = apply.install_generation(expected_text, generation)?;
+        onetdns_core::info!(
+            event = "raft.consensus_reused",
+            node = identity.node_id,
+            changed_during_start,
+            "Keeping the running Raft node for the new configuration"
         );
-    }
-    let (node_seed, next_node_seed) = cfg.raft_node_seeds().map_err(|error| error.to_string())?;
-    let state_path = path
-        .as_ref()
-        .map(|config_path| {
-            std::path::PathBuf::from(format!(
-                "{}.raft-{}.state",
-                config_path.display(),
-                cfg.cluster_node_id
-            ))
-        })
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(format!("onetdns.raft-{}.state", cfg.cluster_node_id))
-        });
-    let identity = RaftRuntimeIdentity {
-        node_id: cfg.cluster_node_id,
-        listen,
-        peers: peers.clone(),
-        node_seed,
-        next_node_seed,
-        secret_digest: Sha256::digest(cfg.cluster_raft_secret.as_bytes()).into(),
-        state_path: state_path.clone(),
-    };
-
-    {
-        let running = slot.lock_recover();
-        if let Some(runtime) = running
-            .as_ref()
-            .filter(|runtime| runtime.identity == identity)
-        {
-            let apply = runtime.apply.clone();
-            drop(running);
-            let changed_during_start = apply.install_generation(expected_text, generation)?;
-            onetdns_core::info!(
-                event = "raft.consensus_reused",
-                node = cfg.cluster_node_id,
-                changed_during_start,
-                "Keeping the running Raft node for the new configuration"
-            );
-            return Ok(());
-        }
+        return Ok(());
     }
 
     stop(slot);
 
     let memory = Holder::ClusterState.budget();
-    let node = onetdns_cluster::RaftNode::new_persistent(
-        cfg.cluster_node_id,
-        peers.keys().copied().collect(),
-        onetdns_cluster::Config::new(memory.limit()),
-        state_path.clone(),
-    )
-    .map_err(|error| {
-        format!(
-            "Could not recover Raft state from disk ({}): {error}",
-            state_path.display()
-        )
-    })?;
-    let mut state = match node.snapshot() {
-        Some(snapshot) => RaftConfigSnapshot::of(&decode_raft_config_snapshot(snapshot.state())?)?,
-        None => RaftConfigSnapshot::default(),
-    };
-    for change in node.applied_changes() {
-        state.merge(RaftConfigSnapshot::of(&decode_raft_command_patch(
-            &change.data,
-        )?)?);
-    }
-    let context = Arc::new(RaftApplyContext::new(
-        path.clone(),
-        prev,
-        applied,
-        generation.clone(),
-        state,
-    ));
+    let (node, state) = identity.recover(memory.limit())?;
+    let context = RaftApplyContext::new(path, prev, applied, generation.clone(), state);
+    let context = Arc::new(context);
     // Hot apply holds the lock, and only a stopped process leaves a request pending.
     if expected_text.is_some() {
         if let Err(error) = context.revert_pending() {
@@ -397,38 +381,55 @@ fn ensure_raft_runtime(
         }
     }
     let changed_during_start = context.install_generation(expected_text, generation)?;
-    let listener = onetdns_core::listen::tcp(listen)
-        .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
-    let handle = RaftServer {
-        version: crate::update::VERSION,
-        listener,
-        peers,
-        node,
-        tick: Duration::from_millis(50),
-        secret: cfg.cluster_raft_secret.as_bytes(),
-        seed: &node_seed,
-        next_seed: next_node_seed.as_ref(),
-    }
-    .spawn(ReplicatedConfig {
-        context: context.clone(),
-    })
-    .map_err(|error| format!("Could not start Raft: {error}"))?;
+    let handle = serve_raft(&identity, &cfg.cluster_raft_secret, node, context.clone())?;
     let claimed = Share::new(memory.clone());
     claimed.charge(0, memory.limit());
+    onetdns_core::info!(event = "raft.consensus_started",
+        node = identity.node_id,
+        listen = %identity.listen,
+        peers = cfg.cluster_raft_peers.len(),
+        changed_during_start,
+        "Starting Raft cluster consensus (leader election and log replication)"
+    );
     *slot.lock_recover() = Some(RaftRuntime {
         identity,
         apply: context,
         handle,
         _memory: claimed,
     });
-    onetdns_core::info!(event = "raft.consensus_started",
-        node = cfg.cluster_node_id,
-        listen = %listen,
-        peers = cfg.cluster_raft_peers.len(),
-        changed_during_start,
-        "Starting Raft cluster consensus (leader election and log replication)"
-    );
     Ok(())
+}
+
+/// A kept leader stays leader, which saves the cluster an election.
+fn running_as(slot: &RaftSlot, identity: &RaftRuntimeIdentity) -> Option<Arc<RaftApplyContext>> {
+    let running = slot.lock_recover();
+    let same = running
+        .as_ref()
+        .filter(|running| running.identity == *identity);
+    same.map(|running| running.apply.clone())
+}
+
+fn serve_raft(
+    identity: &RaftRuntimeIdentity,
+    secret: &str,
+    node: RaftNode,
+    context: Arc<RaftApplyContext>,
+) -> Result<RaftHandle, String> {
+    let listen = identity.listen;
+    let listener = onetdns_core::listen::tcp(listen)
+        .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
+    let server = RaftServer {
+        version: crate::update::VERSION,
+        listener,
+        peers: identity.peers.clone(),
+        node,
+        tick: Duration::from_millis(50),
+        secret: secret.as_bytes(),
+        seed: &identity.node_seed,
+        next_seed: identity.next_node_seed.as_ref(),
+    };
+    let handle = server.spawn(ReplicatedConfig { context });
+    handle.map_err(|error| format!("Could not start Raft: {error}"))
 }
 
 pub(crate) type RaftRestart =

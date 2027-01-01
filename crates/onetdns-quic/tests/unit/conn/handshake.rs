@@ -7,11 +7,13 @@ use crate::conn::close::PeerClose;
 use crate::conn::error::CRYPTO_BUFFER_EXCEEDED;
 use crate::conn::limits::{MAX_RETRY_TOKEN, MIN_INITIAL_DATAGRAM};
 use crate::conn::recovery::ack_ranges;
-use crate::conn::spaces::{APP, HANDSHAKE};
+use crate::conn::spaces::{APP, HANDSHAKE, INITIAL};
 use crate::conn::testing::{
     cid, client_cfg, encode_frames, established_doq_pair, forge_packet, packet_kinds,
     preferred_address, pump, sent_frames, sent_packets, server_cfg,
 };
+use crate::packet::ptype;
+use crate::testing::protect_long;
 
 #[test]
 fn retry_path_handshake_completes_like_doq_listener() {
@@ -603,6 +605,38 @@ fn a_query_past_the_remembered_limits_goes_out_under_the_new_ones() {
     }
     pump(&mut client, &mut server);
     assert_eq!(server.take_stream_requests(), queries);
+}
+
+#[test]
+fn a_client_skips_its_own_early_data_sent_back_to_it() {
+    let (mut client, mut server) = early_pair(true);
+    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    let early = protect_long(
+        client
+            .opening
+            .as_ref()
+            .unwrap()
+            .early_keys
+            .as_ref()
+            .unwrap(),
+        ptype::ZERO_RTT,
+        b"CLIENTID",
+        b"INITDCID",
+        &[],
+        0,
+        4,
+        &encode_frames(&[Frame::Ping, Frame::Padding(8)]),
+    );
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
+    }
+    let answer = server.take_datagram().unwrap();
+    client.recv_copy(&[early, answer].concat()).unwrap();
+    assert_eq!(client.spaces.app.largest_recv, None);
+    assert!(
+        client.spaces[INITIAL].largest_recv.is_some(),
+        "뒤에 붙은 서버의 Initial 을 읽지 않았습니다"
+    );
 }
 
 #[test]

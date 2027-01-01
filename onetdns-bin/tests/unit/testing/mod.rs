@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,12 +60,28 @@ pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
     })
 }
 
+/// An upstream that answers each query only once told to.
+pub(crate) fn held_upstream(answer: Ipv4Addr) -> (SocketAddr, Receiver<()>, Sender<()>) {
+    let (asked, waiting) = channel();
+    let (release, released) = channel::<()>();
+    let upstream = udp_server(([127, 0, 0, 1], 0), move |request| {
+        asked.send(()).ok()?;
+        released.recv_timeout(WAIT).ok()?;
+        Some(answer_for(request, RData::A(answer)))
+    });
+    (upstream, waiting, release)
+}
+
 pub(crate) fn handler_answering(answer: Ipv4Addr) -> crate::native::NativeServer {
+    handler_over(upstream_answering(answer))
+}
+
+pub(crate) fn handler_over(upstream: SocketAddr) -> crate::native::NativeServer {
     let engine = onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain);
     crate::native::NativeServer::over(
         Arc::new(onetdns_core::SnapshotCell::from_pointee(engine)),
         crate::native::Base::from(onetdns_forward::Forwarder::new(
-            vec![upstream_answering(answer)],
+            vec![upstream],
             Duration::from_secs(2),
         )),
         60,

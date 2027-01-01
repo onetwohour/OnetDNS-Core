@@ -3,9 +3,10 @@ use crate::config::edit::{
     append_user_block, remove_token_by_id, rewrite_config_string_array, rewrite_user_password_hash,
     token_id, token_mask,
 };
+use onetdns_control::controls::Accounts;
 
-impl ControlDeps {
-    pub(super) fn tokens_list(&self, out: &mut dyn Write) -> fmt::Result {
+impl Accounts for ControlDeps {
+    fn tokens_list(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
         let admin = cfg
             .control_admin_tokens
@@ -24,7 +25,7 @@ impl ControlDeps {
         write!(out, "{{\"tokens\":{tokens}}}")
     }
 
-    pub(super) fn token_add(&self, body: &str) -> Result<String, String> {
+    fn token_add(&self, body: &str) -> Result<String, String> {
         let j = onetdns_core::json::parse(body)
             .map_err(|_| "Could not parse the JSON request body".to_string())?;
         let readonly = j.get("role").and_then(|v| v.as_str()) != Some("admin");
@@ -62,7 +63,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn token_delete(&self, body: &str) -> Result<String, String> {
+    fn token_delete(&self, body: &str) -> Result<String, String> {
         let j = onetdns_core::json::parse(body)
             .map_err(|_| "Could not parse the JSON request body".to_string())?;
         let id = j
@@ -83,7 +84,7 @@ impl ControlDeps {
     }
 
     /// A restart would interrupt DNS on every password change.
-    pub(super) fn password_change(&self, name: &str, hash: &str) -> Result<String, String> {
+    fn password_change(&self, name: &str, hash: &str) -> Result<String, String> {
         let result = self.edit_config(|text| rewrite_user_password_hash(text, name, hash))?;
         Ok(format!(
             "{{\"changed\":true,\"mode\":\"{}\",\"restart_required\":{}}}",
@@ -92,7 +93,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn user_create(&self, name: &str, hash: &str) -> Result<String, String> {
+    fn user_create(&self, name: &str, hash: &str) -> Result<String, String> {
         let result = self.edit_config(|text| append_user_block(text, name, hash))?;
         if let Some(code_file) = setup_code_path(self.config_path.as_deref()) {
             remove_setup_code_file(&code_file);

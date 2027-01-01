@@ -59,3 +59,29 @@ fn a_signature_lives_until_its_original_ttl_or_expiry() {
         "만료된 서명이 수명을 남겼습니다"
     );
 }
+
+#[test]
+fn a_record_of_another_type_is_not_read() {
+    let owner = Name::from_str("example.test").unwrap();
+    let reads: [(u16, fn(&Record) -> bool); 6] = [
+        (43, |record| Ds::from_record(record).is_some()),
+        (46, |record| Rrsig::from_record(record).is_some()),
+        (47, |record| crate::Nsec::from_record(record).is_some()),
+        (48, |record| Dnskey::from_record(record).is_some()),
+        (50, |record| crate::Nsec3::from_record(record).is_some()),
+        (63, |record| {
+            crate::zonemd::Zonemd::from_record(record).is_some()
+        }),
+    ];
+    let readable_as_any = [0, 0, 17, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    for (kind, read) in reads {
+        for rtype in [43, 46, 47, 48, 50, 63] {
+            let record = Record::new(
+                owner.clone(),
+                60,
+                RData::Unknown(rtype, readable_as_any.to_vec()),
+            );
+            assert_eq!(read(&record), rtype == kind, "TYPE{rtype} 을 TYPE{kind} 로");
+        }
+    }
+}

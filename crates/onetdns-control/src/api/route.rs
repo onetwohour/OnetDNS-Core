@@ -349,19 +349,17 @@ fn respond(r: &Request) -> Answer {
     let controls = &r.st.controls;
     match (r.method, r.path) {
         // A signed profile is DER, the one body that is not text.
-        ("POST", "/v1/client-setup/apple-profile") => {
-            match (controls.client_apple_profile)(r.body) {
-                Ok(profile) => Answer::new(
-                    "200 OK",
-                    "application/x-apple-aspen-config",
-                    Body::Owned(profile),
-                ),
-                Err(error) => result_resp(Err(error)).into(),
-            }
-        }
-        _ if requires_control_mutation_lock(r.method, r.path) => {
-            (controls.cluster_write)(r.method, r.path, r.body, &mut || route_dispatch(r)).into()
-        }
+        ("POST", "/v1/client-setup/apple-profile") => match controls.client_apple_profile(r.body) {
+            Ok(profile) => Answer::new(
+                "200 OK",
+                "application/x-apple-aspen-config",
+                Body::Owned(profile),
+            ),
+            Err(error) => result_resp(Err(error)).into(),
+        },
+        _ if requires_control_mutation_lock(r.method, r.path) => controls
+            .cluster_write(r.method, r.path, r.body, &mut || route_dispatch(r))
+            .into(),
         _ => route_dispatch(r).into(),
     }
 }
@@ -378,7 +376,7 @@ fn refuse_precondition(r: &Request) -> Option<ApiResponse> {
             "This request does not take If-Match",
         ));
     }
-    (!condition.holds((r.st.controls.config_etag)().as_deref())).then(|| {
+    (!condition.holds(r.st.controls.config_etag().as_deref())).then(|| {
         json_error(
             "412 Precondition Failed",
             "The configuration file changed after it was read. Read it again and repeat the change",
@@ -410,7 +408,7 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
                 ),
             ),
         },
-        ("POST", "/v1/jobs/refresh") => (st.controls.job_refresh)(),
+        ("POST", "/v1/jobs/refresh") => st.controls.clone().job_refresh(),
         _ => return None,
     })
 }
@@ -418,7 +416,7 @@ fn monitoring_route(r: &Request) -> Option<ApiResponse> {
 fn settings_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     Some(match (r.method, r.path) {
-        ("POST", "/v1/config/validate") => match (controls.config_validate)(body) {
+        ("POST", "/v1/config/validate") => match controls.config_validate(body) {
             Ok(()) => ok_json("{\"valid\":true}".to_string()),
             Err(error) => (
                 "400 Bad Request",
@@ -426,23 +424,21 @@ fn settings_route(r: &Request) -> Option<ApiResponse> {
                 format!("{{\"valid\":false,\"error\":{}}}", json::escape(&error)),
             ),
         },
-        ("POST", "/v1/config/diff") => result_resp((controls.config_diff)(body)),
-        ("POST", "/v1/config/apply") => result_resp((controls.config_apply)(body)),
-        ("POST", "/v1/config/set") => {
-            result_resp((controls.config_set)(body, r.caller.filter_apply))
-        }
-        ("POST", "/v1/config/set/diff") => result_resp((controls.config_set_diff)(body)),
-        ("POST", "/v1/config/reload") => result_resp((controls.config_reload)()),
-        ("POST", "/v1/config/rollback") => conflict_resp((controls.config_rollback)()),
-        ("POST", "/v1/restore") => counts_resp((controls.import)(body)),
-        ("POST", "/v1/tokens") => result_resp((controls.token_add)(body)),
-        ("DELETE", "/v1/tokens") => lookup_resp((controls.token_delete)(body)),
+        ("POST", "/v1/config/diff") => result_resp(controls.config_diff(body)),
+        ("POST", "/v1/config/apply") => result_resp(controls.config_apply(body)),
+        ("POST", "/v1/config/set") => result_resp(controls.config_set(body, r.caller.filter_apply)),
+        ("POST", "/v1/config/set/diff") => result_resp(controls.config_set_diff(body)),
+        ("POST", "/v1/config/reload") => result_resp(controls.config_reload()),
+        ("POST", "/v1/config/rollback") => conflict_resp(controls.config_rollback()),
+        ("POST", "/v1/restore") => counts_resp(controls.import(body)),
+        ("POST", "/v1/tokens") => result_resp(controls.token_add(body)),
+        ("DELETE", "/v1/tokens") => lookup_resp(controls.token_delete(body)),
         ("POST", "/v1/password") => change_password(r),
-        ("POST", "/v1/tls/validate") => result_resp((controls.tls_validate)()),
-        ("POST", "/v1/tls/configure") => result_resp((controls.tls_configure)(body)),
-        ("POST", "/v1/tls/revocation-check") => result_resp((controls.tls_revocation_check)(body)),
-        ("POST", "/v1/acme/issue") => result_resp((controls.acme_issue)(body)),
-        ("POST", "/v1/client-setup/stamps") => result_resp((controls.client_stamps)(body)),
+        ("POST", "/v1/tls/validate") => result_resp(controls.tls_validate()),
+        ("POST", "/v1/tls/configure") => result_resp(controls.tls_configure(body)),
+        ("POST", "/v1/tls/revocation-check") => result_resp(controls.tls_revocation_check(body)),
+        ("POST", "/v1/acme/issue") => result_resp(controls.acme_issue(body)),
+        ("POST", "/v1/client-setup/stamps") => result_resp(controls.client_stamps(body)),
         _ => return None,
     })
 }
@@ -477,7 +473,7 @@ fn change_password(r: &Request) -> ApiResponse {
             return json_error(status, &error.to_string());
         }
     };
-    match (r.st.controls.password_change)(&name, &hash) {
+    match r.st.controls.password_change(&name, &hash) {
         Ok(saved) => {
             if !auth.update_user_hash(&name, hash) {
                 return json_error(
@@ -496,54 +492,50 @@ fn filtering_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     let apply = r.caller.filter_apply;
     Some(match (r.method, r.path) {
-        ("POST", "/v1/reload") => counts_resp((controls.reload)()),
-        ("POST", "/v1/block") => counts_resp((controls.block_add)(&body_str(body, "domain"))),
-        ("POST", "/v1/allow") => counts_resp((controls.allow_add)(&body_str(body, "domain"))),
-        ("POST", "/v1/filter/rules") => {
-            result_resp((controls.filter_rule_mutate)(body, true, apply))
-        }
+        ("POST", "/v1/reload") => counts_resp(controls.rebuild_filter()),
+        ("POST", "/v1/block") => counts_resp(controls.block_add(&body_str(body, "domain"))),
+        ("POST", "/v1/allow") => counts_resp(controls.allow_add(&body_str(body, "domain"))),
+        ("POST", "/v1/filter/rules") => result_resp(controls.filter_rule_mutate(body, true, apply)),
         ("DELETE", "/v1/filter/rules") => {
-            result_resp((controls.filter_rule_mutate)(body, false, apply))
+            result_resp(controls.filter_rule_mutate(body, false, apply))
         }
-        ("POST", "/v1/filter/subscriptions") => (controls.subscription_add)(body),
+        ("POST", "/v1/filter/subscriptions") => controls.clone().subscription_add(body),
         ("PATCH", "/v1/filter/subscriptions") => {
-            result_resp((controls.subscription_update)(body, apply))
+            result_resp(controls.clone().subscription_update(body, apply))
         }
-        ("DELETE", "/v1/filter/subscriptions") => lookup_resp((controls.subscription_remove)(
-            &body_str(body, "url"),
-            apply,
-        )),
+        ("DELETE", "/v1/filter/subscriptions") => {
+            lookup_resp(controls.subscription_remove(&body_str(body, "url"), apply))
+        }
         ("POST", "/v1/filter/subscriptions/refresh") => {
-            (controls.subscription_refresh)(body, apply)
+            controls.clone().subscription_refresh(body, apply)
         }
-        ("POST", "/v1/rewrites") => result_resp((controls.rewrite_add)(body, apply)),
-        ("DELETE", "/v1/rewrites") => lookup_resp((controls.rewrite_delete)(body, apply)),
-        ("POST", "/v1/clients") => result_resp((controls.client_add)(body, apply)),
-        ("PATCH", "/v1/clients") => result_resp((controls.client_update)(body, apply)),
+        ("POST", "/v1/rewrites") => result_resp(controls.rewrite_add(body, apply)),
+        ("DELETE", "/v1/rewrites") => lookup_resp(controls.rewrite_delete(body, apply)),
+        ("POST", "/v1/clients") => result_resp(controls.client_add(body, apply)),
+        ("PATCH", "/v1/clients") => result_resp(controls.client_update(body, apply)),
         ("DELETE", "/v1/clients") => {
-            result_resp((controls.client_remove)(&body_str(body, "name"), apply))
+            result_resp(controls.client_remove(&body_str(body, "name"), apply))
         }
-        ("POST", "/v1/clients/tokens") => result_resp((controls.client_token_issue)(
-            &body_str(body, "name"),
-            apply,
-        )),
+        ("POST", "/v1/clients/tokens") => {
+            result_resp(controls.client_token_issue(&body_str(body, "name"), apply))
+        }
         ("DELETE", "/v1/clients/tokens") => {
-            lookup_resp((controls.client_token_revoke)(&body_str(body, "id"), apply))
+            lookup_resp(controls.client_token_revoke(&body_str(body, "id"), apply))
         }
-        ("POST", "/v1/services") => counts_resp((controls.service_set)(
+        ("POST", "/v1/services") => counts_resp(controls.service_set(
             &body_str(body, "service"),
             body_bool(body, "enable"),
             apply,
         )),
         ("POST", "/v1/safesearch") => {
             let enable = body_bool(body, "enable");
-            match (controls.safesearch_set)(enable) {
+            match controls.safesearch_set(enable) {
                 Ok(()) => ok_json(format!("{{\"safe_search\":{enable}}}")),
                 Err(error) => json_error("400 Bad Request", &error),
             }
         }
-        ("POST", "/v1/policies/simulate") => ok_json((controls.policy_simulate)(body)),
-        ("POST", "/v1/explain") => ok_json((controls.explain)(body)),
+        ("POST", "/v1/policies/simulate") => ok_json(controls.policy_simulate(body)),
+        ("POST", "/v1/explain") => ok_json(controls.explain(body)),
         _ => return None,
     })
 }
@@ -555,14 +547,14 @@ fn resolution_route(r: &Request) -> Option<ApiResponse> {
     }
     Some(match (r.method, r.path) {
         ("POST", "/v1/upstreams") => {
-            result_resp(upstream_field(body).and_then(|addr| (controls.upstream_add)(&addr)))
+            result_resp(upstream_field(body).and_then(|addr| controls.upstream_add(&addr)))
         }
         ("DELETE", "/v1/upstreams") => {
-            result_resp(upstream_field(body).and_then(|addr| (controls.upstream_remove)(&addr)))
+            result_resp(upstream_field(body).and_then(|addr| controls.upstream_remove(&addr)))
         }
-        ("POST", "/v1/upstreams/test") => result_resp((controls.upstream_test)(body)),
-        ("POST", "/v1/cache/flush") => ok_json((controls.cache_flush)()),
-        ("POST", "/v1/resolve") => result_resp((controls.resolve_probe)(body)),
+        ("POST", "/v1/upstreams/test") => result_resp(controls.upstream_test(body)),
+        ("POST", "/v1/cache/flush") => ok_json(controls.cache_flush()),
+        ("POST", "/v1/resolve") => result_resp(controls.resolve_probe(body)),
         _ => return None,
     })
 }
@@ -577,14 +569,14 @@ fn zone_route(r: &Request, rest: &str) -> ApiResponse {
     }
     if let Some(origin) = rest.strip_suffix("/records").filter(|o| !o.is_empty()) {
         return match r.method {
-            "POST" => change_resp((controls.zone_record_add)(origin, r.body)),
-            "DELETE" => change_resp((controls.zone_record_delete)(origin, r.body)),
+            "POST" => change_resp(controls.zone_record_add(origin, r.body)),
+            "DELETE" => change_resp(controls.zone_record_delete(origin, r.body)),
             _ => method_not_allowed(),
         };
     }
     match r.method {
-        "PUT" => change_resp((controls.zone_put)(rest, r.body, r.caller.create_only)),
-        "DELETE" => change_resp((controls.zone_delete)(rest)),
+        "PUT" => change_resp(controls.zone_put(rest, r.body, r.caller.create_only)),
+        "DELETE" => change_resp(controls.zone_delete(rest)),
         _ => method_not_allowed(),
     }
 }
@@ -592,24 +584,22 @@ fn zone_route(r: &Request, rest: &str) -> ApiResponse {
 fn system_route(r: &Request) -> Option<ApiResponse> {
     let (controls, body) = (&r.st.controls, r.body);
     Some(match (r.method, r.path) {
-        ("POST", "/v1/system/firewall") => result_resp((controls.firewall_set)(body)),
-        ("POST", "/v1/system/service") => result_resp((controls.boot_service_set)(body)),
-        ("POST", "/v1/system/dns-client") => result_resp((controls.dns_client_set)(body)),
-        ("POST", "/v1/system/dns-client/restore") => {
-            result_resp((controls.dns_client_restore)(body))
-        }
-        ("POST", "/v1/system/update/check") => conflict_resp((controls.update_check)()),
+        ("POST", "/v1/system/firewall") => result_resp(controls.firewall_set(body)),
+        ("POST", "/v1/system/service") => result_resp(controls.boot_service_set(body)),
+        ("POST", "/v1/system/dns-client") => result_resp(controls.dns_client_set(body)),
+        ("POST", "/v1/system/dns-client/restore") => result_resp(controls.dns_client_restore(body)),
+        ("POST", "/v1/system/update/check") => conflict_resp(controls.update_check()),
         ("POST", "/v1/system/update/apply") => match update_version(body) {
-            Ok(version) => conflict_resp((controls.update_apply)(&version)),
+            Ok(version) => conflict_resp(controls.update_apply(&version)),
             Err(error) => result_resp(Err(error)),
         },
-        ("POST", "/v1/system/update/rollback") => conflict_resp((controls.update_rollback)()),
-        ("POST", "/v1/cluster/propose") => result_resp((controls.cluster_propose)(body)),
-        ("POST", "/v1/cluster/voters") => change_resp((controls.cluster_voters)(body)),
-        ("POST", "/v1/dhcp/leases") => change_resp((controls.dhcp_lease_put)(body)),
-        ("POST", "/v1/dhcp/static") => change_resp((controls.dhcp_static_add)(body)),
+        ("POST", "/v1/system/update/rollback") => conflict_resp(controls.update_rollback()),
+        ("POST", "/v1/cluster/propose") => result_resp(controls.cluster_propose(body)),
+        ("POST", "/v1/cluster/voters") => change_resp(controls.cluster_voters(body)),
+        ("POST", "/v1/dhcp/leases") => change_resp(controls.dhcp_lease_put(body)),
+        ("POST", "/v1/dhcp/static") => change_resp(controls.dhcp_static_add(body)),
         ("DELETE", "/v1/dhcp/static") => {
-            change_resp((controls.dhcp_static_remove)(&body_str(body, "identity")))
+            change_resp(controls.dhcp_static_remove(&body_str(body, "identity")))
         }
         _ => return None,
     })

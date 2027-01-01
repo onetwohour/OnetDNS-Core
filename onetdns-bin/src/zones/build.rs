@@ -8,7 +8,7 @@ use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::{Config, ZoneConfig};
 use onetdns_core::memory::{Paid, Share};
 use onetdns_dnssec::sign::{made_by_signing, Batch, Plan};
-use onetdns_proto::Name;
+use onetdns_proto::{Name, RData};
 
 use super::catalog::{build_catalog, served_catalog, CatalogSerials, Issued};
 use super::edit::{bump_soa_serial_if_needed, save_zones, ZoneSave};
@@ -407,7 +407,6 @@ fn plan_configured<'a>(
 
 /// Validating resolvers reject the zone while the parent still publishes the DS.
 fn unsign_configured(zone: Zone, served: Option<u32>) -> Result<Zone, String> {
-    let at_apex: Vec<_> = zone.records_at(zone.origin()).collect();
     let records = zone.unpack(made_by_signing)?.map(|mut records| {
         bump_soa_serial_if_needed(&mut records, Some(served.unwrap_or(zone.soa().serial)));
         onetdns_dnssec::refresh_zonemd(&mut records);
@@ -416,19 +415,20 @@ fn unsign_configured(zone: Zone, served: Option<u32>) -> Result<Zone, String> {
     onetdns_core::warn!(
         event = "dnssec.zone_unsigned",
         zone = %zone.origin().to_ascii_lower(),
-        ds = %requested_ds(&at_apex, zone.origin()).join(", "),
+        ds = %requested_ds(&zone).join(", "),
         "Removed the DNSSEC records this server added to a zone it no longer signs; validating resolvers reject the zone while the parent zone publishes the DS record shown here"
     );
     Zone::build(records)
 }
 
-fn requested_ds(records: &[onetdns_proto::Record], origin: &Name) -> Vec<String> {
-    let zone = origin.to_ascii_lower();
-    records
-        .iter()
-        .filter(|record| record.rtype.0 == 59 && record.name.eq_ignore_case(origin))
-        .filter_map(onetdns_dnssec::Ds::from_record)
-        .map(|ds| ds_record_text(&zone, &ds))
+fn requested_ds(zone: &Zone) -> Vec<String> {
+    let origin = zone.origin().to_ascii_lower();
+    zone.records_at(zone.origin())
+        .filter_map(|record| match record.rdata {
+            RData::Unknown(59, raw) => onetdns_dnssec::Ds::parse(&raw),
+            _ => None,
+        })
+        .map(|ds| ds_record_text(&origin, &ds))
         .collect()
 }
 

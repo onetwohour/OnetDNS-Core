@@ -138,11 +138,11 @@ fn handshake_packet_roundtrip() {
         payload,
     );
     let len = pkt.len();
+    assert_eq!(long_packet_len(&pkt), Some(len));
     let lp = unprotect_long(&keys, &mut pkt, 0).expect("해제");
     assert_eq!(lp.scid, b"scid4");
     assert_eq!(lp.pn, 7);
     assert_eq!(lp.payload, payload);
-    assert_eq!(lp.consumed, len);
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn coalesced_consumed_points_to_next() {
     );
     let first_len = pkt.len();
     pkt.extend_from_slice(&[0xFF; 17]);
+    assert_eq!(long_packet_len(&pkt), Some(first_len));
     let lp = unprotect_long(&keys, &mut pkt, 0).unwrap();
-    assert_eq!(lp.consumed, first_len);
     assert_eq!(lp.payload, vec![0xAB; 30]);
 }

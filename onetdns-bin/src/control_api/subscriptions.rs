@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::filters::sources::{self, Claim, Kind, Source, Status, LIST_REFRESH_BUSY};
+use crate::filters::sources::{self, Claim, Kind, Source, SourceStore, Status, LIST_REFRESH_BUSY};
+use onetdns_control::controls::{Runtime, Subscriptions};
 use onetdns_control::{ApiResponse, FilterApply};
 
 const SUBSCRIPTIONS_PATH: &str = "/v1/filter/subscriptions";
@@ -157,7 +158,58 @@ fn write_list(
 }
 
 impl ControlDeps {
-    pub(super) fn subscriptions_list(&self, out: &mut dyn Write) -> fmt::Result {
+    fn add_list(&self, request: &NewSubscription, claim: Claim, body: &str) -> ApiResponse {
+        if let Err(error) = self.filters.fetch(&claim, &self.filters.refresh_stop()) {
+            return error_response("400 Bad Request", &error);
+        }
+        let apply = if request.background {
+            FilterApply::Background
+        } else {
+            FilterApply::Wait
+        };
+        let response = {
+            let _mutation = onetdns_control::api::control_mutation_lock().lock_recover();
+            self.cluster_write("POST", SUBSCRIPTIONS_PATH, body, &mut || match self
+                .edit_filter(apply, |cfg| subscribe(cfg, &request.url, &request.title))
+            {
+                Ok(result) => {
+                    json_response(&format!("{{\"added\":true,{}}}", result.json_fields()))
+                }
+                Err(error) => error_response("400 Bad Request", &error),
+            })
+        };
+        if response.0.starts_with('2') {
+            onetdns_core::info!(
+                event = "filter.subscription_added",
+                url = %request.url,
+                "Added a blocklist"
+            );
+        } else {
+            onetdns_core::warn!(
+                event = "filter.subscription_add_failed",
+                url = %request.url,
+                error = %response_error(&response),
+                "Could not add a blocklist"
+            );
+        }
+        response
+    }
+}
+
+fn claim_missing(cfg: &Config, lists: &Arc<SourceStore>, url: &str) -> Option<Claim> {
+    if !is_subscribed(cfg, url) {
+        return None;
+    }
+    let source = Source::blocklist(url);
+    lists.adopt(std::slice::from_ref(&source));
+    if lists.status(&source).saved.is_some() {
+        return None;
+    }
+    lists.claim(&source)
+}
+
+impl Subscriptions for ControlDeps {
+    fn subscriptions_list(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
         out.write_str("{\"lists\":[")?;
         let (mut count, mut rules) = (0, 0);
@@ -201,24 +253,22 @@ impl ControlDeps {
     }
 
     /// Downloads first, so a list that cannot be downloaded is not saved.
-    pub(super) fn subscription_add(self: &Arc<Self>, body: &str) -> ApiResponse {
+    fn subscription_add(self: Arc<Self>, body: &str) -> ApiResponse {
         let request = match NewSubscription::parse(body) {
             Ok(request) => request,
             Err(error) => return error_response("400 Bad Request", &error),
         };
         // Lets a cluster follower refuse before the download instead of after it.
-        let check = {
-            let _mutation = onetdns_control::api::control_mutation_lock().lock_recover();
-            config_write(
-                "POST",
-                SUBSCRIPTIONS_PATH,
-                body,
-                &mut || match ensure_not_subscribed(&self.runtime_cfg.load(), &request.url) {
-                    Ok(()) => json_response("{}"),
-                    Err(error) => error_response("400 Bad Request", &error),
-                },
-            )
-        };
+        let check =
+            {
+                let _mutation = onetdns_control::api::control_mutation_lock().lock_recover();
+                self.cluster_write("POST", SUBSCRIPTIONS_PATH, body, &mut || {
+                    match ensure_not_subscribed(&self.runtime_cfg.load(), &request.url) {
+                        Ok(()) => json_response("{}"),
+                        Err(error) => error_response("400 Bad Request", &error),
+                    }
+                })
+            };
         if !check.0.starts_with('2') {
             return check;
         }
@@ -239,55 +289,14 @@ impl ControlDeps {
         })
     }
 
-    fn add_list(&self, request: &NewSubscription, claim: Claim, body: &str) -> ApiResponse {
-        if let Err(error) = self.filters.fetch(&claim, &self.filters.refresh_stop()) {
-            return error_response("400 Bad Request", &error);
-        }
-        let apply = if request.background {
-            FilterApply::Background
-        } else {
-            FilterApply::Wait
-        };
-        let response = {
-            let _mutation = onetdns_control::api::control_mutation_lock().lock_recover();
-            config_write("POST", SUBSCRIPTIONS_PATH, body, &mut || match self
-                .edit_filter(apply, |cfg| subscribe(cfg, &request.url, &request.title))
-            {
-                Ok(result) => {
-                    json_response(&format!("{{\"added\":true,{}}}", result.json_fields()))
-                }
-                Err(error) => error_response("400 Bad Request", &error),
-            })
-        };
-        if response.0.starts_with('2') {
-            onetdns_core::info!(
-                event = "filter.subscription_added",
-                url = %request.url,
-                "Added a blocklist"
-            );
-        } else {
-            onetdns_core::warn!(
-                event = "filter.subscription_add_failed",
-                url = %request.url,
-                error = %response_error(&response),
-                "Could not add a blocklist"
-            );
-        }
-        response
-    }
-
-    pub(super) fn subscription_remove(
-        &self,
-        url: &str,
-        apply: FilterApply,
-    ) -> Result<String, String> {
+    fn subscription_remove(&self, url: &str, apply: FilterApply) -> Result<String, String> {
         let result = self.edit_filter(apply, |cfg| unsubscribe(cfg, url.trim()))?;
         Ok(format!("{{\"removed\":true,{}}}", result.json_fields()))
     }
 
     /// Enabled also when the download fails: the refresh job tries again.
-    pub(super) fn subscription_update(
-        self: &Arc<Self>,
+    fn subscription_update(
+        self: Arc<Self>,
         body: &str,
         apply: FilterApply,
     ) -> Result<String, String> {
@@ -303,7 +312,8 @@ impl ControlDeps {
             .and_then(|value| value.as_bool())
             .ok_or_else(|| "`enabled` is required".to_string())?;
 
-        let mut download = enabled.then(|| self.claim_missing(url)).flatten();
+        let claim = || claim_missing(&self.runtime_cfg.load(), &self.filters.sources, url);
+        let mut download = enabled.then(claim).flatten();
         if apply == FilterApply::Wait {
             if let Some(claim) = download.take() {
                 let _ = self.filters.fetch(&claim, &self.filters.refresh_stop());
@@ -325,24 +335,7 @@ impl ControlDeps {
         ))
     }
 
-    fn claim_missing(&self, url: &str) -> Option<Claim> {
-        if !is_subscribed(&self.runtime_cfg.load(), url) {
-            return None;
-        }
-        let source = Source::blocklist(url);
-        let lists = &self.filters.sources;
-        lists.adopt(std::slice::from_ref(&source));
-        if lists.status(&source).saved.is_some() {
-            return None;
-        }
-        lists.claim(&source)
-    }
-
-    pub(super) fn subscription_refresh(
-        self: &Arc<Self>,
-        body: &str,
-        apply: FilterApply,
-    ) -> ApiResponse {
+    fn subscription_refresh(self: Arc<Self>, body: &str, apply: FilterApply) -> ApiResponse {
         let url = match refresh_target(body) {
             Ok(url) => url,
             Err(error) => return error_response("400 Bad Request", &error),
@@ -369,7 +362,7 @@ impl ControlDeps {
         }
     }
 
-    pub(super) fn job_refresh(self: &Arc<Self>) -> ApiResponse {
+    fn job_refresh(self: Arc<Self>) -> ApiResponse {
         let mut lists = sources::active(&self.runtime_cfg.load());
         lists.retain(|source| source.kind == Kind::Blocklist);
         let claims: Vec<Claim> = lists

@@ -23,7 +23,6 @@ impl RaftNode {
             to: peer.id,
             msg: Msg::AppendEntries {
                 term: self.current_term,
-                leader: self.id,
                 prev_log_index,
                 prev_log_term,
                 entries: self.batch_after(prev_log_index).cloned().collect(),
@@ -96,8 +95,8 @@ impl RaftNode {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_append(
         &mut self,
-        term: u64,
         leader: NodeId,
+        term: u64,
         prev_log_index: u64,
         prev_log_term: u64,
         entries: Vec<LogEntry>,

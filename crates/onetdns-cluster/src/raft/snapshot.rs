@@ -104,7 +104,6 @@ impl RaftNode {
             to: peer.id,
             msg: Msg::InstallSnapshot {
                 term: self.current_term,
-                leader: self.id,
                 last_included_index: snapshot.index,
                 last_included_term: snapshot.term,
                 offset,
@@ -118,8 +117,8 @@ impl RaftNode {
     /// Only at the expected offset, or mixed chunks could inject a chosen state.
     pub(super) fn handle_install_snapshot(
         &mut self,
-        term: u64,
         leader: NodeId,
+        term: u64,
         last_included_index: u64,
         last_included_term: u64,
         offset: u64,

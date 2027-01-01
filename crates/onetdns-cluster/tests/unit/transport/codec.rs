@@ -7,7 +7,6 @@ fn codec_roundtrip_all_variants() {
     let messages = vec![
         Msg::RequestVote {
             term: 7,
-            candidate: 3,
             last_log_index: 5,
             last_log_term: 6,
         },
@@ -17,7 +16,6 @@ fn codec_roundtrip_all_variants() {
         },
         Msg::PreVote {
             term: 8,
-            candidate: 2,
             last_log_index: 5,
             last_log_term: 6,
         },
@@ -27,7 +25,6 @@ fn codec_roundtrip_all_variants() {
         },
         Msg::AppendEntries {
             term: 9,
-            leader: 1,
             prev_log_index: 2,
             prev_log_term: 8,
             entries: vec![
@@ -48,7 +45,6 @@ fn codec_roundtrip_all_variants() {
         },
         Msg::InstallSnapshot {
             term: 10,
-            leader: 1,
             last_included_index: 4_096,
             last_included_term: 9,
             offset: 262_144,
@@ -82,14 +78,13 @@ fn decode_rejects_garbage_and_non_boolean_flags() {
 
     let mut invalid_done = encode_msg(&Msg::InstallSnapshot {
         term: 1,
-        leader: 1,
         last_included_index: 8,
         last_included_term: 1,
         offset: 0,
         data: b"state".to_vec(),
         done: true,
     });
-    invalid_done[1 + 8 * 5] = 2;
+    invalid_done[1 + 8 * 4] = 2;
     assert_eq!(decode_msg(&invalid_done), None);
 
     let mut invalid_installed = encode_msg(&Msg::InstallSnapshotResp {
@@ -105,7 +100,6 @@ fn decode_rejects_garbage_and_non_boolean_flags() {
 fn append(entries: Vec<LogEntry>) -> Msg {
     Msg::AppendEntries {
         term: 1,
-        leader: 1,
         prev_log_index: 0,
         prev_log_term: 0,
         entries,
@@ -138,7 +132,6 @@ fn a_full_append_is_the_longest_message() {
 
     let chunk = encode_msg(&Msg::InstallSnapshot {
         term: 1,
-        leader: 1,
         last_included_index: 8,
         last_included_term: 1,
         offset: 0,

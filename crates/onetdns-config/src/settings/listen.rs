@@ -7,7 +7,6 @@ use super::upstream::valid_upstream_spec;
 use crate::keys::Config;
 
 impl Config {
-    #[expect(clippy::too_many_lines)]
     pub(super) fn check_listen(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if !valid_doh_path(&self.doh_path) || !advertisable_doh_path(&self.doh_path) {
             return invalid(format!(
@@ -15,6 +14,22 @@ impl Config {
                 self.doh_path
             ));
         }
+        self.check_relays()?;
+        if !valid_dns_name(&self.dnscrypt_provider_name) {
+            return invalid(format!(
+                "dnscrypt_provider_name needs a valid DNS name such as 2.dnscrypt-cert.example.com: {:?}",
+                self.dnscrypt_provider_name
+            ));
+        }
+        self.check_ddr_name()?;
+        self.check_addresses(soft)?;
+        if !self.proxy_protocol_ports.is_empty() && self.proxy_protocol_trusted.is_empty() {
+            soft.push("With PROXY protocol ports set, also set the trusted proxy address ranges in `proxy_protocol_trusted`".into(),);
+        }
+        Ok(())
+    }
+
+    fn check_relays(&self) -> Result<(), ConfigError> {
         let served_over_http = [
             ("odoh_target", self.odoh_target),
             ("odoh_proxy_targets", !self.odoh_proxy_targets.is_empty()),
@@ -70,12 +85,26 @@ impl Config {
                 return invalid(format!("odoh_proxy_targets lists {target:?} twice"));
             }
         }
-        if !valid_dns_name(&self.dnscrypt_provider_name) {
+        Ok(())
+    }
+
+    fn check_ddr_name(&self) -> Result<(), ConfigError> {
+        if self.ddr_name.is_empty() {
+            return Ok(());
+        }
+        if !self.tls_enabled() {
+            return invalid("ddr_name is set but there is no encrypted listening address to announce; open at least one of listen_dot, listen_doh, listen_doq, or listen_doh3".into());
+        }
+        if !valid_dns_name(&self.ddr_name) {
             return invalid(format!(
-                "dnscrypt_provider_name needs a valid DNS name such as 2.dnscrypt-cert.example.com: {:?}",
-                self.dnscrypt_provider_name
+                "ddr_name '{}' is not a valid DNS name",
+                self.ddr_name
             ));
         }
+        Ok(())
+    }
+
+    fn check_addresses(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if self.listen.is_empty()
             && self.listen_dot.is_empty()
             && self.listen_doh.is_empty()
@@ -84,20 +113,6 @@ impl Config {
             && self.listen_dnscrypt.is_empty()
         {
             soft.push("There are no listening addresses, so no queries are received".into());
-        }
-
-        if !self.ddr_name.is_empty() {
-            if !self.tls_enabled() {
-                return Err(ConfigError::Invalid(
-                    "ddr_name is set but there is no encrypted listening address to announce; open at least one of listen_dot, listen_doh, listen_doq, or listen_doh3".into(),
-                ));
-            }
-            if !valid_dns_name(&self.ddr_name) {
-                return Err(ConfigError::Invalid(format!(
-                    "ddr_name '{}' is not a valid DNS name",
-                    self.ddr_name
-                )));
-            }
         }
 
         let (mut tcp_addrs, udp_addrs) = self.dns_listen_addrs();
@@ -118,10 +133,6 @@ impl Config {
         }
         if let Some(addr) = self.shared_dashboard_addr() {
             check_shared_dashboard(self, addr)?;
-        }
-
-        if !self.proxy_protocol_ports.is_empty() && self.proxy_protocol_trusted.is_empty() {
-            soft.push("With PROXY protocol ports set, also set the trusted proxy address ranges in `proxy_protocol_trusted`".into(),);
         }
         Ok(())
     }

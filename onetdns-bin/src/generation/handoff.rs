@@ -11,14 +11,13 @@ use onetdns_core::signal;
 use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_runtime::stream::StreamListener;
-use zeroize::Zeroizing;
 
 use super::GenerationJobs;
 use crate::config::{install_restart, RestartHook, StagedRestart};
 use crate::resolver::upstream::stats::{
     load_upstream_stats, observed_since, parse_upstream_stats, upstream_stats_json,
 };
-use crate::transport::{ListenerSet, TicketKeys, TlsSlots};
+use crate::transport::{listeners::ListenerSet, TicketKeys, TlsSlots};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod wire;
@@ -34,6 +33,20 @@ pub(crate) enum SocketRole {
     Control,
 }
 
+impl SocketRole {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            SocketRole::Do53 => "Plain DNS",
+            SocketRole::Dot => "DoT",
+            SocketRole::Doh => "DoH",
+            SocketRole::Doq => "DoQ",
+            SocketRole::Doh3 => "DoH3",
+            SocketRole::Dnscrypt => "DNSCrypt",
+            SocketRole::Control => "dashboard",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ListeningSocket {
     Udp(UdpSocket),
@@ -44,7 +57,6 @@ pub(crate) enum ListeningSocket {
 #[derive(Default)]
 pub(crate) struct SocketPool {
     entries: Vec<(SocketRole, SocketAddr, ListeningSocket)>,
-    dnscrypt_keys: Vec<(SocketAddr, Zeroizing<[u8; 32]>)>,
     tickets: TicketKeys,
 }
 
@@ -58,18 +70,6 @@ impl std::fmt::Debug for SocketPool {
 }
 
 impl SocketPool {
-    pub(crate) fn put_dnscrypt_key(&mut self, addr: SocketAddr, secret: Zeroizing<[u8; 32]>) {
-        self.dnscrypt_keys.push((addr, secret));
-    }
-
-    pub(crate) fn take_dnscrypt_key(&mut self, addr: SocketAddr) -> Option<Zeroizing<[u8; 32]>> {
-        let at = self
-            .dnscrypt_keys
-            .iter()
-            .position(|(bound, _)| *bound == addr)?;
-        Some(self.dnscrypt_keys.swap_remove(at).1)
-    }
-
     pub(crate) fn put_ticket_keys(&mut self, keys: TicketKeys) {
         self.tickets = keys;
     }
@@ -441,7 +441,6 @@ fn restarted(slot: &RestartSlot, cfg: &Config) -> bool {
 pub(crate) struct Handoff {
     pub(crate) listeners: Arc<ListenerSet>,
     pub(crate) listeners_slot: RestartSlot,
-    pub(crate) registry: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     pub(crate) exclusive: Exclusive,
     pub(crate) recorder: Recorder,
     pub(crate) stats: Stats,
@@ -693,7 +692,6 @@ impl Handoff {
 
     fn take_back(&self, kept: SocketPool, cfg: &Config) {
         let closed = self.listeners.take_all();
-        self.registry.lock_recover().clear();
         self.listeners.adopt(kept);
         if let Err(error) = run_restart(&self.listeners_slot, cfg) {
             onetdns_core::error!(event = "handoff.listeners_not_restored", %error, "Could not reopen every listening address after the handoff failed");

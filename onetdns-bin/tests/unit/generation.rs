@@ -745,6 +745,21 @@ fn recursion_shows_no_forwarding_counts() {
 }
 
 #[test]
+fn a_change_wakes_idle_loops_to_let_go_of_what_it_replaced() {
+    let forwarding = rebinding_config("upstreams = [\"192.0.2.53\"]\n");
+    let handler = QueryHandler::build(forwarding.clone());
+    let (listeners, ran) = ListenerSet::idle();
+    handler.listeners().set(&listeners);
+    assert!(!ran(), "할 일이 없는 루프가 돌았습니다");
+    let next = Config {
+        upstream_concurrency: forwarding.upstream_concurrency + 1,
+        ..forwarding
+    };
+    assert_eq!(handler.apply(&next, |_| Ok(())), Ok(true));
+    crate::testing::wait_until("쉬는 루프를 깨우지 않았습니다", ran);
+}
+
+#[test]
 fn a_forwarder_built_again_keeps_counting_its_upstreams() {
     let forwarding = rebinding_config("upstreams = [\"192.0.2.53\"]\n");
     let handler = QueryHandler::build(forwarding.clone());

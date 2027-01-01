@@ -5,6 +5,7 @@ use crate::config::edit::{
     add_client_id, client_block_from_json, remove_client_block, remove_client_id,
     replace_client_mac, update_client_disable,
 };
+use onetdns_control::controls::Clients;
 use onetdns_control::FilterApply;
 use onetdns_core::canonical_client_id;
 use onetdns_core::mac::{names_device, parse_mac, MacText};
@@ -37,8 +38,8 @@ fn write_clients(
     write!(out, "{clients}")
 }
 
-impl ControlDeps {
-    pub(super) fn clients_list(&self, out: &mut dyn Write) -> fmt::Result {
+impl Clients for ControlDeps {
+    fn clients_list(&self, out: &mut dyn Write) -> fmt::Result {
         let snapshot = self.runtime_cfg.load();
         let pool = self.dhcp_slot.lock_recover().clone();
         let rotations = pool.map_or_else(Vec::new, |pool| {
@@ -51,7 +52,7 @@ impl ControlDeps {
         write_clients(&snapshot, &rotations, out)
     }
 
-    pub(super) fn client_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
+    fn client_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let (block, name) = client_block_from_json(body)?;
         let result = self.edit_config_with(apply, |text| {
             let cfg = onetdns_config::Config::from_toml_str(text).map_err(|e| e.to_string())?;
@@ -72,7 +73,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn client_remove(&self, name: &str, apply: FilterApply) -> Result<String, String> {
+    fn client_remove(&self, name: &str, apply: FilterApply) -> Result<String, String> {
         let name = name.trim().to_string();
         if name.is_empty() {
             return Err("`name` is required".to_string());
@@ -87,7 +88,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn client_update(&self, body: &str, apply: FilterApply) -> Result<String, String> {
+    fn client_update(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let change = ClientChange::parse(body)?;
         let result = self.edit_config_with(apply, |text| change.apply(text))?;
         Ok(format!(
@@ -99,11 +100,7 @@ impl ControlDeps {
     }
 
     /// The only answer that shows the token.
-    pub(super) fn client_token_issue(
-        &self,
-        name: &str,
-        apply: FilterApply,
-    ) -> Result<String, String> {
+    fn client_token_issue(&self, name: &str, apply: FilterApply) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("`name` is required".to_string());
@@ -126,11 +123,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn client_token_revoke(
-        &self,
-        id: &str,
-        apply: FilterApply,
-    ) -> Result<String, String> {
+    fn client_token_revoke(&self, id: &str, apply: FilterApply) -> Result<String, String> {
         let id = canonical_client_id(id);
         if !is_token_identity(&id) {
             return Err(

@@ -4,7 +4,8 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{tcp_udp_pair, udp_server};
 use onetdns_dnscrypt::relay;
 use onetdns_proto::Message;
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
 
 fn server(
     handler: &Arc<NativeServer>,
@@ -41,15 +42,16 @@ fn listen_udp(
 #[test]
 fn the_provider_key_survives_a_restart() {
     let dir = ScratchDir::new();
-    let config_path = Some(dir.join(crate::CONFIG_FILE_NAME));
+    let config_path = dir.join(crate::CONFIG_FILE_NAME);
+    let config_path = Some(config_path.as_path());
     let cfg = Config::default();
 
-    let first = load_or_create_provider(&cfg, &config_path, 86_400).unwrap();
-    let key_path = provider_key_path(&config_path).unwrap();
+    let first = load_or_create_provider(&cfg, config_path, 86_400).unwrap();
+    let key_path = provider_key_path(config_path).unwrap();
     let persisted = zeroize::Zeroizing::new(std::fs::read_to_string(&key_path).unwrap());
     assert_eq!(persisted.len(), 64, "개인키 파일은 정확한 32바이트 hex");
 
-    let restored = load_or_create_provider(&cfg, &config_path, 86_400).unwrap();
+    let restored = load_or_create_provider(&cfg, config_path, 86_400).unwrap();
     assert_eq!(restored.provider_public_key(), first.provider_public_key());
 }
 
@@ -98,19 +100,55 @@ fn the_relay_reaches_only_public_servers_on_allowed_ports() {
 }
 
 fn native_handler(acl: onetdns_security::IpAcl, upstream: SocketAddr) -> Arc<NativeServer> {
-    Arc::new(
-        NativeServer::over(
-            Arc::new(onetdns_core::SnapshotCell::from_pointee(
-                onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain),
-            )),
-            crate::native::Base::from(onetdns_forward::Forwarder::new(
-                vec![upstream],
-                Duration::from_secs(1),
-            )),
-            60,
-        )
-        .behind(acl),
-    )
+    Arc::new(crate::testing::handler_over(upstream).behind(acl))
+}
+
+#[test]
+fn a_stopped_listener_answers_what_it_took_and_ends_its_renewal() {
+    let provider = testing::provider();
+    let open = |upstream| {
+        let server = Server {
+            provider: provider.clone(),
+            handler: native_handler(onetdns_security::IpAcl::allow_all(), upstream),
+            relay: None,
+        };
+        let addr = onetdns_core::test_sockets::free_addr();
+        let listener = Listener::open(&ListenerSet::default(), server, addr, 1).unwrap();
+        (addr, listener)
+    };
+    for transport in [Transport::Do53Udp, Transport::Do53Tcp] {
+        let (upstream, asked, release) = crate::testing::held_upstream([192, 0, 2, 1].into());
+        let (addr, mut listener) = open(upstream);
+        let renewal = listener.renew_certificate().unwrap();
+        let (packet, _) = testing::sealer(&provider).seal(&testing::query("slow.test"), 256);
+        let _asking: Box<dyn std::any::Any> = if transport == Transport::Do53Udp {
+            let udp = onetdns_core::udp::connect(addr).unwrap();
+            udp.send(&packet).unwrap();
+            Box::new(udp)
+        } else {
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            let length = u16::try_from(packet.len()).unwrap().to_be_bytes();
+            tcp.write_all(&[&length[..], &packet].concat()).unwrap();
+            Box::new(tcp)
+        };
+        asked.recv_timeout(crate::testing::WAIT).unwrap();
+        listeners::Listener::stop_reading(&mut listener);
+        assert!(!listeners::Listener::drained(&listener), "{transport:?}");
+        release.send(()).unwrap();
+        crate::testing::wait_until("답을 마친 리스너가 비어야 합니다", || {
+            listeners::Listener::drained(&listener)
+        });
+        crate::testing::wait_until("갱신 작업이 끝나야 합니다", || {
+            renewal.is_finished()
+        });
+    }
+    let (_, listener) = open(([127, 0, 0, 1], 9).into());
+    let renewal = listener.renew_certificate().unwrap();
+    drop(listener);
+    crate::testing::wait_until(
+        "닫은 리스너의 갱신 작업이 끝나야 합니다",
+        || renewal.is_finished(),
+    );
 }
 
 fn many_answers_upstream(answers: u8) -> SocketAddr {

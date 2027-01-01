@@ -14,6 +14,7 @@ use onetdns_core::signal::Signal;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use crate::resolver::upstream::stats::upstreams_in_use;
+use crate::transport::listeners::ListenerSlot;
 
 const TICK: Duration = Duration::from_millis(200);
 
@@ -28,7 +29,7 @@ static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(crate) struct Generation {
     pub(crate) cfg: Arc<SnapshotCell<Config>>,
     pub(crate) ready: Arc<AtomicBool>,
-    pub(crate) listeners: Arc<Mutex<Vec<(&'static str, String, String)>>>,
+    pub(crate) listeners: ListenerSlot,
     pub(crate) forward: crate::native::ForwardSlot,
 }
 
@@ -473,7 +474,7 @@ impl Feed {
         let generation = self.generation.lock_recover().clone();
         let (serving, dashboard, listeners, upstreams) = match &generation {
             Some(generation) => {
-                let cfg = generation.cfg.load();
+                let (cfg, open) = (generation.cfg.load(), generation.listeners.open_addresses());
                 (
                     generation.ready.load(Ordering::Acquire).then_some((
                         match cfg.mode {
@@ -487,11 +488,8 @@ impl Feed {
                         },
                     )),
                     dashboard_url(&cfg),
-                    generation
-                        .listeners
-                        .lock_recover()
-                        .iter()
-                        .map(|(kind, _, bound)| (*kind, bound.clone()))
+                    open.iter()
+                        .map(|open| (open.transport.name(), open.bound.to_string()))
                         .collect(),
                     upstreams_in_use(&generation.forward, cfg.backend).unwrap_or_default(),
                 )

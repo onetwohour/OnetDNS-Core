@@ -96,6 +96,16 @@ fn measure_list(list: &str, misses: &str, cl: &ClientInfo) {
     }
 }
 
+fn blocking(rules: &str) -> BlockEngine {
+    build_from_str(rules, "", BlockResponse::NxDomain)
+}
+
+fn rpz(zone: &str) -> BlockEngine {
+    let mut parts = EngineParts::default();
+    parse_rpz_text(zone, &mut parts);
+    BlockEngine::new(parts, BlockResponse::NxDomain)
+}
+
 fn measure_conditions(names: &[Name], cl: &ClientInfo) {
     let kinds: [(&str, fn(usize) -> String); 2] = [
         ("$dnstype 유형 집합", |i| {
@@ -108,13 +118,95 @@ fn measure_conditions(names: &[Name], cl: &ClientInfo) {
     for (kind, rule) in kinds {
         for n in [1, 1_000] {
             let rules: String = (0..n).map(rule).collect();
-            let engine = build_from_str(&rules, "", BlockResponse::NxDomain);
+            let engine = blocking(&rules);
             measure(&format!("verdict({n} {kind})"), &engine, names, cl);
         }
     }
 }
 
-#[expect(clippy::too_many_lines)]
+fn measure_rules(names: &[Name], cl: &ClientInfo) {
+    for (label, domains, regexes) in [
+        ("100k 서픽스", 100_000, false),
+        ("32 정규식", 0, true),
+        ("100k 서픽스 + 32 정규식", 100_000, true),
+    ] {
+        let engine = blocking(&make_block_text(domains, regexes));
+        measure(&format!("verdict({label})"), &engine, names, cl);
+    }
+    for n in [0, 10_000] {
+        let exceptions: String = (0..n)
+            .map(|i| format!("@@||ex{i}.example^$dnsrewrite\n"))
+            .collect();
+        let rules = make_block_text(1_000, false);
+        let engine = build_from_str(&rules, &exceptions, BlockResponse::NxDomain);
+        let label = format!("verdict({n} $dnsrewrite 예외)");
+        measure(&label, &engine, names, cl);
+    }
+}
+
+fn measure_rpz(cl: &ClientInfo) {
+    let asked = Name::from_str("www.site.example.").unwrap();
+    let servers = [
+        Name::from_str("a.ns7.bad.example.").unwrap(),
+        Name::from_str("ns1.provider.example.net.").unwrap(),
+    ];
+    let answer: [std::net::IpAddr; 1] = ["192.0.2.1".parse().unwrap()];
+    for n in [1_000, 100_000] {
+        let triggers = (0..n).map(|i| format!("*.ns{i}.bad.example.rpz-nsdname CNAME .\n"));
+        let engine = rpz(&triggers.collect::<String>());
+        time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
+            black_box(engine.rpz_ns_verdict(&asked, black_box(&servers), [], answer));
+        });
+    }
+
+    let n = 100_000;
+    let triggers = (0..n).map(|i| format!("d{i}.rpz.test CNAME .\n*.w{i}.rpz.test CNAME .\n"));
+    let engine = rpz(&triggers.collect::<String>());
+    for (case, name) in [
+        ("owner", format!("d{}.rpz.test.", n / 2)),
+        ("under *.", format!("a.w{}.rpz.test.", n / 3)),
+        ("miss", "miss.example.test.".to_string()),
+    ] {
+        let name = [Name::from_str(&name).unwrap()];
+        measure(&format!("verdict(RPZ {n}, {case})"), &engine, &name, cl);
+    }
+}
+
+fn measure_clients(name: &Name) {
+    for n in [1_000, 100_000] {
+        let address = |i: u32| std::net::Ipv4Addr::from(0x0a00_0000 + i);
+        let policies = (0..n).map(|i| {
+            let net = format!("{}/32", address(i)).parse().unwrap();
+            ClientPolicy::new(vec![net], &[], &[], false)
+        });
+        let engine = blocking(&make_block_text(1_000, false)).with_clients(policies.collect());
+        let last = ClientInfo {
+            source_ip: address(n - 1).into(),
+            ..client()
+        };
+        let label = format!("verdict({n} 클라이언트 정책)");
+        measure(&label, &engine, std::slice::from_ref(name), &last);
+    }
+}
+
+/// The names share one suffix, so the automaton is far smaller than for a real list.
+fn measure_sizes(cl: &ClientInfo) {
+    for n in [100_000, 500_000, 1_000_000] {
+        let rules: String = (0..n).map(|i| format!("||d{i:06}.block.test^\n")).collect();
+        let started = Instant::now();
+        let engine = blocking(&rules);
+        println!("build({n}): {:?}", started.elapsed());
+        for (case, name) in [
+            ("hit", format!("d{:06}.block.test.", n / 2)),
+            ("miss", "miss.example.test.".to_string()),
+            ("parent hit", format!("sub.d{:06}.block.test.", n / 3)),
+        ] {
+            let name = [Name::from_str(&name).unwrap()];
+            measure(&format!("verdict({n}, {case})"), &engine, &name, cl);
+        }
+    }
+}
+
 fn main() {
     let cl = client();
     let args: Vec<String> = std::env::args()
@@ -125,8 +217,7 @@ fn main() {
         measure_list(list, misses, &cl);
         return;
     }
-
-    let names: Vec<Name> = [
+    let names = [
         "ads5.tracker5.example.",
         "deep.sub.domain.ads9.tracker9.example.",
         "www.google.com.",
@@ -134,107 +225,10 @@ fn main() {
         "pixel7tracking.cdn.net.",
         "safe.normal-site.com.",
     ]
-    .iter()
-    .map(|s| Name::from_str(s).unwrap())
-    .collect();
-
-    let domains = build_from_str(
-        &make_block_text(100_000, false),
-        "",
-        BlockResponse::NxDomain,
-    );
-    let regexes = build_from_str(&make_block_text(0, true), "", BlockResponse::NxDomain);
-    let combined = build_from_str(&make_block_text(100_000, true), "", BlockResponse::NxDomain);
-
-    measure("verdict(100k 서픽스)", &domains, &names, &cl);
-    measure("verdict(32 정규식)", &regexes, &names, &cl);
-    measure("verdict(100k 서픽스 + 32 정규식)", &combined, &names, &cl);
+    .map(|name| Name::from_str(name).unwrap());
+    measure_rules(&names, &cl);
     measure_conditions(&names, &cl);
-
-    for n in [0usize, 10_000] {
-        let exceptions: String = (0..n)
-            .map(|i| format!("@@||ex{i}.example^$dnsrewrite\n"))
-            .collect();
-        let engine = build_from_str(
-            &make_block_text(1_000, false),
-            &exceptions,
-            BlockResponse::NxDomain,
-        );
-        measure(
-            &format!("verdict({n} $dnsrewrite 예외)"),
-            &engine,
-            &names,
-            &cl,
-        );
-    }
-
-    let asked = Name::from_str("www.site.example.").unwrap();
-    let servers = [
-        Name::from_str("a.ns7.bad.example.").unwrap(),
-        Name::from_str("ns1.provider.example.net.").unwrap(),
-    ];
-    let answer: [std::net::IpAddr; 1] = ["192.0.2.1".parse().unwrap()];
-    for n in [1_000usize, 100_000] {
-        let triggers = (0..n).map(|i| format!("*.ns{i}.bad.example.rpz-nsdname CNAME .\n"));
-        let mut parts = EngineParts::default();
-        parse_rpz_text(&triggers.collect::<String>(), &mut parts);
-        let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
-        time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
-            black_box(engine.rpz_ns_verdict(&asked, black_box(&servers), [], answer));
-        });
-    }
-
-    let n = 100_000;
-    let zone: String = (0..n)
-        .map(|i| format!("d{i}.rpz.test CNAME .\n*.w{i}.rpz.test CNAME .\n"))
-        .collect();
-    let mut parts = EngineParts::default();
-    parse_rpz_text(&zone, &mut parts);
-    let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
-    for (case, name) in [
-        ("owner", format!("d{}.rpz.test.", n / 2)),
-        ("under *.", format!("a.w{}.rpz.test.", n / 3)),
-        ("miss", "miss.example.test.".to_string()),
-    ] {
-        let name = [Name::from_str(&name).unwrap()];
-        measure(&format!("verdict(RPZ {n}, {case})"), &engine, &name, &cl);
-    }
-
-    for n in [1_000u32, 100_000] {
-        let address = |i: u32| std::net::Ipv4Addr::from(0x0a00_0000 + i);
-        let policies = (0..n)
-            .map(|i| {
-                let net = format!("{}/32", address(i)).parse().unwrap();
-                ClientPolicy::new(vec![net], &[], &[], false)
-            })
-            .collect();
-        let engine = build_from_str(&make_block_text(1_000, false), "", BlockResponse::NxDomain)
-            .with_clients(policies);
-        let last = ClientInfo {
-            source_ip: address(n - 1).into(),
-            ..client()
-        };
-        measure(
-            &format!("verdict({n} 클라이언트 정책)"),
-            &engine,
-            &names[2..3],
-            &last,
-        );
-    }
-
-    // The names share one suffix, so the automaton is far smaller than for a real list.
-    for n in [100_000usize, 500_000, 1_000_000] {
-        let text: String = (0..n).map(|i| format!("||d{i:06}.block.test^\n")).collect();
-        let started = Instant::now();
-        let engine = build_from_str(&text, "", BlockResponse::NxDomain);
-        println!("build({n}): {:?}", started.elapsed());
-        for (case, name) in [
-            ("hit", format!("d{:06}.block.test.", n / 2)),
-            ("miss", "miss.example.test.".to_string()),
-            ("parent hit", format!("sub.d{:06}.block.test.", n / 3)),
-        ] {
-            let name = [Name::from_str(&name).unwrap()];
-            measure(&format!("verdict({n}, {case})"), &engine, &name, &cl);
-        }
-    }
+    measure_rpz(&cl);
+    measure_clients(&names[2]);
+    measure_sizes(&cl);
 }

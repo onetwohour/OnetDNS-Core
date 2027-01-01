@@ -23,8 +23,6 @@ pub struct LongPacket<'a> {
     pub pn: u64,
     pub payload: &'a [u8],
     pub reserved_bits: u8,
-
-    pub consumed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +241,6 @@ pub fn unprotect_long<'a>(
         pn,
         payload: &pkt[payload],
         reserved_bits: reserved_bits(first),
-        consumed: header.end,
     })
 }
 

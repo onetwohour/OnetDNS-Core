@@ -2,7 +2,7 @@ use super::frame::MAX_MESSAGE;
 use crate::raft::bytes::{put_bytes, put_entries, put_u64, Reader, ENTRY_HEADER_LEN};
 use crate::raft::Msg;
 
-const APPEND_FIELDS: usize = 1 + 8 * 5 + 4;
+const APPEND_FIELDS: usize = 1 + 8 * 4 + 4;
 
 pub(crate) const PART_BYTES: usize = MAX_MESSAGE - APPEND_FIELDS - ENTRY_HEADER_LEN;
 
@@ -11,13 +11,11 @@ pub fn encode_msg(message: &Msg) -> Vec<u8> {
     match message {
         Msg::RequestVote {
             term,
-            candidate,
             last_log_index,
             last_log_term,
         }
         | Msg::PreVote {
             term,
-            candidate,
             last_log_index,
             last_log_term,
         } => {
@@ -26,7 +24,7 @@ pub fn encode_msg(message: &Msg) -> Vec<u8> {
             } else {
                 1
             });
-            for value in [term, candidate, last_log_index, last_log_term] {
+            for value in [term, last_log_index, last_log_term] {
                 put_u64(&mut out, *value);
             }
         }
@@ -41,14 +39,13 @@ pub fn encode_msg(message: &Msg) -> Vec<u8> {
         }
         Msg::AppendEntries {
             term,
-            leader,
             prev_log_index,
             prev_log_term,
             entries,
             leader_commit,
         } => {
             out.push(3);
-            for value in [term, leader, prev_log_index, prev_log_term, leader_commit] {
+            for value in [term, prev_log_index, prev_log_term, leader_commit] {
                 put_u64(&mut out, *value);
             }
             put_entries(&mut out, entries);
@@ -69,7 +66,6 @@ pub fn encode_msg(message: &Msg) -> Vec<u8> {
         }
         Msg::InstallSnapshot {
             term,
-            leader,
             last_included_index,
             last_included_term,
             offset,
@@ -77,13 +73,7 @@ pub fn encode_msg(message: &Msg) -> Vec<u8> {
             done,
         } => {
             out.push(5);
-            for value in [
-                term,
-                leader,
-                last_included_index,
-                last_included_term,
-                offset,
-            ] {
+            for value in [term, last_included_index, last_included_term, offset] {
                 put_u64(&mut out, *value);
             }
             out.push(u8::from(*done));
@@ -111,13 +101,11 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
     let message = match body.u8()? {
         1 => Msg::RequestVote {
             term: body.u64()?,
-            candidate: body.u64()?,
             last_log_index: body.u64()?,
             last_log_term: body.u64()?,
         },
         7 => Msg::PreVote {
             term: body.u64()?,
-            candidate: body.u64()?,
             last_log_index: body.u64()?,
             last_log_term: body.u64()?,
         },
@@ -131,13 +119,11 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
         },
         3 => {
             let term = body.u64()?;
-            let leader = body.u64()?;
             let prev_log_index = body.u64()?;
             let prev_log_term = body.u64()?;
             let leader_commit = body.u64()?;
             Msg::AppendEntries {
                 term,
-                leader,
                 prev_log_index,
                 prev_log_term,
                 entries: body.entries()?,
@@ -153,7 +139,6 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
         },
         5 => Msg::InstallSnapshot {
             term: body.u64()?,
-            leader: body.u64()?,
             last_included_index: body.u64()?,
             last_included_term: body.u64()?,
             offset: body.u64()?,

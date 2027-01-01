@@ -49,7 +49,6 @@ fn user_snippet(login: &str, hash: &str) -> String {
     format!("[[users]]\nname = {name}\npassword_hash = \"{hash}\"\nrole = \"admin\"\n")
 }
 
-#[expect(clippy::too_many_lines)]
 pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     let cfg = Config::load_or_default(config.as_deref())?;
     service_catalog::load_cache(
@@ -68,12 +67,6 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
         BackendKind::Recurse => "resolve recursively",
         BackendKind::Split => "split by domain",
     };
-    let cookie_label = match cfg.cookies {
-        CookieMode::Off => "off",
-        CookieMode::Lenient => "only for clients that support it",
-        CookieMode::Strict => "required for every client",
-    };
-
     match &config {
         Some(path) => {
             println!("The configuration file is valid.");
@@ -83,6 +76,19 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     }
     println!("  Mode: {mode_label}");
     println!("  Query resolution: {backend_label}");
+    print_listeners(&cfg);
+    print_limits(&cfg);
+    let features = additional_features(&cfg);
+    if !features.is_empty() {
+        println!("  Additional features: {}", features.join(", "));
+    }
+    for warning in cfg.open_resolver_warnings().iter().chain(&cfg.advisories()) {
+        println!("  Warning: {warning}");
+    }
+    Ok(())
+}
+
+fn print_listeners(cfg: &Config) {
     println!("  Plain DNS listening addresses: {:?}", cfg.listen);
     if cfg.tls_enabled() {
         println!(
@@ -100,6 +106,15 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     if !cfg.listen_dnscrypt.is_empty() {
         println!("  DNSCrypt listening addresses: {:?}", cfg.listen_dnscrypt);
     }
+    if let Some(address) = cfg.control_listen {
+        println!("  Dashboard listening address: {address}");
+    }
+    if let Some(address) = cfg.control_listen_https {
+        println!("  Dashboard HTTPS listening address: {address}");
+    }
+}
+
+fn print_limits(cfg: &Config) {
     println!(
         "  Access control: {} allowed ranges, {} denied ranges, {} silently dropped ranges",
         cfg.acl_allow.len(),
@@ -108,7 +123,7 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     );
     println!(
         "  Clients that match no access rule: {}",
-        unlisted_client_policy(&cfg)
+        unlisted_client_policy(cfg)
     );
     // 0 means off; shown as 0 it would read as blocking everything.
     if cfg.rate_limit_per_sec == 0 {
@@ -127,7 +142,12 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
             cfg.subnet_rrl_per_sec
         );
     }
-    println!("  DNS cookies: {cookie_label}");
+    let cookies = match cfg.cookies {
+        CookieMode::Off => "off",
+        CookieMode::Lenient => "only for clients that support it",
+        CookieMode::Strict => "required for every client",
+    };
+    println!("  DNS cookies: {cookies}");
     let inflight = if cfg.max_inflight == 0 {
         "unlimited".to_string()
     } else {
@@ -137,13 +157,9 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
         "  Resources: cache entries {}, concurrent queries {inflight}, query timeout {} s",
         cfg.cache_size, cfg.query_timeout_secs
     );
-    if let Some(c) = cfg.control_listen {
-        println!("  Dashboard listening address: {c}");
-    }
-    if let Some(c) = cfg.control_listen_https {
-        println!("  Dashboard HTTPS listening address: {c}");
-    }
+}
 
+fn additional_features(cfg: &Config) -> Vec<String> {
     let mut ext: Vec<String> = Vec::new();
     if cfg.block_response == BlockResponseKind::Custom {
         ext.push("custom address for blocked responses".into());
@@ -151,19 +167,17 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     if cfg.block_aaaa {
         ext.push("AAAA responses disabled".into());
     }
-    ext.extend(upstream_summary(&cfg));
+    ext.extend(upstream_summary(cfg));
     if !cfg.fallback_upstreams.is_empty() {
         ext.push("fallback upstream DNS servers".into());
     }
     if let Some(proxy) = cfg.upstream_proxy {
         ext.push(format!("upstream DNS servers through socks5://{proxy}"));
     }
-    if cfg.ecs_mode != EcsMode::Off {
-        ext.push(match cfg.ecs_mode {
-            EcsMode::Off => unreachable!(),
-            EcsMode::Strip => "remove client subnet".into(),
-            EcsMode::Send => "send client subnet".into(),
-        });
+    match cfg.ecs_mode {
+        EcsMode::Off => {}
+        EcsMode::Strip => ext.push("remove client subnet".into()),
+        EcsMode::Send => ext.push("send client subnet".into()),
     }
     if !cfg.stub_zones.is_empty() {
         ext.push(format!(
@@ -202,13 +216,7 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     if cfg.matches_by_mac() {
         ext.push("MAC-based client identification".into());
     }
-    if !ext.is_empty() {
-        println!("  Additional features: {}", ext.join(", "));
-    }
-    for warning in cfg.open_resolver_warnings().iter().chain(&cfg.advisories()) {
-        println!("  Warning: {warning}");
-    }
-    Ok(())
+    ext
 }
 
 fn upstream_summary(cfg: &Config) -> Option<String> {

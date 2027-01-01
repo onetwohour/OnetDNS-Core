@@ -3,6 +3,7 @@ use crate::config::{
     config_changed_keys, config_status_json, normalize_config_for_comparison, saved_config_etag,
     service_restart_keys, write_saved_config, ConfigApplyMode, SavedText,
 };
+use onetdns_control::controls::Settings;
 use onetdns_control::FilterApply;
 use onetdns_core::json::{Field, Json};
 
@@ -11,8 +12,8 @@ use crate::config::edit::{
     validate_config_patch_values,
 };
 
-impl ControlDeps {
-    pub(super) fn config_validate(&self, toml: &str) -> Result<(), String> {
+impl Settings for ControlDeps {
+    fn config_validate(&self, toml: &str) -> Result<(), String> {
         let startup = self.cfg_text.clone().unwrap_or_default();
         let current = current_config_text(self.config_path.as_deref(), &startup)?;
         let merged = merge_config_snippet(&current, toml)?;
@@ -21,14 +22,14 @@ impl ControlDeps {
         crate::zones::check_zone_files(&cfg)
     }
 
-    pub(super) fn config_diff(&self, proposed: &str) -> Result<String, String> {
+    fn config_diff(&self, proposed: &str) -> Result<String, String> {
         let startup = self.cfg_text.clone().unwrap_or_default();
         let current = current_config_text(self.config_path.as_deref(), &startup)?;
         let proposed = merge_config_snippet(&current, proposed)?;
         change_report(&self.runtime_cfg.load(), &current, &proposed)
     }
 
-    pub(super) fn config_set_diff(&self, body: &str) -> Result<String, String> {
+    fn config_set_diff(&self, body: &str) -> Result<String, String> {
         let startup = self.cfg_text.clone().unwrap_or_default();
         let pairs = config_patch(body)?;
         let current = current_config_text(self.config_path.as_deref(), &startup)?;
@@ -36,7 +37,7 @@ impl ControlDeps {
         change_report(&self.runtime_cfg.load(), &current, &proposed)
     }
 
-    pub(super) fn config_apply(&self, toml: &str) -> Result<String, String> {
+    fn config_apply(&self, toml: &str) -> Result<String, String> {
         let result = self.edit_config(|text| merge_config_snippet(text, toml))?;
         onetdns_core::info!(
             event = "config.patch_applied",
@@ -48,7 +49,7 @@ impl ControlDeps {
         Ok(format!("{{\"applied\":true,{}}}", result.json_fields()))
     }
 
-    pub(super) fn config_set(&self, body: &str, apply: FilterApply) -> Result<String, String> {
+    fn config_set(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let pairs = config_patch(body)?;
         let result = self.edit_config_with(apply, |text| apply_config_patch(text, &pairs))?;
         let keys: Vec<&str> = pairs.iter().map(|(key, _)| &**key).collect();
@@ -66,7 +67,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn config_schema(&self, out: &mut dyn Write) -> fmt::Result {
+    fn config_schema(&self, out: &mut dyn Write) -> fmt::Result {
         let keys = || onetdns_config::KEYS.iter().map(|key| key.name);
         write!(
             out,
@@ -78,7 +79,7 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn config_rollback(&self) -> Result<String, String> {
+    fn config_rollback(&self) -> Result<String, String> {
         let snapshot = self.config_prev.lock_recover().clone();
         let Some(text) = snapshot else {
             return Err("There is no previous configuration to restore".to_string());
@@ -93,19 +94,19 @@ impl ControlDeps {
         Ok(format!("{{\"rolled_back\":true,{}}}", result.json_fields()))
     }
 
-    pub(super) fn config_desired(&self, out: &mut dyn Write) -> Option<String> {
+    fn config_desired(&self, out: &mut dyn Write) -> Option<String> {
         write_saved_config(self.config_path.as_deref(), &self.runtime_cfg.load(), out)
     }
 
-    pub(super) fn config_etag(&self) -> Option<String> {
+    fn config_etag(&self) -> Option<String> {
         saved_config_etag(self.config_path.as_deref())
     }
 
-    pub(super) fn config_effective(&self, out: &mut dyn Write) -> fmt::Result {
+    fn config_effective(&self, out: &mut dyn Write) -> fmt::Result {
         write!(out, "{}", self.runtime_cfg.load().effective_json())
     }
 
-    pub(super) fn config_status(&self) -> String {
+    fn config_status(&self) -> String {
         let file = self.config_path.as_deref();
         config_status_json(
             file,
@@ -116,7 +117,7 @@ impl ControlDeps {
     }
 
     /// The certificate files can be renewed without a change to any key.
-    pub(super) fn config_reload(&self) -> Result<String, String> {
+    fn config_reload(&self) -> Result<String, String> {
         let mut result = self.edit_config(|text| Ok(text.to_string()))?;
         let slots = self.tls_slot_handle.lock_recover().clone();
         if let Some(slots) = slots.filter(|_| result.mode == ConfigApplyMode::NoChange) {
@@ -139,6 +140,10 @@ impl ControlDeps {
             result.mode != ConfigApplyMode::NoChange,
             result.json_fields()
         ))
+    }
+
+    fn config_parse_memory(&self, fragment: &str) -> usize {
+        onetdns_config::toml::memory_bound(fragment)
     }
 }
 

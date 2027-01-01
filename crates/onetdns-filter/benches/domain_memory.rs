@@ -1,13 +1,13 @@
 //! `cargo bench -p onetdns-filter --bench domain_memory -- [LIST FILE]...`
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::System;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::hint::black_box;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_alloc::{held, peak, Counting};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{BlockResponse, ClientInfo, FilterVerdict, Transport};
 use onetdns_filter::{
@@ -15,35 +15,8 @@ use onetdns_filter::{
 };
 use onetdns_proto::{Name, RecordType};
 
-struct Tracking;
-
-static HELD: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: every allocation is passed to the system allocator.
-unsafe impl GlobalAlloc for Tracking {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let held = HELD.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-        PEAK.fetch_max(held, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(at, layout) };
-        HELD.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    /// Counted in place, as Linux moves the pages of a large block.
-    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let held = HELD.fetch_add(size, Ordering::Relaxed) + size - layout.size();
-        PEAK.fetch_max(held, Ordering::Relaxed);
-        HELD.fetch_sub(layout.size(), Ordering::Relaxed);
-        unsafe { System.realloc(at, layout, size) }
-    }
-}
-
 #[global_allocator]
-static TRACKING: Tracking = Tracking;
+static ALLOCATOR: Counting<System> = Counting(System);
 
 /// The most memory that was resident since the last call, where Linux tells it.
 fn resident() -> Option<usize> {
@@ -56,22 +29,23 @@ fn resident() -> Option<usize> {
 }
 
 fn measured<T>(what: &str, run: impl FnOnce() -> T) -> T {
-    let before = HELD.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
+    let (before, mut result, mut took) = (held(), None, Duration::ZERO);
     resident();
-    let started = Instant::now();
-    let result = run();
-    let took = started.elapsed();
+    let peak = peak(|| {
+        let started = Instant::now();
+        result = Some(run());
+        took = started.elapsed();
+    });
     let mib = |bytes: usize| bytes as f64 / f64::from(1 << 20);
     let resident = resident().map(|kib| format!(", resident {:.1} MiB", mib(kib << 10)));
     println!(
         "{what:>7}: {:8.1} ms, peak {:6.1} MiB, holds {:6.1} MiB{}",
         took.as_secs_f64() * 1e3,
-        mib(PEAK.load(Ordering::Relaxed) - before),
-        mib(HELD.load(Ordering::Relaxed).saturating_sub(before)),
+        mib(peak),
+        mib(usize::try_from(held() - before).unwrap_or(0)),
         resident.unwrap_or_default(),
     );
-    result
+    result.unwrap()
 }
 
 fn generated(scratch: &ScratchDir) -> PathBuf {

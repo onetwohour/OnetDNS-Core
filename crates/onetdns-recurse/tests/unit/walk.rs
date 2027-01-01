@@ -77,7 +77,7 @@ fn a_referral_with_partial_glue_uses_what_it_has() {
 }
 
 #[test]
-fn harden_referral_path_allows_empty_non_terminals() {
+fn an_empty_non_terminal_is_passed_on_the_way_down() {
     const PORT: u16 = 5408;
 
     spawn_server("127.0.0.83", PORT, |req| {
@@ -97,9 +97,8 @@ fn harden_referral_path_allows_empty_non_terminals() {
     spawn_server("127.0.0.84", PORT, |req| {
         let q = req.questions.first().unwrap().clone();
         let mut m = base(req);
-        let name = q.name.to_ascii_lower();
-        m.header.authoritative = !name.ends_with("lame.test");
-        if name == "host.ent.test" && q.qtype == RecordType::A {
+        m.header.authoritative = true;
+        if q.name.to_ascii_lower() == "host.ent.test" && q.qtype == RecordType::A {
             m.answers.push(Record::new(
                 q.name.clone(),
                 3600,
@@ -112,8 +111,7 @@ fn harden_referral_path_allows_empty_non_terminals() {
     let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 83)), PORT);
     let recursor = Recursor::new(vec![root_server], AMPLE)
         .with_port(PORT)
-        .with_test_loopback()
-        .with_harden_referral_path(true);
+        .with_test_loopback();
     let resp = recursor
         .resolve(&Name::from_str("host.ent.test").unwrap(), RecordType::A)
         .expect("빈 비단말 아래 이름은 풀려야 한다");
@@ -121,12 +119,6 @@ fn harden_referral_path_allows_empty_non_terminals() {
         .answers
         .iter()
         .any(|record| matches!(record.rdata, RData::A(ip) if ip == Ipv4Addr::new(10, 0, 0, 84))));
-    assert!(
-        recursor
-            .resolve(&Name::from_str("host.lame.test").unwrap(), RecordType::A)
-            .is_err(),
-        "권한 없는 빈 답으로는 내려가지 않는다"
-    );
 }
 
 #[test]
@@ -157,6 +149,38 @@ fn a_name_delegated_at_every_label_is_followed_to_its_zone() {
         found.is_ok_and(|message| !message.answers.is_empty()),
         "위임 {ZONES}번 뒤의 이름을 풀지 못했습니다"
     );
+}
+
+#[test]
+fn a_delegation_is_kept_no_longer_than_its_names_or_its_glue() {
+    const PORT: u16 = 5497;
+    const SHORT: u32 = 60;
+    let below = Ipv4Addr::new(127, 0, 0, 39);
+    let root = spawn_server("127.0.0.38", PORT, move |req| {
+        let asked = req.questions[0].name.to_ascii_lower();
+        let zone = asked.rsplit('.').next().unwrap();
+        let mut reply = referral(req, zone, &format!("ns.{zone}"), below);
+        match zone {
+            "names" => reply.authorities[0].ttl = SHORT,
+            _ => reply.additionals[0].ttl = SHORT,
+        }
+        reply
+    });
+    spawn_server(&below.to_string(), PORT, |req| {
+        a_answer(req, Ipv4Addr::new(10, 0, 0, 80))
+    });
+    let recursor = Recursor::new(vec![root], AMPLE)
+        .with_port(PORT)
+        .with_test_loopback();
+    for zone in ["names", "glue"] {
+        let host = Name::from_str(&format!("host.{zone}")).unwrap();
+        recursor.resolve(&host, RecordType::A).unwrap();
+        let key = Name::from_str(zone).unwrap().canonical_key();
+        let kept = recursor.deleg_cache.lock(&key);
+        let lifetime = kept.peek(&key).unwrap().lifetime;
+        let left = lifetime.remaining_secs(crate::ttl::cache_now_millis());
+        assert!(left.is_some_and(|left| left <= SHORT), "{zone}: {left:?}");
+    }
 }
 
 #[test]

@@ -146,6 +146,15 @@ pub(super) fn acknowledged(node: &RaftNode, match_index: u64) -> Msg {
     }
 }
 
+/// The sender holds nothing, so a node with a log refuses it.
+pub(super) fn vote_request(term: u64) -> Msg {
+    Msg::RequestVote {
+        term,
+        last_log_index: 0,
+        last_log_term: 0,
+    }
+}
+
 pub(super) fn win_election(node: &mut RaftNode) {
     if node.voters().len() == 1 {
         for _ in 0..=node.election_timeout_ceiling() {

@@ -36,26 +36,23 @@ fn layout(rtype: RecordType) -> Option<Layout> {
 pub(super) fn expand(
     rtype: RecordType,
     r: &mut Reader,
-    rdlen: usize,
     name: impl Fn(&mut Reader) -> Result<Name, ProtoError>,
 ) -> Option<Result<Vec<u8>, ProtoError>> {
     let fields = layout(rtype)?.fields;
-    Some(expand_fields(fields, r, rdlen, name))
+    Some(expand_fields(fields, r, name))
 }
 
 fn expand_fields(
     fields: &[Field],
     r: &mut Reader,
-    rdlen: usize,
     name: impl Fn(&mut Reader) -> Result<Name, ProtoError>,
 ) -> Result<Vec<u8>, ProtoError> {
-    let end = r.pos + rdlen;
-    let mut out = Vec::with_capacity(rdlen);
+    let mut out = Vec::with_capacity(r.remaining());
     for field in fields {
         match *field {
             Field::Fixed(len) => out.extend_from_slice(r.bytes(len)?),
             Field::Name => out.extend_from_slice(name(r)?.as_uncompressed_wire()),
-            Field::Rest => out.extend_from_slice(r.bytes(end.saturating_sub(r.pos))?),
+            Field::Rest => out.extend_from_slice(r.rest()),
         }
     }
     if out.len() > usize::from(u16::MAX) {
@@ -81,7 +78,7 @@ pub fn canonical(rtype: RecordType, rdata: &[u8]) -> Option<Vec<u8>> {
                     .iter()
                     .map(u8::to_ascii_lowercase),
             ),
-            Field::Rest => out.extend_from_slice(r.bytes(r.remaining()).ok()?),
+            Field::Rest => out.extend_from_slice(r.rest()),
         }
     }
     (r.remaining() == 0).then_some(out)

@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use onetdns_core::memory::Budget;
 
@@ -8,9 +8,8 @@ use crate::api::auth::{Auth, Role, UserCred};
 use crate::api::route::status_code;
 use crate::api::testing::{
     control_error_count, exchange, hash_eventually, login_eventually, raw_control_request,
-    test_state, TEST_REQUEST_BYTES,
+    state_over, test_state, Sample, TEST_REQUEST_BYTES,
 };
-use crate::api::Controls;
 
 fn ok(body: Vec<u8>) -> Response {
     Response::new("200 OK", "text/plain", Body::Owned(body))
@@ -326,13 +325,10 @@ fn a_json_body_pays_for_its_parse() {
 fn a_config_fragment_pays_for_its_parse() {
     let body = "cache_size = 4096\n";
     let parse: fn(&str) -> usize = |text| 7 * text.len();
-    let st = AppState {
-        controls: Arc::new(Controls {
-            config_parse_memory: parse,
-            ..Controls::noop()
-        }),
-        ..test_state("adm", "ro")
-    };
+    let st = state_over(Sample {
+        parse_memory: parse,
+        ..Sample::default()
+    });
     for (path, media, pays) in [
         ("/v1/config/validate", "text/plain", true),
         ("/v1/config/diff", "application/toml", true),
@@ -392,9 +388,9 @@ fn a_response_pays_for_the_memory_it_holds() {
     let budget = 32 * 1024;
     let st = AppState {
         requests: Arc::new(Budget::new(budget)),
-        controls: Arc::new(Controls {
-            export: Box::new(move |out| out.write_str(&"x".repeat(budget + 1))),
-            ..Controls::noop()
+        controls: Arc::new(Sample {
+            lists: Mutex::new((vec!["x".repeat(budget)], Vec::new())),
+            ..Sample::default()
         }),
         ..test_state("adm", "ro")
     };
@@ -418,9 +414,9 @@ fn a_request_lets_go_of_its_memory_before_its_response() {
     let room = LIMIT - field_bytes(REQUEST.len() - 2);
     let st = AppState {
         requests: Arc::new(Budget::new(LIMIT)),
-        controls: Arc::new(Controls {
-            policy_simulate: Box::new(move |_| "x".repeat(room)),
-            ..Controls::noop()
+        controls: Arc::new(Sample {
+            policy: "x".repeat(room),
+            ..Sample::default()
         }),
         ..test_state("adm", "ro")
     };

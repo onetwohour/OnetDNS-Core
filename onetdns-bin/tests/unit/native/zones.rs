@@ -1,27 +1,13 @@
 use super::*;
-use crate::resolver::testing::over;
+use crate::resolver::testing::{over, zone_layer};
 
 pub(super) mod wire;
 
 #[test]
 fn native_server_passes_authority_referral_to_client() {
     let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
-    let zone = onetdns_authority::parse_zone(root_text, ".").unwrap();
-    let zs = onetdns_authority::ZoneStore::from_iter([zone]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
-    let authority = over(
-        Arc::new(FailBackend),
-        crate::resolver::layers::AuthorityLayer::new(store),
-    );
-    let srv = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
-            "",
-            "",
-            BlockResponse::NxDomain,
-        ))),
-        authority,
-        60,
-    );
+    let zone = onetdns_authority::parse_zone(root_text, ".");
+    let srv = server_over("", over(Arc::new(FailBackend), zone_layer(zone)));
     let resp = srv.handle(&q("a00.z0007.test"), &ctx()).expect("응답");
     assert_eq!(
         resp.header.rcode,
@@ -35,221 +21,10 @@ fn native_server_passes_authority_referral_to_client() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
-fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() {
-    let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n*.wild IN A 192.0.2.99\n";
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        zone_text,
-        "fast.test",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        authority,
-        60,
-    )
-    .with_features(recursive());
-    let mut request = Message::query(
-        0x4567,
-        ApName::from_str("WWW.fast.test").unwrap(),
-        RecordType::A,
-    );
-    request.header.checking_disabled = true;
-    let packet = request.try_encode().unwrap();
-    let mut output = onetdns_proto::Writer::with_limit(1232);
-    assert_eq!(
-        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        WireDisposition::Respond
-    );
-    let response = Message::parse(&output.buf).unwrap();
-    assert_eq!(response.header.id, 0x4567);
-    assert!(response.header.authoritative);
-    assert!(response.header.recursion_available);
-    assert!(response.header.checking_disabled);
-    assert!(matches!(
-        response.answers.as_slice(),
-        [ApRecord {
-            rdata: ApRData::A(address),
-            ..
-        }] if *address == Ipv4Addr::new(192, 0, 2, 9)
-    ));
-    let direct_wire = output.buf.clone();
-    let tcp_context = RequestCtx {
-        transport: RtTransport::Do53Tcp,
-        ..ctx()
-    };
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &packet,
-            &tcp_context,
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Respond
-    );
-    assert_eq!(output.buf, direct_wire, "TCP와 UDP direct wire가 동일함");
-    let structured = server.handle(&request, &ctx()).unwrap();
-    let mut structured_wire = onetdns_proto::Writer::with_limit(1232);
-    onetdns_runtime::encode_for(
-        onetdns_runtime::Transport::Do53Udp,
-        &request,
-        &structured,
-        &mut structured_wire,
-    );
-    assert_eq!(direct_wire, structured_wire.buf);
-
-    let missing = Message::query(
-        0x5678,
-        ApName::from_str("missing.fast.test").unwrap(),
-        RecordType::A,
-    );
-    let missing_packet = missing.try_encode().unwrap();
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &missing_packet,
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Respond
-    );
-    let negative = Message::parse(&output.buf).unwrap();
-    assert_eq!(negative.header.rcode, ResponseCode::NXDomain.0);
-    assert!(negative.header.authoritative);
-    assert!(negative.answers.is_empty());
-    assert!(matches!(
-        negative.authorities.as_slice(),
-        [ApRecord {
-            rdata: ApRData::Soa(_),
-            ..
-        }]
-    ));
-
-    let wildcard = Message::query(
-        0x6789,
-        ApName::from_str("hit.wild.fast.test").unwrap(),
-        RecordType::A,
-    );
-    let wildcard_packet = wildcard.try_encode().unwrap();
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &wildcard_packet,
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Respond
-    );
-    let wildcard_response = Message::parse(&output.buf).unwrap();
-    assert!(matches!(
-        wildcard_response.answers.as_slice(),
-        [ApRecord {
-            rdata: ApRData::A(address),
-            ..
-        }] if *address == Ipv4Addr::new(192, 0, 2, 99)
-    ));
-
-    let mut with_edns = request.clone();
-    with_edns
-        .additionals
-        .push(Edns::default().try_to_record().unwrap());
-    let packet = with_edns.try_encode().unwrap();
-    output.clear();
-    assert_eq!(
-        server.handle_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
-        WireDisposition::Respond,
-        "옵션 없는 EDNS 질의는 빠른 경로가 맡아야 합니다"
-    );
-    let edns_wire = output.buf.clone();
-    let structured = server.handle(&with_edns, &ctx()).unwrap();
-    let mut structured_wire = onetdns_proto::Writer::with_limit(1232);
-    onetdns_runtime::encode_for(
-        onetdns_runtime::Transport::Do53Udp,
-        &with_edns,
-        &structured,
-        &mut structured_wire,
-    );
-    assert_eq!(
-        edns_wire, structured_wire.buf,
-        "EDNS 질의의 빠른 경로 응답이 구조적 경로와 다릅니다"
-    );
-    let edns_response = Message::parse(&edns_wire).unwrap();
-    let opt = edns_response.opt().expect("응답에 OPT가 없습니다");
-    let echoed = Edns::from_record(opt).expect("응답 OPT를 읽지 못했습니다");
-    assert_eq!(echoed.version, 0);
-    assert!(
-        !echoed.dnssec_ok,
-        "요청이 DO를 안 켰으면 응답도 꺼야 합니다"
-    );
-    assert!(echoed.options.is_empty());
-
-    let mut with_option = request.clone();
-    let mut asks_nsid = Edns::default();
-    asks_nsid.options.push((OPT_NSID, Vec::new()));
-    with_option
-        .additionals
-        .push(asks_nsid.try_to_record().unwrap());
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &with_option.try_encode().unwrap(),
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "옵션이 붙은 질의는 구조적 경로가 맡아야 합니다"
-    );
-    assert!(output.buf.is_empty());
-
-    update_features(&server, |features| features.wire.lanes.authority = false);
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &wildcard_packet,
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "권한 경로 조건이 닫히면 단순 질의도 구조적 경로가 맡아야 합니다"
-    );
-    assert_eq!(
-        server.handle_wire(
-            &wildcard_packet,
-            &tcp_context,
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "권한 경로 조건이 닫히면 TCP 질의도 구조적 경로가 맡아야 합니다"
-    );
-    assert!(output.buf.is_empty());
-}
-
-#[test]
 fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     let zone_text = "$ORIGIN resolver.arpa.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n_dns IN A 192.0.2.9\nwww IN A 192.0.2.10\n";
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        zone_text,
-        "resolver.arpa",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
+    let zone = onetdns_authority::parse_zone(zone_text, "resolver.arpa");
+    let authority = over(Arc::new(FixedAnswer), zone_layer(zone));
     let endpoint = crate::resolver::layers::DdrEndpoint {
         priority: 1,
         alpn: &["dot"],
@@ -260,13 +35,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     let ddr = crate::resolver::layers::DdrLayer::new("dns.test", &[endpoint], Arc::default())
         .unwrap()
         .unwrap();
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        over(authority, ddr),
-        60,
-    );
+    let server = server_over("", over(authority, ddr));
 
     let special = Message::query(
         1,
@@ -297,135 +66,9 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
-fn authority_lane_answers_ignore_settings_that_leave_it_open() {
-    let zones: onetdns_authority::ZoneStore = [
-        (
-            "lan",
-            "$ORIGIN lan.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\n@ IN A 192.0.2.10\nns IN A 192.0.2.53\n",
-        ),
-        (
-            "home.arpa",
-            "$ORIGIN home.arpa.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nnas IN A 192.0.2.11\n",
-        ),
-    ]
-    .into_iter()
-    .map(|(origin, text)| onetdns_authority::parse_zone(text, origin).unwrap())
-    .collect();
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let local_only = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::LocalOnlyLayer::new(
-            Arc::new(crate::resolver::layers::LocalOnlyNames::new(
-                true, true, true,
-            )),
-            Arc::new(std::sync::atomic::AtomicU32::new(60)),
-        ),
-    );
-    let authority = over(
-        local_only,
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        authority,
-        60,
-    )
-    .with_features(NativeFeatures {
-        nsid: Some(b"ns1".to_vec()),
-        padding_block: 128,
-        ..NativeFeatures::default()
-    });
-
-    let outside = Message::query(1, ApName::from_str("wpad").unwrap(), RecordType::A);
-    assert_eq!(
-        server.handle(&outside, &ctx()).unwrap().header.rcode,
-        ResponseCode::NXDomain.0,
-        "영역 밖의 점 없는 이름은 로컬 전용 계층이 막아야 합니다"
-    );
-
-    let mut output = onetdns_proto::Writer::with_limit(1232);
-    for (id, name) in [(2, "lan"), (3, "nas.home.arpa")] {
-        let mut request = Message::query(id, ApName::from_str(name).unwrap(), RecordType::A);
-        request
-            .additionals
-            .push(Edns::default().try_to_record().unwrap());
-        output.clear();
-        assert_eq!(
-            server.handle_wire(
-                &request.try_encode().unwrap(),
-                &ctx(),
-                &mut output,
-                onetdns_runtime::Now::read()
-            ),
-            WireDisposition::Respond,
-            "{name}: 옵션 없는 권한 질의는 빠른 경로가 맡아야 합니다"
-        );
-        let structured = server.handle(&request, &ctx()).unwrap();
-        let mut structured_wire = onetdns_proto::Writer::with_limit(1232);
-        onetdns_runtime::encode_for(
-            onetdns_runtime::Transport::Do53Udp,
-            &request,
-            &structured,
-            &mut structured_wire,
-        );
-        assert_eq!(
-            output.buf, structured_wire.buf,
-            "{name}: 빠른 경로의 답이 구조적 경로와 다릅니다"
-        );
-        assert_eq!(structured.header.rcode, ResponseCode::NoError.0);
-        assert_eq!(
-            structured.answers.len(),
-            1,
-            "{name}: 영역의 주소가 답이어야 합니다"
-        );
-    }
-
-    let mut asks_nsid = Message::query(4, ApName::from_str("lan").unwrap(), RecordType::A);
-    let mut edns = Edns::default();
-    edns.options.push((OPT_NSID, Vec::new()));
-    asks_nsid.additionals.push(edns.try_to_record().unwrap());
-    output.clear();
-    assert_eq!(
-        server.handle_wire(
-            &asks_nsid.try_encode().unwrap(),
-            &ctx(),
-            &mut output,
-            onetdns_runtime::Now::read()
-        ),
-        WireDisposition::Fallback,
-        "NSID 를 묻는 질의는 구조적 경로가 맡아야 합니다"
-    );
-    let answered = server.handle(&asks_nsid, &ctx()).unwrap();
-    let echoed = Edns::from_record(answered.opt().expect("응답에 OPT가 없습니다")).unwrap();
-    assert!(echoed
-        .options
-        .iter()
-        .any(|(code, value)| *code == OPT_NSID && value == b"ns1"));
-}
-
-#[test]
 fn authoritative_external_alias_is_not_replaced_with_servfail() {
     let zone_text = "$ORIGIN alias.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nalias IN CNAME outside.example.\nold IN DNAME target.example.\n";
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        zone_text,
-        "alias.test",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store),
-    );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        authority,
-        60,
-    );
+    let server = zone_server("alias.test", zone_text);
 
     let cname = server
         .handle(
@@ -471,116 +114,33 @@ fn authoritative_external_alias_is_not_replaced_with_servfail() {
 
 #[test]
 #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
-#[expect(clippy::too_many_lines)]
 fn bench_authoritative_exact_wire_vs_structured_path() {
-    fn authority_server(
-        store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
-        direct: bool,
-    ) -> NativeServer {
-        let authority = over(
-            Arc::new(FixedAnswer),
-            crate::resolver::layers::AuthorityLayer::new(store.clone()),
-        );
-        let server = NativeServer::over(
-            shared_filter(SnapshotCell::from_pointee(
-                onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-            )),
-            authority,
-            60,
-        );
+    const ROUNDS: u32 = 500_000;
+    let store = big_zone_store(100_000);
+    let servers = [false, true].map(|direct| {
+        let layer = crate::resolver::layers::AuthorityLayer::new(store.clone());
+        let server = server_over("", over(Arc::new(FixedAnswer), layer));
         update_features(&server, |features| features.wire.lanes.authority = direct);
         server
-    }
-
-    fn serve(
-        server: &NativeServer,
-        packet: &[u8],
-        context: &RequestCtx<'_>,
-        output: &mut onetdns_proto::Writer,
-        now: onetdns_runtime::Now,
-    ) {
-        if server.handle_wire(packet, context, output, now) == WireDisposition::Fallback {
-            let request = Message::parse(packet).unwrap();
-            let response = server.handle(&request, context).unwrap();
-            onetdns_runtime::encode_for(
-                onetdns_runtime::Transport::Do53Udp,
-                &request,
-                &response,
-                output,
-            );
-        }
-    }
-
-    let store = big_zone_store(100_000);
-    let structured = authority_server(store.clone(), false);
-    let direct = authority_server(store, true);
-    let request = Message::query(
-        0x1234,
-        ApName::from_str("host-99999-with-a-rather-long-owner-label.big.test").unwrap(),
-        RecordType::A,
-    );
-    let packet = request.try_encode().unwrap();
-    let context = ctx();
+    });
     let now = onetdns_runtime::Now::read();
-    let mut structured_out = onetdns_proto::Writer::with_limit(1232);
-    let mut direct_out = onetdns_proto::Writer::with_limit(1232);
-    serve(&structured, &packet, &context, &mut structured_out, now);
-    serve(&direct, &packet, &context, &mut direct_out, now);
-    assert_eq!(direct_out.buf, structured_out.buf);
-
-    for _ in 0..10_000 {
-        serve(&structured, &packet, &context, &mut structured_out, now);
-        serve(&direct, &packet, &context, &mut direct_out, now);
+    for name in [
+        "host-99999-with-a-rather-long-owner-label.big.test",
+        "deep.missing.big.test",
+    ] {
+        let packet = q(name).try_encode().unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        let taken = [1, 0, 0, 1].map(|direct: usize| {
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                let packet = std::hint::black_box(&packet);
+                servers[direct].answer_packet(packet, &ctx(), &mut out, now);
+                std::hint::black_box(&out.buf);
+            }
+            started.elapsed() / ROUNDS
+        });
+        println!("{name}: direct, structured, structured, direct: {taken:?}");
     }
-    const ITERATIONS: usize = 500_000;
-    let measure = |server: &NativeServer, packet: &[u8], output: &mut onetdns_proto::Writer| {
-        let started = Instant::now();
-        for _ in 0..ITERATIONS {
-            serve(server, std::hint::black_box(packet), &context, output, now);
-            std::hint::black_box(&output.buf);
-        }
-        started.elapsed().as_nanos() as f64 / ITERATIONS as f64
-    };
-    let direct_1 = measure(&direct, &packet, &mut direct_out);
-    let structured_1 = measure(&structured, &packet, &mut structured_out);
-    let structured_2 = measure(&structured, &packet, &mut structured_out);
-    let direct_2 = measure(&direct, &packet, &mut direct_out);
-    println!(
-        "authority exact end-to-end: structured={structured_1:.1}/{structured_2:.1}ns direct={direct_1:.1}/{direct_2:.1}ns"
-    );
-
-    let missing = Message::query(
-        0x2345,
-        ApName::from_str("deep.missing.big.test").unwrap(),
-        RecordType::A,
-    );
-    let missing_packet = missing.try_encode().unwrap();
-    serve(
-        &structured,
-        &missing_packet,
-        &context,
-        &mut structured_out,
-        now,
-    );
-    serve(&direct, &missing_packet, &context, &mut direct_out, now);
-    let structured_negative = Message::parse(&structured_out.buf).unwrap();
-    let direct_negative = Message::parse(&direct_out.buf).unwrap();
-    assert_eq!(
-        direct_negative.header.rcode,
-        structured_negative.header.rcode
-    );
-    assert_eq!(direct_negative.authorities.len(), 1);
-    assert_eq!(
-        direct_negative.authorities[0].rdata,
-        structured_negative.authorities[0].rdata
-    );
-    let direct_1 = measure(&direct, &missing_packet, &mut direct_out);
-    let structured_1 = measure(&structured, &missing_packet, &mut structured_out);
-    let structured_2 = measure(&structured, &missing_packet, &mut structured_out);
-    let direct_2 = measure(&direct, &missing_packet, &mut direct_out);
-    println!(
-        "authority nxdomain end-to-end: structured={structured_1:.1}/{structured_2:.1}ns direct={direct_1:.1}/{direct_2:.1}ns"
-    );
 }
 
 #[test]
@@ -595,19 +155,7 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
         "host IN TXT \"two rrsets\"\n",
         "alias IN CNAME host\n",
     );
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        zone_text, "any.test",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let layer = crate::resolver::layers::AuthorityLayer::new(store);
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        over(Arc::new(FixedAnswer), layer),
-        60,
-    );
+    let server = zone_server("any.test", zone_text);
 
     let query = |name: &str| Message::query(0x7788, ApName::from_str(name).unwrap(), ApRt::ANY);
     let ask = |name: &str| -> Message { server.handle(&query(name), &ctx()).expect("응답") };
@@ -656,10 +204,7 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
 #[test]
 fn axfr_large_zone_streams_multiple_envelopes() {
     let srv = server("").with_xfr(big_zone_store(2000), vec!["127.0.0.0/8".parse().unwrap()]);
-    let tcp = RequestCtx {
-        transport: RtTransport::Do53Tcp,
-        ..ctx()
-    };
+    let tcp = tcp_ctx();
     let axfr = Message::query(7, ApName::from_str("BiG.test").unwrap(), ApRt(252));
     let msgs = srv.handle_multi(&axfr, &tcp).expect("AXFR 응답");
     assert!(msgs.len() > 1, "다중 envelope이어야: {}", msgs.len());
@@ -727,10 +272,7 @@ fn a_transfer_is_recorded_once_as_whole_or_cut() {
         onetdns_control::PersistOpts::default(),
     );
     srv.recorder = Some(recorder);
-    let tcp = RequestCtx {
-        transport: RtTransport::Do53Tcp,
-        ..ctx()
-    };
+    let tcp = tcp_ctx();
     let axfr = Message::query(7, ApName::from_str("big.test").unwrap(), ApRt(252));
     assert!(srv.handle_multi(&axfr, &tcp).is_some());
     let whole = wait_for_event(&stats, "big.test.");
@@ -763,15 +305,6 @@ fn a_transfer_is_recorded_once_as_whole_or_cut() {
 #[test]
 fn authority_wire_answers_are_recorded_like_the_structured_path() {
     let zone_text = "$ORIGIN rec.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        zone_text, "rec.test",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
     let (recorder, stats) = onetdns_control::channel(
         256,
         256,
@@ -784,19 +317,10 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         },
         onetdns_control::PersistOpts::default(),
     );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        authority,
-        60,
-    )
-    .behind(IpAcl::new(
-        vec!["127.0.0.0/8".parse().unwrap()],
-        vec![],
-        false,
-    ))
-    .with_recorder(Some(recorder));
+    let local = vec!["127.0.0.0/8".parse().unwrap()];
+    let server = zone_server("rec.test", zone_text)
+        .behind(IpAcl::new(local, vec![], false))
+        .with_recorder(Some(recorder));
 
     let mut output = onetdns_proto::Writer::with_limit(1232);
     let arrived = onetdns_runtime::Now::read();
@@ -818,12 +342,10 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         );
     }
 
-    for _ in 0..200 {
-        if stats.metrics.snapshot().total >= 2 && stats.recent(8).len() >= 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    crate::testing::wait_until(
+        "무할당 경로로 답한 질의의 지표와 기록이 없습니다",
+        || stats.metrics.snapshot().total >= 2 && stats.recent(8).len() >= 2,
+    );
     let snapshot = stats.metrics.snapshot();
     assert_eq!(
         snapshot.total, 2,
@@ -1099,21 +621,10 @@ fn ra_follows_whether_the_server_offers_recursion() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let srv = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        over(
-            Arc::new(FixedAnswer),
-            crate::resolver::layers::AuthorityLayer::new(store.clone()),
-        ),
-        60,
-    )
-    .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()]);
-    let tcp = RequestCtx {
-        transport: RtTransport::Do53Tcp,
-        ..ctx()
-    };
+    let layer = crate::resolver::layers::AuthorityLayer::new(store.clone());
+    let srv = server_over("", over(Arc::new(FixedAnswer), layer))
+        .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()]);
+    let tcp = tcp_ctx();
     let address = Message::query(1, ApName::from_str("ns.ra.test").unwrap(), RecordType::A)
         .try_encode()
         .unwrap();

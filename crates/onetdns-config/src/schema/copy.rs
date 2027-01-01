@@ -1533,17 +1533,6 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "只向每一级名称服务器发送它所需的那部分名称，不重试不支持的服务器。",
     },
     FieldCopy {
-        key: "harden_referral_path",
-        label_ko: "위임 경로 추가 검증",
-        label_en: "Validate delegation paths",
-        label_ja: "委任経路を追加検証",
-        label_zh: "验证委派路径",
-        description_ko: "위임 응답이 실제로 더 하위 영역을 가리키는지 확인해, 잘못된 위임을 따라가지 않습니다.",
-        description_en: "Checks that a referral really points to a lower zone, so that bad referrals are not followed.",
-        description_ja: "委任応答が本当に下位のゾーンを指しているかを確認し、誤った委任をたどらないようにします。",
-        description_zh: "检查转介确实指向下级区域，不跟随错误的转介。",
-    },
-    FieldCopy {
         key: "use_caps_for_id",
         label_ko: "질의 이름 대소문자 무작위화",
         label_en: "Randomize query-name letter case",

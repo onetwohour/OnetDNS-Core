@@ -5,8 +5,9 @@ use std::ops::Deref;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use onetdns_authority::{Zone, ZoneStore};
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::{IpNet, MutexExt};
+use onetdns_core::{IpNet, MutexExt, SnapshotCell};
 use onetdns_forward::{Forwarder, Upstream};
 use onetdns_proto::Message;
 
@@ -159,6 +160,11 @@ pub(crate) fn over<L: Placed>(below: impl Into<Chain>, layer: L) -> Over<L> {
 
 pub(crate) fn zone_over(base: impl Into<Base>) -> Cached {
     Backend::One(base.into()).into()
+}
+
+pub(crate) fn zone_layer(zones: impl IntoIterator<Item = Zone>) -> AuthorityLayer {
+    let zones = ZoneStore::from_iter(zones);
+    AuthorityLayer::new(Arc::new(SnapshotCell::new(Arc::new(zones))))
 }
 
 pub(crate) fn split_over(

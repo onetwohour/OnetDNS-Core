@@ -298,183 +298,154 @@ fn a_quoted_generic_token_is_text() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
-fn typed_rdata_zone_parse() {
-    let pr = |line: &str| rdata("example.com", line);
+fn record_data_reads_as_its_fields() {
+    let target = || Name::from_str("svc.example.net").unwrap();
+    let naptr = onetdns_proto::rdata::Naptr {
+        order: 100,
+        preference: 10,
+        flags: b"U".to_vec(),
+        services: b"E2U+sip".to_vec(),
+        regexp: b"!regexp!".to_vec(),
+        replacement: Name::from_str("_sip.example.com").unwrap(),
+    };
+    for (line, expected) in [
+        (
+            "TLSA 3 1 1 abcdef",
+            RData::Tlsa {
+                usage: 3,
+                selector: 1,
+                matching: 1,
+                data: vec![0xab, 0xcd, 0xef],
+            },
+        ),
+        (
+            "SSHFP 4 2 001122",
+            RData::Sshfp {
+                algorithm: 4,
+                fp_type: 2,
+                fingerprint: vec![0x00, 0x11, 0x22],
+            },
+        ),
+        (
+            r#"NAPTR 100 10 "U" "E2U+sip" "!regexp!" _sip.example.com."#,
+            RData::Naptr(Box::new(naptr)),
+        ),
+        (
+            r#"URI 10 1 "https://ex.com/""#,
+            RData::Uri {
+                priority: 10,
+                weight: 1,
+                target: b"https://ex.com/".to_vec(),
+            },
+        ),
+        (
+            "HTTPS 0 svc.example.net.",
+            RData::Https {
+                priority: 0,
+                target: target(),
+                params: Box::default(),
+            },
+        ),
+        (
+            "SVCB 1 svc.example.net. port=443",
+            RData::Svcb {
+                priority: 1,
+                target: target(),
+                params: Box::new([(3, Box::new([0x01, 0xbb]))]),
+            },
+        ),
+    ] {
+        assert_eq!(rdata("example.com", line).unwrap(), expected, "{line}");
+    }
+}
 
-    assert!(matches!(
-        pr("TLSA 3 1 1 abcdef").unwrap(),
-        RData::Tlsa {
-            usage: 3,
-            selector: 1,
-            matching: 1,
-            ..
-        }
-    ));
+#[test]
+fn service_parameters_are_sorted_and_encoded() {
+    for (text, expected) in [
+        (
+            "port=443 alpn=h2",
+            vec![(1, b"\x02h2".to_vec()), (3, vec![0x01, 0xbb])],
+        ),
+        ("alpn=h2,h3", vec![(1, b"\x02h2\x02h3".to_vec())]),
+        (r"alpn=one\\,two", vec![(1, b"\x07one,two".to_vec())]),
+        (
+            "ipv4hint=192.0.2.1,192.0.2.2",
+            vec![(4, vec![192, 0, 2, 1, 192, 0, 2, 2])],
+        ),
+        ("key65000=hello", vec![(65000, b"hello".to_vec())]),
+    ] {
+        let RData::Svcb { params, .. } = rdata("example.com", &format!("SVCB 1 . {text}")).unwrap()
+        else {
+            panic!("{text}");
+        };
+        let params: Vec<_> = params
+            .iter()
+            .map(|(key, value)| (*key, value.to_vec()))
+            .collect();
+        assert_eq!(params, expected, "{text}");
+    }
+}
 
-    assert!(matches!(
-        pr("SSHFP 4 2 001122").unwrap(),
-        RData::Sshfp {
-            algorithm: 4,
-            fp_type: 2,
-            ..
-        }
-    ));
+/// The wire is what BIND gives for the same text.
+#[test]
+fn a_dnssec_record_reads_as_its_wire() {
+    for (line, rtype, wire) in [
+        (
+            "DS 3643 13 2 20e3e957e3b70393",
+            43,
+            "0e3b0d0220e3e957e3b70393",
+        ),
+        ("CDS 12345 13 2 0123", 59, "30390d020123"),
+        ("DNSKEY 256 3 13 AQIDBA==", 48, "0100030d01020304"),
+        ("CDNSKEY 257 3 13 AQIDBA==", 60, "0101030d01020304"),
+        (
+            "RRSIG A 13 3 3600 20260901000000 20260801000000 12345 sec.test. AQIDBA==",
+            46,
+            "00010d0300000e106a9615806a6d370030390373656304746573740001020304",
+        ),
+        (
+            "NSEC next.sec.test. A AAAA RRSIG NSEC",
+            47,
+            "046e657874037365630474657374000006400000080003",
+        ),
+        (
+            "NSEC next.sec.test. A TYPE300",
+            47,
+            "046e657874037365630474657374000001400106000000000008",
+        ),
+        (
+            "NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T A RRSIG",
+            50,
+            "0101000003aabbcc14666f6f016e2391836669dc19cbcc8e99946554bd0006400000000002",
+        ),
+        ("NSEC3PARAM 1 0 0 aabbcc", 51, "0100000003aabbcc"),
+        ("NSEC3PARAM 1 0 0 -", 51, "0100000000"),
+    ] {
+        let wire = onetdns_core::from_hex(wire).unwrap();
+        assert_eq!(
+            rdata("example.com", line),
+            Ok(RData::Unknown(rtype, wire)),
+            "{line}"
+        );
+    }
+}
 
-    let n = pr(r#"NAPTR 100 10 "U" "E2U+sip" "!regexp!" _sip.example.com"#).unwrap();
-    assert!(matches!(
-        n,
-        RData::Naptr(ref naptr) if naptr.order == 100 && naptr.preference == 10
-    ));
-
-    assert!(matches!(
-        pr(r#"URI 10 1 "https://ex.com/""#).unwrap(),
-        RData::Uri {
-            priority: 10,
-            weight: 1,
-            ..
-        }
-    ));
-
-    let s = pr("SVCB 1 svc.example.net port=443").unwrap();
-    match s {
-        RData::Svcb {
-            priority, params, ..
-        } => {
-            assert_eq!(priority, 1);
-            assert_eq!(params[0].0, 3);
-            assert_eq!(params[0].1.as_ref(), [0x01, 0xbb]);
-        }
-        _ => panic!("SVCB 기대"),
+#[test]
+fn malformed_record_data_is_refused() {
+    for line in [
+        "SVCB 1 svc.example.net port=443 port=444",
+        "SVCB 1 svc.example.net key2",
+        "SVCB 1 . port=notanumber",
+        "SVCB 1 . ipv4hint=2001:db8::1",
+        "NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T= A",
+        "NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5 A",
+        "DNSKEY 256 3 13 !!!not-base64!!!",
+        "RRSIG A 13 3 3600 20261301000000 20260801000000 1 . AQ==",
+        "DS 3643 13 2",
+        "DS 3643 13 2 zz",
+    ] {
+        assert!(rdata("example.com", line).is_err(), "{line}");
     }
-    assert!(matches!(
-        pr("HTTPS 0 svc.example.net").unwrap(),
-        RData::Https { priority: 0, .. }
-    ));
-
-    let reordered = pr("SVCB 1 svc.example.net port=443 alpn=h2").unwrap();
-    assert!(matches!(
-        reordered,
-        RData::Svcb {
-            params,
-            ..
-        } if params.iter().map(|(key, _)| *key).collect::<Vec<_>>() == vec![1, 3]
-    ));
-    assert!(pr("SVCB 1 svc.example.net port=443 port=444").is_err());
-    assert!(pr("SVCB 1 svc.example.net key2").is_err());
-
-    // The keys and value formats of RFC 9460.
-    let full = pr("HTTPS 1 svc.example.net alpn=h2,h3 port=8443 ipv4hint=192.0.2.1,192.0.2.2")
-        .expect("등록된 키를 읽어야 합니다");
-    match full {
-        RData::Https { params, .. } => {
-            let by_key = |k: u16| {
-                params
-                    .iter()
-                    .find(|(key, _)| *key == k)
-                    .map(|(_, v)| v.to_vec())
-                    .unwrap_or_default()
-            };
-            assert_eq!(by_key(1), b"h2h3", "alpn은 길이 프리픽스가 붙는다");
-            assert_eq!(by_key(3), vec![0x20, 0xfb], "port는 2바이트 정수다");
-            assert_eq!(by_key(4), vec![192, 0, 2, 1, 192, 0, 2, 2]);
-        }
-        other => panic!("HTTPS 기대: {other:?}"),
-    }
-
-    match pr(r"SVCB 1 . alpn=one\\,two").expect("막은 쉼표") {
-        RData::Svcb { params, .. } => {
-            assert_eq!(params[0].1.as_ref(), b"one,two");
-        }
-        other => panic!("SVCB 기대: {other:?}"),
-    }
-
-    match pr("SVCB 1 . key65000=hello").expect("미등록 키") {
-        RData::Svcb { params, .. } => assert_eq!(params[0].1.as_ref(), b"hello"),
-        other => panic!("SVCB 기대: {other:?}"),
-    }
-
-    assert!(pr("SVCB 1 . port=notanumber").is_err());
-    assert!(pr("SVCB 1 . ipv4hint=2001:db8::1").is_err());
-
-    // Wire bytes checked against BIND.
-    match pr("DNSKEY 256 3 13 AQIDBA==").expect("DNSKEY") {
-        RData::Unknown(48, wire) => {
-            assert_eq!(wire, vec![0x01, 0x00, 3, 13, 1, 2, 3, 4]);
-        }
-        other => panic!("DNSKEY 기대: {other:?}"),
-    }
-    match pr("CDNSKEY 257 3 13 AQIDBA==").expect("CDNSKEY") {
-        RData::Unknown(60, wire) => assert_eq!(wire[..4], [0x01, 0x01, 3, 13]),
-        other => panic!("CDNSKEY 기대: {other:?}"),
-    }
-    match pr("CDS 12345 13 2 0123").expect("CDS") {
-        RData::Unknown(59, wire) => assert_eq!(wire, vec![0x30, 0x39, 13, 2, 0x01, 0x23]),
-        other => panic!("CDS 기대: {other:?}"),
-    }
-    match pr("RRSIG A 13 3 3600 20260901000000 20260801000000 12345 sec.test. AQIDBA==")
-        .expect("RRSIG")
-    {
-        RData::Unknown(46, wire) => {
-            assert_eq!(wire[..2], [0, 1], "덮는 종류는 A(1)");
-            assert_eq!(wire[2..4], [13, 3], "알고리즘과 라벨 수");
-            assert_eq!(wire[4..8], 3600u32.to_be_bytes(), "원래 수명");
-            assert_eq!(
-                u32::from_be_bytes([wire[8], wire[9], wire[10], wire[11]]),
-                1_788_220_800,
-                "20260901000000은 1970년 기준 1788220800초"
-            );
-            assert_eq!(wire[16..18], [0x30, 0x39], "키 태그");
-        }
-        other => panic!("RRSIG 기대: {other:?}"),
-    }
-    match pr("NSEC next.sec.test. A AAAA RRSIG NSEC").expect("NSEC") {
-        RData::Unknown(47, wire) => {
-            // Window 0, length 6: A(1) AAAA(28) RRSIG(46) NSEC(47).
-            let bitmap = &wire[wire.len() - 8..];
-            assert_eq!(bitmap, [0x00, 0x06, 0x40, 0x00, 0x00, 0x08, 0x00, 0x03]);
-        }
-        other => panic!("NSEC 기대: {other:?}"),
-    }
-    match pr("NSEC3PARAM 1 0 0 aabbcc").expect("NSEC3PARAM") {
-        RData::Unknown(51, wire) => {
-            assert_eq!(wire, vec![1, 0, 0, 0, 3, 0xaa, 0xbb, 0xcc]);
-        }
-        other => panic!("NSEC3PARAM 기대: {other:?}"),
-    }
-    match pr("NSEC3PARAM 1 0 0 -").expect("소금 없음") {
-        RData::Unknown(51, wire) => assert_eq!(wire, vec![1, 0, 0, 0, 0]),
-        other => panic!("NSEC3PARAM 기대: {other:?}"),
-    }
-    match pr("NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T A RRSIG").expect("NSEC3") {
-        RData::Unknown(50, wire) => {
-            assert_eq!(wire[..5], [1, 1, 0, 0, 3], "해시·플래그·반복·소금 길이");
-            assert_eq!(wire[8], 20, "SHA-1 해시는 20바이트");
-            assert_eq!(wire[9..11], [0x66, 0x6f], "base32hex를 푼 앞 두 바이트");
-            assert_eq!(wire[wire.len() - 8..], [0, 6, 0x40, 0, 0, 0, 0, 2]);
-        }
-        other => panic!("NSEC3 기대: {other:?}"),
-    }
-    assert!(pr("NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T= A").is_err());
-    assert!(pr("NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5 A").is_err());
-    assert!(pr("NSEC next.sec.test. A TYPE300").is_ok());
-    assert!(pr("DNSKEY 256 3 13 !!!not-base64!!!").is_err());
-    assert!(pr("RRSIG A 13 3 3600 20261301000000 20260801000000 1 . AQ==").is_err());
-
-    match pr("DS 3643 13 2 20e3e957e3b70393").unwrap() {
-        RData::Unknown(43, wire) => {
-            assert_eq!(&wire[0..2], &3643u16.to_be_bytes());
-            assert_eq!(wire[2], 13);
-            assert_eq!(wire[3], 2);
-            assert_eq!(
-                &wire[4..],
-                &[0x20, 0xe3, 0xe9, 0x57, 0xe3, 0xb7, 0x03, 0x93]
-            );
-        }
-        other => panic!("DS를 TYPE43 opaque로 기대: {other:?}"),
-    }
-    assert!(pr("DS 3643 13 2").is_err(), "다이제스트 누락 거부");
-    assert!(pr("DS 3643 13 2 zz").is_err(), "16진수 오류 거부");
 }
 
 #[test]

@@ -7,7 +7,7 @@ use sha2::Digest;
 
 use crate::raft::bytes::{put_bytes, put_entries, MUST_UNDERSTAND};
 use crate::raft::log::Log;
-use crate::raft::testing::{entry, listing};
+use crate::raft::testing::{entry, has_followed, listing, vote_request};
 use crate::raft::{Config, Kind, Msg, Output};
 
 /// Term, vote, commit index, applied index and boot counter.
@@ -38,6 +38,31 @@ fn stable_state_roundtrip_and_checksum() {
     bytes[20] ^= 1;
     fs::write(&path, bytes).unwrap();
     assert!(RaftNode::new_persistent(1, vec![1], Config::default(), path).is_err());
+}
+
+#[test]
+fn a_later_term_is_on_disk_before_it_is_answered() {
+    let dir = ScratchDir::new();
+    let path = dir.join("node.state");
+    let open = |path: &Path| {
+        let nodes = vec![1, 2, 3];
+        let mut node =
+            RaftNode::new_persistent(1, nodes.clone(), Config::default(), path.to_path_buf())
+                .unwrap();
+        has_followed(&mut node, &nodes);
+        node.rewrite_state = true;
+        node
+    };
+    let mut node = open(&path);
+    assert_eq!(node.step(3, vote_request(9)).len(), 1);
+    drop(node);
+    let read = RaftNode::new_persistent(1, vec![1, 2, 3], Config::default(), path.clone()).unwrap();
+    assert_eq!(read.term(), 9);
+
+    let mut node = open(&dir.join("other.state"));
+    node.storage_path = Some(path.join("below a file"));
+    assert!(node.step(3, vote_request(9)).is_empty());
+    assert!(node.fatal_error().is_some());
 }
 
 #[test]
@@ -120,7 +145,6 @@ fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
         RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
     let append = Msg::AppendEntries {
         term: 1,
-        leader: 2,
         prev_log_index: 0,
         prev_log_term: 0,
         entries: vec![entry(1, 1, b"change".to_vec())],
@@ -135,7 +159,6 @@ fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
     ));
     let commit = Msg::AppendEntries {
         term: 1,
-        leader: 2,
         prev_log_index: 1,
         prev_log_term: 1,
         entries: Vec::new(),
@@ -198,7 +221,6 @@ fn wal_replays_conflict_truncation() {
         2,
         Msg::AppendEntries {
             term: 1,
-            leader: 2,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: vec![entry(1, 1, b"old".to_vec())],
@@ -209,7 +231,6 @@ fn wal_replays_conflict_truncation() {
         3,
         Msg::AppendEntries {
             term: 2,
-            leader: 3,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: vec![entry(2, 1, b"new".to_vec())],

@@ -98,7 +98,6 @@ keys! {
         prefer_ip4: bool = false;
         prefer_ip6: bool = false;
         qname_minimisation_strict: bool = false;
-        harden_referral_path: bool = false;
         use_caps_for_id: bool = true;
         lowercase_outgoing: bool = false;
         harden_large_queries: bool = false;

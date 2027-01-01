@@ -8,8 +8,7 @@ use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::{Edns, RData, ResponseCode};
 
 use crate::testing::{
-    a_answer, base, dnskey_rec, ecdsa_key, referral, rrsig_rec, spawn_server,
-    spawn_signed_test_zone, SignedZones, AMPLE,
+    a_answer, base, referral, spawn_server, spawn_signed_test_zone, SignedZones, AMPLE,
 };
 
 #[test]
@@ -45,102 +44,36 @@ fn a_question_asked_again_goes_on_from_the_delegations_found() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
     const PORT: u16 = 5404;
-    let (sk_root, k_root) = ecdsa_key(21);
-    let (sk_zone, k_zone) = ecdsa_key(22);
-
-    let zone_owner = Name::from_str("signed").unwrap();
-    let zone_ds = onetdns_dnssec::Ds::from_dnskey(&k_zone, &zone_owner, 2).unwrap();
-    let zone_ds_rec = Record::new(zone_owner, 3600, RData::Unknown(43, zone_ds.rdata_bytes()));
-
-    fn asked_for_dnssec(request: &Message) -> bool {
-        request
-            .opt()
-            .and_then(Edns::from_record)
-            .is_some_and(|edns| edns.dnssec_ok)
-    }
-
-    {
-        let (sk, k) = (sk_root.clone(), k_root.clone());
-        let ds_rec = zone_ds_rec.clone();
-        spawn_server("127.0.0.34", PORT, move |req| {
-            let q = req.questions.first().unwrap().clone();
-            let signed = asked_for_dnssec(req);
-            let mut m = base(req);
-            if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-                m.header.authoritative = true;
-                let dk = dnskey_rec(".", &k);
-                if signed {
-                    let sig = rrsig_rec(&sk, &k, ".", RecordType::DNSKEY.0, &[dk.clone()]);
-                    m.answers.push(dk);
-                    m.answers.push(sig);
-                } else {
-                    m.answers.push(dk);
-                }
-            } else {
-                m.authorities.push(Record::new(
-                    Name::from_str("signed").unwrap(),
-                    3600,
-                    RData::Ns(Name::from_str("ns.signed").unwrap()),
-                ));
-                if signed {
-                    m.authorities.push(ds_rec.clone());
-                    m.authorities.push(rrsig_rec(
-                        &sk,
-                        &k,
-                        ".",
-                        RecordType::DS.0,
-                        &[ds_rec.clone()],
-                    ));
-                }
-                m.additionals.push(Record::new(
-                    Name::from_str("ns.signed").unwrap(),
-                    3600,
-                    RData::A(Ipv4Addr::new(127, 0, 0, 35)),
-                ));
+    fn for_client(req: &Message, mut answer: Message) -> Message {
+        let edns = req.opt().and_then(Edns::from_record);
+        if !edns.is_some_and(|edns| edns.dnssec_ok) {
+            for section in [&mut answer.answers, &mut answer.authorities] {
+                section
+                    .retain(|record| ![RecordType::RRSIG, RecordType::DS].contains(&record.rtype));
             }
-            m
-        });
+        }
+        answer
     }
+    let www = Name::from_str("www.test").unwrap();
+    let address = RData::A(Ipv4Addr::new(10, 0, 0, 21));
+    let zones = SignedZones::new(
+        "127.0.0.35",
+        SignAlgorithm::default(),
+        &[Record::new(www.clone(), 3600, address.clone())],
+        &[],
+    );
+    let zones = Arc::new(zones);
+    let above = zones.clone();
+    let root = spawn_server("127.0.0.34", PORT, move |req| {
+        for_client(req, above.root_answer(req))
+    });
+    spawn_server("127.0.0.35", PORT, move |req| {
+        for_client(req, zones.test_answer(req))
+    });
 
-    {
-        let (sk, k) = (sk_zone.clone(), k_zone.clone());
-        spawn_server("127.0.0.35", PORT, move |req| {
-            let q = req.questions.first().unwrap().clone();
-            let signed = asked_for_dnssec(req);
-            let mut m = base(req);
-            m.header.authoritative = true;
-            if q.qtype == RecordType::DNSKEY && q.name.to_ascii_lower() == "signed" {
-                let dk = dnskey_rec("signed", &k);
-                if signed {
-                    let sig = rrsig_rec(&sk, &k, "signed", RecordType::DNSKEY.0, &[dk.clone()]);
-                    m.answers.push(dk);
-                    m.answers.push(sig);
-                } else {
-                    m.answers.push(dk);
-                }
-            } else if q.name.to_ascii_lower() == "www.signed" && q.qtype == RecordType::A {
-                let a = Record::new(
-                    Name::from_str("www.signed").unwrap(),
-                    3600,
-                    RData::A(Ipv4Addr::new(10, 0, 0, 21)),
-                );
-                if signed {
-                    let sig = rrsig_rec(&sk, &k, "signed", RecordType::A.0, &[a.clone()]);
-                    m.answers.push(a);
-                    m.answers.push(sig);
-                } else {
-                    m.answers.push(a);
-                }
-            }
-            m
-        });
-    }
-
-    let root_server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 34)), PORT);
-    let rec = Recursor::new(vec![root_server], AMPLE)
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
     assert!(
@@ -148,14 +81,10 @@ fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
         "이 테스트는 검증하지 않는 리졸버를 전제로 합니다"
     );
 
-    let resp = rec
-        .resolve(&Name::from_str("www.signed").unwrap(), RecordType::A)
-        .expect("해석 성공");
+    let resp = rec.resolve(&www, RecordType::A).expect("해석 성공");
     assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
     assert!(
-        resp.answers.iter().any(
-            |record| matches!(&record.rdata, RData::A(ip) if *ip == Ipv4Addr::new(10, 0, 0, 21))
-        ),
+        resp.answers.iter().any(|record| record.rdata == address),
         "답 자체가 없습니다"
     );
     assert!(

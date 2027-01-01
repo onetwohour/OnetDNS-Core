@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::slice::from_ref;
 
 use onetdns_proto::{Name, Record, RecordType};
 
-use crate::nsec::{nsec_covering_record, unique_records, Nsec};
-use crate::nsec3::{Nsec3Ref, ValidatedNsec3Set};
+use crate::nsec::{covering, nsec_at, unique_records};
+use crate::nsec3::{Nsec3Ref, ValidatedNsec3Set, MAX_NSEC3_ITERATIONS};
 use crate::records::{digest, ds_digest_input, Dnskey, Ds, Rrsig};
-use crate::response::rrsigs_over;
+use crate::response::{proof_validates, ZoneKeys};
 use crate::verify::{
     accept_expired_now, ds_is_supported, is_post_quantum, rrsig_applies_to_rrset,
     rrsig_time_valid_accepting, signature_algorithm_supported, validate_rrset_shape,
@@ -254,30 +255,6 @@ pub fn validate_ds_set(
     Ok(set.filter(ds_is_supported).collect())
 }
 
-fn denial_proof_valid(
-    proof: &[Record],
-    rrsigs: &[Record],
-    keys: &[Dnskey],
-    expected_signer: &Name,
-    rtype: RecordType,
-    now: u32,
-    budget: &mut VerificationBudget,
-) -> bool {
-    !proof.is_empty()
-        && proof.iter().all(|record| {
-            record.rtype == rtype
-                && validate_rrset_in_zone_with_budget(
-                    std::slice::from_ref(record),
-                    &rrsigs_over(rrsigs, &record.name, rtype),
-                    keys,
-                    expected_signer,
-                    now,
-                    budget,
-                )
-                .is_ok()
-        })
-}
-
 pub struct DenialEvidence<'a> {
     pub nsec: &'a [Record],
     pub nsec3: &'a [Record],
@@ -292,8 +269,19 @@ pub enum DsAbsence {
     Unproven,
 }
 
+impl DsAbsence {
+    fn of_types(held: impl Fn(u16) -> bool) -> Self {
+        if held(RecordType::DS.0) || held(RecordType::SOA.0) {
+            Self::Unproven
+        } else if held(RecordType::NS.0) {
+            Self::InsecureDelegation
+        } else {
+            Self::NotACut
+        }
+    }
+}
+
 /// RFC 6840: below a cut or a DNAME the parent's records prove nothing.
-#[expect(clippy::too_many_lines)]
 pub fn classify_ds_absence(
     parent_zone: &Name,
     parent_keys: &[Dnskey],
@@ -302,111 +290,56 @@ pub fn classify_ds_absence(
     now: u32,
 ) -> DsAbsence {
     let mut budget = VerificationBudget::new();
-    let bitmap = |ns: bool, ds: bool, soa: bool| {
-        if ds || soa {
-            DsAbsence::Unproven
-        } else if ns {
-            DsAbsence::InsecureDelegation
-        } else {
-            DsAbsence::NotACut
-        }
-    };
-
-    let exact = evidence
-        .nsec
-        .iter()
-        .find(|record| record.rtype == RecordType::NSEC && record.name.eq_ignore_case(child));
-    if let Some(record) = exact {
-        if let Some(nsec) = Nsec::from_record(record) {
-            if denial_proof_valid(
-                std::slice::from_ref(record),
-                evidence.rrsigs,
-                parent_keys,
-                parent_zone,
-                RecordType::NSEC,
-                now,
-                &mut budget,
-            ) {
-                return bitmap(
-                    nsec.has_type(RecordType::NS.0),
-                    nsec.has_type(RecordType::DS.0),
-                    nsec.has_type(RecordType::SOA.0),
-                );
-            }
-        }
-    } else if let Some(record) = nsec_covering_record(evidence.nsec, child) {
-        if denial_proof_valid(
-            std::slice::from_ref(record),
-            evidence.rrsigs,
-            parent_keys,
-            parent_zone,
-            RecordType::NSEC,
-            now,
-            &mut budget,
-        ) {
-            let names_below = Nsec::from_record(record).is_some_and(|nsec| {
-                nsec.next.num_labels() > child.num_labels()
-                    && nsec.next.ends_with_ignore_case(child)
-            });
-            return if names_below {
-                DsAbsence::NotACut
-            } else {
-                DsAbsence::Nonexistent
-            };
-        }
-    }
-
-    let Some(prepared) = ValidatedNsec3Set::new(evidence.nsec3, child) else {
-        return DsAbsence::Unproven;
-    };
-    let mut hashes = prepared.hashes(child);
-    let Some(hash) = hashes.ancestor(child.num_labels()) else {
-        return DsAbsence::Unproven;
-    };
-    if let Some(record) = prepared.matching(&hash) {
-        let Some(parsed) = Nsec3Ref::from_record(record) else {
-            return DsAbsence::Unproven;
-        };
-        if denial_proof_valid(
-            std::slice::from_ref(record),
-            evidence.rrsigs,
-            parent_keys,
-            parent_zone,
-            RecordType::NSEC3,
-            now,
-            &mut budget,
-        ) {
-            return bitmap(
-                parsed.has_type(RecordType::NS.0),
-                parsed.has_type(RecordType::DS.0),
-                parsed.has_type(RecordType::SOA.0),
-            );
-        }
-        return DsAbsence::Unproven;
-    }
-    let Some((labels, encloser)) = prepared.closest_encloser(&mut hashes) else {
-        return DsAbsence::Unproven;
-    };
-    let next_closer = hashes.ancestor(labels + 1);
-    let Some((covering, opt_out)) = next_closer.and_then(|hash| prepared.covering(&hash)) else {
-        return DsAbsence::Unproven;
-    };
-    if !denial_proof_valid(
-        &unique_records([encloser, covering]),
-        evidence.rrsigs,
-        parent_keys,
-        parent_zone,
-        RecordType::NSEC3,
+    let zone = ZoneKeys {
+        apex: parent_zone,
+        keys: parent_keys,
         now,
-        &mut budget,
-    ) {
-        return DsAbsence::Unproven;
+        nsec3_max_iterations: MAX_NSEC3_ITERATIONS,
+    };
+    let mut signed = |proof: &[Record]| proof_validates(proof, evidence.rrsigs, &zone, &mut budget);
+    nsec_ds_absence(evidence.nsec, child, &mut signed)
+        .or_else(|| nsec3_ds_absence(evidence.nsec3, child, &mut signed))
+        .unwrap_or(DsAbsence::Unproven)
+}
+
+fn nsec_ds_absence(
+    records: &[Record],
+    child: &Name,
+    signed: &mut impl FnMut(&[Record]) -> bool,
+) -> Option<DsAbsence> {
+    if let Some((record, nsec)) = nsec_at(records, child) {
+        return signed(from_ref(record)).then(|| DsAbsence::of_types(|rtype| nsec.has_type(rtype)));
     }
-    if opt_out {
+    let (record, nsec) = covering(records, child)?;
+    signed(from_ref(record)).then(|| {
+        if nsec.next.ends_with_ignore_case(child) {
+            DsAbsence::NotACut
+        } else {
+            DsAbsence::Nonexistent
+        }
+    })
+}
+
+fn nsec3_ds_absence(
+    records: &[Record],
+    child: &Name,
+    signed: &mut impl FnMut(&[Record]) -> bool,
+) -> Option<DsAbsence> {
+    let prepared = ValidatedNsec3Set::new(records, child)?;
+    let mut hashes = prepared.hashes(child);
+    let hash = hashes.ancestor(child.num_labels())?;
+    if let Some(record) = prepared.matching(&hash) {
+        let nsec3 = Nsec3Ref::from_record(record)?;
+        return signed(from_ref(record))
+            .then(|| DsAbsence::of_types(|rtype| nsec3.has_type(rtype)));
+    }
+    let (labels, encloser) = prepared.closest_encloser(&mut hashes)?;
+    let (covering, opt_out) = prepared.covering(&hashes.ancestor(labels + 1)?)?;
+    signed(&unique_records([encloser, covering])).then_some(if opt_out {
         DsAbsence::InsecureDelegation
     } else {
         DsAbsence::Nonexistent
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

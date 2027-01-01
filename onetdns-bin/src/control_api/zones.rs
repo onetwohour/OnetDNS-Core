@@ -8,6 +8,7 @@ use onetdns_proto::{Name, Record, RecordType};
 
 use super::ControlDeps;
 use crate::zones::{write_zone_record, Keeper, ZoneApplyResult};
+use onetdns_control::controls::Zones;
 
 /// By origin: the store keeps no order.
 fn write_zones(store: &ZoneStore, out: &mut dyn Write) -> fmt::Result {
@@ -81,16 +82,12 @@ fn named_record<'a>(
     ))
 }
 
-impl ControlDeps {
-    pub(super) fn zones_list(&self, out: &mut dyn Write) -> fmt::Result {
+impl Zones for ControlDeps {
+    fn zones_list(&self, out: &mut dyn Write) -> fmt::Result {
         write_zones(&self.zones.store.load(), out)
     }
 
-    pub(super) fn zone_get(
-        &self,
-        origin: &str,
-        out: &mut dyn Write,
-    ) -> Result<fmt::Result, String> {
+    fn zone_get(&self, origin: &str, out: &mut dyn Write) -> Result<fmt::Result, String> {
         let store = self.zones.store.load();
         let zone = zone_at(&store, origin)?;
         Ok(write!(
@@ -104,12 +101,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn zone_put(
-        &self,
-        origin: &str,
-        text: &str,
-        only_new: bool,
-    ) -> Result<String, ChangeError> {
+    fn zone_put(&self, origin: &str, text: &str, only_new: bool) -> Result<String, ChangeError> {
         let applied = self.zones.put(&self.runtime_cfg, origin, text, only_new)?;
         Ok(format!(
             "{{{},\"served\":{}}}",
@@ -118,23 +110,19 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn zone_delete(&self, origin: &str) -> Result<String, ChangeError> {
+    fn zone_delete(&self, origin: &str) -> Result<String, ChangeError> {
         let file_removed = self.zones.delete(&self.runtime_cfg, origin)?;
         Ok(format!(
             "{{\"deleted\":true,\"file_removed\":{file_removed}}}"
         ))
     }
 
-    pub(super) fn zone_record_add(&self, origin: &str, text: &str) -> Result<String, ChangeError> {
+    fn zone_record_add(&self, origin: &str, text: &str) -> Result<String, ChangeError> {
         let applied = self.zones.add_records(&self.runtime_cfg, origin, text)?;
         Ok(format!("{{{}}}", applied_fields(&applied)))
     }
 
-    pub(super) fn zone_record_delete(
-        &self,
-        origin: &str,
-        body: &str,
-    ) -> Result<String, ChangeError> {
+    fn zone_record_delete(&self, origin: &str, body: &str) -> Result<String, ChangeError> {
         let body = parse(body).map_err(|error| format!("Invalid JSON request body: {error}"))?;
         let (owner, rtype, value) = named_record(&body)?;
         let (deleted, applied) =
@@ -148,7 +136,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn zone_dnssec(&self, origin: &str) -> Result<String, String> {
+    fn zone_dnssec(&self, origin: &str) -> Result<String, String> {
         let store = self.zones.store.load();
         let zone = zone_at(&store, origin)?;
         Ok(dnssec_json(zone, self.zones.signer_of(zone).is_some()))

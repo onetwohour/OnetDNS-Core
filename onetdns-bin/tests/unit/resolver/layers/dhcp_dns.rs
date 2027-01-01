@@ -26,152 +26,121 @@ fn pool() -> LeasePool {
     })
 }
 
+const TTL: u32 = 17;
+
+struct LeasedNames {
+    pool: LeasePool,
+    inner: Arc<Mock>,
+    ttl: Arc<AtomicU32>,
+    layer: Over<DhcpDnsLayer>,
+}
+
+impl LeasedNames {
+    fn new() -> Self {
+        let pool = pool();
+        let inner = Mock::new(9, 0);
+        let ttl = Arc::new(AtomicU32::new(TTL));
+        let layer = DhcpDnsLayer::new(pool.names(), "lan", ttl.clone());
+        Self {
+            layer: over(inner.clone(), layer),
+            pool,
+            inner,
+            ttl,
+        }
+    }
+
+    fn client(last: u8) -> ([u8; 6], u32) {
+        let ip = Ipv4Addr::new(192, 168, 1, last);
+        ([0xaa, 0xbb, 0xcc, 0xdd, 0xee, last], ip.into())
+    }
+
+    fn commit(&mut self, last: u8, host: &str) {
+        let (mac, ip) = Self::client(last);
+        let identity = ClientIdentity::Hardware(mac);
+        assert!(self.pool.commit(&identity, mac, ip, Some(host.to_string())));
+    }
+
+    fn ask(&self, name: &str, qtype: RecordType) -> Message {
+        self.layer.resolve(&query(name, qtype)).unwrap()
+    }
+
+    fn passes_on(&self, request: &Message) -> bool {
+        let before = self.inner.calls.load(Ordering::SeqCst);
+        self.layer.resolve(request).unwrap();
+        self.inner.calls.load(Ordering::SeqCst) > before
+    }
+}
+
 #[test]
-#[expect(clippy::too_many_lines)]
-fn dhcp_dns_forward_reverse_and_delegate() {
-    let mut pool = pool();
-    let first_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-    pool.commit(
-        &ClientIdentity::Hardware(first_mac),
-        first_mac,
-        u32::from(Ipv4Addr::new(192, 168, 1, 123)),
-        Some("myhost".to_string()),
-    );
-    let second_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xfe];
-    pool.commit(
-        &ClientIdentity::Hardware(second_mac),
-        second_mac,
-        u32::from(Ipv4Addr::new(192, 168, 1, 124)),
-        Some("�".to_string()),
-    );
-    let inner = Mock::new(9, 0);
-    let local_ttl = Arc::new(AtomicU32::new(17));
-    let layer = over(
-        inner.clone(),
-        DhcpDnsLayer::new(pool.names(), "lan", local_ttl.clone()),
-    );
+fn a_lease_answers_its_name_and_its_address() {
+    let mut leases = LeasedNames::new();
+    leases.commit(123, "myhost");
+    let forward = leases.ask("MyHost.LAN", RecordType::A);
+    assert_eq!(forward.answers.len(), 1);
+    assert_eq!(first_a(&forward), Ipv4Addr::new(192, 168, 1, 123));
+    assert_eq!(forward.answers[0].ttl, TTL);
+    let reverse = leases.ask("123.1.168.192.in-addr.arpa", RecordType::PTR);
+    let host = RData::Ptr(Name::from_str("myhost.lan").unwrap());
+    let reverse: Vec<_> = reverse.answers.iter().map(|r| (&r.rdata, r.ttl)).collect();
+    assert_eq!(reverse, [(&host, TTL)]);
 
-    let r = layer.resolve(&query("MyHost.LAN", RecordType::A)).unwrap();
-    assert_eq!(r.answers.len(), 1);
-    assert_eq!(r.answers[0].ttl, 17);
-    match &r.answers[0].rdata {
-        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(192, 168, 1, 123)),
-        other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+    let request = query("myhost.lan", RecordType::AAAA);
+    assert!(!leases.passes_on(&request), "AAAA 미위임");
+    assert!(leases.layer.resolve(&request).unwrap().answers.is_empty());
+}
+
+#[test]
+fn a_lease_leaves_every_other_question_to_the_next_layer() {
+    let mut leases = LeasedNames::new();
+    leases.commit(123, "myhost");
+    leases.commit(124, "\u{fffd}");
+    let not_text = Name::from_labels(vec![vec![0xff], b"lan".to_vec()]).unwrap();
+    assert!(leases.passes_on(&Message::query(2, not_text, RecordType::A)));
+    for (name, qtype) in [
+        ("other.lan", RecordType::A),
+        ("example.com", RecordType::A),
+        ("deep.myhost.lan", RecordType::A),
+        ("myhost.lan", RecordType::MX),
+        ("123.1.168.192.in-addr.arpa", RecordType::A),
+    ] {
+        assert!(leases.passes_on(&query(name, qtype)), "{name} {qtype:?}");
     }
+}
 
-    let raw_name = Name::from_labels(vec![vec![0xff], b"lan".to_vec()]).unwrap();
-    let raw_query = Message::query(2, raw_name, RecordType::A);
-    let raw_response = layer.resolve(&raw_query).unwrap();
-    assert_eq!(first_a(&raw_response), Ipv4Addr::new(9, 9, 9, 9));
+#[test]
+fn a_lease_answer_takes_the_local_ttl_up_to_what_is_left_of_the_lease() {
+    let mut leases = LeasedNames::new();
+    leases.commit(123, "myhost");
+    let ttl = |set: u32| {
+        leases.ttl.store(set, Ordering::Release);
+        leases.ask("myhost.lan", RecordType::A).answers[0].ttl
+    };
+    assert_eq!([23, 0].map(ttl), [23, 0]);
+    let bounded = ttl(u32::MAX);
+    assert!((1..=3_600).contains(&bounded), "{bounded}");
+}
 
-    let before = inner.calls.load(Ordering::SeqCst);
-    let r = layer
-        .resolve(&query("myhost.lan", RecordType::AAAA))
-        .unwrap();
-    assert!(r.answers.is_empty());
-    assert_eq!(inner.calls.load(Ordering::SeqCst), before, "AAAA 미위임");
-
-    let r = layer
-        .resolve(&query("123.1.168.192.in-addr.arpa", RecordType::PTR))
-        .unwrap();
-    assert_eq!(r.answers.len(), 1);
-    match &r.answers[0].rdata {
-        RData::Ptr(n) => assert_eq!(n.to_ascii_lower().trim_end_matches('.'), "myhost.lan"),
-        other => panic!("PTR 기대, got {other:?}"),
-    }
-    assert_eq!(r.answers[0].ttl, 17);
-    local_ttl.store(23, Ordering::Release);
-    assert_eq!(
-        layer
-            .resolve(&query("myhost.lan", RecordType::A))
-            .unwrap()
-            .answers[0]
-            .ttl,
-        23,
-        "DHCP DNS도 로컬 TTL 핫 변경을 공유"
-    );
-    local_ttl.store(u32::MAX, Ordering::Release);
-    let lease_bounded = layer
-        .resolve(&query("myhost.lan", RecordType::A))
-        .unwrap()
-        .answers[0]
-        .ttl;
-    assert!(
-        (1..=3_600).contains(&lease_bounded),
-        "DNS TTL이 남은 DHCP 임대를 넘으면 안 됨: {lease_bounded}"
-    );
-    local_ttl.store(0, Ordering::Release);
-    assert_eq!(
-        layer
-            .resolve(&query("myhost.lan", RecordType::A))
-            .unwrap()
-            .answers[0]
-            .ttl,
-        0,
-        "명시한 TTL 0은 현재 응답 전용으로 보존"
-    );
-
-    let before = inner.calls.load(Ordering::SeqCst);
-    let _ = layer.resolve(&query("other.lan", RecordType::A));
-    let _ = layer.resolve(&query("example.com", RecordType::A));
-    let _ = layer.resolve(&query("deep.myhost.lan", RecordType::A));
-    let _ = layer.resolve(&query("myhost.lan", RecordType::MX));
-    let _ = layer.resolve(&query("123.1.168.192.in-addr.arpa", RecordType::A));
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        before + 5,
-        "임대가 답하지 않는 이름과 타입은 다음 계층으로 넘깁니다"
-    );
-
-    local_ttl.store(60, Ordering::Release);
-    let late_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
-    pool.commit(
-        &ClientIdentity::Hardware(late_mac),
-        late_mac,
-        u32::from(Ipv4Addr::new(192, 168, 1, 150)),
-        Some("Late".to_string()),
-    );
-    let late = layer.resolve(&query("late.lan", RecordType::A)).unwrap();
-    assert_eq!(
-        first_a(&late),
-        Ipv4Addr::new(192, 168, 1, 150),
-        "계층을 만든 뒤에 확정한 임대도 바로 답해야 합니다"
-    );
-    pool.release(
-        &ClientIdentity::Hardware(first_mac),
-        u32::from(Ipv4Addr::new(192, 168, 1, 123)),
-    );
-    let before = inner.calls.load(Ordering::SeqCst);
-    let _ = layer.resolve(&query("myhost.lan", RecordType::A));
-    let _ = layer.resolve(&query("123.1.168.192.in-addr.arpa", RecordType::PTR));
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        before + 2,
-        "반납한 임대의 이름과 역방향 이름은 더 답하지 않아야 합니다"
-    );
+#[test]
+fn a_lease_counts_from_its_commit_to_its_release() {
+    let mut leases = LeasedNames::new();
+    leases.commit(150, "Late");
+    let late = leases.ask("late.lan", RecordType::A);
+    assert_eq!(first_a(&late), Ipv4Addr::new(192, 168, 1, 150));
+    let (mac, ip) = LeasedNames::client(150);
+    leases.pool.release(&ClientIdentity::Hardware(mac), ip);
+    assert!(leases.passes_on(&query("late.lan", RecordType::A)));
+    let reverse = query("150.1.168.192.in-addr.arpa", RecordType::PTR);
+    assert!(leases.passes_on(&reverse));
 }
 
 #[test]
 fn a_name_that_is_not_one_label_has_no_records() {
-    let mut pool = pool();
-    let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-    let ip = u32::from(Ipv4Addr::new(192, 168, 1, 123));
-    let identity = ClientIdentity::Hardware(mac);
-    assert!(pool.commit(&identity, mac, ip, Some("my.host".to_string())));
-    let inner = Mock::new(9, 0);
-    let layer = over(
-        inner.clone(),
-        DhcpDnsLayer::new(pool.names(), "lan", Arc::new(AtomicU32::new(17))),
-    );
-
+    let mut leases = LeasedNames::new();
+    leases.commit(123, "my.host");
     let dotted = Name::from_labels(vec![b"my.host".to_vec(), b"lan".to_vec()]).unwrap();
-    let _ = layer.resolve(&Message::query(2, dotted, RecordType::A));
-    let _ = layer.resolve(&query("123.1.168.192.in-addr.arpa", RecordType::PTR));
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        2,
-        "한 레이블이 아닌 이름에 임대가 답했습니다"
-    );
+    assert!(leases.passes_on(&Message::query(2, dotted, RecordType::A)));
+    let reverse = query("123.1.168.192.in-addr.arpa", RecordType::PTR);
+    assert!(leases.passes_on(&reverse));
 }
 
 #[test]

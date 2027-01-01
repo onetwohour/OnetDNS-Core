@@ -1,5 +1,6 @@
 use super::*;
 use crate::testing::written;
+use onetdns_core::test_scratch::ScratchDir;
 
 fn config(text: &str) -> Config {
     Config::from_toml_str(text).unwrap()
@@ -42,6 +43,22 @@ fn a_list_there_is_no_memory_for_says_so_before_how_its_download_failed() {
     assert!(shows(&status, "timed out"));
     status.left_out = Some("no room".to_string());
     assert!(shows(&status, "no room"));
+}
+
+#[test]
+fn only_a_subscribed_list_without_a_copy_is_downloaded_when_enabled() {
+    const KEPT: &str = "https://a.example";
+    const NEW: &str = "https://b.example";
+    let dir = ScratchDir::new();
+    SourceStore::offline(&dir).save(&Source::blocklist(KEPT), "||ads.example^");
+    let restarted = SourceStore::offline(&dir);
+    let cfg = config(&format!("blocklist_urls = [\"{KEPT}\", \"{NEW}\"]\n"));
+    let claim = |url| claim_missing(&cfg, &restarted, url);
+    assert!(claim(KEPT).is_none());
+    assert!(claim("https://c.example").is_none());
+    let claimed = claim(NEW);
+    assert!(claimed.is_some());
+    assert!(claim(NEW).is_none(), "이미 받고 있는 목록을 다시 받습니다");
 }
 
 #[test]

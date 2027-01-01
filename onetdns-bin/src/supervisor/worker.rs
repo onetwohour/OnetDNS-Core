@@ -103,3 +103,7 @@ pub fn settle(handed: bool, stop: &[&Signal]) -> bool {
 pub fn handing_over() -> bool {
     HANDING_OVER.load(Ordering::Acquire)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/supervisor/worker.rs"]
+mod tests;

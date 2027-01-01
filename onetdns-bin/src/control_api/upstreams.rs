@@ -2,9 +2,10 @@ use super::*;
 use crate::config::edit::{rewrite_config_string_array, upstream_key, upstream_values};
 use crate::native::config::stable_resource_id;
 use crate::resolver::upstream::stats::upstreams_in_use;
+use onetdns_control::controls::Upstreams;
 
-impl ControlDeps {
-    pub(super) fn upstream_test(&self, body: &str) -> Result<String, String> {
+impl Upstreams for ControlDeps {
+    fn upstream_test(&self, body: &str) -> Result<String, String> {
         let cfg = self.runtime_cfg.load();
         let route = upstream::UpstreamRoute::forwarding(&cfg);
         let j = onetdns_core::json::parse(body)
@@ -69,7 +70,7 @@ impl ControlDeps {
         }
     }
 
-    pub(super) fn upstreams_list(&self, out: &mut dyn Write) -> fmt::Result {
+    fn upstreams_list(&self, out: &mut dyn Write) -> fmt::Result {
         let snapshot = self.runtime_cfg.load();
         let mut upstreams: Vec<String> = snapshot.upstreams.iter().map(|u| u.to_string()).collect();
         upstreams.extend(snapshot.upstream_urls.clone());
@@ -94,7 +95,7 @@ impl ControlDeps {
         write!(out, "{upstreams}")
     }
 
-    pub(super) fn authority_encryption(&self, out: &mut dyn Write) -> fmt::Result {
+    fn authority_encryption(&self, out: &mut dyn Write) -> fmt::Result {
         let servers = onetdns_forward::encrypted_servers();
         let servers = array(&servers, |(server, encryption), out| {
             let protocol = encryption.name();
@@ -107,7 +108,7 @@ impl ControlDeps {
         write!(out, "{servers}")
     }
 
-    pub(super) fn upstream_add(&self, entry: &str) -> Result<String, String> {
+    fn upstream_add(&self, entry: &str) -> Result<String, String> {
         if entry.trim().is_empty() {
             return Err("Upstream DNS server address to add is empty".to_string());
         }
@@ -130,7 +131,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn upstream_remove(&self, entry: &str) -> Result<String, String> {
+    fn upstream_remove(&self, entry: &str) -> Result<String, String> {
         let entry = upstream_entry(entry)?;
         let key = upstream_key(&entry);
         let result = self.edit_config(|text| {

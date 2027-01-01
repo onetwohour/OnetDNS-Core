@@ -203,9 +203,7 @@ impl Default for Publisher {
             topics: [
                 Topic::new("snapshot", 1, metrics_json),
                 Topic::new("top", 5, top_json),
-                Topic::new("jobs", 2, |st, out| {
-                    out.write_str(&(st.controls.jobs_list)())
-                }),
+                Topic::new("jobs", 2, |st, out| out.write_str(&st.controls.jobs_list())),
             ],
             copied: CopiedRecords::default(),
         }

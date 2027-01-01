@@ -99,8 +99,6 @@ pub struct Recursor {
 
     qname_min_strict: bool,
 
-    harden_referral_path: bool,
-
     domain_insecure: Vec<Name>,
 
     root_key_sentinel: bool,

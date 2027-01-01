@@ -1,8 +1,8 @@
 use std::fmt::{self, Write};
+use std::sync::Arc;
 
 use onetdns_core::json;
 
-use super::route::result_resp;
 use super::ApiResponse;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,369 +58,182 @@ impl From<&str> for ChangeError {
     }
 }
 
-pub type ClusterWrite =
-    dyn Fn(&str, &str, &str, &mut dyn FnMut() -> ApiResponse) -> ApiResponse + Send + Sync;
-
-pub type Listing = Box<dyn Fn(&mut dyn Write) -> fmt::Result + Send + Sync>;
-
-pub struct Controls {
-    pub reload: Box<dyn Fn() -> Result<ListCounts, String> + Send + Sync>,
-    pub block_add: Box<dyn Fn(&str) -> Result<ListCounts, String> + Send + Sync>,
-    pub allow_add: Box<dyn Fn(&str) -> Result<ListCounts, String> + Send + Sync>,
-
-    pub service_set:
-        Box<dyn Fn(&str, bool, FilterApply) -> Result<ListCounts, String> + Send + Sync>,
-
-    pub safesearch_set: Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
-
-    pub export: Listing,
-
-    pub import: Box<dyn Fn(&str) -> Result<ListCounts, String> + Send + Sync>,
-
-    pub config_validate: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
-
-    pub config_diff: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub config_apply: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    /// The most heap that parsing a config fragment can hold.
-    pub config_parse_memory: fn(&str) -> usize,
-
-    pub config_set: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub config_set_diff: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub config_schema: Listing,
-
-    pub upstream_test: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub cache_flush: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub rewrites_list: Listing,
-
-    pub rewrite_add: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub rewrite_delete: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub services_catalog: Listing,
-
-    pub access_list: Listing,
-
-    pub tls_status: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub tls_validate: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
-
-    pub tls_configure: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub tls_revocation_check: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub client_stamps: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub client_apple_profile: Box<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>,
-
-    pub acme_issue: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub tokens_list: Listing,
-
-    pub token_add: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub token_delete: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub config_rollback: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
-
-    pub policy_simulate: Box<dyn Fn(&str) -> String + Send + Sync>,
-
-    pub zones_list: Listing,
-
-    pub zone_get: Box<dyn Fn(&str, &mut dyn Write) -> Result<fmt::Result, String> + Send + Sync>,
-
-    pub zone_put: Box<dyn Fn(&str, &str, bool) -> Result<String, ChangeError> + Send + Sync>,
-
-    pub zone_delete: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
-
-    pub zone_record_add: Box<dyn Fn(&str, &str) -> Result<String, ChangeError> + Send + Sync>,
-
-    pub zone_record_delete: Box<dyn Fn(&str, &str) -> Result<String, ChangeError> + Send + Sync>,
-
-    pub zone_dnssec: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    /// Gives the ETag of the file it read.
-    pub config_desired: Box<dyn Fn(&mut dyn Write) -> Option<String> + Send + Sync>,
-
-    pub config_etag: Box<dyn Fn() -> Option<String> + Send + Sync>,
-
-    pub config_effective: Listing,
-
-    pub config_status: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub config_reload: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
-
-    pub plugins_metrics: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub filter_report: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub filter_top_rules: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub filter_sources: Listing,
-
-    pub subscriptions_list: Listing,
-
-    /// Runs without the change lock: see `requires_control_mutation_lock`.
-    pub subscription_add: Box<dyn Fn(&str) -> ApiResponse + Send + Sync>,
-
-    pub subscription_remove: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub subscription_update: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub subscription_refresh: Box<dyn Fn(&str, FilterApply) -> ApiResponse + Send + Sync>,
-
-    pub filter_rules_list: Listing,
-
-    pub filter_rule_mutate:
-        Box<dyn Fn(&str, bool, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub filter_apply_status: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub clients_list: Listing,
-
-    pub upstreams_list: Listing,
-
-    pub authority_encryption: Listing,
-
-    pub jobs_list: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub job_get: Box<dyn Fn(u64) -> Result<String, String> + Send + Sync>,
-
-    pub job_refresh: Box<dyn Fn() -> ApiResponse + Send + Sync>,
-
-    pub dhcp_leases: Listing,
-
-    pub dhcp_lease_put: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
-
-    pub dhcp_static_list: Listing,
-
-    pub dhcp_static_add: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
-
-    pub dhcp_static_remove: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
-
-    pub client_add: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub client_remove: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub client_update: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub client_token_issue: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub client_token_revoke: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
-
-    pub password_change: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
-
-    pub user_create: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
-
-    pub upstream_add: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub upstream_remove: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub explain: Box<dyn Fn(&str) -> String + Send + Sync>,
-
-    pub cluster_status: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub cluster_propose: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub cluster_voters: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
-
-    /// Calls `dispatch` once, and undoes the change when the cluster does not commit it.
-    pub cluster_write: Box<ClusterWrite>,
-
-    pub listeners_status: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub net_adapters: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
-
-    pub firewall_set: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub dns_client_set: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub dns_client_restore: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    /// Unlike `explain`, sends the query through access control, filters and cache.
-    pub resolve_probe: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub boot_service_status: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub boot_service_set: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub update_status: Box<dyn Fn() -> String + Send + Sync>,
-
-    pub update_check: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
-
-    pub update_apply: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
-
-    pub update_rollback: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
-
-    pub metrics_extra: Listing,
-}
-
-impl Controls {
-    #[expect(clippy::too_many_lines)]
-    pub fn noop() -> Self {
-        let counts = || Ok(ListCounts { block: 0, allow: 0 });
-        Self {
-            reload: Box::new(counts),
-            block_add: Box::new(move |_| counts()),
-            allow_add: Box::new(move |_| counts()),
-            service_set: Box::new(move |_, _, _| counts()),
-            safesearch_set: Box::new(|_| Ok(())),
-            export: Box::new(|out| out.write_str("{}")),
-            import: Box::new(move |_| counts()),
-            config_validate: Box::new(|_| Ok(())),
-            config_diff: Box::new(|_| {
-                Ok("{\"added\":[],\"removed\":[],\"changed\":[]}".to_string())
-            }),
-            config_apply: Box::new(|_| Err("No config file path".to_string())),
-            config_parse_memory: |_| 0,
-            config_set: Box::new(|_, _| Err("No config file path".to_string())),
-            config_set_diff: Box::new(|_| {
-                Ok("{\"added\":[],\"removed\":[],\"changed\":[]}".to_string())
-            }),
-            config_schema: Box::new(|out| out.write_str("{\"keys\":[]}")),
-            upstream_test: Box::new(|_| Err("The requested feature is not available".to_string())),
-            cache_flush: Box::new(|| "{\"flushed\":0}".to_string()),
-            rewrites_list: Box::new(|out| out.write_str("{\"rewrites\":[]}")),
-            rewrite_add: Box::new(|_, _| Err("No config file path".to_string())),
-            rewrite_delete: Box::new(|_, _| Err("No config file path".to_string())),
-            services_catalog: Box::new(|out| out.write_str("{\"services\":[]}")),
-            access_list: Box::new(|out| {
-                out.write_str("{\"allowed\":[],\"blocked\":[],\"dropped\":[],\"unlisted\":\"allow\",\"refused_domains\":[]}")
-            }),
-            tls_status: Box::new(|| "{\"configured\":false}".to_string()),
-            tls_validate: Box::new(|| Err("No TLS certificate is configured".to_string())),
-            tls_configure: Box::new(|_| Err("No config file path".to_string())),
-            tls_revocation_check: Box::new(|_| Err("Certificate chain not found".to_string())),
-            client_stamps: Box::new(|_| Err("The requested feature is not available".to_string())),
-            client_apple_profile: Box::new(|_| {
-                Err("The requested feature is not available".to_string())
-            }),
-            acme_issue: Box::new(
-                |_| Err("ACME certificate issuance is not configured".to_string()),
-            ),
-            tokens_list: Box::new(|out| out.write_str("{\"tokens\":[]}")),
-            token_add: Box::new(|_| Err("No config file path".to_string())),
-            token_delete: Box::new(|_| Err("No config file path".to_string())),
-            config_rollback: Box::new(|| Err("No previous config to roll back to".to_string())),
-            policy_simulate: Box::new(|_| "{\"action\":\"continue\"}".to_string()),
-            zones_list: Box::new(|out| out.write_str("[]")),
-            zone_get: Box::new(|_, _| Err("Authoritative DNS is not available".to_string())),
-            zone_put: Box::new(|_, _, _| Err("Authoritative DNS is not available".into())),
-            zone_delete: Box::new(|_| Err("Authoritative DNS is not available".into())),
-            zone_record_add: Box::new(|_, _| Err("Authoritative DNS is not available".into())),
-            zone_record_delete: Box::new(|_, _| Err("Authoritative DNS is not available".into())),
-            zone_dnssec: Box::new(|_| Err("Authoritative DNS is not available".to_string())),
-            config_desired: Box::new(|out| {
-                let _ = out.write_str("{}");
-                None
-            }),
-            config_etag: Box::new(|| None),
-            config_effective: Box::new(|out| out.write_str("{}")),
-            config_status: Box::new(|| "{\"in_sync\":true,\"changed_keys\":[]}".to_string()),
-            config_reload: Box::new(|| Ok("{\"accepted\":true}".to_string())),
-            plugins_metrics: Box::new(|| "[]".to_string()),
-            filter_report: Box::new(|| {
-                "{\"rules_total\":0,\"rules_applied\":0,\"rules_skipped\":0}".to_string()
-            }),
-            filter_top_rules: Box::new(|| "{\"enabled\":false,\"top\":[]}".to_string()),
-            filter_sources: Box::new(|out| {
-                out.write_str("{\"hits_enabled\":false,\"sources\":[]}")
-            }),
-            subscriptions_list: Box::new(|out| {
-                out.write_str("{\"urls\":[],\"count\":0,\"block_domains\":0}")
-            }),
-            subscription_add: Box::new(|_| {
-                result_resp(Err("Blocklist subscriptions are not available".to_string()))
-            }),
-            subscription_remove: Box::new(|_, _| {
-                Err("Blocklist subscriptions are not available".to_string())
-            }),
-            subscription_update: Box::new(|_, _| {
-                Err("Blocklist subscriptions are not available".to_string())
-            }),
-            subscription_refresh: Box::new(|_, _| {
-                result_resp(Err("Blocklist subscriptions are not available".to_string()))
-            }),
-            filter_rules_list: Box::new(|out| {
-                out.write_str("{\"block\":[],\"allow\":[],\"refused_domains\":[]}")
-            }),
-            filter_rule_mutate: Box::new(|_, _, _| Err("Filtering is not available".to_string())),
-            filter_apply_status: Box::new(|| "{\"pending\":false,\"error\":null}".to_string()),
-            clients_list: Box::new(|out| out.write_str("[]")),
-            upstreams_list: Box::new(|out| out.write_str("[]")),
-            authority_encryption: Box::new(|out| out.write_str("[]")),
-            jobs_list: Box::new(|| "[]".to_string()),
-            job_get: Box::new(|_| Err("Job not found".to_string())),
-            job_refresh: Box::new(|| {
-                result_resp(Ok("{\"id\":0,\"status\":\"running\"}".to_string()))
-            }),
-            dhcp_leases: Box::new(|out| out.write_str("{\"v4\":[],\"v6\":[]}")),
-            dhcp_lease_put: Box::new(|_| Err("DHCP is not configured".into())),
-            dhcp_static_list: Box::new(|out| {
-                out.write_str("{\"available\":false,\"reservations\":[]}")
-            }),
-            dhcp_static_add: Box::new(|_| Err("DHCP is not configured".into())),
-            dhcp_static_remove: Box::new(|_| Err("DHCP is not configured".into())),
-            client_add: Box::new(|_, _| Err("No config file path".to_string())),
-            client_remove: Box::new(|_, _| Err("No config file path".to_string())),
-            client_update: Box::new(|_, _| Err("No config file path".to_string())),
-            client_token_issue: Box::new(|_, _| Err("No config file path".to_string())),
-            client_token_revoke: Box::new(|_, _| Err("No config file path".to_string())),
-            password_change: Box::new(|_, _| Err("No config file path".to_string())),
-            user_create: Box::new(|_, _| Err("No config file path".to_string())),
-            upstream_add: Box::new(|_| Err("No config file path".to_string())),
-            upstream_remove: Box::new(|_| Err("No config file path".to_string())),
-            explain: Box::new(|_| "{\"decision\":\"continue\"}".to_string()),
-            cluster_status: Box::new(|| {
-                cluster_status_without_raft("standalone", "unknown", 0, None, "")
-            }),
-            cluster_propose: Box::new(|_| {
-                Err("Raft high availability is not configured".to_string())
-            }),
-            cluster_voters: Box::new(|_| {
-                Err(ChangeError::Refused(
-                    "Raft high availability is not configured".to_string(),
-                ))
-            }),
-            cluster_write: Box::new(|_, _, _, dispatch| dispatch()),
-            listeners_status: Box::new(|| "[]".to_string()),
-            net_adapters: Box::new(|| {
-                Err("Listing network adapters is not supported on this OS".to_string())
-            }),
-            firewall_set: Box::new(|_| {
-                Err("Changing firewall settings is not supported on this OS".to_string())
-            }),
-            dns_client_set: Box::new(|_| {
-                Err("Changing the system DNS server is not supported on this OS".to_string())
-            }),
-            dns_client_restore: Box::new(|_| {
-                Err("Restoring system DNS settings is not supported on this OS".to_string())
-            }),
-            resolve_probe: Box::new(|_| Err("No DNS listen address".to_string())),
-            boot_service_status: Box::new(|| {
-                "{\"supported\":false,\"installed\":false,\"running\":false}".to_string()
-            }),
-            boot_service_set: Box::new(|_| {
-                Err("Installing a boot service is not supported on this OS".to_string())
-            }),
-            update_status: Box::new(|| {
-                "{\"participating\":false,\"reason\":\"Updates are not available\"}".to_string()
-            }),
-            update_check: Box::new(|| Err("Updates are not available".to_string())),
-            update_apply: Box::new(|_| Err("Updates are not available".to_string())),
-            update_rollback: Box::new(|| Err("Updates are not available".to_string())),
-            metrics_extra: Box::new(|_| Ok(())),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ListCounts {
     pub block: usize,
     pub allow: usize,
+}
+
+pub trait Controls:
+    Accounts
+    + Clients
+    + ClientSetup
+    + Dhcp
+    + Filtering
+    + Runtime
+    + Settings
+    + Subscriptions
+    + System
+    + Tls
+    + Upstreams
+    + Zones
+    + Send
+    + Sync
+{
+}
+
+pub trait Accounts {
+    fn tokens_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn token_add(&self, body: &str) -> Result<String, String>;
+    fn token_delete(&self, body: &str) -> Result<String, String>;
+    fn password_change(&self, name: &str, hash: &str) -> Result<String, String>;
+    fn user_create(&self, name: &str, hash: &str) -> Result<String, String>;
+}
+
+pub trait Clients {
+    fn clients_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn client_add(&self, body: &str, apply: FilterApply) -> Result<String, String>;
+    fn client_remove(&self, name: &str, apply: FilterApply) -> Result<String, String>;
+    fn client_update(&self, body: &str, apply: FilterApply) -> Result<String, String>;
+    fn client_token_issue(&self, name: &str, apply: FilterApply) -> Result<String, String>;
+    fn client_token_revoke(&self, id: &str, apply: FilterApply) -> Result<String, String>;
+}
+
+pub trait ClientSetup {
+    fn client_stamps(&self, body: &str) -> Result<String, String>;
+    fn client_apple_profile(&self, body: &str) -> Result<Vec<u8>, String>;
+}
+
+pub trait Dhcp {
+    fn dhcp_leases(&self, out: &mut dyn Write) -> fmt::Result;
+    fn dhcp_lease_put(&self, body: &str) -> Result<String, ChangeError>;
+    fn dhcp_static_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn dhcp_static_add(&self, body: &str) -> Result<String, ChangeError>;
+    fn dhcp_static_remove(&self, identity: &str) -> Result<String, ChangeError>;
+}
+
+pub trait Filtering {
+    fn rebuild_filter(&self) -> Result<ListCounts, String>;
+    fn block_add(&self, rule: &str) -> Result<ListCounts, String>;
+    fn allow_add(&self, rule: &str) -> Result<ListCounts, String>;
+    fn service_set(
+        &self,
+        id: &str,
+        blocked: bool,
+        apply: FilterApply,
+    ) -> Result<ListCounts, String>;
+    fn safesearch_set(&self, enable: bool) -> Result<(), String>;
+    fn export(&self, out: &mut dyn Write) -> fmt::Result;
+    fn import(&self, body: &str) -> Result<ListCounts, String>;
+    fn rewrites_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn rewrite_add(&self, body: &str, apply: FilterApply) -> Result<String, String>;
+    fn rewrite_delete(&self, body: &str, apply: FilterApply) -> Result<String, String>;
+    fn services_catalog(&self, out: &mut dyn Write) -> fmt::Result;
+    fn access_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn filter_report(&self) -> String;
+    fn filter_top_rules(&self) -> String;
+    fn filter_sources(&self, out: &mut dyn Write) -> fmt::Result;
+    fn filter_rules_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn filter_rule_mutate(
+        &self,
+        body: &str,
+        add: bool,
+        apply: FilterApply,
+    ) -> Result<String, String>;
+    fn filter_apply_status(&self) -> String;
+}
+
+pub trait Runtime {
+    fn cache_flush(&self) -> String;
+    fn policy_simulate(&self, body: &str) -> String;
+    /// Unlike `explain`, sends the query through access control, filters and cache.
+    fn resolve_probe(&self, body: &str) -> Result<String, String>;
+    fn explain(&self, body: &str) -> String;
+    fn listeners_status(&self) -> String;
+    fn plugins_metrics(&self) -> String;
+    fn metrics_extra(&self, out: &mut dyn Write) -> fmt::Result;
+    fn jobs_list(&self) -> String;
+    fn job_get(&self, id: u64) -> Result<String, String>;
+    fn cluster_status(&self) -> String;
+    fn cluster_propose(&self, body: &str) -> Result<String, String>;
+    fn cluster_voters(&self, body: &str) -> Result<String, ChangeError>;
+    /// Calls `dispatch` once, and undoes the change when the cluster does not commit it.
+    fn cluster_write(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        dispatch: &mut dyn FnMut() -> ApiResponse,
+    ) -> ApiResponse;
+}
+
+pub trait Settings {
+    fn config_validate(&self, toml: &str) -> Result<(), String>;
+    fn config_diff(&self, proposed: &str) -> Result<String, String>;
+    fn config_set_diff(&self, body: &str) -> Result<String, String>;
+    fn config_apply(&self, toml: &str) -> Result<String, String>;
+    fn config_set(&self, body: &str, apply: FilterApply) -> Result<String, String>;
+    /// The most heap that parsing a config fragment can hold.
+    fn config_parse_memory(&self, fragment: &str) -> usize;
+    fn config_schema(&self, out: &mut dyn Write) -> fmt::Result;
+    fn config_rollback(&self) -> Result<String, String>;
+    /// Gives the ETag of the file it read.
+    fn config_desired(&self, out: &mut dyn Write) -> Option<String>;
+    fn config_etag(&self) -> Option<String>;
+    fn config_effective(&self, out: &mut dyn Write) -> fmt::Result;
+    fn config_status(&self) -> String;
+    fn config_reload(&self) -> Result<String, String>;
+}
+
+pub trait Subscriptions {
+    fn subscriptions_list(&self, out: &mut dyn Write) -> fmt::Result;
+    /// Runs without the change lock: see `requires_control_mutation_lock`.
+    fn subscription_add(self: Arc<Self>, body: &str) -> ApiResponse;
+    fn subscription_remove(&self, url: &str, apply: FilterApply) -> Result<String, String>;
+    fn subscription_update(
+        self: Arc<Self>,
+        body: &str,
+        apply: FilterApply,
+    ) -> Result<String, String>;
+    fn subscription_refresh(self: Arc<Self>, body: &str, apply: FilterApply) -> ApiResponse;
+    fn job_refresh(self: Arc<Self>) -> ApiResponse;
+}
+
+pub trait System {
+    fn net_adapters(&self) -> Result<String, String>;
+    fn firewall_set(&self, body: &str) -> Result<String, String>;
+    fn dns_client_set(&self, body: &str) -> Result<String, String>;
+    fn dns_client_restore(&self, body: &str) -> Result<String, String>;
+    fn boot_service_status(&self) -> String;
+    fn boot_service_set(&self, body: &str) -> Result<String, String>;
+    fn update_status(&self) -> String;
+    fn update_check(&self) -> Result<String, String>;
+    fn update_apply(&self, version: &str) -> Result<String, String>;
+    fn update_rollback(&self) -> Result<String, String>;
+}
+
+pub trait Tls {
+    fn tls_status(&self) -> String;
+    fn tls_validate(&self) -> Result<String, String>;
+    fn tls_configure(&self, body: &str) -> Result<String, String>;
+    fn tls_revocation_check(&self, body: &str) -> Result<String, String>;
+    fn acme_issue(&self, body: &str) -> Result<String, String>;
+}
+
+pub trait Upstreams {
+    fn upstreams_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn authority_encryption(&self, out: &mut dyn Write) -> fmt::Result;
+    fn upstream_test(&self, body: &str) -> Result<String, String>;
+    fn upstream_add(&self, entry: &str) -> Result<String, String>;
+    fn upstream_remove(&self, entry: &str) -> Result<String, String>;
+}
+
+pub trait Zones {
+    fn zones_list(&self, out: &mut dyn Write) -> fmt::Result;
+    fn zone_get(&self, origin: &str, out: &mut dyn Write) -> Result<fmt::Result, String>;
+    fn zone_put(&self, origin: &str, text: &str, only_new: bool) -> Result<String, ChangeError>;
+    fn zone_delete(&self, origin: &str) -> Result<String, ChangeError>;
+    fn zone_record_add(&self, origin: &str, text: &str) -> Result<String, ChangeError>;
+    fn zone_record_delete(&self, origin: &str, body: &str) -> Result<String, ChangeError>;
+    fn zone_dnssec(&self, origin: &str) -> Result<String, String>;
 }

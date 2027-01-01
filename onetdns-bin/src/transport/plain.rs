@@ -5,7 +5,8 @@ use std::sync::Arc;
 use onetdns_config::Config;
 use onetdns_runtime::stream::{PlainDns, PlainUdp, StreamListener};
 
-use super::{open_when_free, ListenerSet};
+use super::listeners::{Listener, ListenerSet};
+use super::open_when_free;
 use crate::generation::handoff::{SocketPool, SocketRole};
 use crate::native::NativeServer;
 
@@ -50,7 +51,19 @@ impl PlainListener {
         self.tcp.as_ref().map(StreamListener::addr)
     }
 
-    pub(super) fn signal_stop(&mut self) {
+    pub(super) fn export(&self, pool: &mut SocketPool) -> io::Result<()> {
+        if let Some(udp) = &self.udp {
+            pool.put_udp(SocketRole::Do53, udp.addr(), udp.sockets()?);
+        }
+        if let Some(tcp) = &self.tcp {
+            pool.put_tcp(SocketRole::Do53, tcp)?;
+        }
+        Ok(())
+    }
+}
+
+impl Listener for PlainListener {
+    fn signal_stop(&mut self) {
         if let Some(udp) = &mut self.udp {
             udp.signal_stop();
         }
@@ -59,7 +72,7 @@ impl PlainListener {
         }
     }
 
-    pub(super) fn stop_reading(&mut self) {
+    fn stop_reading(&mut self) {
         self.signal_stop();
         if let Some(udp) = &mut self.udp {
             udp.stop_reading();
@@ -69,12 +82,12 @@ impl PlainListener {
         }
     }
 
-    pub(super) fn drained(&self) -> bool {
+    fn drained(&self) -> bool {
         self.udp.as_ref().is_none_or(StreamListener::drained)
             && self.tcp.as_ref().is_none_or(StreamListener::drained)
     }
 
-    pub(super) fn drain(&mut self) {
+    fn drain(&mut self) {
         self.stop_reading();
         if let Some(udp) = &mut self.udp {
             udp.drain();
@@ -82,16 +95,6 @@ impl PlainListener {
         if let Some(tcp) = &mut self.tcp {
             tcp.drain();
         }
-    }
-
-    pub(super) fn export(&self, pool: &mut SocketPool) -> io::Result<()> {
-        if let Some(udp) = &self.udp {
-            pool.put_udp(SocketRole::Do53, udp.addr(), udp.sockets()?);
-        }
-        if let Some(tcp) = &self.tcp {
-            pool.put_tcp(SocketRole::Do53, tcp)?;
-        }
-        Ok(())
     }
 }
 

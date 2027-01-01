@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(windows)]
 use crate::os::service;
+use onetdns_control::controls::System;
 
 impl ControlDeps {
     fn osnet_backup_dir(&self) -> PathBuf {
@@ -11,7 +12,13 @@ impl ControlDeps {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    pub(super) fn dns_client_set(&self, body: &str) -> Result<String, String> {
+    fn file_runs(&self) -> Result<(), String> {
+        crate::config::file_runs(self.config_path.as_deref(), &self.runtime_cfg.load())
+    }
+}
+
+impl System for ControlDeps {
+    fn dns_client_set(&self, body: &str) -> Result<String, String> {
         let backup = self.osnet_backup_dir();
         let j = onetdns_core::json::parse(body)
             .map_err(|e| format!("Invalid JSON request body: {e}"))?;
@@ -37,13 +44,99 @@ impl ControlDeps {
         ))
     }
 
+    fn net_adapters(&self) -> Result<String, String> {
+        let adapters = os::net::list_adapters()?;
+        let adapters = array(&adapters, |adapter, out| {
+            let (name, dns) = (escape(&adapter.name), strings(&adapter.dns));
+            write!(out, "{{\"name\":{name},\"dns\":{dns}}}")
+        });
+        let platform = os::net::platform();
+        Ok(format!(
+            "{{\"platform\":\"{platform}\",\"adapters\":{adapters}}}"
+        ))
+    }
+
+    fn firewall_set(&self, body: &str) -> Result<String, String> {
+        let j = onetdns_core::json::parse(body)
+            .map_err(|e| format!("Invalid JSON request body: {e}"))?;
+        let port = j
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .ok_or("`port` must be between 1 and 65535")?;
+        let udp = j.get("udp").and_then(|v| v.as_bool()).unwrap_or(true);
+        let tcp = j.get("tcp").and_then(|v| v.as_bool()).unwrap_or(true);
+        let action = j.get("action").and_then(|v| v.as_str()).unwrap_or("allow");
+        match action {
+            "allow" => {
+                os::net::firewall_allow(udp, tcp, port)?;
+                onetdns_core::info!(
+                    event = "osnet.firewall_opened",
+                    port = port,
+                    udp = udp,
+                    tcp = tcp,
+                    "Opened a port in this machine's firewall at the dashboard's request"
+                );
+            }
+            "remove" => {
+                os::net::firewall_remove(port)?;
+                onetdns_core::info!(
+                    event = "osnet.firewall_closed",
+                    port = port,
+                    "Removed a firewall rule on this machine at the dashboard's request"
+                );
+            }
+            other => return Err(format!("Unknown firewall action: {other}")),
+        }
+        Ok(format!(
+            "{{\"ok\":true,\"port\":{port},\"action\":{},\"platform\":{}}}",
+            onetdns_core::json::escape(action),
+            onetdns_core::json::escape(os::net::platform())
+        ))
+    }
+
+    #[cfg(windows)]
+    fn boot_service_status(&self) -> String {
+        match service::status() {
+            Ok((installed, running)) => {
+                format!("{{\"supported\":true,\"installed\":{installed},\"running\":{running}}}")
+            }
+            Err(error) => format!(
+                "{{\"supported\":true,\"installed\":false,\"running\":false,\"error\":{}}}",
+                onetdns_core::json::escape(&error.to_string())
+            ),
+        }
+    }
+
     #[cfg(not(windows))]
-    pub(super) fn boot_service_set(&self, _body: &str) -> Result<String, String> {
+    fn boot_service_status(&self) -> String {
+        "{\"supported\":false,\"installed\":false,\"running\":false}".to_string()
+    }
+
+    fn dns_client_restore(&self, body: &str) -> Result<String, String> {
+        let backup = self.osnet_backup_dir();
+        let j = onetdns_core::json::parse(body)
+            .map_err(|e| format!("Invalid JSON request body: {e}"))?;
+        let adapter = j
+            .get("adapter")
+            .and_then(|v| v.as_str())
+            .ok_or("`adapter` is required")?;
+        os::net::restore_dns(adapter, &backup)?;
+        onetdns_core::info!(event = "osnet.client_dns_restored", adapter = %adapter, "Restored this machine's DNS server setting from the backup at the dashboard's request");
+        Ok(format!(
+            "{{\"ok\":true,\"adapter\":{}}}",
+            onetdns_core::json::escape(adapter)
+        ))
+    }
+
+    #[cfg(not(windows))]
+    fn boot_service_set(&self, _body: &str) -> Result<String, String> {
         Err("Boot-time service registration is available only on Windows".to_string())
     }
 
     #[cfg(windows)]
-    pub(super) fn boot_service_set(&self, body: &str) -> Result<String, String> {
+    fn boot_service_set(&self, body: &str) -> Result<String, String> {
         let j = onetdns_core::json::parse(body)
             .map_err(|e| format!("Invalid JSON request body: {e}"))?;
         let action = j
@@ -68,27 +161,11 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn dns_client_restore(&self, body: &str) -> Result<String, String> {
-        let backup = self.osnet_backup_dir();
-        let j = onetdns_core::json::parse(body)
-            .map_err(|e| format!("Invalid JSON request body: {e}"))?;
-        let adapter = j
-            .get("adapter")
-            .and_then(|v| v.as_str())
-            .ok_or("`adapter` is required")?;
-        os::net::restore_dns(adapter, &backup)?;
-        onetdns_core::info!(event = "osnet.client_dns_restored", adapter = %adapter, "Restored this machine's DNS server setting from the backup at the dashboard's request");
-        Ok(format!(
-            "{{\"ok\":true,\"adapter\":{}}}",
-            onetdns_core::json::escape(adapter)
-        ))
-    }
-
-    pub(super) fn update_status(&self) -> String {
+    fn update_status(&self) -> String {
         crate::update::task::status_json(&self.runtime_cfg.load())
     }
 
-    pub(super) fn update_check(&self) -> Result<String, String> {
+    fn update_check(&self) -> Result<String, String> {
         crate::update::task::participation()?;
         let running = crate::update::task::begin(crate::update::task::Task::Check)?;
         let resolver = self.blocklist_resolver.clone();
@@ -100,7 +177,7 @@ impl ControlDeps {
     }
 
     /// Checked again after the download, since the file can change meanwhile.
-    pub(super) fn update_apply(&self, version: &str) -> Result<String, String> {
+    fn update_apply(&self, version: &str) -> Result<String, String> {
         self.file_runs()?;
         let running = crate::update::task::begin(crate::update::task::Task::Apply)?;
         let release =
@@ -121,7 +198,7 @@ impl ControlDeps {
         })
     }
 
-    pub(super) fn update_rollback(&self) -> Result<String, String> {
+    fn update_rollback(&self) -> Result<String, String> {
         crate::update::apply::rollback_ready()?;
         self.file_runs()?;
         let running = crate::update::task::begin(crate::update::task::Task::Rollback)?;
@@ -131,80 +208,6 @@ impl ControlDeps {
                 .map(|swapped| crate::update::task::activate(&swapped))
         })
     }
-
-    fn file_runs(&self) -> Result<(), String> {
-        crate::config::file_runs(self.config_path.as_deref(), &self.runtime_cfg.load())
-    }
-}
-
-pub(super) fn net_adapters() -> Result<String, String> {
-    let adapters = os::net::list_adapters()?;
-    let adapters = array(&adapters, |adapter, out| {
-        let (name, dns) = (escape(&adapter.name), strings(&adapter.dns));
-        write!(out, "{{\"name\":{name},\"dns\":{dns}}}")
-    });
-    let platform = os::net::platform();
-    Ok(format!(
-        "{{\"platform\":\"{platform}\",\"adapters\":{adapters}}}"
-    ))
-}
-
-pub(super) fn firewall_set(body: &str) -> Result<String, String> {
-    let j =
-        onetdns_core::json::parse(body).map_err(|e| format!("Invalid JSON request body: {e}"))?;
-    let port = j
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .and_then(|port| u16::try_from(port).ok())
-        .filter(|port| *port != 0)
-        .ok_or("`port` must be between 1 and 65535")?;
-    let udp = j.get("udp").and_then(|v| v.as_bool()).unwrap_or(true);
-    let tcp = j.get("tcp").and_then(|v| v.as_bool()).unwrap_or(true);
-    let action = j.get("action").and_then(|v| v.as_str()).unwrap_or("allow");
-    match action {
-        "allow" => {
-            os::net::firewall_allow(udp, tcp, port)?;
-            onetdns_core::info!(
-                event = "osnet.firewall_opened",
-                port = port,
-                udp = udp,
-                tcp = tcp,
-                "Opened a port in this machine's firewall at the dashboard's request"
-            );
-        }
-        "remove" => {
-            os::net::firewall_remove(port)?;
-            onetdns_core::info!(
-                event = "osnet.firewall_closed",
-                port = port,
-                "Removed a firewall rule on this machine at the dashboard's request"
-            );
-        }
-        other => return Err(format!("Unknown firewall action: {other}")),
-    }
-    Ok(format!(
-        "{{\"ok\":true,\"port\":{port},\"action\":{},\"platform\":{}}}",
-        onetdns_core::json::escape(action),
-        onetdns_core::json::escape(os::net::platform())
-    ))
-}
-
-#[cfg(windows)]
-pub(super) fn boot_service_status() -> String {
-    match service::status() {
-        Ok((installed, running)) => {
-            format!("{{\"supported\":true,\"installed\":{installed},\"running\":{running}}}")
-        }
-        Err(error) => format!(
-            "{{\"supported\":true,\"installed\":false,\"running\":false,\"error\":{}}}",
-            onetdns_core::json::escape(&error.to_string())
-        ),
-    }
-}
-
-#[cfg(not(windows))]
-pub(super) fn boot_service_status() -> String {
-    "{\"supported\":false,\"installed\":false,\"running\":false}".to_string()
 }
 
 /// Not joined by the generation: DNS pauses during a switch, a download takes minutes.

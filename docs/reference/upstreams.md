@@ -268,19 +268,6 @@ qname_minimisation_strict = false
 
 Sends only the part of the name each upper-level name server needs, so the full name is not revealed. Servers that cannot handle this are not retried, so some domains may fail to resolve.
 
-### `harden_referral_path`
-
-**Type:** boolean  
-**Default:** `false`
-
-**TOML:**
-
-```toml
-harden_referral_path = false
-```
-
-Checks that a referral really points to a lower zone, so that bad referrals are not followed.
-
 ### `use_caps_for_id`
 
 **Type:** boolean  

@@ -186,3 +186,20 @@ fn ddr_name_requires_a_reachable_encrypted_listener() {
 
     assert!(Config::from_toml_str("ddr_name = \"\"\n").is_ok());
 }
+
+#[test]
+fn listeners_that_take_no_query_are_advised_about() {
+    for (toml, advised) in [
+        ("listen = []", "no listening addresses"),
+        ("proxy_protocol_ports = [853]", "`proxy_protocol_trusted`"),
+        (
+            "proxy_protocol_ports = [853]\nproxy_protocol_trusted = [\"192.0.2.0/24\"]",
+            "",
+        ),
+    ] {
+        let config = Config::from_toml_str(toml).unwrap();
+        let advisories = config.advisories_since(&Config::default());
+        assert_eq!(advisories.len(), usize::from(!advised.is_empty()), "{toml}");
+        assert!(advisories.concat().contains(advised), "{advisories:?}");
+    }
+}

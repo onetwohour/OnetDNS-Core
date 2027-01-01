@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 
-use onetdns_proto::{Name, RData, Reader, Record, RecordType};
+use onetdns_proto::{Name, Reader, Record, RecordType};
+
+use crate::records::raw;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nsec {
@@ -17,10 +19,7 @@ impl Nsec {
     }
 
     pub fn from_record(rec: &Record) -> Option<Nsec> {
-        match &rec.rdata {
-            RData::Unknown(_, raw) => Nsec::parse(raw),
-            _ => None,
-        }
+        Nsec::parse(raw(rec, RecordType::NSEC)?)
     }
 
     pub fn has_type(&self, t: u16) -> bool {
@@ -101,27 +100,15 @@ pub fn nsec_wildcard_expansion_proof(
         .then(|| vec![cover.clone()])
 }
 
-fn nsec_at<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, Nsec)> {
+pub(crate) fn nsec_at<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, Nsec)> {
     nsec_records.iter().find_map(|record| {
-        if record.rtype != RecordType::NSEC || !record.name.eq_ignore_case(name) {
-            return None;
-        }
-        Some((record, Nsec::from_record(record)?))
+        let at = record.name.eq_ignore_case(name).then_some(record)?;
+        Some((at, Nsec::from_record(at)?))
     })
 }
 
-pub(crate) fn nsec_covering_record<'a>(
-    nsec_records: &'a [Record],
-    name: &Name,
-) -> Option<&'a Record> {
-    covering(nsec_records, name).map(|(record, _)| record)
-}
-
-fn covering<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, Nsec)> {
+pub(crate) fn covering<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, Nsec)> {
     nsec_records.iter().find_map(|record| {
-        if record.rtype != RecordType::NSEC {
-            return None;
-        }
         let nsec = Nsec::from_record(record)?;
         let above = name.num_labels() > record.name.num_labels()
             && name.ends_with_ignore_case(&record.name);

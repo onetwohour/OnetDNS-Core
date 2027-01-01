@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use onetdns_proto::{DnsClass, Message, Name, RecordType, ResponseCode};
 
 use crate::keys::{DsEvidence, ValidatedKeyEntry};
-use crate::nameservers::NsLookups;
+use crate::nameservers::{Glue, NsLookups};
 use crate::response::{
     answer_zone_cut, hidden_zone_cut, is_authoritative_negative, is_closer, is_dname_yxdomain,
     is_relevant_positive, is_terminal_response, is_within, referral_servers, referral_zone,
@@ -64,6 +64,19 @@ pub(crate) struct PendingReferral {
 }
 
 impl PendingReferral {
+    fn new(resp: &Message, zone: &Name, ns_names: Vec<Name>, glue: Glue) -> Self {
+        Self {
+            zone: zone.clone(),
+            ns_ttl: min_ns_ttl(resp, zone),
+            ns_names,
+            addrs: glue.addrs,
+            address_ttl: glue.ttl,
+            ds: DsEvidence::default(),
+            lookups: NsLookups::of(glue.missing),
+            answer: None,
+        }
+    }
+
     pub(crate) fn footprint(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.zone.heap_bytes()
@@ -238,7 +251,6 @@ impl Recursor {
     }
 
     /// Bailiwick: a referral must lead closer to the name, or any server could lead elsewhere.
-    #[expect(clippy::too_many_lines)]
     pub(crate) fn advance(
         &self,
         walk: &mut Walk,
@@ -268,18 +280,7 @@ impl Recursor {
                         "Found a zone cut in a final answer: zone={}",
                         apex.to_ascii_lower()
                     );
-                    let pending = PendingReferral {
-                        ns_ttl: min_ns_ttl(&resp, &apex),
-                        zone: apex,
-                        ns_names: walk.step().ns_names.clone(),
-                        addrs: walk.servers().to_vec(),
-                        address_ttl: None,
-                        ds: DsEvidence::default(),
-                        lookups: walk.lookups.clone(),
-                        answer: Some(resp),
-                    };
-                    walk.minimize = false;
-                    return self.follow_cut(walk, pending);
+                    return self.follow_hidden_cut(walk, resp, apex);
                 }
             }
             if positive {
@@ -293,20 +294,42 @@ impl Recursor {
         }
 
         if resp.header.rcode == ResponseCode::NXDomain.0 {
-            if !is_authoritative_negative(&resp, &plan.mname, walk.zone()) {
-                rtrace!(
-                    "Rejected an NXDOMAIN that is unrelated to the current zone or not authoritative: zone={}",
-                    walk.zone().to_ascii_lower()
-                );
-                return StepOutcome::Failed(RecurseError::NoReachableNs);
-            }
-            if plan.is_final {
-                return StepOutcome::Done(resp);
-            }
+            return self.take_nxdomain(walk, resp, plan);
+        }
+        if let Some(ns_names) = answer_zone_cut(&resp, plan, walk.zone()) {
+            return self.follow_answered_cut(walk, &resp, &plan.mname, ns_names);
+        }
 
-            if self.qname_min_strict {
-                return StepOutcome::Done(resp);
+        let referred = referral_zone(&resp, &walk.qname);
+        if let Some(zone) = referred.filter(|zone| is_closer(zone, walk.zone())) {
+            let ns_names = referral_servers(&resp, zone);
+            let glue = self.glue_addrs(&resp, &ns_names, walk.zone());
+            let mut pending = PendingReferral::new(&resp, zone, ns_names, glue);
+            if walk.collect_ds {
+                pending.ds = DsEvidence::of(&resp.authorities, zone);
             }
+            return self.descend(walk, pending);
+        }
+        stay_in_zone(walk, resp, plan)
+    }
+
+    fn follow_hidden_cut(&self, walk: &mut Walk, resp: Message, apex: Name) -> StepOutcome {
+        let pending = PendingReferral {
+            ns_ttl: min_ns_ttl(&resp, &apex),
+            zone: apex,
+            ns_names: walk.step().ns_names.clone(),
+            addrs: walk.servers().to_vec(),
+            address_ttl: None,
+            ds: DsEvidence::default(),
+            lookups: walk.lookups.clone(),
+            answer: Some(resp),
+        };
+        walk.minimize = false;
+        self.follow_cut(walk, pending)
+    }
+
+    fn take_nxdomain(&self, walk: &mut Walk, resp: Message, plan: &NextQuery) -> StepOutcome {
+        if !plan.is_final && !self.qname_min_strict {
             rtrace!(
                 "Got NXDOMAIN during QNAME minimization; querying the full name: name={}",
                 plan.mname.to_ascii_lower()
@@ -314,84 +337,32 @@ impl Recursor {
             walk.minimize = false;
             return StepOutcome::Continue;
         }
-
-        if let Some(ns_names) = answer_zone_cut(&resp, plan, walk.zone()) {
-            rtrace!(
-                "Found a zone cut in an authoritative NS answer: zone={}",
-                plan.mname.to_ascii_lower()
-            );
-            let (mut addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
-            if addrs.is_empty() && missing.iter().all(|name| is_within(name, &plan.mname)) {
-                addrs = walk.servers().to_vec();
-            }
-            let pending = PendingReferral {
-                ns_ttl: min_ns_ttl(&resp, &plan.mname),
-                zone: plan.mname.clone(),
-                ns_names,
-                addrs,
-                address_ttl,
-                ds: DsEvidence::default(),
-                lookups: NsLookups::of(missing),
-                answer: None,
-            };
-            return self.follow_cut(walk, pending);
+        if is_authoritative_negative(&resp, &plan.mname, walk.zone()) {
+            return StepOutcome::Done(resp);
         }
-
-        let referred = referral_zone(&resp, &walk.qname);
         rtrace!(
-            "Checked delegation: zone={:?}, closer_than_current={}",
-            referred.map(Name::to_ascii_lower),
-            referred.is_some_and(|zone| is_closer(zone, walk.zone()))
+            "Rejected an NXDOMAIN that is unrelated to the current zone or not authoritative: zone={}",
+            walk.zone().to_ascii_lower()
         );
-        match referred {
-            Some(nz) if is_closer(nz, walk.zone()) => {
-                let ns_names = referral_servers(&resp, nz);
-                let (addrs, missing, address_ttl) = self.glue_addrs(&resp, &ns_names, walk.zone());
-                let ds = walk
-                    .collect_ds
-                    .then(|| DsEvidence::of(&resp.authorities, nz));
-                let pending = PendingReferral {
-                    ns_ttl: min_ns_ttl(&resp, nz),
-                    zone: nz.clone(),
-                    ns_names,
-                    addrs,
-                    address_ttl,
-                    ds: ds.unwrap_or_default(),
-                    lookups: NsLookups::of(missing),
-                    answer: None,
-                };
-                self.descend(walk, pending)
-            }
-            rejected_referral => {
-                if plan.is_final {
-                    if is_terminal_response(&resp, &walk.qname, walk.zone()) {
-                        rtrace!(
-                            "Got a final response with no answers: name={}",
-                            walk.qname.to_ascii_lower()
-                        );
-                        return StepOutcome::Done(resp);
-                    }
+        StepOutcome::Failed(RecurseError::NoReachableNs)
+    }
 
-                    rtrace!(
-                        "Final response is unusable; treating as unreachable nameservers: name={}",
-                        walk.qname.to_ascii_lower()
-                    );
-                    return StepOutcome::Failed(RecurseError::NoReachableNs);
-                }
-                if self.harden_referral_path
-                    && (rejected_referral.is_some() || !resp.header.authoritative)
-                {
-                    rtrace!("Found no safe delegation path; treating as unreachable nameservers");
-                    return StepOutcome::Failed(RecurseError::NoReachableNs);
-                }
-                rtrace!(
-                    "No usable delegation; reducing QNAME minimization depth: depth={}",
-                    plan.target
-                );
-                walk.depth = plan.target;
-                StepOutcome::Continue
-            }
+    fn follow_answered_cut(
+        &self,
+        walk: &mut Walk,
+        resp: &Message,
+        apex: &Name,
+        ns_names: Vec<Name>,
+    ) -> StepOutcome {
+        rtrace!(
+            "Found a zone cut in an authoritative NS answer: zone={}",
+            apex.to_ascii_lower()
+        );
+        let mut glue = self.glue_addrs(resp, &ns_names, walk.zone());
+        if glue.addrs.is_empty() && glue.missing.iter().all(|name| is_within(name, apex)) {
+            glue.addrs = walk.servers().to_vec();
         }
+        self.follow_cut(walk, PendingReferral::new(resp, apex, ns_names, glue))
     }
 
     /// An answer carries no DS as a referral does, and without it a signed zone is Insecure.
@@ -469,6 +440,29 @@ fn min_ns_ttl(resp: &Message, zone: &Name) -> Option<u32> {
         })
         .map(|r| r.ttl)
         .min()
+}
+
+fn stay_in_zone(walk: &mut Walk, resp: Message, plan: &NextQuery) -> StepOutcome {
+    if !plan.is_final {
+        rtrace!(
+            "No usable delegation; reducing QNAME minimization depth: depth={}",
+            plan.target
+        );
+        walk.depth = plan.target;
+        return StepOutcome::Continue;
+    }
+    if is_terminal_response(&resp, &walk.qname, walk.zone()) {
+        rtrace!(
+            "Got a final response with no answers: name={}",
+            walk.qname.to_ascii_lower()
+        );
+        return StepOutcome::Done(resp);
+    }
+    rtrace!(
+        "Final response is unusable; treating as unreachable nameservers: name={}",
+        walk.qname.to_ascii_lower()
+    );
+    StepOutcome::Failed(RecurseError::NoReachableNs)
 }
 
 #[cfg(test)]

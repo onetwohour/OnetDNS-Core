@@ -1,28 +1,14 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
-use crate::api::controls::Controls;
-use crate::api::testing::{exchange, test_state, written};
+use crate::api::testing::{exchange, state_over, written, Sample};
 use crate::api::AppState;
 
 fn server(file: &Arc<Mutex<String>>) -> AppState {
-    let mut controls = Controls::noop();
-    let read = file.clone();
-    controls.config_desired = Box::new(move |out| {
-        out.write_str("{}").unwrap();
-        Some(config_etag(&read.lock().unwrap()))
-    });
-    let read = file.clone();
-    controls.config_etag = Box::new(move || Some(config_etag(&read.lock().unwrap())));
-    let write = file.clone();
-    controls.config_apply = Box::new(move |fragment: &str| {
-        write.lock().unwrap().push_str(fragment);
-        Ok("{\"applied\":true}".to_string())
-    });
-    AppState {
-        controls: Arc::new(controls),
-        ..test_state("adm", "ro")
-    }
+    state_over(Sample {
+        config_file: Some(file.clone()),
+        ..Sample::default()
+    })
 }
 
 fn send(st: &AppState, line: &str, headers: &str, body: &str) -> String {

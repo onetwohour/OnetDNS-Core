@@ -206,157 +206,166 @@ fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
     drop((new, stats));
 }
 
-#[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_record_path -- --ignored --nocapture"]
-#[expect(clippy::too_many_lines)]
-fn bench_record_path() {
-    const ROUNDS: usize = 200;
-    // Within the shards' share, so the rounds measure the push and not the drop.
-    const PER_ROUND: usize = 2_000;
-    let name = Name::from_str("bench.example.com").unwrap();
-    let answers: Vec<onetdns_proto::Record> = (1..=2)
-        .map(|i| {
-            onetdns_proto::Record::new(
-                name.clone(),
-                60,
-                onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, i)),
-            )
-        })
-        .collect();
-    let diag = || EventDiag {
+const BENCH_ROUNDS: usize = 200;
+// Within the shards' share, so the rounds measure the push and not the drop.
+const BENCH_CALLS: usize = 2_000;
+
+fn bench_name() -> Name {
+    Name::from_str("bench.example.com").unwrap()
+}
+
+fn bench_client(i: usize) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8))
+}
+
+fn bench_answers() -> [onetdns_proto::Record; 2] {
+    [1, 2].map(|i| {
+        let address = onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, i));
+        onetdns_proto::Record::new(bench_name(), 60, address)
+    })
+}
+
+fn bench_diag(answers: &[onetdns_proto::Record]) -> EventDiag<'_> {
+    EventDiag {
         rcode: Rcode::Code(0),
-        answers: crate::querylog::Answers::Records(&answers),
+        answers: crate::querylog::Answers::Records(answers),
         upstream: "192.0.2.53:53",
         flags: flag::RD | flag::EDNS,
         ..Default::default()
-    };
-    let call = |recorder: &Recorder, i: usize| {
-        recorder.query(Instant::now()).record(
-            Transport::Do53Udp,
-            Action::Resolved,
-            IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
-            QueryName::Wire(name.as_uncompressed_wire()),
-            Some(RecordType::A),
-            true,
-            true,
-            diag(),
-        );
-    };
-    for threads in [1, 4] {
-        for querylog in [false, true] {
-            let (recorder, _stats) = channel(
-                64,
-                200,
-                0,
-                RecorderOpts {
-                    querylog,
-                    ..RecorderOpts::default()
-                },
-                PersistOpts::default(),
-            );
-            let busy_ns = AtomicU64::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..threads {
-                    scope.spawn(|| {
-                        let shard = recorder.metrics().shard();
-                        for _ in 0..ROUNDS {
-                            let started = Instant::now();
-                            for i in 0..PER_ROUND {
-                                call(&recorder, i);
-                            }
-                            busy_ns
-                                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            while shard.holds_records() {
-                                std::thread::yield_now();
-                            }
-                        }
-                    });
-                }
-            });
-            let calls = (threads * ROUNDS * PER_ROUND) as f64;
-            let snapshot = recorder.metrics().snapshot();
-            eprintln!(
-                "record call: threads={threads} querylog={querylog} {:.0}ns, dropped log={} stat={}",
-                busy_ns.load(Ordering::Relaxed) as f64 / calls,
-                snapshot.dropped_log_events,
-                snapshot.dropped_stat_events
-            );
-        }
     }
+}
 
+#[test]
+#[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_ -- --ignored --nocapture"]
+fn bench_record_call() {
+    let (name, answers) = (bench_name(), bench_answers());
+    for (threads, querylog) in [(1, false), (1, true), (4, false), (4, true)] {
+        let opts = RecorderOpts {
+            querylog,
+            ..RecorderOpts::default()
+        };
+        let (recorder, _stats) = channel(64, 200, 0, opts, PersistOpts::default());
+        let busy_ns = AtomicU64::new(0);
+        let work = || {
+            let shard = recorder.metrics().shard();
+            for _ in 0..BENCH_ROUNDS {
+                let started = Instant::now();
+                for i in 0..BENCH_CALLS {
+                    recorder.query(Instant::now()).record(
+                        Transport::Do53Udp,
+                        Action::Resolved,
+                        bench_client(i),
+                        QueryName::Wire(name.as_uncompressed_wire()),
+                        Some(RecordType::A),
+                        true,
+                        true,
+                        bench_diag(&answers),
+                    );
+                }
+                busy_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                while shard.holds_records() {
+                    std::thread::yield_now();
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(work);
+            }
+        });
+        let calls = (threads * BENCH_ROUNDS * BENCH_CALLS) as f64;
+        let snapshot = recorder.metrics().snapshot();
+        eprintln!(
+            "record call: threads={threads} querylog={querylog} {:.0}ns, dropped log={} stat={}",
+            busy_ns.load(Ordering::Relaxed) as f64 / calls,
+            snapshot.dropped_log_events,
+            snapshot.dropped_stat_events
+        );
+    }
+}
+
+/// Zero in `read_to` says that the subscriber fell behind.
+fn bench_subscriber(stats: &Stats, stop: &AtomicBool, read_to: &AtomicU64) {
+    let mut subscriber = stats.subscribe_after(None);
+    read_to.store(1, Ordering::Release);
+    let (mut seen, mut copied) = (0, CopiedRecords::default());
+    while !stop.load(Ordering::Relaxed) {
+        let by = Instant::now() + Duration::from_millis(10);
+        stats.arrived.wait(&mut seen, by);
+        let Some(events) = subscriber.read(&mut copied) else {
+            read_to.store(0, Ordering::Release);
+            return;
+        };
+        events.for_each(|event| drop(std::hint::black_box(event)));
+        read_to.store(subscriber.next_id(), Ordering::Release);
+    }
+}
+
+fn bench_push(stats: &Stats, name: &Name, diag: &EventDiag, querylog: bool) {
+    let mut encoded = Vec::new();
+    for i in 0..BENCH_CALLS {
+        encoded.clear();
+        let entry = Entry {
+            ts_us: 1,
+            latency_us: 1,
+            transport: Transport::Do53Udp,
+            action: Action::Resolved,
+            client: bench_client(i),
+            qname: Some(name.as_uncompressed_wire()),
+            qtype: Some(RecordType::A),
+            stat: true,
+            diag,
+        };
+        record::encode(&mut encoded, &entry);
+        let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
+        let pushed = stats.metrics.push(&encoded, &resolved, querylog, true);
+        pushed.expect("한 라운드가 샤드에 다 들어가야 한다");
+    }
+}
+
+#[test]
+#[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_ -- --ignored --nocapture"]
+fn bench_collector_drain() {
+    let (name, answers) = (bench_name(), bench_answers());
     for (querylog, live) in [(false, false), (true, false), (true, true)] {
         let opts = RecorderOpts {
             anonymize: Some(AnonymizePrefixes { v4: 24, v6: 56 }),
             ..RecorderOpts::default()
         };
         let unattended = mpsc::sync_channel(1).0;
-        let stats = Stats::open(PersistOpts::default(), 2 * PER_ROUND, 0, &opts, unattended);
-        let mut collector =
-            Collector::new(stats.clone(), Arc::new(AtomicUsize::new(2 * PER_ROUND)));
-        let mut subscriber = stats.subscribe_after(None);
-        let read_to = AtomicU64::new(1);
-        let stop = AtomicBool::new(false);
-        let mut encoded = Vec::new();
-        let bare = EventDiag::default();
-        let full = diag();
+        let held = 2 * BENCH_CALLS;
+        let stats = Stats::open(PersistOpts::default(), held, 0, &opts, unattended);
+        let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(held)));
+        let diag = if querylog {
+            bench_diag(&answers)
+        } else {
+            EventDiag::default()
+        };
+        let (stop, read_to) = (AtomicBool::new(false), AtomicU64::new(u64::from(!live)));
         let mut spent = Duration::ZERO;
         std::thread::scope(|scope| {
             if live {
-                scope.spawn(|| {
-                    let (mut seen, mut copied) = (0, CopiedRecords::default());
-                    while !stop.load(Ordering::Relaxed) {
-                        let by = Instant::now() + Duration::from_millis(10);
-                        stats.arrived.wait(&mut seen, by);
-                        let Some(events) = subscriber.read(&mut copied) else {
-                            read_to.store(0, Ordering::Release);
-                            return;
-                        };
-                        events.for_each(|event| drop(std::hint::black_box(event)));
-                        read_to.store(subscriber.next_id(), Ordering::Release);
-                    }
-                });
-            }
-            for round in 0..ROUNDS {
-                for i in 0..PER_ROUND {
-                    encoded.clear();
-                    record::encode(
-                        &mut encoded,
-                        &Entry {
-                            ts_us: 1,
-                            latency_us: 1,
-                            transport: Transport::Do53Udp,
-                            action: Action::Resolved,
-                            client: IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
-                            qname: Some(name.as_uncompressed_wire()),
-                            qtype: Some(RecordType::A),
-                            stat: true,
-                            diag: if querylog { &full } else { &bare },
-                        },
-                    );
-                    let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
-                    stats
-                        .metrics
-                        .push(&encoded, &resolved, querylog, true)
-                        .expect("한 라운드가 샤드에 다 들어가야 한다");
+                scope.spawn(|| bench_subscriber(&stats, &stop, &read_to));
+                while read_to.load(Ordering::Acquire) == 0 {
+                    std::thread::yield_now();
                 }
+            }
+            for round in 0..BENCH_ROUNDS {
+                bench_push(&stats, &name, &diag, querylog);
                 let started = Instant::now();
                 assert!(collector.drain());
                 spent += started.elapsed();
-                let next = (PER_ROUND * (round + 1) + 1) as u64;
+                let next = (BENCH_CALLS * (round + 1) + 1) as u64;
                 while live && (1..next).contains(&read_to.load(Ordering::Acquire)) {
                     std::thread::yield_now();
                 }
             }
             stop.store(true, Ordering::Relaxed);
         });
+        let behind = read_to.load(Ordering::Relaxed) == 0;
         eprintln!(
-            "collector: querylog={querylog} live={live} {:.0}ns per record{}",
-            spent.as_nanos() as f64 / (ROUNDS * PER_ROUND) as f64,
-            if read_to.load(Ordering::Relaxed) == 0 {
-                ", subscriber fell behind"
-            } else {
-                ""
-            }
+            "collector: querylog={querylog} live={live} behind={behind} {:.0}ns per record",
+            spent.as_nanos() as f64 / (BENCH_ROUNDS * BENCH_CALLS) as f64
         );
     }
 }

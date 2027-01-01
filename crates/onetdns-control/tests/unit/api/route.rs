@@ -2,10 +2,9 @@ use super::*;
 use std::sync::Arc;
 
 use crate::api::auth::{Auth, Role, UserCred};
-use crate::api::controls::Controls;
 use crate::api::testing::{
     call, exchange, exchange_bytes, hash_eventually, login_eventually, production_source,
-    raw_control_request, test_state,
+    raw_control_request, state_over, test_state, Sample,
 };
 
 #[test]
@@ -441,22 +440,11 @@ fn update_routes_check_roles_and_the_confirmed_version() {
 
 #[test]
 fn update_routes_do_not_go_through_cluster_write() {
-    let base = test_state("adm", "ro");
-    let mut controls = Controls::noop();
-    controls.cluster_write = Box::new(|_, _, _, _| {
-        (
-            "503 Service Unavailable",
-            "application/json",
-            "{\"error\":\"cluster\"}".to_string(),
-        )
+    let st = state_over(Sample {
+        has_leader: false,
+        can_roll_back: true,
+        ..Sample::default()
     });
-    controls.update_check = Box::new(|| Ok("{\"id\":1,\"status\":\"running\"}".to_string()));
-    controls.update_apply = Box::new(|_| Ok("{\"id\":2,\"status\":\"running\"}".to_string()));
-    controls.update_rollback = Box::new(|| Ok("{\"id\":3,\"status\":\"running\"}".to_string()));
-    let st = AppState {
-        controls: Arc::new(controls),
-        ..base
-    };
 
     assert_eq!(
         call(
@@ -768,120 +756,60 @@ fn token_crud_endpoints() {
     );
 }
 
-#[test]
-#[expect(clippy::too_many_lines)]
-fn rewrites_services_access_tls_endpoints() {
+fn expect_answers(cases: &[(&str, &str, &str, u16, &str)]) {
     let st = test_state("adm", "ro");
+    for &(token, request, body, status, part) in cases {
+        let (method, path) = request.split_once(' ').unwrap();
+        let (code, answer) = call(&st, method, path, token, body);
+        assert_eq!(code, status, "{token} {request} {body}: {answer}");
+        assert!(answer.contains(part), "{token} {request} {body}: {answer}");
+    }
+}
 
-    assert!(call(&st, "GET", "/v1/rewrites", "ro", "")
-        .1
-        .contains("router.lan"));
-    let (c, b) = call(
-        &st,
-        "POST",
-        "/v1/rewrites",
-        "adm",
-        "{\"domain\":\"x.lan\",\"answer\":\"10.0.0.9\"}",
-    );
-    assert_eq!(c, 200);
-    assert!(b.contains("added"));
-    assert_eq!(call(&st, "POST", "/v1/rewrites", "ro", "{}").0, 403);
-    assert_eq!(
-        call(
-            &st,
-            "DELETE",
-            "/v1/rewrites",
+#[test]
+fn rewrite_and_filter_listing_endpoints() {
+    let added = r#"{"domain":"x.lan","answer":"10.0.0.9"}"#;
+    expect_answers(&[
+        ("ro", "GET /v1/rewrites", "", 200, "router.lan"),
+        ("adm", "POST /v1/rewrites", added, 200, "added"),
+        ("ro", "POST /v1/rewrites", "{}", 403, ""),
+        (
             "adm",
-            "{\"domain\":\"x.lan\"}"
-        )
-        .0,
-        200
-    );
+            "DELETE /v1/rewrites",
+            r#"{"domain":"x.lan"}"#,
+            200,
+            "removed",
+        ),
+        ("ro", "GET /v1/services", "", 200, "youtube"),
+        ("ro", "GET /v1/access", "", 200, "allowed"),
+    ]);
+}
 
-    assert!(call(&st, "GET", "/v1/services", "ro", "")
-        .1
-        .contains("youtube"));
-    assert!(call(&st, "GET", "/v1/access", "ro", "")
-        .1
-        .contains("allowed"));
-    assert!(call(&st, "GET", "/v1/tls", "ro", "")
-        .1
-        .contains("configured"));
-    assert_eq!(call(&st, "POST", "/v1/tls/validate", "adm", "").0, 200);
-    assert_eq!(call(&st, "POST", "/v1/tls/validate", "ro", "").0, 403);
-
-    assert_eq!(
-        call(
-            &st,
-            "POST",
-            "/v1/tls/configure",
+#[test]
+fn tls_and_acme_endpoints() {
+    let paths = r#"{"cert_path":"/c.pem","key_path":"/k.pem"}"#;
+    let chain = r#"{"certificate_chain":"-----BEGIN CERTIFICATE-----"}"#;
+    let account = r#"{"account_only":true}"#;
+    expect_answers(&[
+        ("ro", "GET /v1/tls", "", 200, "configured"),
+        ("adm", "POST /v1/tls/validate", "", 200, "chain_len"),
+        ("ro", "POST /v1/tls/validate", "", 403, ""),
+        ("adm", "POST /v1/tls/configure", paths, 200, "configured"),
+        ("adm", "POST /v1/tls/configure", "{}", 400, ""),
+        ("ro", "POST /v1/tls/configure", paths, 403, ""),
+        (
             "adm",
-            "{\"cert_path\":\"/c.pem\",\"key_path\":\"/k.pem\"}"
-        )
-        .0,
-        200
-    );
-    assert_eq!(call(&st, "POST", "/v1/tls/configure", "adm", "{}").0, 400);
-    assert_eq!(
-        call(
-            &st,
-            "POST",
-            "/v1/tls/configure",
-            "ro",
-            "{\"key_path\":\"/k.pem\"}"
-        )
-        .0,
-        403
-    );
-
-    let (code, body) = call(
-        &st,
-        "POST",
-        "/v1/tls/revocation-check",
-        "adm",
-        "{\"certificate_chain\":\"-----BEGIN CERTIFICATE-----\"}",
-    );
-    assert_eq!(code, 200);
-    assert!(body.contains("\"revoked\""));
-    assert_eq!(
-        call(&st, "POST", "/v1/tls/revocation-check", "adm", "{}").0,
-        400
-    );
-    assert_eq!(
-        call(
-            &st,
-            "POST",
-            "/v1/tls/revocation-check",
-            "ro",
-            "{\"certificate_chain\":\"x\"}"
-        )
-        .0,
-        403
-    );
-
-    assert_eq!(
-        call(
-            &st,
-            "POST",
-            "/v1/acme/issue",
-            "adm",
-            "{\"account_only\":true}"
-        )
-        .0,
-        200
-    );
-    assert_eq!(call(&st, "POST", "/v1/acme/issue", "adm", "{}").0, 400);
-    assert_eq!(
-        call(
-            &st,
-            "POST",
-            "/v1/acme/issue",
-            "ro",
-            "{\"account_only\":true}"
-        )
-        .0,
-        403
-    );
+            "POST /v1/tls/revocation-check",
+            chain,
+            200,
+            "\"revoked\"",
+        ),
+        ("adm", "POST /v1/tls/revocation-check", "{}", 400, ""),
+        ("ro", "POST /v1/tls/revocation-check", chain, 403, ""),
+        ("adm", "POST /v1/acme/issue", account, 200, "account"),
+        ("adm", "POST /v1/acme/issue", "{}", 400, ""),
+        ("ro", "POST /v1/acme/issue", account, 403, ""),
+    ]);
 }
 
 #[test]
@@ -1182,12 +1110,11 @@ fn health_ready_cluster_endpoints() {
 
 #[test]
 fn a_voter_change_says_why_it_did_not_happen() {
-    let st = |answer: fn(&str) -> Result<String, ChangeError>| AppState {
-        controls: Arc::new(Controls {
-            cluster_voters: Box::new(answer),
-            ..Controls::noop()
-        }),
-        ..test_state("adm", "ro")
+    let st = |answer: fn(&str) -> Result<String, ChangeError>| {
+        state_over(Sample {
+            voters: answer,
+            ..Sample::default()
+        })
     };
     let change =
         |st: &AppState, token| call(st, "POST", "/v1/cluster/voters", token, r#"{"add":4}"#);

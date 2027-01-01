@@ -845,42 +845,76 @@ fn a_voter_change_names_one_node_to_add_or_remove() {
     }
 }
 
-#[test]
-fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
-    let dir = ScratchDir::new();
-    let file_path = dir.join("onetdns.toml");
-    let text = |raft: bool, secret: &str| {
+/// A process with its configuration file and at most one Raft node.
+struct Process {
+    file: PathBuf,
+    listen: SocketAddr,
+    slot: RaftSlot,
+    _dir: ScratchDir,
+}
+
+impl Process {
+    fn new() -> Self {
+        let dir = ScratchDir::new();
+        Self {
+            file: dir.join("onetdns.toml"),
+            listen: onetdns_core::test_sockets::free_addr(),
+            slot: Mutex::new(None),
+            _dir: dir,
+        }
+    }
+
+    fn text(&self) -> String {
         format!(
-            "cluster_raft = {raft}\ncluster_node_id = 1\ncluster_raft_listen = \"127.0.0.1:0\"\n\
+            "cluster_raft = true\ncluster_node_id = 1\ncluster_raft_listen = \"{}\"\n\
              cluster_raft_secret = \"{}\"\ncluster_raft_node_key = \"{}\"\n",
-            secret.repeat(32),
+            self.listen,
+            "a".repeat(32),
             "11".repeat(32)
         )
-    };
-    let config = |raft, secret| Config::from_toml_str(&text(raft, secret)).unwrap();
-    std::fs::write(&file_path, text(true, "a")).unwrap();
-    let slot: RaftSlot = Mutex::new(None);
-    let ensure = |cfg: &Config, reload: &Arc<Signal>| {
+    }
+
+    fn config(&self) -> Config {
+        Config::from_toml_str(&self.text()).unwrap()
+    }
+
+    /// `started_with` is the configuration text a starting process has read.
+    fn ensure(&self, cfg: &Config, started_with: Option<&str>) -> Arc<Signal> {
+        let reload = Arc::<Signal>::default();
+        let generation = RaftGenerationApply {
+            reload: reload.clone(),
+            hot_apply: Arc::new(|_, changed| Ok((true, changed.to_vec()))),
+        };
         ensure_raft_runtime(
-            &slot,
+            &self.slot,
             cfg,
-            None,
-            Some(file_path.clone()),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            RaftGenerationApply {
-                reload: reload.clone(),
-                hot_apply: Arc::new(|_, changed| Ok((true, changed.to_vec()))),
-            },
+            started_with,
+            Some(self.file.clone()),
+            Arc::default(),
+            Arc::default(),
+            generation,
         )
-        .unwrap()
-    };
-    let running = || {
-        slot.lock()
-            .unwrap()
-            .as_ref()
+        .unwrap();
+        reload
+    }
+
+    fn running(&self) -> Option<(Arc<RaftApplyContext>, RaftHandle)> {
+        let slot = self.slot.lock().unwrap();
+        slot.as_ref()
             .map(|runtime| (runtime.apply.clone(), runtime.handle.clone()))
-    };
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        stop(&self.slot);
+    }
+}
+
+#[test]
+fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
+    let process = Process::new();
+    std::fs::write(&process.file, process.text()).unwrap();
     let term = |handle: &RaftHandle| {
         onetdns_core::json::parse(&handle.status_json("Native", 1))
             .unwrap()
@@ -890,8 +924,8 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
             .unwrap()
     };
 
-    ensure(&config(true, "a"), &Arc::default());
-    let (started, handle) = running().unwrap();
+    process.ensure(&process.config(), None);
+    let (started, handle) = process.running().unwrap();
     assert!(
         within(|| handle.is_leader()),
         "혼자인 노드는 리더가 되어야 합니다"
@@ -903,9 +937,8 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
     );
     let elected = term(&handle);
 
-    let reload = Arc::default();
-    ensure(&config(true, "a"), &reload);
-    let (kept, _) = running().unwrap();
+    let reload = process.ensure(&process.config(), None);
+    let (kept, _) = process.running().unwrap();
     assert!(
         Arc::ptr_eq(&started, &kept),
         "같은 노드를 요구하는 세대는 돌고 있는 노드를 그대로 써야 합니다"
@@ -921,8 +954,10 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
 
     let change = br#"{"patch":{"cache_size":8192}}"#;
     handle.propose(change, |_| Ok(0)).unwrap();
-    ensure(&config(true, "b"), &Arc::default());
-    let (replaced, _) = running().unwrap();
+    let mut next = process.config();
+    next.cluster_raft_secret = "b".repeat(32).into();
+    process.ensure(&next, None);
+    let (replaced, _) = process.running().unwrap();
     assert!(
         !Arc::ptr_eq(&kept, &replaced),
         "공유 비밀이 바뀌면 노드를 새로 시작해야 합니다"
@@ -934,52 +969,141 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
         "다시 시작한 노드가 로그에 남은 변경을 잃었습니다"
     );
 
-    ensure(&config(false, "b"), &Arc::default());
+    next.cluster_raft = false;
+    process.ensure(&next, None);
     assert!(
-        running().is_none(),
+        process.running().is_none(),
         "Raft 를 끈 설정에서는 노드를 멈춰야 합니다"
     );
 }
 
 #[test]
+fn a_node_is_another_one_once_a_setting_it_runs_with_changes() {
+    let process = Process::new();
+    let cfg = process.config();
+    let identity = |cfg: &Config| RaftRuntimeIdentity::of(cfg, Some(&process.file)).unwrap();
+    let running = identity(&cfg);
+    type Change = fn(&mut Config);
+    let changes: [(&str, Change, bool); 7] = [
+        ("cache_size", |cfg| cfg.cache_size = 1, false),
+        ("node_id", |cfg| cfg.cluster_node_id = 2, true),
+        (
+            "listen",
+            |cfg| cfg.cluster_raft_listen = Some("127.0.0.1:1".into()),
+            true,
+        ),
+        (
+            "peers",
+            |cfg| {
+                let key =
+                    onetdns_core::to_hex(&onetdns_cluster::transport::node_public_key(&[2; 32]));
+                cfg.cluster_raft_peers = vec![format!("2@127.0.0.1:2#{key}")];
+            },
+            true,
+        ),
+        (
+            "node_key",
+            |cfg| cfg.cluster_raft_node_key = "22".repeat(32).into(),
+            true,
+        ),
+        (
+            "next_node_key",
+            |cfg| cfg.cluster_raft_next_node_key = "22".repeat(32).into(),
+            true,
+        ),
+        (
+            "secret",
+            |cfg| cfg.cluster_raft_secret = "b".repeat(32).into(),
+            true,
+        ),
+    ];
+    for (setting, change, another) in changes {
+        let mut next = cfg.clone();
+        change(&mut next);
+        let next = identity(&next);
+        assert_eq!(next != running, another, "{setting}");
+        assert_eq!(
+            next.state_path != running.state_path,
+            setting == "node_id",
+            "{setting}: 노드마다 상태 파일이 하나씩 있어야 합니다"
+        );
+    }
+}
+
+#[test]
+fn a_restarted_node_recovers_its_snapshot_and_the_changes_after_it() {
+    let process = Process::new();
+    let identity = RaftRuntimeIdentity::of(&process.config(), Some(&process.file)).unwrap();
+    let changes = [
+        br#"{"patch":{"cache_size":8192,"max_ttl":60}}"#.as_slice(),
+        br#"{"patch":{"cache_size":512}}"#,
+    ];
+    let state_bytes = 1 << 20;
+    let (mut node, _) = identity.recover(state_bytes).unwrap();
+    while !node.is_leader() {
+        node.tick();
+    }
+    for change in changes {
+        let index = node.propose(change).unwrap();
+        while node.last_applied() < index {
+            node.mark_applied(node.last_applied() + 1).unwrap();
+        }
+        if node.snapshot().is_none() {
+            node.compact(agreed(change).encode().unwrap()).unwrap();
+        }
+    }
+    drop(node);
+
+    let (_, state) = identity.recover(state_bytes).unwrap();
+    let whole = agreed(br#"{"patch":{"cache_size":512,"max_ttl":60}}"#);
+    assert_eq!(state.values, whole.values);
+}
+
+#[test]
+fn a_starting_process_reverts_the_request_it_was_stopped_in() {
+    let process = Process::new();
+    let settled = process.text();
+    let request = format!("{settled}blocked_response_ttl = 20\n");
+    std::fs::write(&process.file, &request).unwrap();
+    let recorded = RequestRecord::record(&process.file, &settled).unwrap();
+    recorded.keep();
+    let cfg = Config::from_toml_str(&request).unwrap();
+    let in_file = || Config::read_text(&process.file).unwrap();
+
+    process.ensure(&cfg, None);
+    assert_eq!(
+        in_file(),
+        request,
+        "설정을 적용하는 중에는 아직 끝나지 않은 요청을 되돌리지 않아야 합니다"
+    );
+    stop(&process.slot);
+    let reload = process.ensure(&cfg, Some(&request));
+    let reverted = Config::from_toml_str(&in_file()).unwrap();
+    let default = Config::default().blocked_response_ttl;
+    assert_eq!(reverted.blocked_response_ttl, default);
+    assert!(reload.is_raised(), "되돌린 설정으로 다시 시작해야 합니다");
+    assert!(!RequestRecord::path(&process.file).exists());
+}
+
+#[test]
 fn a_generation_taking_the_raft_port_stops_the_node_first() {
-    let dir = ScratchDir::new();
-    let port = onetdns_core::test_sockets::free_addr();
-    let cfg = Config::from_toml_str(&format!(
-        "cluster_raft = true\ncluster_node_id = 1\ncluster_raft_listen = \"{port}\"\n\
-         cluster_raft_secret = \"{}\"\ncluster_raft_node_key = \"{}\"\n",
-        "a".repeat(32),
-        "11".repeat(32)
-    ))
-    .unwrap();
-    let slot: RaftSlot = Mutex::new(None);
-    ensure_raft_runtime(
-        &slot,
-        &cfg,
-        None,
-        Some(dir.join("onetdns.toml")),
-        Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(None)),
-        RaftGenerationApply {
-            reload: Arc::default(),
-            hot_apply: Arc::new(|_, changed| Ok((true, changed.to_vec()))),
-        },
-    )
-    .unwrap();
+    let process = Process::new();
+    let cfg = process.config();
+    process.ensure(&cfg, None);
     let dashboard = |addr| Config {
         control_listen: Some(addr),
         ..cfg.clone()
     };
 
     let elsewhere = onetdns_core::test_sockets::free_addr();
-    release_port_in(&slot, &dashboard(elsewhere));
+    release_port_in(&process.slot, &dashboard(elsewhere));
     assert!(
-        slot.lock().unwrap().is_some(),
+        process.running().is_some(),
         "Raft 의 포트를 쓰지 않는 세대가 노드를 멈췄습니다"
     );
-    release_port_in(&slot, &dashboard(port));
-    assert!(slot.lock().unwrap().is_none());
-    std::net::TcpListener::bind(port).expect("멈춘 노드가 포트를 놓지 않았습니다");
+    release_port_in(&process.slot, &dashboard(process.listen));
+    assert!(process.running().is_none());
+    std::net::TcpListener::bind(process.listen).expect("멈춘 노드가 포트를 놓지 않았습니다");
 }
 
 fn applying_to_file(dir: &std::path::Path, text: &str) -> (PathBuf, Arc<RaftApplyContext>) {

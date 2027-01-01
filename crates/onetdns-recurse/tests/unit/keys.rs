@@ -1,13 +1,16 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::{Edns, RData, ResponseCode};
 
 use crate::testing::{
     a_answer, bare_step, base, dnskey_rec, ecdsa_key, name_key, nsec_rec, rrsig_rec,
-    spawn_cohosted_zones, spawn_server, trusted, AMPLE, BOGUS_ANSWERS, COHOSTED_TARGET,
+    spawn_cohosted_zones, spawn_server, trusted, SignedZone, SignedZones, AMPLE, BOGUS_ANSWERS,
+    COHOSTED_TARGET,
 };
 use crate::RecurseError;
 
@@ -568,134 +571,56 @@ fn the_ds_of_a_cut_below_an_unsigned_delegation_is_not_asked_for() {
         .answers
         .iter()
         .any(|record| matches!(&record.rdata, RData::A(ip) if *ip == COHOSTED_TARGET)));
-    assert_eq!(ds_queries.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(ds_queries.load(Ordering::Relaxed), 0);
 }
 
-#[expect(clippy::too_many_lines)]
 fn spawn_signed_cohosted_zones(
     root_ip: Ipv4Addr,
     zone_ip: Ipv4Addr,
     port: u16,
     child_ds_seed: Option<u8>,
 ) -> (SocketAddr, onetdns_dnssec::Ds) {
-    fn name(text: &str) -> Name {
-        Name::from_str(text).unwrap()
-    }
-    fn ds_rec(owner: &str, key: &onetdns_dnssec::Dnskey) -> Record {
-        let ds = onetdns_dnssec::Ds::from_dnskey(key, &name(owner), 2).unwrap();
-        Record::new(
-            name(owner),
-            3600,
-            RData::Unknown(RecordType::DS.0, ds.rdata_bytes()),
-        )
-    }
-
-    let (root_sk, root_key) = ecdsa_key(71);
-    let (parent_sk, parent_key) = ecdsa_key(72);
-    let (child_sk, child_key) = ecdsa_key(73);
-    let anchor = onetdns_dnssec::Ds::from_dnskey(&root_key, &Name::root(), 2).unwrap();
-
-    let root_dnskey = vec![dnskey_rec(".", &root_key)];
-    let root_dnskey_sig = rrsig_rec(&root_sk, &root_key, ".", 48, &root_dnskey);
-    let parent_ds = vec![ds_rec("parent.test", &parent_key)];
-    let parent_ds_sig = rrsig_rec(&root_sk, &root_key, ".", RecordType::DS.0, &parent_ds);
-    spawn_server(&root_ip.to_string(), port, move |req| {
-        let q = req.questions.first().unwrap().clone();
-        let mut m = base(req);
-        if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-            m.header.authoritative = true;
-            m.answers.extend(root_dnskey.iter().cloned());
-            m.answers.push(root_dnskey_sig.clone());
-            return m;
-        }
-        m.authorities.push(Record::new(
-            name("parent.test"),
-            3600,
-            RData::Ns(name("ns.parent.test")),
-        ));
-        m.authorities.extend(parent_ds.iter().cloned());
-        m.authorities.push(parent_ds_sig.clone());
-        m.additionals
-            .push(Record::new(name("ns.parent.test"), 3600, RData::A(zone_ip)));
-        m
-    });
-
-    let parent_dnskey = vec![dnskey_rec("parent.test", &parent_key)];
-    let parent_dnskey_sig = rrsig_rec(&parent_sk, &parent_key, "parent.test", 48, &parent_dnskey);
-    let child_dnskey = vec![dnskey_rec("l.parent.test", &child_key)];
-    let child_dnskey_sig = rrsig_rec(&child_sk, &child_key, "l.parent.test", 48, &child_dnskey);
-    let child_ns = vec![Record::new(
-        name("l.parent.test"),
-        3600,
-        RData::Ns(name("ns.parent.test")),
-    )];
-    let child_ns_sig = rrsig_rec(
-        &child_sk,
-        &child_key,
-        "l.parent.test",
-        RecordType::NS.0,
-        &child_ns,
-    );
-    let child_ds = child_ds_seed.map(|seed| {
-        let ds = vec![ds_rec("l.parent.test", &ecdsa_key(seed).1)];
-        let signature = rrsig_rec(
-            &parent_sk,
-            &parent_key,
-            "parent.test",
-            RecordType::DS.0,
-            &ds,
-        );
-        (ds, signature)
-    });
-    let host = vec![Record::new(
-        name("host.l.parent.test"),
-        3600,
-        RData::A(COHOSTED_TARGET),
-    )];
-    let host_sig = rrsig_rec(&child_sk, &child_key, "l.parent.test", 1, &host);
-    let apex = vec![Record::new(
-        name("l.parent.test"),
-        3600,
-        RData::A(COHOSTED_TARGET),
-    )];
-    let apex_sig = rrsig_rec(&child_sk, &child_key, "l.parent.test", 1, &apex);
-    let told_apex = std::sync::atomic::AtomicBool::new(false);
+    const CHILD: &str = "l.parent.test";
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let address = |owner: &str| Record::new(name(owner), 3600, RData::A(COHOSTED_TARGET));
+    let server = name("ns.parent.test");
+    let served = [
+        Record::new(name(CHILD), 3600, RData::Ns(server.clone())),
+        address("host.l.parent.test"),
+        address(CHILD),
+    ];
+    let child = SignedZone::new(CHILD, 73, &served);
+    let delegated = child_ds_seed.map(|seed| SignedZone::new(CHILD, seed, &[]).delegation(zone_ip));
+    let delegated = delegated.as_ref().map_or(&[][..], |records| records);
+    let parent = SignedZone::new("parent.test", 72, delegated);
+    let root = SignedZone::new(".", 71, &parent.delegation(zone_ip));
+    let anchor = root.ds.clone();
+    let told_apex = AtomicBool::new(false);
     spawn_server(&zone_ip.to_string(), port, move |req| {
-        let q = req.questions.first().unwrap().clone();
+        let q = &req.questions[0];
         let mut m = base(req);
-        m.header.authoritative = true;
-        let (records, signature): (&[Record], &Record) =
-            match (q.name.to_ascii_lower().as_str(), q.qtype) {
-                ("parent.test", RecordType::DNSKEY) => (&parent_dnskey, &parent_dnskey_sig),
-                ("l.parent.test", RecordType::DNSKEY) => (&child_dnskey, &child_dnskey_sig),
-                ("l.parent.test", RecordType::NS) => {
-                    m.additionals.push(Record::new(
-                        name("ns.parent.test"),
-                        3600,
-                        RData::A(zone_ip),
-                    ));
-                    (&child_ns, &child_ns_sig)
-                }
-                ("l.parent.test", RecordType::DS) => match &child_ds {
-                    Some((ds, signature)) => (ds, signature),
-                    None => {
-                        m.header.rcode = ResponseCode::Refused.0;
-                        return m;
-                    }
-                },
-                ("host.l.parent.test", RecordType::A) => (&host, &host_sig),
-                ("l.parent.test", RecordType::A)
-                    if !told_apex.swap(true, std::sync::atomic::Ordering::Relaxed) =>
-                {
-                    (&apex, &apex_sig)
-                }
-                _ => return m,
-            };
-        m.answers.extend(records.iter().cloned());
-        m.answers.push(signature.clone());
-        m
+        match (q.name.to_ascii_lower().as_str(), q.qtype) {
+            ("parent.test", _) => parent.answer(req),
+            (CHILD, RecordType::DS) if child_ds_seed.is_some() => parent.answer(req),
+            (CHILD, RecordType::DS) => {
+                m.header.rcode = ResponseCode::Refused.0;
+                m
+            }
+            (CHILD, RecordType::A) if told_apex.swap(true, Ordering::Relaxed) => {
+                m.header.authoritative = true;
+                m
+            }
+            (CHILD, RecordType::NS) => {
+                m = child.answer(req);
+                let glue = Record::new(server.clone(), 3600, RData::A(zone_ip));
+                m.additionals.push(glue);
+                m
+            }
+            _ => child.answer(req),
+        }
     });
-    (SocketAddr::new(IpAddr::V4(root_ip), port), anchor)
+    let root = spawn_server(&root_ip.to_string(), port, move |req| root.answer(req));
+    (root, anchor)
 }
 
 #[test]
@@ -805,141 +730,40 @@ fn a_signed_answer_at_a_hidden_child_apex_validates_through_its_ds() {
     }
 }
 
-type Counter = Arc<std::sync::atomic::AtomicUsize>;
+type Counter = Arc<AtomicUsize>;
 
-#[expect(clippy::too_many_lines)]
 fn spawn_three_level_signed_hierarchy(
     port: u16,
     [root_ip, test_ip, sub_ip]: [&str; 3],
     wrong_sub_ds: bool,
 ) -> (SocketAddr, onetdns_dnssec::Ds, Counter, Counter) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let name = |text: &str| Name::from_str(text).unwrap();
-    let (sk_root, k_root) = ecdsa_key(31);
-    let (sk_test, k_test) = ecdsa_key(32);
-    let (sk_sub, k_sub) = ecdsa_key(33);
-    let (_, k_other) = ecdsa_key(34);
-
-    let anchor = onetdns_dnssec::Ds::from_dnskey(&k_root, &name("."), 2).unwrap();
-    let ds_record = |owner: &str, key: &onetdns_dnssec::Dnskey| {
-        let ds = onetdns_dnssec::Ds::from_dnskey(key, &name(owner), 2).unwrap();
-        Record::new(name(owner), 3600, RData::Unknown(43, ds.rdata_bytes()))
+    let host = |owner: &str, last: u8| {
+        let address = RData::A(Ipv4Addr::new(10, 0, 0, last));
+        Record::new(Name::from_str(owner).unwrap(), 3600, address)
     };
-    let test_ds = ds_record("test", &k_test);
-    let sub_ds = ds_record("sub.test", if wrong_sub_ds { &k_other } else { &k_sub });
-    let test_glue: Ipv4Addr = test_ip.parse().unwrap();
-    let sub_glue: Ipv4Addr = sub_ip.parse().unwrap();
+    let sub = SignedZone::new("sub.test", 33, &[host("host.sub.test", 10)]);
+    let other = SignedZone::new("sub.test", 34, &[]);
+    let told = if wrong_sub_ds { &other } else { &sub };
+    let mut held = told.delegation(sub_ip.parse().unwrap()).to_vec();
+    held.push(host("host.test", 9));
+    let test = SignedZone::new("test", 32, &held);
+    let root = SignedZone::new(".", 31, &test.delegation(test_ip.parse().unwrap()));
+    let anchor = root.ds.clone();
 
-    let root_queries = Arc::new(AtomicUsize::new(0));
-    let leaf_queries = Arc::new(AtomicUsize::new(0));
-    {
-        let root_queries = root_queries.clone();
-        spawn_server(root_ip, port, move |req| {
-            root_queries.fetch_add(1, Ordering::SeqCst);
-            let q = req.questions.first().unwrap().clone();
-            let mut m = base(req);
-            if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-                m.header.authoritative = true;
-                let dk = dnskey_rec(".", &k_root);
-                let sig = rrsig_rec(&sk_root, &k_root, ".", RecordType::DNSKEY.0, &[dk.clone()]);
-                m.answers.push(dk);
-                m.answers.push(sig);
-            } else {
-                m.authorities
-                    .push(Record::new(name("test"), 3600, RData::Ns(name("ns.test"))));
-                m.authorities.push(test_ds.clone());
-                m.authorities.push(rrsig_rec(
-                    &sk_root,
-                    &k_root,
-                    ".",
-                    RecordType::DS.0,
-                    &[test_ds.clone()],
-                ));
-                m.additionals
-                    .push(Record::new(name("ns.test"), 3600, RData::A(test_glue)));
-            }
-            m
-        });
-    }
-    spawn_server(test_ip, port, move |req| {
-        let q = req.questions.first().unwrap().clone();
-        let qname = q.name.to_ascii_lower();
-        let mut m = base(req);
-        if qname == "sub.test" || qname.ends_with(".sub.test") {
-            m.authorities.push(Record::new(
-                name("sub.test"),
-                3600,
-                RData::Ns(name("ns.sub.test")),
-            ));
-            m.authorities.push(sub_ds.clone());
-            m.authorities.push(rrsig_rec(
-                &sk_test,
-                &k_test,
-                "test",
-                RecordType::DS.0,
-                &[sub_ds.clone()],
-            ));
-            m.additionals
-                .push(Record::new(name("ns.sub.test"), 3600, RData::A(sub_glue)));
-            return m;
-        }
-        m.header.authoritative = true;
-        if q.qtype == RecordType::DNSKEY && qname == "test" {
-            let dk = dnskey_rec("test", &k_test);
-            let sig = rrsig_rec(
-                &sk_test,
-                &k_test,
-                "test",
-                RecordType::DNSKEY.0,
-                &[dk.clone()],
-            );
-            m.answers.push(dk);
-            m.answers.push(sig);
-        } else if qname == "host.test" && q.qtype == RecordType::A {
-            let a = Record::new(
-                name("host.test"),
-                3600,
-                RData::A(Ipv4Addr::new(10, 0, 0, 9)),
-            );
-            let sig = rrsig_rec(&sk_test, &k_test, "test", RecordType::A.0, &[a.clone()]);
-            m.answers.push(a);
-            m.answers.push(sig);
-        }
-        m
+    let (root_queries, leaf_queries) = (Counter::default(), Counter::default());
+    let asked = root_queries.clone();
+    let root = spawn_server(root_ip, port, move |req| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        root.answer(req)
     });
-    {
-        let leaf_queries = leaf_queries.clone();
-        spawn_server(sub_ip, port, move |req| {
-            let q = req.questions.first().unwrap().clone();
-            let qname = q.name.to_ascii_lower();
-            let mut m = base(req);
-            m.header.authoritative = true;
-            if q.qtype == RecordType::DNSKEY && qname == "sub.test" {
-                let dk = dnskey_rec("sub.test", &k_sub);
-                let sig = rrsig_rec(
-                    &sk_sub,
-                    &k_sub,
-                    "sub.test",
-                    RecordType::DNSKEY.0,
-                    &[dk.clone()],
-                );
-                m.answers.push(dk);
-                m.answers.push(sig);
-            } else if qname == "host.sub.test" && q.qtype == RecordType::A {
-                leaf_queries.fetch_add(1, Ordering::SeqCst);
-                let a = Record::new(
-                    name("host.sub.test"),
-                    3600,
-                    RData::A(Ipv4Addr::new(10, 0, 0, 10)),
-                );
-                let sig = rrsig_rec(&sk_sub, &k_sub, "sub.test", RecordType::A.0, &[a.clone()]);
-                m.answers.push(a);
-                m.answers.push(sig);
-            }
-            m
-        });
-    }
-    let root = SocketAddr::new(IpAddr::V4(root_ip.parse().unwrap()), port);
+    spawn_server(test_ip, port, move |req| test.answer(req));
+    let asked = leaf_queries.clone();
+    spawn_server(sub_ip, port, move |req| {
+        if req.questions[0].qtype == RecordType::A {
+            asked.fetch_add(1, Ordering::SeqCst);
+        }
+        sub.answer(req)
+    });
     (root, anchor, root_queries, leaf_queries)
 }
 
@@ -957,7 +781,6 @@ fn warmed_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) -> R
 
 #[test]
 fn a_validated_cached_start_validates_the_child_without_walking_from_the_root() {
-    use std::sync::atomic::Ordering;
     let ips = ["127.0.0.110", "127.0.0.111", "127.0.0.112"];
     let (root, anchor, root_queries, leaf_queries) =
         spawn_three_level_signed_hierarchy(5430, ips, false);
@@ -986,7 +809,6 @@ fn a_validated_cached_start_validates_the_child_without_walking_from_the_root() 
 
 #[test]
 fn each_zone_on_the_way_is_a_start_for_the_names_below_it() {
-    use std::sync::atomic::Ordering;
     let ips = ["127.0.0.116", "127.0.0.117", "127.0.0.118"];
     let (root, anchor, root_queries, _) = spawn_three_level_signed_hierarchy(5470, ips, false);
     let rec = validating_recursor(root, 5470, anchor);
@@ -1006,7 +828,6 @@ fn each_zone_on_the_way_is_a_start_for_the_names_below_it() {
 
 #[test]
 fn a_zone_already_trusted_is_not_asked_for_its_keys() {
-    use std::sync::atomic::Ordering;
     let ips = ["127.0.0.116", "127.0.0.117", "127.0.0.118"];
     let (root, anchor, root_queries, _) = spawn_three_level_signed_hierarchy(5490, ips, false);
     let rec = validating_recursor(root, 5490, anchor);
@@ -1043,78 +864,25 @@ fn a_validated_cached_start_still_rejects_a_mismatched_child_ds() {
 fn spawn_signed_zone_holding_its_answer(
     port: u16,
     [root_ip, test_ip]: [&str; 2],
-) -> (
-    SocketAddr,
-    onetdns_dnssec::Ds,
-    Arc<std::sync::atomic::AtomicBool>,
-) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let name = |text: &str| Name::from_str(text).unwrap();
-    let (sk_root, k_root) = ecdsa_key(35);
-    let (sk_test, k_test) = ecdsa_key(36);
-    let anchor = onetdns_dnssec::Ds::from_dnskey(&k_root, &name("."), 2).unwrap();
-    let ds = onetdns_dnssec::Ds::from_dnskey(&k_test, &name("test"), 2).unwrap();
-    let test_ds = Record::new(name("test"), 3600, RData::Unknown(43, ds.rdata_bytes()));
-    let test_glue: Ipv4Addr = test_ip.parse().unwrap();
-    let root = spawn_server(root_ip, port, move |req| {
-        let q = req.questions.first().unwrap().clone();
-        let mut m = base(req);
-        if q.qtype == RecordType::DNSKEY && q.name.is_root() {
-            m.header.authoritative = true;
-            let dk = dnskey_rec(".", &k_root);
-            let sig = rrsig_rec(&sk_root, &k_root, ".", RecordType::DNSKEY.0, &[dk.clone()]);
-            m.answers.push(dk);
-            m.answers.push(sig);
-        } else {
-            m.authorities
-                .push(Record::new(name("test"), 3600, RData::Ns(name("ns.test"))));
-            m.authorities.push(test_ds.clone());
-            m.authorities.push(rrsig_rec(
-                &sk_root,
-                &k_root,
-                ".",
-                RecordType::DS.0,
-                &[test_ds.clone()],
-            ));
-            m.additionals
-                .push(Record::new(name("ns.test"), 3600, RData::A(test_glue)));
-        }
-        m
-    });
+) -> (SocketAddr, onetdns_dnssec::Ds, Arc<AtomicBool>) {
+    let host = Record::new(
+        Name::from_str("host.test").unwrap(),
+        3600,
+        RData::A(Ipv4Addr::new(10, 0, 0, 11)),
+    );
+    let zones = SignedZones::new(test_ip, SignAlgorithm::default(), &[host], &[]);
+    let anchor = zones.anchor.clone();
+    let zones = Arc::new(zones);
+    let above = zones.clone();
+    let root = spawn_server(root_ip, port, move |req| above.root_answer(req));
 
     let keys_first = Arc::new(AtomicBool::new(false));
     let flag = keys_first.clone();
-    let sock = onetdns_core::udp::bind((test_glue, port)).unwrap();
+    let addr = SocketAddr::new(test_ip.parse().unwrap(), port);
+    let sock = onetdns_core::udp::bind(addr).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     std::thread::spawn(move || {
-        let reply = |req: &Message| {
-            let q = req.questions.first().unwrap().clone();
-            let owner = q.name.to_ascii_lower();
-            let mut m = base(req);
-            m.header.authoritative = true;
-            if q.qtype == RecordType::DNSKEY && owner == "test" {
-                let dk = dnskey_rec("test", &k_test);
-                let sig = rrsig_rec(
-                    &sk_test,
-                    &k_test,
-                    "test",
-                    RecordType::DNSKEY.0,
-                    &[dk.clone()],
-                );
-                m.answers.push(dk);
-                m.answers.push(sig);
-            } else if q.qtype == RecordType::A && owner == "host.test" {
-                let a = Record::new(
-                    name("host.test"),
-                    3600,
-                    RData::A(Ipv4Addr::new(10, 0, 0, 11)),
-                );
-                let sig = rrsig_rec(&sk_test, &k_test, "test", RecordType::A.0, &[a.clone()]);
-                m.answers.push(a);
-                m.answers.push(sig);
-            }
-            m.try_encode().unwrap()
-        };
+        let reply = |req: &Message| zones.test_answer(req).try_encode().unwrap();
         let mut buf = [0u8; 4096];
         let mut held: Option<(Message, SocketAddr)> = None;
         let mut keys_asked = false;
@@ -1160,7 +928,6 @@ fn validating_recursor(root: SocketAddr, port: u16, anchor: onetdns_dnssec::Ds) 
 
 #[test]
 fn a_signed_zone_is_asked_for_its_keys_alongside_the_query() {
-    use std::sync::atomic::Ordering;
     let (root, anchor, keys_first) =
         spawn_signed_zone_holding_its_answer(5433, ["127.0.0.119", "127.0.0.120"]);
     let rec = validating_recursor(root, 5433, anchor);

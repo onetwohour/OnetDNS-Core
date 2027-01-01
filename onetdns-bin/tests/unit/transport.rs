@@ -8,43 +8,63 @@ use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
 use onetdns_core::IpNet;
 use onetdns_tls::SelfSigned;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
-use crate::generation::handoff::ListeningSocket;
-use crate::testing::{ask_tcp, dnscrypt_resolver_key, handler_answering, query, QueryLoad};
+use crate::generation::handoff::{ListeningSocket, SocketPool};
+use crate::testing::{
+    ask_tcp, ask_udp, dnscrypt_resolver_key, handler_answering, handler_over, held_upstream, query,
+    wait_until, QueryLoad, WAIT,
+};
 #[cfg(target_os = "linux")]
 use crate::testing::{in_child, run_alone};
 use crate::CONFIG_FILE_NAME;
 
 struct Generation {
-    set: ListenerSet,
+    set: Arc<ListenerSet>,
     handler: Arc<native::NativeServer>,
+    dir: ScratchDir,
+    tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Generation {
     fn new(answer: Ipv4Addr) -> Self {
+        Self::over(handler_answering(answer))
+    }
+
+    fn over(handler: native::NativeServer) -> Self {
         Self {
-            set: ListenerSet::default(),
-            handler: Arc::new(handler_answering(answer)),
+            set: Arc::default(),
+            handler: Arc::new(handler),
+            dir: ScratchDir::new(),
+            tls: Arc::default(),
+            tasks: Arc::default(),
         }
     }
 
-    fn open(&self, cfg: &Config, pool: SocketPool) {
+    fn reconcile(&self, cfg: &Config) -> Result<(), String> {
+        let path = Some(self.dir.join(CONFIG_FILE_NAME));
+        let (set, handler, tls) = (&self.set, &self.handler, &self.tls);
+        reconcile_listeners(cfg, set, handler, tls, path.as_deref(), &self.tasks)
+    }
+
+    fn open(&self, cfg: &Config) {
+        self.reconcile(cfg).expect("수신 주소 열기");
+    }
+
+    fn open_from(&self, pool: SocketPool, cfg: &Config) {
         self.set.adopt(pool);
-        reconcile_listeners(
-            cfg,
-            &self.set,
-            &self.handler,
-            &Arc::new(Mutex::new(None)),
-            &Arc::new(Mutex::new(Vec::new())),
-            None,
-        )
-        .expect("수신 주소 열기");
+        self.open(cfg);
         self.set.drop_unclaimed();
     }
 
     fn close(&self) {
         self.set.close_all();
+    }
+
+    fn open_kinds(&self) -> Vec<&'static str> {
+        let open = self.set.open_addresses();
+        open.iter().map(|open| open.transport.name()).collect()
     }
 }
 
@@ -88,7 +108,7 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
     let old_answer = Ipv4Addr::new(192, 0, 2, 1);
     let new_answer = Ipv4Addr::new(192, 0, 2, 2);
     let old = Generation::new(old_answer);
-    old.open(&cfg, first_pool);
+    old.open_from(first_pool, &cfg);
     let mut load = QueryLoad::start(addr, [old_answer, new_answer]);
 
     std::thread::sleep(Duration::from_millis(300));
@@ -100,7 +120,7 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let opening = load.elapsed();
-    new.open(&cfg, handed);
+    new.open_from(handed, &cfg);
     let closing = load.elapsed();
     old.close();
     let closed = load.elapsed();
@@ -136,7 +156,7 @@ fn stopping_many_listeners_waits_about_as_long_as_one() {
         ..Config::default()
     };
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-    generation.open(&cfg, pool);
+    generation.open_from(pool, &cfg);
 
     let stopping = std::time::Instant::now();
     generation.set.stop_reading();
@@ -164,7 +184,7 @@ fn stopped_listeners_are_drained_once_their_connections_close() {
         ..Config::default()
     };
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-    generation.open(&cfg, pool);
+    generation.open_from(pool, &cfg);
 
     let mut stream = answered_connection(addr, b"");
     stream.write_all(&[0]).unwrap();
@@ -183,68 +203,220 @@ fn stopped_listeners_are_drained_once_their_connections_close() {
 }
 
 #[test]
+fn a_stopped_listener_is_drained_once_it_answered_what_it_took() {
+    for transport in [
+        onetdns_core::Transport::Do53Udp,
+        onetdns_core::Transport::Do53Tcp,
+    ] {
+        let (upstream, asked, release) = held_upstream(Ipv4Addr::new(192, 0, 2, 1));
+        let generation = Generation::over(handler_over(upstream));
+        let cfg = Config {
+            listen: vec![free_addr()],
+            ..Config::default()
+        };
+        generation.open(&cfg);
+        let addr = cfg.listen[0];
+        let client = std::thread::spawn(move || match transport {
+            onetdns_core::Transport::Do53Udp => ask_udp(addr, 1, "held.test"),
+            _ => ask_tcp(addr, 1, "held.test"),
+        });
+        asked.recv_timeout(WAIT).unwrap();
+        generation.set.stop_reading();
+        assert!(!generation.set.drained(), "{transport:?}");
+        release.send(()).unwrap();
+        client
+            .join()
+            .unwrap()
+            .expect("받은 질의에 답하지 않았습니다");
+        wait_until("답을 마친 리스너가 비어야 합니다", || {
+            generation.set.drained()
+        });
+        generation.close();
+    }
+}
+
+#[test]
+fn every_listener_hands_its_sockets_over_and_stops() {
+    let cfg = Config {
+        listen: vec![free_addr()],
+        listen_dot: vec![free_addr()],
+        listen_doh: vec![free_addr()],
+        listen_doq: vec![free_addr()],
+        listen_doh3: vec![free_addr()],
+        listen_dnscrypt: vec![free_addr()],
+        tls_self_signed_host: Some("dns.test".into()),
+        ..Config::default()
+    };
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    generation.open(&cfg);
+    let set = &generation.set;
+    let mut pool = set.export().unwrap();
+    for (role, addrs, handed) in [
+        (SocketRole::Do53, &cfg.listen, [true, true]),
+        (SocketRole::Dot, &cfg.listen_dot, [true, false]),
+        (SocketRole::Doh, &cfg.listen_doh, [true, false]),
+        (SocketRole::Doq, &cfg.listen_doq, [false, true]),
+        (SocketRole::Doh3, &cfg.listen_doh3, [false, true]),
+        (SocketRole::Dnscrypt, &cfg.listen_dnscrypt, [true, true]),
+    ] {
+        let tcp = !pool.take_tcp(role, addrs[0]).is_empty();
+        let udp = !pool.take_udp(role, addrs[0]).is_empty();
+        assert_eq!([tcp, udp], handed, "{}", role.label());
+    }
+
+    let quic = || [set.doq.have_ended(), set.doh3.have_ended()];
+    let others = || {
+        [
+            set.plain.have_ended(),
+            set.dot.have_ended(),
+            set.doh.have_ended(),
+            set.dnscrypt.have_ended(),
+        ]
+    };
+    type Stop = fn(&ListenerSet);
+    let stops: [(Stop, bool); 2] = [
+        (ListenerSet::stop_reading_quic, false),
+        (ListenerSet::stop_reading, true),
+    ];
+    for (stop, stops_all) in stops {
+        assert_eq!((quic(), others()), ([false; 2], [false; 4]));
+        stop(set);
+        crate::testing::wait_until("수신을 끝내야 합니다", || {
+            (quic(), others()) == ([true; 2], [stops_all; 4])
+        });
+        generation.close();
+        assert!(set.open_addresses().is_empty());
+        assert_eq!(set.loops(), [None; 2]);
+        generation.open(&cfg);
+    }
+    generation.close();
+}
+
+#[test]
 fn the_connection_loops_follow_the_workers_and_end_with_tcp() {
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-    let loops = || {
-        let streams = generation.set.streams.lock_recover();
-        streams.as_ref().map(|(loops, _)| *loops)
-    };
+    let loops = || generation.set.loops();
     let mut cfg = Config {
         listen: vec![free_addr()],
         ..Config::default()
     };
     for (workers, do_tcp) in [(1, true), (2, true), (2, false), (1, true)] {
         (cfg.workers, cfg.do_tcp) = (workers, do_tcp);
-        generation.open(&cfg, SocketPool::default());
-        assert_eq!(
-            loops(),
-            do_tcp.then_some(workers),
-            "workers {workers}, TCP {do_tcp}"
-        );
+        generation.open(&cfg);
+        let expected = [Some(workers), do_tcp.then_some(workers)];
+        assert_eq!(loops(), expected, "workers {workers}, TCP {do_tcp}");
         assert_eq!(TcpStream::connect(cfg.listen[0]).is_ok(), do_tcp);
+        let kinds = &["do53-udp", "do53-tcp"][..1 + usize::from(do_tcp)];
+        assert_eq!(generation.open_kinds(), kinds);
     }
+    cfg.do_udp = false;
+    generation.open(&cfg);
+    assert_eq!(loops(), [None, Some(1)]);
     cfg.do_tcp = false;
     cfg.tls_self_signed_host = Some("dns.test".into());
     let quic: [fn(&mut Config) -> &mut Vec<SocketAddr>; 2] =
         [|cfg| &mut cfg.listen_doq, |cfg| &mut cfg.listen_doh3];
     for addresses in quic {
         *addresses(&mut cfg) = vec![free_addr()];
-        generation.open(&cfg, SocketPool::default());
-        assert_eq!(loops(), Some(1));
+        generation.open(&cfg);
+        assert_eq!(loops(), [None, Some(1)]);
         addresses(&mut cfg).clear();
-        generation.open(&cfg, SocketPool::default());
-        assert_eq!(loops(), None);
+        generation.open(&cfg);
+        assert_eq!(loops(), [None; 2]);
     }
     generation.close();
-    assert_eq!(loops(), None);
 }
 
 #[test]
-fn quic_listeners_hand_their_sockets_over_and_follow_the_doh_path() {
+fn an_open_address_tells_the_port_it_was_given() {
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-    let [doq, doh3] = [(); 2].map(|()| free_addr());
-    let mut cfg = Config {
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let cfg = Config {
         listen: vec![],
-        listen_doq: vec![doq],
-        listen_doh3: vec![doh3],
+        listen_dot: vec![any],
         tls_self_signed_host: Some("dns.test".into()),
         ..Config::default()
     };
-    let keys = || {
-        let sets = [&generation.set.doq, &generation.set.doh3];
-        sets.map(|listeners| listeners.lock_recover()[0].0.clone())
-    };
-    generation.open(&cfg, SocketPool::default());
-    let before = keys();
-    cfg.doh_path = "/other".into();
-    generation.open(&cfg, SocketPool::default());
-    let after = keys();
-    assert_eq!(before[0], after[0]);
-    assert_ne!(before[1], after[1], "옛 경로로 계속 답합니다");
+    let slot = listeners::ListenerSlot::default();
+    assert_eq!(slot.open_addresses(), []);
+    slot.set(&generation.set);
+    generation.open(&cfg);
+    let open = slot.open_addresses();
+    assert_eq!(open[0].configured, any);
+    assert!(TcpStream::connect(open[0].bound).is_ok());
+    generation.close();
+    drop(generation);
+    assert_eq!(slot.open_addresses(), [], "끝난 세대의 리스너를 알립니다");
+}
 
-    let mut pool = generation.set.export().unwrap();
-    for (role, addr) in [(SocketRole::Doq, doq), (SocketRole::Doh3, doh3)] {
-        assert!(!pool.take_udp(role, addr).is_empty(), "{addr}");
+#[test]
+fn a_setting_reopens_only_the_listeners_that_read_it() {
+    let proxied = free_addr();
+    let cfg = Config {
+        listen: vec![free_addr(), proxied],
+        listen_dot: vec![free_addr()],
+        listen_doh: vec![free_addr()],
+        listen_doq: vec![free_addr()],
+        listen_doh3: vec![free_addr()],
+        listen_dnscrypt: vec![free_addr()],
+        dnscrypt_relay: true,
+        proxy_protocol_ports: vec![proxied.port()],
+        tls_self_signed_host: Some("dns.test".into()),
+        workers: 1,
+        ..Config::default()
+    };
+    type Change = fn(&mut Config);
+    let changes: [(Change, &[&str]); 13] = [
+        (|_| {}, &[]),
+        (|cfg| cfg.do_udp = false, &["plain", "proxied"]),
+        (|cfg| cfg.do_tcp = false, &["plain", "proxied"]),
+        (
+            |cfg| cfg.proxy_protocol_trusted = vec![IpNet::host(cfg.listen[0].ip())],
+            &["proxied"],
+        ),
+        (|cfg| cfg.doh_path = "/other".into(), &["doh", "doh3"]),
+        (|cfg| cfg.odoh_target = true, &["doh", "doh3"]),
+        (|cfg| cfg.ohttp_gateway = true, &["doh", "doh3"]),
+        (
+            |cfg| cfg.dnscrypt_provider_name = "2.dnscrypt-cert.other.test".into(),
+            &["dnscrypt"],
+        ),
+        (|cfg| cfg.dnscrypt_relay = false, &["dnscrypt"]),
+        (|cfg| cfg.dnscrypt_relay_ports = vec![5353], &["dnscrypt"]),
+        (
+            |cfg| cfg.dnscrypt_relay_allow_targets = vec!["192.0.2.0/24".parse().unwrap()],
+            &["dnscrypt"],
+        ),
+        (|cfg| cfg.listen_dot.push(free_addr()), &["dnscrypt"]),
+        (
+            |cfg| cfg.workers = 2,
+            &["plain", "proxied", "dot", "doh", "doq", "doh3", "dnscrypt"],
+        ),
+    ];
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    let set = &generation.set;
+    let keys = || {
+        let plain = set.plain.keys();
+        [
+            ("plain", plain[0].clone()),
+            ("proxied", plain[1].clone()),
+            ("dot", set.dot.keys()[0].clone()),
+            ("doh", set.doh.keys()[0].clone()),
+            ("doq", set.doq.keys()[0].clone()),
+            ("doh3", set.doh3.keys()[0].clone()),
+            ("dnscrypt", set.dnscrypt.keys()[0].clone()),
+        ]
+    };
+    for (at, (change, reopened)) in changes.into_iter().enumerate() {
+        generation.open(&cfg);
+        let before = keys();
+        let mut changed = cfg.clone();
+        change(&mut changed);
+        generation.open(&changed);
+        let after = keys();
+        let differing = before.iter().zip(&after).filter(|(old, new)| old != new);
+        let differing: Vec<_> = differing.map(|((kind, _), _)| *kind).collect();
+        assert_eq!(differing, reopened, "{at}번째 변경");
     }
     generation.close();
 }
@@ -266,7 +438,7 @@ fn a_proxied_port_answers_only_behind_a_proxy_header() {
         proxy_protocol_trusted: vec![IpNet::host(addr.ip())],
         ..Config::default()
     };
-    generation.open(&cfg, SocketPool::default());
+    generation.open(&cfg);
     assert!(ask_tcp(addr, 1, "bare.test").is_err());
     answered_connection(addr, b"PROXY TCP4 127.0.0.1 127.0.0.1 1111 53\r\n");
     generation.close();
@@ -274,8 +446,6 @@ fn a_proxied_port_answers_only_behind_a_proxy_header() {
 
 #[test]
 fn each_protocol_holds_the_loops_until_its_connections_have_closed() {
-    let dir = ScratchDir::new();
-    let config_path = Some(dir.join(CONFIG_FILE_NAME));
     let addr = free_addr();
     let none = Config {
         listen: vec![],
@@ -303,18 +473,8 @@ fn each_protocol_holds_the_loops_until_its_connections_have_closed() {
     ];
     for (at, cfg) in configs.iter().enumerate() {
         let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-        dnscrypt::reconcile_dnscrypt(
-            cfg,
-            &generation.set,
-            &generation.handler,
-            &config_path,
-            &Arc::default(),
-            &Arc::default(),
-            &Arc::default(),
-        )
-        .unwrap();
-        generation.open(cfg, SocketPool::default());
-        assert!(generation.set.streams.lock_recover().is_some(), "{at}");
+        generation.open(cfg);
+        assert!(generation.set.loops()[1].is_some(), "{at}");
         let mut client = TcpStream::connect(addr).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         generation.close();
@@ -336,7 +496,7 @@ fn every_address_shares_the_connection_loops() {
         workers: 2,
         ..Config::default()
     };
-    generation.open(&cfg, SocketPool::default());
+    generation.open(&cfg);
     let threads = std::fs::read_dir("/proc/self/task").unwrap();
     let names = threads.map(|thread| {
         let name = thread.unwrap().path().join("comm");
@@ -350,7 +510,7 @@ fn every_address_shares_the_connection_loops() {
 #[test]
 fn an_occupied_listen_address_says_how_to_find_what_holds_it() {
     let busy = std::io::Error::new(std::io::ErrorKind::AddrInUse, "이미 쓰는 중");
-    let wildcard = listener_open_error("일반 DNS", "0.0.0.0:53".parse().unwrap(), &busy);
+    let wildcard = listener_open_error(SocketRole::Do53, "0.0.0.0:53".parse().unwrap(), &busy);
     assert!(
         wildcard.contains(":53"),
         "찾는 명령에 포트가 들어가야 합니다: {wildcard}"
@@ -360,7 +520,7 @@ fn an_occupied_listen_address_says_how_to_find_what_holds_it() {
         "와일드카드에는 우회 방법을 알려야 합니다: {wildcard}"
     );
 
-    let specific = listener_open_error("DoT", "127.0.0.1:853".parse().unwrap(), &busy);
+    let specific = listener_open_error(SocketRole::Dot, "127.0.0.1:853".parse().unwrap(), &busy);
     assert!(
         specific.contains(":853"),
         "찾는 명령에 포트가 들어가야 합니다: {specific}"
@@ -371,7 +531,7 @@ fn an_occupied_listen_address_says_how_to_find_what_holds_it() {
     );
 
     let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "권한 없음");
-    let denied = listener_open_error("일반 DNS", "0.0.0.0:53".parse().unwrap(), &other);
+    let denied = listener_open_error(SocketRole::Do53, "0.0.0.0:53".parse().unwrap(), &other);
     assert!(
         !denied.contains("netstat") && !denied.contains("ss -lnup"),
         "점유 문제가 아닐 때 엉뚱한 명령을 알리면 안 됩니다: {denied}"
@@ -384,7 +544,7 @@ fn an_address_this_machine_lacks_points_to_the_wildcard() {
     let addr: SocketAddr = "192.0.2.1:5443".parse().unwrap();
     let error = onetdns_core::udp::bind(addr).expect_err("문서용 주소에 바인드됐습니다");
     assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
-    let text = listener_open_error("DNSCrypt", addr, &error);
+    let text = listener_open_error(SocketRole::Dnscrypt, addr, &error);
     assert!(
         text.contains("listen on 0.0.0.0"),
         "수신할 주소를 알려야 합니다: {text}"
@@ -501,80 +661,36 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
 }
 
 #[test]
-fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
-    let dir = ScratchDir::new();
-    let config_path = Some(dir.join(CONFIG_FILE_NAME));
-    let addr = free_addr();
-    let cfg = Config {
-        listen_dnscrypt: vec![addr],
-        ..Config::default()
-    };
-    let open = |generation: &Generation| {
-        dnscrypt::reconcile_dnscrypt(
-            &cfg,
-            &generation.set,
-            &generation.handler,
-            &config_path,
-            &Arc::new(Mutex::new(Vec::new())),
-            &Arc::new(Mutex::new(Vec::new())),
-            &Arc::new(Mutex::new(None)),
-        )
-        .expect("could not open the DNSCrypt address");
-    };
-
-    let old = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-    open(&old);
-    let served = dnscrypt_resolver_key(addr, &cfg.dnscrypt_provider_name);
-    let mut pool = old.set.export().unwrap();
-    let tcp = pool.take_tcp(SocketRole::Dnscrypt, addr);
-    assert!(!tcp.is_empty(), "TCP 소켓을 넘기지 않았습니다");
-    for socket in tcp {
-        pool.put(SocketRole::Dnscrypt, addr, ListeningSocket::Tcp(socket));
-    }
-    old.close();
-
-    let new = Generation::new(Ipv4Addr::new(192, 0, 2, 2));
-    new.set.adopt(pool);
-    open(&new);
-    assert_eq!(
-        dnscrypt_resolver_key(addr, &cfg.dnscrypt_provider_name),
-        served
-    );
-    new.close();
-}
-
-#[test]
 fn listeners_that_fail_together_leave_no_entry() {
-    let dir = ScratchDir::new();
     let free = free_addr();
     let (held_tcp, held_udp, held) = tcp_udp_pair();
-    for cfg in [
-        Config {
-            listen: vec![free, held],
-            ..Config::default()
-        },
-        Config {
+    let kinds: [(&str, fn(&mut Config) -> &mut Vec<SocketAddr>); 6] = [
+        ("Plain DNS", |cfg| &mut cfg.listen),
+        ("DoT", |cfg| &mut cfg.listen_dot),
+        ("DoH", |cfg| &mut cfg.listen_doh),
+        ("DoQ", |cfg| &mut cfg.listen_doq),
+        ("DoH3", |cfg| &mut cfg.listen_doh3),
+        ("DNSCrypt", |cfg| &mut cfg.listen_dnscrypt),
+    ];
+    for (label, listed) in kinds {
+        let mut cfg = Config {
             listen: vec![],
-            listen_dot: vec![free, held],
             tls_self_signed_host: Some("dns.test".into()),
             ..Config::default()
-        },
-    ] {
+        };
+        *listed(&mut cfg) = vec![free, held];
         let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 5));
-        let registry = Arc::new(Mutex::new(Vec::new()));
-        let opened = reconcile_listeners(
-            &cfg,
-            &generation.set,
-            &generation.handler,
-            &Arc::new(Mutex::new(None)),
-            &registry,
-            Some(&dir.join(CONFIG_FILE_NAME)),
-        );
-        assert!(opened.is_err(), "쓰이는 주소를 열었습니다");
+        let refused = generation.reconcile(&cfg).unwrap_err();
+        let expected = format!("Could not open the {label} listening address: {held}: ");
+        assert!(refused.starts_with(&expected), "{refused}");
+        let open = generation.set.open_addresses();
         assert!(
-            registry.lock().unwrap().is_empty(),
-            "함께 닫힌 리스너가 목록에 남았습니다: {:?}",
-            registry.lock().unwrap()
+            open.is_empty(),
+            "함께 닫혀야 할 리스너가 남았습니다: {open:?}"
+        );
+        assert!(
+            TcpStream::connect_timeout(&free, Duration::from_secs(2)).is_err(),
+            "함께 닫힌 주소가 연결을 받습니다"
         );
         generation.close();
     }
@@ -583,7 +699,6 @@ fn listeners_that_fail_together_leave_no_entry() {
 
 #[test]
 fn an_address_that_cannot_be_opened_leaves_the_listeners_in_use_alone() {
-    let dir = ScratchDir::new();
     let (first, second) = (free_addr(), free_addr());
     let (held_tcp, held_udp, held) = tcp_udp_pair();
     let kinds: [(&str, fn(Vec<SocketAddr>) -> Config); 2] = [
@@ -600,190 +715,207 @@ fn an_address_that_cannot_be_opened_leaves_the_listeners_in_use_alone() {
     ];
     for (kind, on) in kinds {
         let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 7));
-        let (tls, registry) = (Arc::default(), Arc::default());
         let reconcile = |addrs: &[SocketAddr], workers| {
-            reconcile_listeners(
-                &Config {
-                    workers,
-                    ..on(addrs.to_vec())
-                },
-                &generation.set,
-                &generation.handler,
-                &tls,
-                &registry,
-                Some(&dir.join(CONFIG_FILE_NAME)),
-            )
+            generation.reconcile(&Config {
+                workers,
+                ..on(addrs.to_vec())
+            })
         };
         let open = || {
-            let entries = registry.lock().unwrap();
-            let open = entries.iter().filter(|entry| entry.0 == kind);
-            open.map(|entry| entry.2.clone()).collect::<Vec<_>>()
+            let open = generation.set.open_addresses().into_iter();
+            let open = open.filter(|open| open.transport.name() == kind);
+            open.map(|open| open.bound).collect::<Vec<_>>()
         };
         reconcile(&[first], 1).unwrap();
         assert!(reconcile(&[second, held], 1).is_err());
-        assert_eq!(open(), [first.to_string()], "{kind}");
+        assert_eq!(open(), [first], "{kind}");
         assert!(
             TcpStream::connect_timeout(&first, Duration::from_secs(2)).is_ok(),
             "{kind}: 새 주소를 열기 전에 쓰던 주소를 닫았습니다"
         );
         reconcile(&[second], 1).unwrap();
-        assert_eq!(open(), [second.to_string()], "{kind}");
+        assert_eq!(open(), [second], "{kind}");
         reconcile(&[second], 2).unwrap_or_else(|error| {
             panic!("{kind}: 같은 주소를 다시 열지 못했습니다: {error}");
         });
-        assert_eq!(open(), [second.to_string()], "{kind}");
+        assert_eq!(open(), [second], "{kind}");
         generation.close();
     }
     drop((held_tcp, held_udp));
 }
 
 #[test]
-fn a_port_moves_between_protocols_in_one_change() {
-    let dir = ScratchDir::new();
-    let config_path = dir.join(CONFIG_FILE_NAME);
-    let addr = free_addr();
-    let on = |https: bool| {
-        let (wanted, unwanted) = if https {
-            (vec![addr], vec![])
-        } else {
-            (vec![], vec![addr])
-        };
-        Config {
-            listen: vec![],
-            listen_doh: wanted.clone(),
-            listen_doh3: wanted,
-            listen_dot: unwanted.clone(),
-            listen_doq: unwanted,
-            tls_self_signed_host: Some("dns.test".into()),
-            ..Config::default()
-        }
+fn one_change_moves_every_address_to_another_protocol() {
+    let addrs = [(); 7].map(|()| free_addr());
+    let named = |cfg: &Config| {
+        let each = [
+            ("do53-udp", &cfg.listen),
+            ("do53-tcp", &cfg.listen),
+            ("dot", &cfg.listen_dot),
+            ("doh", &cfg.listen_doh),
+            ("doq", &cfg.listen_doq),
+            ("doh3", &cfg.listen_doh3),
+            ("dnscrypt", &cfg.listen_dnscrypt),
+        ];
+        let each = each.into_iter();
+        let mut named: Vec<_> = each
+            .flat_map(|(name, addrs)| addrs.iter().map(move |addr| (name, *addr)))
+            .collect();
+        named.sort();
+        named
     };
+    let on = |addrs: &[SocketAddr]| Config {
+        listen: vec![addrs[0]],
+        listen_dot: vec![addrs[1]],
+        listen_doh: vec![addrs[2]],
+        listen_doq: vec![addrs[3]],
+        listen_doh3: vec![addrs[4]],
+        listen_dnscrypt: vec![addrs[5]],
+        workers: 1,
+        tls_self_signed_host: Some("dns.test".into()),
+        ..Config::default()
+    };
+    let mut both = on(&addrs);
+    for listed in [
+        &mut both.listen_dot,
+        &mut both.listen_doh,
+        &mut both.listen_doq,
+        &mut both.listen_doh3,
+        &mut both.listen_dnscrypt,
+    ] {
+        listed.push(free_addr());
+    }
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 6));
-    let tls = Arc::new(Mutex::new(None));
-    let registry = Arc::new(Mutex::new(Vec::new()));
-    for https in [true, false, true] {
-        let cfg = on(https);
-        reconcile_listeners(
-            &cfg,
-            &generation.set,
-            &generation.handler,
-            &tls,
-            &registry,
-            Some(&config_path),
-        )
-        .unwrap_or_else(|error| panic!("{https}: {error}"));
-        let mut kinds: Vec<&str> = registry.lock().unwrap().iter().map(|e| e.0).collect();
-        kinds.sort_unstable();
-        let expected = if https {
-            ["doh", "doh3"]
-        } else {
-            ["doq", "dot"]
-        };
-        assert_eq!(kinds, expected);
+    for cfg in [both, on(&addrs), on(&addrs[1..]), on(&addrs)] {
+        generation.open(&cfg);
+        let open = generation.set.open_addresses();
+        let mut open: Vec<_> = open
+            .iter()
+            .map(|open| (open.transport.name(), open.bound))
+            .collect();
+        open.sort();
+        assert_eq!(open, named(&cfg));
     }
     generation.close();
 }
 
 #[test]
-fn a_dnscrypt_address_given_up_leaves_nothing_to_show() {
-    let dir = ScratchDir::new();
-    let (first, second) = (free_addr(), free_addr());
-    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 4));
-    let tracker = Arc::new(Mutex::new(Vec::new()));
-    let registry = Arc::new(Mutex::new(Vec::new()));
-    let identity = Arc::new(Mutex::new(None));
-    let open = |addr: Option<SocketAddr>| {
-        let cfg = Config {
-            listen_dnscrypt: addr.into_iter().collect(),
+fn a_port_another_protocol_wants_is_given_up_first() {
+    const TCP: u8 = 1;
+    const UDP: u8 = 2;
+    type Listen = fn(&mut Config, SocketAddr);
+    let kinds: [(&str, u8, Listen); 8] = [
+        ("plain", TCP, |cfg, at| {
+            (cfg.listen, cfg.do_udp) = (vec![at], false);
+        }),
+        ("plain", UDP, |cfg, at| {
+            (cfg.listen, cfg.do_tcp) = (vec![at], false);
+        }),
+        ("dot", TCP, |cfg, at| cfg.listen_dot = vec![at]),
+        ("doh", TCP, |cfg, at| cfg.listen_doh = vec![at]),
+        ("doq", UDP, |cfg, at| cfg.listen_doq = vec![at]),
+        ("doh3", UDP, |cfg, at| cfg.listen_doh3 = vec![at]),
+        ("dnscrypt", TCP | UDP, |cfg, at| {
+            cfg.listen_dnscrypt = vec![at];
+        }),
+        ("dashboard", TCP, |cfg, at| cfg.control_listen = Some(at)),
+    ];
+    let addr = free_addr();
+    let config = |listen: Listen| {
+        let mut cfg = Config {
+            listen: vec![],
+            workers: 1,
+            tls_self_signed_host: Some("dns.test".into()),
             ..Config::default()
         };
-        dnscrypt::reconcile_dnscrypt(
-            &cfg,
-            &generation.set,
-            &generation.handler,
-            &Some(dir.join(CONFIG_FILE_NAME)),
-            &tracker,
-            &registry,
-            &identity,
-        )
+        listen(&mut cfg, addr);
+        cfg
     };
-    open(Some(first)).expect("첫 주소");
-    open(Some(second)).expect("옮긴 주소");
-    let listed: Vec<String> = registry
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(_, configured, _)| configured.clone())
-        .collect();
-    assert_eq!(listed, [second.to_string()]);
-    assert!(identity.lock().unwrap().is_some());
-    open(None).expect("주소 없음");
-    assert!(registry.lock().unwrap().is_empty());
-    assert!(identity.lock().unwrap().is_none());
+    for (held, over, listen) in &kinds[..7] {
+        let cfg = config(*listen);
+        for (wanted, by, listen) in &kinds {
+            let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+            let set = &generation.set;
+            generation.open(&cfg);
+            assert!(!set.open_addresses().is_empty(), "{held}");
+            set.free_ports_for(&config(*listen));
+            let freed = set.open_addresses().is_empty();
+            let in_the_way = held != wanted && over & by != 0;
+            assert_eq!(freed, in_the_way, "{held} {over}, {wanted} {by}");
+            generation.close();
+        }
+    }
+}
+
+#[test]
+fn a_dnscrypt_address_given_up_leaves_nothing_to_show() {
+    let (first, second) = (free_addr(), free_addr());
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 4));
+    let open = |addr: Option<SocketAddr>| {
+        generation.open(&Config {
+            listen: vec![],
+            listen_dnscrypt: addr.into_iter().collect(),
+            ..Config::default()
+        });
+    };
+    open(Some(first));
+    open(Some(second));
+    let listed = generation.set.open_addresses();
+    let expected = listeners::OpenAddress {
+        transport: onetdns_core::Transport::DnsCrypt,
+        configured: second,
+        bound: second,
+    };
+    assert_eq!(listed, [expected]);
+    assert_eq!(generation.tasks.lock().unwrap().len(), 2);
+    let identity = generation.set.dnscrypt_identity().expect("제공자");
+    assert_eq!(
+        identity.provider_name,
+        Config::default().dnscrypt_provider_name
+    );
+    open(None);
+    assert!(generation.set.open_addresses().is_empty());
+    assert!(generation.set.dnscrypt_identity().is_none());
     generation.close();
 }
 
 #[test]
 fn a_dnscrypt_address_opens_again_when_its_provider_changes() {
-    let dir = ScratchDir::new();
     let addr = free_addr();
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 7));
-    let tracker = Arc::new(Mutex::new(Vec::new()));
-    let registry = Arc::new(Mutex::new(Vec::new()));
-    let identity = Arc::new(Mutex::new(None));
     for provider in ["2.dnscrypt-cert.old.test", "2.dnscrypt-cert.new.test"] {
-        let cfg = Config {
+        generation.open(&Config {
+            listen: vec![],
             listen_dnscrypt: vec![addr],
             dnscrypt_provider_name: provider.into(),
             ..Config::default()
-        };
-        dnscrypt::reconcile_dnscrypt(
-            &cfg,
-            &generation.set,
-            &generation.handler,
-            &Some(dir.join(CONFIG_FILE_NAME)),
-            &tracker,
-            &registry,
-            &identity,
-        )
-        .unwrap_or_else(|error| panic!("{provider}: {error}"));
+        });
         dnscrypt_resolver_key(addr, provider);
-        assert_eq!(registry.lock().unwrap().len(), 1, "{provider}");
+        assert_eq!(generation.open_kinds(), ["dnscrypt"], "{provider}");
     }
     generation.close();
 }
 
 #[test]
 fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
-    let dir = ScratchDir::new();
     let (tcp, udp, addr) = tcp_udp_pair();
     drop(udp);
     let cfg = Config {
+        listen: vec![],
         listen_dnscrypt: vec![addr],
         ..Config::default()
     };
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 3));
-    let tracker = Arc::new(Mutex::new(Vec::new()));
-    let registry = Arc::new(Mutex::new(Vec::new()));
-    let opened = dnscrypt::reconcile_dnscrypt(
-        &cfg,
-        &generation.set,
-        &generation.handler,
-        &Some(dir.join(CONFIG_FILE_NAME)),
-        &tracker,
-        &registry,
-        &Arc::new(Mutex::new(None)),
-    );
     assert!(
-        opened.is_err(),
+        generation.reconcile(&cfg).is_err(),
         "TCP 주소가 쓰이는 중인데 DNSCrypt 리스너가 열렸습니다"
     );
     assert!(
-        tracker.lock().unwrap().is_empty(),
+        generation.tasks.lock().unwrap().is_empty(),
         "열지 못한 리스너의 인증서 갱신 작업이 세대 종료를 붙잡습니다"
     );
     assert!(
-        registry.lock().unwrap().is_empty(),
+        generation.set.open_addresses().is_empty(),
         "열지 못한 리스너가 목록에 남았습니다"
     );
     drop(tcp);
@@ -857,61 +989,59 @@ fn quic_reset_key_follows_the_private_key() {
 }
 
 #[test]
-fn a_bad_odoh_key_on_reload_keeps_the_doh_listener() {
-    bad_key_on_reload_keeps_the_doh_listener("odoh-target.key", |cfg| Config {
-        odoh_target: true,
-        ..cfg
-    });
+fn a_corrupt_key_file_opens_no_listener_and_closes_none() {
+    type Addresses = fn(&mut Config) -> &mut Vec<SocketAddr>;
+    let doh: Addresses = |cfg| &mut cfg.listen_doh;
+    let doh3: Addresses = |cfg| &mut cfg.listen_doh3;
+    let dnscrypt: Addresses = |cfg| &mut cfg.listen_dnscrypt;
+    let enable: fn(&mut Config) = |cfg| cfg.odoh_target = true;
+    corrupt_key("odoh-target.key", enable, &[doh, doh3]);
+    corrupt_key(
+        "ohttp-gateway.key",
+        |cfg| cfg.ohttp_gateway = true,
+        &[doh, doh3],
+    );
+    let enable = |cfg: &mut Config| cfg.listen_dnscrypt = vec![free_addr()];
+    corrupt_key("dnscrypt-provider.key", enable, &[dnscrypt]);
 }
 
-#[test]
-fn a_bad_ohttp_key_on_reload_keeps_the_doh_listener() {
-    bad_key_on_reload_keeps_the_doh_listener("ohttp-gateway.key", |cfg| Config {
-        ohttp_gateway: true,
-        ..cfg
-    });
-}
-
-fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -> Config) {
-    let dir = ScratchDir::new();
-    let config_path = dir.join(CONFIG_FILE_NAME);
-    let addr = free_addr();
-    let plain = Config {
+fn corrupt_key(
+    key_file: &str,
+    enable: fn(&mut Config),
+    read_by: &[fn(&mut Config) -> &mut Vec<SocketAddr>],
+) {
+    let doh = free_addr();
+    let mut cfg = Config {
         listen: vec![],
-        listen_doh: vec![addr],
+        listen_doh: vec![doh],
+        listen_doh3: vec![doh],
         tls_self_signed_host: Some("dns.test".into()),
         ..Config::default()
     };
     let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
-    let tls = Arc::new(Mutex::new(None));
-    let reconcile = |cfg: &Config| {
-        reconcile_listeners(
-            cfg,
-            &generation.set,
-            &generation.handler,
-            &tls,
-            &Arc::new(Mutex::new(Vec::new())),
-            Some(&config_path),
-        )
+    generation.open(&cfg);
+
+    let path = generation.dir.join(key_file);
+    enable(&mut cfg);
+    let refused = |cfg: &Config| {
+        std::fs::write(&path, "not hex").unwrap();
+        let error = generation.reconcile(cfg).expect_err(key_file);
+        assert!(error.contains("corrupted"), "{error}");
+        assert!(
+            TcpStream::connect_timeout(&doh, Duration::from_secs(2)).is_ok(),
+            "{key_file}: 키를 읽기 전에 쓰던 리스너를 닫았습니다"
+        );
     };
-    reconcile(&plain).expect("DoH 리스너 열기");
-
-    let key_file = dir.join(key_file);
-    let mut enabled = enable(plain);
-    std::fs::write(&key_file, "not hex").unwrap();
-    let error = reconcile(&enabled).expect_err("깨진 키 파일로 켜면 안 됩니다");
-    assert!(error.contains("corrupted"), "{error}");
-    assert!(
-        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok(),
-        "키를 읽기 전에 기존 DoH 리스너를 닫았습니다"
-    );
-
-    std::fs::remove_file(&key_file).unwrap();
-    reconcile(&enabled).expect("새 키로 다시 열기");
-    std::fs::write(&key_file, "not hex").unwrap();
-    reconcile(&enabled).expect("열린 리스너는 키를 다시 읽지 않습니다");
-    enabled.listen_doh.push(free_addr());
-    let error = reconcile(&enabled).expect_err("새 리스너가 키 없이 열렸습니다");
-    assert!(error.contains("corrupted"), "{error}");
+    refused(&cfg);
+    std::fs::remove_file(&path).unwrap();
+    generation.open(&cfg);
+    for addresses in read_by {
+        let mut more = cfg.clone();
+        addresses(&mut more).push(free_addr());
+        refused(&more);
+    }
+    generation
+        .reconcile(&cfg)
+        .expect("열린 리스너는 키를 다시 읽지 않습니다");
     generation.close();
 }

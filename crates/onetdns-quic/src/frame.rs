@@ -306,229 +306,160 @@ fn read_new_connection_id(c: &mut Cursor<'_>) -> Option<Frame> {
     })
 }
 
-#[expect(clippy::too_many_lines)]
+pub(crate) trait Sink {
+    fn varint(&mut self, value: u64);
+    fn bytes(&mut self, bytes: &[u8]);
+    fn zeros(&mut self, count: usize);
+
+    #[inline]
+    fn varints<const N: usize>(&mut self, values: [u64; N]) {
+        for value in values {
+            self.varint(value);
+        }
+    }
+
+    #[inline]
+    fn sized(&mut self, bytes: &[u8]) {
+        self.varint(bytes.len() as u64);
+        self.bytes(bytes);
+    }
+}
+
+impl Sink for Vec<u8> {
+    #[inline]
+    fn varint(&mut self, value: u64) {
+        varint::write(self, value);
+    }
+
+    #[inline]
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn zeros(&mut self, count: usize) {
+        self.resize(self.len() + count, 0);
+    }
+}
+
+struct Length(usize);
+
+impl Sink for Length {
+    #[inline]
+    fn varint(&mut self, value: u64) {
+        self.0 += varint::len(value);
+    }
+
+    #[inline]
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
+    }
+
+    fn zeros(&mut self, count: usize) {
+        self.0 += count;
+    }
+}
+
 pub fn encode(out: &mut Vec<u8>, f: &Frame) {
-    match f {
-        Frame::Padding(n) => out.extend(std::iter::repeat_n(0u8, *n)),
-        Frame::Ping => varint::write(out, ftype::PING),
-        Frame::HandshakeDone => varint::write(out, ftype::HANDSHAKE_DONE),
-        Frame::Crypto { offset, data } => encode_crypto(out, *offset, data),
+    write_frame(out, f);
+}
+
+pub(crate) fn encoded_len(f: &Frame) -> usize {
+    let mut length = Length(0);
+    write_frame(&mut length, f);
+    length.0
+}
+
+fn write_frame(out: &mut impl Sink, f: &Frame) {
+    match *f {
+        Frame::Padding(count) => out.zeros(count),
+        Frame::Ping => out.varint(ftype::PING),
+        Frame::HandshakeDone => out.varint(ftype::HANDSHAKE_DONE),
+        Frame::Crypto { offset, ref data } => encode_crypto(out, offset, data),
         Frame::Stream {
             id,
             offset,
             fin,
-            data,
-        } => encode_stream(out, *id, *offset, *fin, data),
+            ref data,
+        } => encode_stream(out, id, offset, fin, data),
         Frame::ResetStream {
             id,
             error_code,
             final_size,
-        } => {
-            varint::write(out, ftype::RESET_STREAM);
-            varint::write(out, *id);
-            varint::write(out, *error_code);
-            varint::write(out, *final_size);
-        }
+        } => out.varints([ftype::RESET_STREAM, id, error_code, final_size]),
         Frame::StopSending { id, error_code } => {
-            varint::write(out, ftype::STOP_SENDING);
-            varint::write(out, *id);
-            varint::write(out, *error_code);
+            out.varints([ftype::STOP_SENDING, id, error_code]);
         }
         Frame::Ack {
             largest,
             delay,
             first_range,
-            ranges,
+            ref ranges,
         } => {
-            varint::write(out, ftype::ACK);
-            varint::write(out, *largest);
-            varint::write(out, *delay);
-            varint::write(out, ranges.len() as u64);
-            varint::write(out, *first_range);
-            for (gap, len) in ranges {
-                varint::write(out, *gap);
-                varint::write(out, *len);
+            let count = ranges.len() as u64;
+            out.varints([ftype::ACK, largest, delay, count, first_range]);
+            for &(gap, len) in ranges {
+                out.varints([gap, len]);
             }
         }
-        Frame::MaxData(v) => {
-            varint::write(out, ftype::MAX_DATA);
-            varint::write(out, *v);
-        }
-        Frame::MaxStreamData { id, max } => {
-            varint::write(out, ftype::MAX_STREAM_DATA);
-            varint::write(out, *id);
-            varint::write(out, *max);
-        }
-        Frame::MaxStreams { uni, max } => {
-            varint::write(
-                out,
-                if *uni {
-                    ftype::MAX_STREAMS_UNI
-                } else {
-                    ftype::MAX_STREAMS_BIDI
-                },
-            );
-            varint::write(out, *max);
-        }
+        Frame::MaxData(max) => out.varints([ftype::MAX_DATA, max]),
+        Frame::MaxStreamData { id, max } => out.varints([ftype::MAX_STREAM_DATA, id, max]),
+        Frame::MaxStreams { uni: true, max } => out.varints([ftype::MAX_STREAMS_UNI, max]),
+        Frame::MaxStreams { uni: false, max } => out.varints([ftype::MAX_STREAMS_BIDI, max]),
         Frame::StreamDataBlocked { id, limit } => {
-            varint::write(out, ftype::STREAM_DATA_BLOCKED);
-            varint::write(out, *id);
-            varint::write(out, *limit);
+            out.varints([ftype::STREAM_DATA_BLOCKED, id, limit]);
         }
         Frame::ConnectionClose {
             error_code,
             frame_type,
-            reason,
+            ref reason,
         } => {
-            varint::write(
-                out,
-                if frame_type.is_some() {
-                    ftype::CONNECTION_CLOSE
-                } else {
-                    ftype::CONNECTION_CLOSE_APP
-                },
-            );
-            varint::write(out, *error_code);
-            if let Some(ft) = frame_type {
-                varint::write(out, *ft);
+            match frame_type {
+                Some(at) => out.varints([ftype::CONNECTION_CLOSE, error_code, at]),
+                None => out.varints([ftype::CONNECTION_CLOSE_APP, error_code]),
             }
-            varint::write(out, reason.len() as u64);
-            out.extend_from_slice(reason);
+            out.sized(reason);
         }
         Frame::NewConnectionId {
             sequence,
             retire_prior_to,
-            cid,
-            reset_token,
+            ref cid,
+            ref reset_token,
         } => {
-            varint::write(out, ftype::NEW_CONNECTION_ID);
-            varint::write(out, *sequence);
-            varint::write(out, *retire_prior_to);
-            out.push(cid.len() as u8);
-            out.extend_from_slice(cid);
-            out.extend_from_slice(reset_token);
+            out.varints([ftype::NEW_CONNECTION_ID, sequence, retire_prior_to]);
+            out.bytes(&[cid.len() as u8]);
+            out.bytes(cid);
+            out.bytes(reset_token);
         }
         Frame::RetireConnectionId(sequence) => {
-            varint::write(out, ftype::RETIRE_CONNECTION_ID);
-            varint::write(out, *sequence);
+            out.varints([ftype::RETIRE_CONNECTION_ID, sequence]);
         }
-        Frame::PathChallenge(d) => {
-            varint::write(out, ftype::PATH_CHALLENGE);
-            out.extend_from_slice(d);
+        Frame::PathChallenge(ref data) => {
+            out.varint(ftype::PATH_CHALLENGE);
+            out.bytes(data);
         }
-        Frame::PathResponse(d) => {
-            varint::write(out, ftype::PATH_RESPONSE);
-            out.extend_from_slice(d);
+        Frame::PathResponse(ref data) => {
+            out.varint(ftype::PATH_RESPONSE);
+            out.bytes(data);
         }
         Frame::Other(_) => {}
     }
 }
 
-pub(crate) fn encode_crypto(out: &mut Vec<u8>, offset: u64, data: &[u8]) {
-    varint::write(out, ftype::CRYPTO);
-    varint::write(out, offset);
-    varint::write(out, data.len() as u64);
-    out.extend_from_slice(data);
+#[inline]
+pub(crate) fn encode_crypto(out: &mut impl Sink, offset: u64, data: &[u8]) {
+    out.varints([ftype::CRYPTO, offset]);
+    out.sized(data);
 }
 
-pub(crate) fn encode_stream(out: &mut Vec<u8>, id: u64, offset: u64, fin: bool, data: &[u8]) {
-    let mut t = ftype::STREAM | 0x02;
-    if offset != 0 {
-        t |= 0x04;
+#[inline]
+pub(crate) fn encode_stream(out: &mut impl Sink, id: u64, offset: u64, fin: bool, data: &[u8]) {
+    let kind = ftype::STREAM | 0x02 | u64::from(fin);
+    if offset == 0 {
+        out.varints([kind, id]);
+    } else {
+        out.varints([kind | 0x04, id, offset]);
     }
-    if fin {
-        t |= 0x01;
-    }
-    varint::write(out, t);
-    varint::write(out, id);
-    if offset != 0 {
-        varint::write(out, offset);
-    }
-    varint::write(out, data.len() as u64);
-    out.extend_from_slice(data);
-}
-
-pub(crate) fn encoded_len(f: &Frame) -> usize {
-    use varint::len as v;
-    match f {
-        Frame::Padding(n) => *n,
-        Frame::Ping => v(ftype::PING),
-        Frame::HandshakeDone => v(ftype::HANDSHAKE_DONE),
-        Frame::Crypto { offset, data } => {
-            v(ftype::CRYPTO) + v(*offset) + v(data.len() as u64) + data.len()
-        }
-        Frame::Stream {
-            id, offset, data, ..
-        } => stream_fields(*id, *offset) + v(data.len() as u64) + data.len(),
-        Frame::ResetStream {
-            id,
-            error_code,
-            final_size,
-        } => v(ftype::RESET_STREAM) + v(*id) + v(*error_code) + v(*final_size),
-        Frame::StopSending { id, error_code } => v(ftype::STOP_SENDING) + v(*id) + v(*error_code),
-        Frame::Ack {
-            largest,
-            delay,
-            first_range,
-            ranges,
-        } => {
-            v(ftype::ACK)
-                + v(*largest)
-                + v(*delay)
-                + v(ranges.len() as u64)
-                + v(*first_range)
-                + ranges
-                    .iter()
-                    .map(|&(gap, len)| v(gap) + v(len))
-                    .sum::<usize>()
-        }
-        Frame::MaxData(max) => v(ftype::MAX_DATA) + v(*max),
-        Frame::MaxStreamData { id, max } => v(ftype::MAX_STREAM_DATA) + v(*id) + v(*max),
-        Frame::MaxStreams { uni, max } => {
-            let kind = if *uni {
-                ftype::MAX_STREAMS_UNI
-            } else {
-                ftype::MAX_STREAMS_BIDI
-            };
-            v(kind) + v(*max)
-        }
-        Frame::StreamDataBlocked { id, limit } => {
-            v(ftype::STREAM_DATA_BLOCKED) + v(*id) + v(*limit)
-        }
-        Frame::ConnectionClose {
-            error_code,
-            frame_type,
-            reason,
-        } => {
-            let kind = if frame_type.is_some() {
-                ftype::CONNECTION_CLOSE
-            } else {
-                ftype::CONNECTION_CLOSE_APP
-            };
-            v(kind)
-                + v(*error_code)
-                + frame_type.map_or(0, v)
-                + v(reason.len() as u64)
-                + reason.len()
-        }
-        Frame::NewConnectionId {
-            sequence,
-            retire_prior_to,
-            cid,
-            reset_token,
-        } => {
-            v(ftype::NEW_CONNECTION_ID)
-                + v(*sequence)
-                + v(*retire_prior_to)
-                + 1
-                + cid.len()
-                + reset_token.len()
-        }
-        Frame::RetireConnectionId(sequence) => v(ftype::RETIRE_CONNECTION_ID) + v(*sequence),
-        Frame::PathChallenge(d) => v(ftype::PATH_CHALLENGE) + d.len(),
-        Frame::PathResponse(d) => v(ftype::PATH_RESPONSE) + d.len(),
-        Frame::Other(_) => 0,
-    }
+    out.sized(data);
 }
 
 pub(crate) fn stream_fields(id: u64, offset: u64) -> usize {

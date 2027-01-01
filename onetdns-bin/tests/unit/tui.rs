@@ -29,12 +29,13 @@ fn the_dashboard_row_names_an_https_only_dashboard() {
 #[test]
 fn the_console_shows_serving_only_once_queries_are_answered() {
     let ready = Arc::new(AtomicBool::new(false));
+    let listeners = ListenerSlot::default();
     let mut feed = Feed {
         metrics: Arc::default(),
         generation: Arc::new(Mutex::new(Some(Generation {
             cfg: Arc::new(SnapshotCell::from_pointee(Config::default())),
             ready: ready.clone(),
-            listeners: Arc::default(),
+            listeners: listeners.clone(),
             forward: crate::native::ForwardSlot::default(),
         }))),
         started: Instant::now(),
@@ -47,6 +48,24 @@ fn the_console_shows_serving_only_once_queries_are_answered() {
     );
     ready.store(true, Ordering::Release);
     assert!(feed.status().serving.is_some());
+
+    let open = Arc::default();
+    listeners.set(&open);
+    let cfg = Config {
+        listen: vec![([127, 0, 0, 1], 0).into()],
+        do_tcp: false,
+        ..Config::default()
+    };
+    let handler = Arc::new(crate::testing::handler_answering([192, 0, 2, 1].into()));
+    let (tls, tasks) = Default::default();
+    crate::transport::reconcile_listeners(&cfg, &open, &handler, &tls, None, &tasks).unwrap();
+    let shown = feed.status().listeners;
+    let [("do53-udp", addr)] = &shown[..] else {
+        panic!("{shown:?}");
+    };
+    let answer = crate::testing::ask_udp(addr.parse().unwrap(), 1, "shown.test");
+    assert_eq!(answer, Ok([192, 0, 2, 1].into()), "{addr}");
+    open.close_all();
 }
 
 #[test]

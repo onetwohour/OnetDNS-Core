@@ -166,7 +166,6 @@ Top-level keys are indexed alphabetically below.
 
 [`harden_below_nxdomain`](upstreams.md#harden_below_nxdomain)
 [`harden_large_queries`](upstreams.md#harden_large_queries)
-[`harden_referral_path`](upstreams.md#harden_referral_path)
 [`hide_identity`](access-and-tls.md#hide_identity)
 [`hide_version`](access-and-tls.md#hide_version)
 

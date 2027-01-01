@@ -1,6 +1,7 @@
 use super::*;
 use crate::cli::ctl::counts;
 use crate::config::edit::{edit_config_keys, set_rewrite, toml_string_array};
+use onetdns_control::controls::Filtering;
 use onetdns_control::{FilterApply, ListCounts};
 use onetdns_core::json::Json;
 
@@ -12,26 +13,28 @@ impl ControlDeps {
     ) -> Result<ConfigApplyResult, String> {
         self.edit_config_with(apply, |text| edit_filter_settings(text, edit))
     }
+}
 
-    pub(super) fn rebuild_filter(&self) -> Result<ListCounts, String> {
+impl Filtering for ControlDeps {
+    fn rebuild_filter(&self) -> Result<ListCounts, String> {
         self.filters.rebuild().map(counts)
     }
 
-    pub(super) fn block_add(&self, rule: &str) -> Result<ListCounts, String> {
+    fn block_add(&self, rule: &str) -> Result<ListCounts, String> {
         self.edit_filter(FilterApply::Wait, |cfg| {
             set_user_rule(cfg, rule, false, true)
         })?;
         Ok(counts(self.filters.counts()))
     }
 
-    pub(super) fn allow_add(&self, rule: &str) -> Result<ListCounts, String> {
+    fn allow_add(&self, rule: &str) -> Result<ListCounts, String> {
         self.edit_filter(FilterApply::Wait, |cfg| {
             set_user_rule(cfg, rule, true, true)
         })?;
         Ok(counts(self.filters.counts()))
     }
 
-    pub(super) fn service_set(
+    fn service_set(
         &self,
         service: &str,
         block: bool,
@@ -55,7 +58,7 @@ impl ControlDeps {
         Ok(counts(self.filters.counts()))
     }
 
-    pub(super) fn safesearch_set(&self, enable: bool) -> Result<(), String> {
+    fn safesearch_set(&self, enable: bool) -> Result<(), String> {
         self.edit_filter(FilterApply::Wait, |cfg| {
             cfg.safe_search = enable;
             Ok(())
@@ -63,7 +66,7 @@ impl ControlDeps {
         Ok(())
     }
 
-    pub(super) fn export(&self, out: &mut dyn Write) -> fmt::Result {
+    fn export(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
         write!(
             out,
@@ -76,7 +79,7 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn import(&self, body: &str) -> Result<ListCounts, String> {
+    fn import(&self, body: &str) -> Result<ListCounts, String> {
         let (block, allow, services, refused_domains, safe_search) = parse_control_backup(body)?;
         self.edit_filter(FilterApply::Wait, |cfg| {
             cfg.block_rules = block;
@@ -89,7 +92,7 @@ impl ControlDeps {
         Ok(counts(self.filters.counts()))
     }
 
-    pub(super) fn rewrites_list(&self, out: &mut dyn Write) -> fmt::Result {
+    fn rewrites_list(&self, out: &mut dyn Write) -> fmt::Result {
         let current = self.runtime_cfg.load();
         let rewrites = array(&current.rewrites, |rewrite, out| {
             write!(
@@ -102,7 +105,7 @@ impl ControlDeps {
         write!(out, "{{\"rewrites\":{rewrites}}}")
     }
 
-    pub(super) fn rewrite_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
+    fn rewrite_add(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let request = parse_body(body)?;
         let domain = required_text(&request, "domain")?;
         let answer = required_text(&request, "answer")?;
@@ -116,7 +119,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn rewrite_delete(&self, body: &str, apply: FilterApply) -> Result<String, String> {
+    fn rewrite_delete(&self, body: &str, apply: FilterApply) -> Result<String, String> {
         let request = parse_body(body)?;
         let domain = required_text(&request, "domain")?;
         let mut removed = 0;
@@ -135,7 +138,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn services_catalog(&self, out: &mut dyn Write) -> fmt::Result {
+    fn services_catalog(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
         let catalog = onetdns_filter::services::current();
         let services = array(catalog.services(), |service, out| {
@@ -153,7 +156,7 @@ impl ControlDeps {
         write!(out, "{{\"count\":{count},\"services\":{services}}}")
     }
 
-    pub(super) fn access_list(&self, out: &mut dyn Write) -> fmt::Result {
+    fn access_list(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
         let unlisted = match cfg.acl_unlisted_effect() {
             None => "allow",
@@ -170,11 +173,11 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn filter_report(&self) -> String {
+    fn filter_report(&self) -> String {
         self.filters.filter.load().load_report().to_json()
     }
 
-    pub(super) fn filter_top_rules(&self) -> String {
+    fn filter_top_rules(&self) -> String {
         let engine = self.filters.filter.load();
         format!(
             "{{\"enabled\":{},\"top\":{}}}",
@@ -183,7 +186,7 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn filter_sources(&self, out: &mut dyn Write) -> fmt::Result {
+    fn filter_sources(&self, out: &mut dyn Write) -> fmt::Result {
         let engine = self.filters.filter.load();
         let stats = engine.source_stats();
         write!(
@@ -194,7 +197,7 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn filter_rules_list(&self, out: &mut dyn Write) -> fmt::Result {
+    fn filter_rules_list(&self, out: &mut dyn Write) -> fmt::Result {
         let cfg = self.runtime_cfg.load();
         write!(
             out,
@@ -205,7 +208,7 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn filter_rule_mutate(
+    fn filter_rule_mutate(
         &self,
         body: &str,
         add: bool,
@@ -222,6 +225,10 @@ impl ControlDeps {
             };
         let result = self.edit_filter(apply, |cfg| edit(cfg, rule, add))?;
         Ok(format!("{{\"updated\":true,{}}}", result.json_fields()))
+    }
+
+    fn filter_apply_status(&self) -> String {
+        self.filters.deferred_rebuild.status_json()
     }
 }
 

@@ -8,6 +8,7 @@ const HOSTS: &str = "\
 @ 300 IN NS ns
 @ 300 IN NS ns.elsewhere.example.
 @ 300 IN MX 10 mail
+@ 300 IN A 192.0.2.7
 ns 300 IN A 192.0.2.1
 mail 300 IN A 192.0.2.2
 mail 300 IN AAAA 2001:db8::2
@@ -83,22 +84,10 @@ pub(in crate::native::tests) fn serving(
     limiters: Vec<Arc<dyn RateLimiter>>,
     minimal: bool,
 ) -> NativeServer {
-    let zones = ZoneStore::from_iter(zones.iter().cloned());
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
+    let authority = over(Arc::new(FixedAnswer), zone_layer(zones.iter().cloned()));
     let mut chains = Chains::from(over(authority, crate::resolver::layers::AcmeChallengeLayer));
     chains.minimal_responses = minimal;
-    NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        chains,
-        60,
-    )
-    .limited_by(limiters)
+    server_over("", chains).limited_by(limiters)
 }
 
 pub(in crate::native::tests) fn asking(
@@ -246,6 +235,76 @@ fn the_lane_leaves_acme_challenges_and_options_to_the_structured_path() {
 }
 
 #[test]
+fn a_zones_answer_on_the_lane_keeps_what_the_query_carried() {
+    let server = serving(&[zone("plain.test", None)], vec![], false);
+    let mut request = asking("mail.plain.test", RecordType::A, Some((1232, false)));
+    request.header.id = 0x4567;
+    request.header.checking_disabled = true;
+    let lane = on_lane(&server, &request, &ctx()).expect("레인의 답");
+    assert_eq!(on_lane(&server, &request, &tcp_ctx()).as_ref(), Some(&lane));
+    let header = Message::parse(&lane).unwrap().header;
+    assert_eq!(header.id, 0x4567);
+    assert!(header.authoritative && header.recursion_available && header.checking_disabled);
+    let answer = answers_alike(&server, &request);
+    let opt = Edns::from_record(answer.opt().unwrap()).unwrap();
+    assert_eq!((opt.version, opt.dnssec_ok), (0, false));
+    assert!(opt.options.is_empty());
+}
+
+#[test]
+fn a_closed_lane_leaves_a_zones_answers_to_the_structured_path() {
+    let server = serving(&[zone("plain.test", None)], vec![], false);
+    update_features(&server, |features| features.wire.lanes.authority = false);
+    let request = asking("q.wild.plain.test", RecordType::A, None);
+    for ctx in [ctx(), tcp_ctx()] {
+        assert!(
+            on_lane(&server, &request, &ctx).is_none(),
+            "{:?}",
+            ctx.transport
+        );
+    }
+}
+
+#[test]
+fn authority_lane_answers_ignore_settings_that_leave_it_open() {
+    use crate::resolver::layers::{LocalOnlyLayer, LocalOnlyNames};
+    use std::sync::atomic::AtomicU32;
+
+    let names = Arc::new(LocalOnlyNames::new(true, true, true));
+    let local_only = LocalOnlyLayer::new(names, Arc::new(AtomicU32::new(60)));
+    let zones = zone_layer(["lan", "home.arpa"].map(|origin| zone(origin, None)));
+    let chain = over(over(Arc::new(FixedAnswer), local_only), zones);
+    let server = server_over("", chain).with_features(NativeFeatures {
+        nsid: Some(b"ns1".to_vec()),
+        padding_block: 128,
+        ..NativeFeatures::default()
+    });
+
+    let outside = asking("wpad", RecordType::A, None);
+    assert_eq!(
+        server.handle(&outside, &ctx()).unwrap().header.rcode,
+        ResponseCode::NXDomain.0,
+        "영역 밖의 점 없는 이름은 로컬 전용 계층이 막아야 합니다"
+    );
+    for name in ["lan", "mail.home.arpa"] {
+        let request = asking(name, RecordType::A, Some((1232, false)));
+        assert!(on_lane(&server, &request, &ctx()).is_some(), "{name}");
+        let answer = answers_alike(&server, &request);
+        assert_eq!(answer.header.rcode, ResponseCode::NoError.0, "{name}");
+        assert_eq!(answer.answers.len(), 1, "{name}");
+    }
+
+    let mut asks_nsid = asking("lan", RecordType::A, None);
+    let mut edns = Edns::default();
+    edns.options.push((OPT_NSID, Vec::new()));
+    asks_nsid.additionals.push(edns.try_to_record().unwrap());
+    assert!(on_lane(&server, &asks_nsid, &ctx()).is_none());
+    let answer = server.handle(&asks_nsid, &ctx()).unwrap();
+    let echoed = Edns::from_record(answer.opt().unwrap()).unwrap();
+    assert!(echoed.options.contains(&(OPT_NSID, b"ns1".to_vec())));
+}
+
+#[test]
 fn a_dynamic_record_answers_only_its_type_ahead_of_a_zone() {
     let record = onetdns_config::DynamicRecord {
         name: "mail.plain.test".into(),
@@ -256,9 +315,10 @@ fn a_dynamic_record_answers_only_its_type_ahead_of_a_zone() {
         ..Default::default()
     };
     let dynamic = crate::resolver::layers::DynamicRecordLayer::new(&[record], &Default::default());
-    let zones = Arc::new(ZoneStore::from_iter([zone("plain.test", None)]));
-    let zones = crate::resolver::layers::AuthorityLayer::new(Arc::new(SnapshotCell::new(zones)));
-    let zones = over(Arc::new(FixedAnswer), zones);
+    let zones = over(
+        Arc::new(FixedAnswer),
+        zone_layer([zone("plain.test", None)]),
+    );
     let server = server_over("", over(zones, dynamic.unwrap()));
     let address = asking("mail.plain.test", RecordType::A, None);
     let answer = answers_alike(&server, &address);

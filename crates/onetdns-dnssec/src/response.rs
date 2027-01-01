@@ -228,7 +228,7 @@ fn wildcard_expansion_proof(
     Some(kept_records(proof, authorities))
 }
 
-fn proof_validates(
+pub(crate) fn proof_validates(
     proof: &[Record],
     records: &[Record],
     zone: &ZoneKeys,

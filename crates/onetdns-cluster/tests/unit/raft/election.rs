@@ -2,7 +2,9 @@ use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
 use crate::raft::log::Log;
-use crate::raft::testing::{entry, tick_until_vote_request, Cluster};
+use crate::raft::testing::{
+    entry, formed, tick_until_vote_request, vote_request, win_election, Cluster,
+};
 use crate::raft::Config;
 
 fn elect(cluster: &mut Cluster) -> NodeId {
@@ -92,7 +94,6 @@ fn a_follower_that_hears_its_leader_refuses_pre_votes() {
     let asker = (1..=3).find(|id| *id != leader && *id != follower).unwrap();
     let request = Msg::PreVote {
         term: term + 1,
-        candidate: asker,
         last_log_index: cluster.node(asker).last_index(),
         last_log_term: cluster.node(asker).last_log_term(),
     };
@@ -181,6 +182,72 @@ fn hearing_the_leader_drops_the_pre_vote_under_way() {
     );
     assert_eq!(cluster.node(node).term(), term);
     assert_eq!(cluster.node(node).leader(), Some(leader));
+}
+
+#[test]
+fn a_later_term_ends_what_the_earlier_one_had_under_way() {
+    let node = || formed(1, vec![1, 2, 3], Config::default());
+    let refused = |answers: Vec<Output>| {
+        matches!(
+            answers.as_slice(),
+            [Output {
+                to: 3,
+                msg: Msg::RequestVoteResp {
+                    term: 9,
+                    granted: false
+                }
+            }]
+        )
+    };
+
+    let mut led = node();
+    led.step(
+        2,
+        Msg::AppendEntries {
+            term: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: Vec::new(),
+            leader_commit: 0,
+        },
+    );
+    assert_eq!(led.leader(), Some(2));
+    assert!(refused(led.step(3, vote_request(9))));
+    assert_eq!(led.leader(), None);
+
+    let mut asking = node();
+    while asking.pre_votes.is_none() {
+        asking.tick();
+        assert!(asking.election_elapsed <= asking.election_timeout_ceiling());
+    }
+    assert!(refused(asking.step(3, vote_request(9))));
+    let late = Msg::PreVoteResp {
+        term: 2,
+        granted: true,
+    };
+    assert!(asking.step(2, late).is_empty());
+    assert_eq!(asking.term(), 9);
+
+    let mut leading = node();
+    win_election(&mut leading);
+    for _ in 1..leading.election_timeout_ceiling() {
+        leading.tick();
+    }
+    assert!(leading.is_leader());
+    assert!(refused(leading.step(3, vote_request(9))));
+    assert!(!leading.is_leader());
+    assert!(
+        leading.tick().is_empty(),
+        "물러난 리더가 선거 시한을 새로 재지 않았다"
+    );
+}
+
+#[test]
+fn a_stopped_node_neither_answers_nor_moves_to_a_later_term() {
+    let mut node = formed(1, vec![1, 2, 3], Config::default());
+    node.fail_stop("the disk is gone");
+    assert!(node.step(3, vote_request(9)).is_empty());
+    assert_eq!(node.term(), 1);
 }
 
 #[test]

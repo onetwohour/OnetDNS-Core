@@ -61,12 +61,7 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
             ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
         )],
     );
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
-    };
+    let tcp = tcp_ctx();
     assert_eq!(
         srv.handle(&update, &tcp).unwrap().header.rcode,
         ResponseCode::NoError.0
@@ -104,12 +99,7 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
 #[test]
 fn ddns_in_a_zone_it_signs_judges_a_name_by_its_data_alone() {
     let (store, srv, _file) = signed_ddns_fixture();
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
-    };
+    let tcp = tcp_ctx();
     let apply = |records: Vec<ApRecord>| {
         let reply = srv.handle(&ddns_update_to("sig.test", records), &tcp);
         assert_eq!(reply.unwrap().header.rcode, ResponseCode::NoError.0);
@@ -163,12 +153,7 @@ fn ddns_in_a_zone_it_signs_judges_a_name_by_its_data_alone() {
 #[test]
 fn ddns_prerequisites_see_the_records_signing_made() {
     let (_store, srv, _file) = signed_ddns_fixture();
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
-    };
+    let tcp = tcp_ctx();
     let answered = |class: u16, rtype: ApRt| {
         let mut update = ddns_update_to("sig.test", vec![]);
         update.answers.push(ApRecord {
@@ -189,12 +174,7 @@ fn ddns_prerequisites_see_the_records_signing_made() {
 
 #[test]
 fn ddns_refuses_types_signing_makes_in_a_zone_it_signs() {
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
-    };
+    let tcp = tcp_ctx();
     let nsec = |owner: &str| {
         ApRecord::new(
             ApName::from_str(owner).unwrap(),
@@ -240,12 +220,7 @@ fn ddns_refuses_types_signing_makes_in_a_zone_it_signs() {
 #[test]
 /// BIND refuses an update without the zone's keys too.
 fn ddns_refuses_to_change_a_zone_signed_elsewhere() {
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
-    };
+    let tcp = tcp_ctx();
     let unsigned = onetdns_authority::parse_zone(
         "$ORIGIN ext.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n",
         "ext.test",

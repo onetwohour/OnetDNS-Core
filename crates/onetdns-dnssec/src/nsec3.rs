@@ -1,10 +1,11 @@
 use onetdns_proto::name::MAX_NAME_LEN;
-use onetdns_proto::{Name, RData, Reader, Record, RecordType, ResponseCode};
+use onetdns_proto::{Name, Reader, Record, RecordType, ResponseCode};
 
 use crate::nsec::{
     cuts_off_below, lacks_type, parse_type_bitmaps, type_bitmap_has, type_bitmaps_valid,
     unique_records, wildcard_name,
 };
+use crate::records::raw;
 
 /// What BIND, Unbound, PowerDNS and Knot allow.
 pub const MAX_NSEC3_ITERATIONS: u16 = 150;
@@ -120,10 +121,7 @@ impl Nsec3 {
     }
 
     pub fn from_record(rec: &Record) -> Option<Nsec3> {
-        match &rec.rdata {
-            RData::Unknown(_, raw) => Nsec3::parse(raw),
-            _ => None,
-        }
+        Nsec3::parse(raw(rec, RecordType::NSEC3)?)
     }
 
     pub fn has_type(&self, t: u16) -> bool {
@@ -143,9 +141,7 @@ pub(crate) struct Nsec3Ref<'a> {
 
 impl<'a> Nsec3Ref<'a> {
     pub(crate) fn from_record(record: &'a Record) -> Option<Self> {
-        let RData::Unknown(_, raw) = &record.rdata else {
-            return None;
-        };
+        let raw = raw(record, RecordType::NSEC3)?;
         #[cfg(test)]
         tests::PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut reader = Reader::new(raw);
@@ -195,13 +191,9 @@ pub fn hash_covers(owner: &[u8], next: &[u8], q: &[u8]) -> bool {
 pub fn nsec3_max_iterations(nsec3_records: &[Record]) -> u16 {
     nsec3_records
         .iter()
-        .filter(|r| r.rtype == RecordType::NSEC3)
-        .filter_map(|record| match &record.rdata {
-            RData::Unknown(_, raw) => {
-                let bytes = raw.get(2..4)?;
-                Some(u16::from_be_bytes([bytes[0], bytes[1]]))
-            }
-            _ => None,
+        .filter_map(|record| {
+            let [_, _, high, low] = raw(record, RecordType::NSEC3)?.first_chunk()?;
+            Some(u16::from_be_bytes([*high, *low]))
         })
         .max()
         .unwrap_or(0)

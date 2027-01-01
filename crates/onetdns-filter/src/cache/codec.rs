@@ -277,11 +277,11 @@ pub(super) fn decode_rdata(r: &mut Decoder<impl Read>) -> Result<RData, CacheErr
     let rtype = RecordType(r.u16()?);
     let bytes = r.blob()?;
     let mut wire = DnsReader::new(bytes);
-    let rdata = RData::parse(rtype, &mut wire, bytes.len())
+    let rdata = RData::parse(rtype, &mut wire)
         .map_err(|_| CacheError::new("Invalid record data in compiled filter cache"))?;
-    if wire.remaining() != 0 || rdata.record_type() != rtype {
+    if wire.remaining() != 0 {
         return Err(CacheError::new(
-            "Invalid record data length or format in compiled filter cache",
+            "Invalid record data length in compiled filter cache",
         ));
     }
     Ok(rdata)

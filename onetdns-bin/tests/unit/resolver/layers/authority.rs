@@ -1,32 +1,115 @@
 use super::*;
 use crate::resolver::layers::testing::*;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
+use onetdns_authority::{parse_zone, Zone};
+use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, SignAlgorithm, ZoneSigner};
+use onetdns_dnssec::{
+    prove_nodata, rrsigs_over, validate_answer, validate_denial, Denial, Dnskey, Rrsig,
+    VerificationBudget, ZoneKeys,
+};
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType, ResponseCode};
+
+const NOW: u32 = 1_700_000_000;
+
+struct Signed {
+    layer: Over<AuthorityLayer>,
+    apex: Name,
+    key: Dnskey,
+}
+
+impl Signed {
+    fn new(hosts: &str, algorithm: SignAlgorithm, mode: &DenialMode) -> Self {
+        let text = format!("$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n{hosts}");
+        let unsigned = parse_zone(&text, "sec.test").unwrap();
+        let apex = unsigned.origin().clone();
+        let signer = ZoneSigner::generate_with(apex.clone(), [9; 32], algorithm);
+        let records: Vec<Record> = unsigned.all_records().collect();
+        let signed = sign_zone_with(&records, &signer, NOW.into(), mode);
+        Self {
+            layer: over(Mock::new(9, 0), zone_layer(Zone::from_records(signed))),
+            apex,
+            key: signer.dnskey(),
+        }
+    }
+
+    fn ask(&self, name: &str, qtype: RecordType) -> Message {
+        self.layer.resolve(&self.asking(name, qtype)).unwrap()
+    }
+
+    fn asking(&self, name: &str, qtype: RecordType) -> Message {
+        let mut request = query(&format!("{name}.sec.test"), qtype);
+        let mut edns = Edns::default();
+        edns.udp_payload = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD;
+        edns.dnssec_ok = true;
+        request.additionals.push(edns.try_to_record().unwrap());
+        request
+    }
+
+    fn named(name: &str) -> Name {
+        Name::from_str(&format!("{name}.sec.test")).unwrap()
+    }
+
+    fn keys(&self) -> ZoneKeys<'_> {
+        ZoneKeys {
+            apex: &self.apex,
+            keys: std::slice::from_ref(&self.key),
+            now: NOW,
+            nsec3_max_iterations: 0,
+        }
+    }
+
+    fn vouches(&self, name: &str, rtype: RecordType, answers: &[Record], proof: &[Record]) -> bool {
+        let budget = &mut VerificationBudget::default();
+        validate_answer(
+            &Self::named(name),
+            rtype,
+            answers,
+            proof,
+            &self.keys(),
+            budget,
+        )
+        .is_some()
+    }
+
+    fn denies(&self, name: &str, rtype: RecordType, answer: &Message) -> bool {
+        let nxdomain = answer.header.rcode == ResponseCode::NXDomain.0;
+        let budget = &mut VerificationBudget::default();
+        let proof = &answer.authorities;
+        let denial = validate_denial(
+            &Self::named(name),
+            rtype,
+            nxdomain,
+            proof,
+            &self.keys(),
+            budget,
+        );
+        matches!(denial, Denial::Proven { .. })
+    }
+}
+
+fn denial_modes() -> [DenialMode; 2] {
+    let salted = Nsec3Params {
+        iterations: 0,
+        salt: vec![0xab, 0xcd],
+    };
+    [DenialMode::Nsec, DenialMode::Nsec3(salted)]
+}
 
 #[test]
 fn authority_layer_refers_below_root_delegation_without_hitting_backend() {
     let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
-    let zone = onetdns_authority::parse_zone(root_text, ".").unwrap();
-    let zs = onetdns_authority::ZoneStore::from_iter([zone]);
-    let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
     let backend = Mock::new(9, 2);
-    let layer = over(backend.clone(), AuthorityLayer::new(store));
+    let layer = over(backend.clone(), zone_layer(parse_zone(root_text, ".")));
 
-    let q = Message::query(7, Name::from_str("a00.z0007.test").unwrap(), RecordType::A);
-    let resp = layer.resolve(&q).expect("리퍼럴 응답");
-    assert_eq!(
-        resp.header.rcode,
-        ResponseCode::NoError.0,
-        "SERVFAIL이 아님"
-    );
+    let resp = layer
+        .resolve(&query("a00.z0007.test", RecordType::A))
+        .expect("리퍼럴 응답");
+    assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
     assert!(!resp.header.authoritative);
     assert!(resp.answers.is_empty());
-    assert!(resp
-        .authorities
-        .iter()
-        .any(|a| matches!(&a.rdata, RData::Ns(t) if t.eq_ignore_case(&Name::from_str("ns.test").unwrap()))));
+    let server = RData::Ns(Name::from_str("ns.test").unwrap());
+    assert!(resp.authorities.iter().any(|record| record.rdata == server));
     assert_eq!(
         backend.calls.load(Ordering::SeqCst),
         0,
@@ -34,666 +117,149 @@ fn authority_layer_refers_below_root_delegation_without_hitting_backend() {
     );
 }
 
+const HOSTS: &str = "\
+www IN A 10.0.0.2
+web IN HTTPS 0 svc
+svc IN HTTPS 1 . port=443
+svc IN A 10.0.0.3
+old IN DNAME target
+www.target IN A 10.0.0.4
+to-other-type IN CNAME v6
+v6 IN AAAA 2001:db8::1
+to-missing IN CNAME missing
+*.wild IN A 10.0.0.5
+to-wild IN CNAME host.wild
+*.wildalias IN CNAME missing
+leaf.empty IN A 10.0.0.6
+";
+
 #[test]
-#[expect(clippy::too_many_lines)]
 fn signed_authority_serves_validatable_dnssec() {
-    use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
-
-    let zone_text = "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nwww IN A 10.0.0.2\nweb IN HTTPS 0 svc.sec.test.\nsvc IN HTTPS 1 . port=443\nsvc IN A 10.0.0.3\nold IN DNAME target.sec.test.\nwww.target IN A 10.0.0.4\nalias-nodata IN CNAME target-nodata\ntarget-nodata IN AAAA 2001:db8::1\nalias-nx IN CNAME missing\n";
-    let unsigned = onetdns_authority::parse_zone(zone_text, "sec.test").unwrap();
-    let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [9u8; 32]);
-    let now = 1_700_000_000u64;
-    let mut recs = unsigned.axfr_records();
-    recs.pop();
-    let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
-    let zs = onetdns_authority::ZoneStore::from_iter([signed]);
-    let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
-    let layer = over(Mock::new(9, 0), AuthorityLayer::new(store));
-
-    let do_query = |name: &str, qtype: RecordType| -> Message {
-        let mut q = Message::query(7, Name::from_str(name).unwrap(), qtype);
-        q.additionals.push(
-            Edns {
-                dnssec_ok: true,
-                ..Default::default()
+    const A: RecordType = RecordType::A;
+    for mode in denial_modes() {
+        let zone = Signed::new(HOSTS, SignAlgorithm::EcdsaP256, &mode);
+        let answers: [(&str, &[(&str, RecordType)]); 4] = [
+            ("www", &[("www", A)]),
+            ("www.old", &[("old", RecordType::DNAME), ("www.target", A)]),
+            ("host.wild", &[("host.wild", A)]),
+            (
+                "to-wild",
+                &[("to-wild", RecordType::CNAME), ("host.wild", A)],
+            ),
+        ];
+        for (asked, steps) in answers {
+            let answer = zone.ask(asked, A);
+            for &(owner, rtype) in steps {
+                assert!(
+                    zone.vouches(owner, rtype, &answer.answers, &answer.authorities),
+                    "{asked}: {owner} {rtype:?} {mode:?}"
+                );
             }
-            .try_to_record()
-            .unwrap(),
+        }
+        let synthesized = Signed::named("www.old");
+        let renamed = zone.ask("www.old", A).answers;
+        assert!(rrsigs_over(&renamed, &synthesized, RecordType::CNAME).is_empty());
+
+        let binding = zone.ask("web", RecordType::HTTPS);
+        for rtype in [RecordType::HTTPS, A] {
+            assert!(zone.vouches("svc", rtype, &binding.additionals, &[]));
+        }
+        let plain = zone.layer.resolve(&query("www.sec.test", A)).unwrap();
+        assert_eq!(
+            plain.answers.len(),
+            1,
+            "DO 가 없는 질의에 서명을 실었습니다"
         );
-        q
-    };
-
-    let resp = layer
-        .resolve(&do_query("www.sec.test", RecordType::A))
-        .unwrap();
-    let rrset: Vec<Record> = resp
-        .answers
-        .iter()
-        .filter(|r| r.rtype == RecordType::A)
-        .cloned()
-        .collect();
-    let sigs: Vec<onetdns_dnssec::Rrsig> = resp
-        .answers
-        .iter()
-        .filter(|r| r.rtype.0 == 46)
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .collect();
-    assert!(!rrset.is_empty() && !sigs.is_empty(), "A+RRSIG 부착");
-    onetdns_dnssec::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
-        .expect("서빙된 양성 응답 검증");
-
-    let binding = layer
-        .resolve(&do_query("web.sec.test", RecordType::HTTPS))
-        .unwrap();
-    for covered in [RecordType::HTTPS, RecordType::A] {
-        let rrset: Vec<Record> = binding
-            .additionals
-            .iter()
-            .filter(|record| {
-                record
-                    .name
-                    .eq_ignore_case(&Name::from_str("svc.sec.test").unwrap())
-                    && record.rtype == covered
-            })
-            .cloned()
-            .collect();
-        let signatures: Vec<onetdns_dnssec::Rrsig> = binding
-            .additionals
-            .iter()
-            .filter_map(onetdns_dnssec::Rrsig::from_record)
-            .filter(|signature| signature.type_covered == covered.0)
-            .collect();
-        assert!(!rrset.is_empty() && !signatures.is_empty());
-        onetdns_dnssec::validate_rrset(&rrset, &signatures, &[signer.dnskey()], now as u32)
-            .expect("Additional service-binding RRset RRSIG 검증");
-    }
-
-    let dname = layer
-        .resolve(&do_query("www.old.sec.test", RecordType::A))
-        .unwrap();
-    assert!(dname
-        .answers
-        .iter()
-        .any(|record| record.rtype == RecordType::DNAME));
-    assert!(dname.answers.iter().any(|record| {
-        record
-            .name
-            .eq_ignore_case(&Name::from_str("www.target.sec.test").unwrap())
-            && record.rtype == RecordType::A
-    }));
-    assert!(dname.answers.iter().any(|record| {
-        record
-            .name
-            .eq_ignore_case(&Name::from_str("old.sec.test").unwrap())
-            && onetdns_dnssec::Rrsig::from_record(record)
-                .is_some_and(|signature| signature.type_covered == RecordType::DNAME.0)
-    }));
-    assert!(dname.answers.iter().any(|record| {
-        record
-            .name
-            .eq_ignore_case(&Name::from_str("www.target.sec.test").unwrap())
-            && onetdns_dnssec::Rrsig::from_record(record)
-                .is_some_and(|signature| signature.type_covered == RecordType::A.0)
-    }));
-    assert!(!dname.answers.iter().any(|record| {
-        record
-            .name
-            .eq_ignore_case(&Name::from_str("www.old.sec.test").unwrap())
-            && onetdns_dnssec::Rrsig::from_record(record)
-                .is_some_and(|signature| signature.type_covered == RecordType::CNAME.0)
-    }));
-
-    let cname_nodata = layer
-        .resolve(&do_query("alias-nodata.sec.test", RecordType::A))
-        .unwrap();
-    assert_eq!(cname_nodata.header.rcode, ResponseCode::NoError.0);
-    let cname_nodata_proof: Vec<Record> = cname_nodata
-        .authorities
-        .iter()
-        .filter(|record| record.rtype == RecordType::NSEC)
-        .cloned()
-        .collect();
-    assert!(
-        onetdns_dnssec::prove_nodata(
-            &cname_nodata_proof,
-            &Name::from_str("target-nodata.sec.test").unwrap(),
-            RecordType::A.0,
-        ),
-        "CNAME terminal NODATA를 증명하는 NSEC가 필요합니다"
-    );
-
-    let cname_nxdomain = layer
-        .resolve(&do_query("alias-nx.sec.test", RecordType::A))
-        .unwrap();
-    assert_eq!(cname_nxdomain.header.rcode, ResponseCode::NXDomain.0);
-    let cname_nxdomain_proof: Vec<Record> = cname_nxdomain
-        .authorities
-        .iter()
-        .filter(|record| record.rtype == RecordType::NSEC)
-        .cloned()
-        .collect();
-    assert!(
-        onetdns_dnssec::prove_name_nonexistent(
-            &cname_nxdomain_proof,
-            &Name::from_str("missing.sec.test").unwrap(),
-        ),
-        "CNAME terminal NXDOMAIN은 최종 대상의 부재를 증명해야 합니다"
-    );
-
-    let resp = layer
-        .resolve(&do_query("nope.sec.test", RecordType::A))
-        .unwrap();
-    assert_eq!(resp.header.rcode, ResponseCode::NXDomain.0);
-    let nsecs: Vec<Record> = resp
-        .authorities
-        .iter()
-        .filter(|r| r.rtype.0 == 47)
-        .cloned()
-        .collect();
-    assert!(!nsecs.is_empty(), "NSEC 부착");
-    assert!(
-        onetdns_dnssec::prove_name_nonexistent(&nsecs, &Name::from_str("nope.sec.test").unwrap()),
-        "서빙된 NXDOMAIN 부재증명 검증"
-    );
-
-    let nsec_sigs: Vec<onetdns_dnssec::Rrsig> = resp
-        .authorities
-        .iter()
-        .filter(|r| r.rtype.0 == 46)
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .filter(|s| s.type_covered == 47)
-        .collect();
-    assert!(!nsec_sigs.is_empty(), "RRSIG(NSEC) 부착");
-    let one_nsec: Vec<Record> = nsecs
-        .iter()
-        .filter(|r| r.name.eq_ignore_case(&nsecs[0].name))
-        .cloned()
-        .collect();
-    onetdns_dnssec::validate_rrset(&one_nsec, &nsec_sigs, &[signer.dnskey()], now as u32)
-        .expect("NSEC RRSIG 검증");
-
-    let resp = layer
-        .resolve(&Message::query(
-            8,
-            Name::from_str("www.sec.test").unwrap(),
-            RecordType::A,
-        ))
-        .unwrap();
-    assert!(
-        resp.answers.iter().all(|r| r.rtype.0 != 46),
-        "DO=0 → RRSIG 없음"
-    );
-}
-
-#[test]
-fn a_post_quantum_signed_answer_moves_to_tcp() {
-    use onetdns_dnssec::sign::{sign_zone, SignAlgorithm, ZoneSigner};
-
-    let zone_text = "$ORIGIN pq.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nwww IN A 10.0.0.2\n";
-    let unsigned = onetdns_authority::parse_zone(zone_text, "pq.test").unwrap();
-    let signer = ZoneSigner::generate_with(
-        Name::from_str("pq.test").unwrap(),
-        [23u8; 32],
-        SignAlgorithm::MlDsa44,
-    );
-    let now = 1_700_000_000u64;
-    let mut recs = unsigned.axfr_records();
-    recs.pop();
-    let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
-    let zs = onetdns_authority::ZoneStore::from_iter([signed]);
-    let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
-    let layer = over(Mock::new(9, 0), AuthorityLayer::new(store));
-
-    for (owner, qtype) in [
-        ("www.pq.test", RecordType::A),
-        ("pq.test", RecordType::DNSKEY),
-    ] {
-        let mut query = Message::query(7, Name::from_str(owner).unwrap(), qtype);
-        query.additionals.push(
-            Edns {
-                udp_payload: onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD,
-                dnssec_ok: true,
-                ..Default::default()
-            }
-            .try_to_record()
-            .unwrap(),
-        );
-        let full = layer.resolve(&query).unwrap();
-
-        let mut writer = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
-        let udp = Message::parse(onetdns_runtime::encode_for(
-            onetdns_runtime::Transport::Do53Udp,
-            &query,
-            &full,
-            &mut writer,
-        ))
-        .unwrap();
-        assert!(
-            udp.header.truncated && udp.answers.is_empty(),
-            "{owner}: UDP 는 TC 와 빈 답"
-        );
-
-        let tcp = Message::parse(&full.try_encode().unwrap()).unwrap();
-        let rrset: Vec<Record> = tcp
-            .answers
-            .iter()
-            .filter(|r| r.rtype == qtype)
-            .cloned()
-            .collect();
-        let sigs: Vec<onetdns_dnssec::Rrsig> = tcp
-            .answers
-            .iter()
-            .filter_map(onetdns_dnssec::Rrsig::from_record)
-            .collect();
-        assert!(!sigs.is_empty() && sigs.iter().all(|s| s.algorithm == 18));
-        onetdns_dnssec::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
-            .expect("TCP 로 받은 답 검증");
     }
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn signed_authority_proves_wildcard_and_empty_nonterminal_answers() {
-    use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
-
-    let zone_text = "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n*.wild IN A 10.0.0.2\nleaf.empty IN A 10.0.0.3\nalias-nodata IN CNAME target-nodata\ntarget-nodata IN AAAA 2001:db8::1\nalias-nx IN CNAME missing\n";
-    let unsigned = onetdns_authority::parse_zone(zone_text, "sec.test").unwrap();
-    let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [19u8; 32]);
-    let now = 1_700_000_000u64;
-
-    for mode in [
-        DenialMode::Nsec,
-        DenialMode::Nsec3(Nsec3Params {
-            iterations: 0,
-            salt: vec![0xab, 0xcd],
-        }),
-    ] {
-        let mut records = unsigned.axfr_records();
-        records.pop();
-        let signed_records = sign_zone_with(&records, &signer, now, &mode);
-        let signed = onetdns_authority::Zone::from_records(signed_records).unwrap();
-        let zones = onetdns_authority::ZoneStore::from_iter([signed]);
-        let layer = over(
-            Mock::new(9, 0),
-            AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)))),
-        );
-        let query = |name: &str, qtype: RecordType| {
-            let mut message = Message::query(7, Name::from_str(name).unwrap(), qtype);
-            message.additionals.push(
-                Edns {
-                    dnssec_ok: true,
-                    ..Default::default()
-                }
-                .try_to_record()
-                .unwrap(),
-            );
-            message
-        };
-        let denial = |response: &Message| {
-            response
-                .authorities
-                .iter()
-                .filter(|record| {
-                    record.rtype
-                        == if matches!(&mode, DenialMode::Nsec) {
-                            RecordType::NSEC
-                        } else {
-                            RecordType::NSEC3
-                        }
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-
-        let wildcard_name = Name::from_str("host.wild.sec.test").unwrap();
-        let positive = layer
-            .resolve(&query("host.wild.sec.test", RecordType::A))
-            .unwrap();
-        assert!(positive
-            .answers
-            .iter()
-            .any(|record| record.rtype == RecordType::A));
-        assert!(positive
-            .answers
-            .iter()
-            .any(|record| record.rtype == RecordType::RRSIG));
-        let positive_denial = denial(&positive);
-        assert!(!positive_denial.is_empty());
-        assert!(match &mode {
-            DenialMode::Nsec =>
-                onetdns_dnssec::prove_wildcard_expansion(&positive_denial, &wildcard_name, 3,),
-            DenialMode::Nsec3(_) =>
-                onetdns_dnssec::prove_wildcard_expansion_nsec3(&positive_denial, &wildcard_name, 3,),
-        });
-
-        let wildcard_nodata = layer
-            .resolve(&query("host.wild.sec.test", RecordType::AAAA))
-            .unwrap();
-        let wildcard_proof = denial(&wildcard_nodata);
-        assert!(match &mode {
-            DenialMode::Nsec =>
-                onetdns_dnssec::prove_nodata(&wildcard_proof, &wildcard_name, RecordType::AAAA.0,),
-            DenialMode::Nsec3(_) => onetdns_dnssec::prove_nodata_nsec3(
-                &wildcard_proof,
-                &wildcard_name,
-                RecordType::AAAA.0,
+    const EXISTS: ResponseCode = ResponseCode::NoError;
+    for mode in denial_modes() {
+        let zone = Signed::new(HOSTS, SignAlgorithm::EcdsaP256, &mode);
+        for (asked, rtype, denied, rcode) in [
+            ("host.wild", RecordType::AAAA, "host.wild", EXISTS),
+            ("empty", RecordType::AAAA, "empty", EXISTS),
+            ("to-other-type", RecordType::A, "v6", EXISTS),
+            (
+                "to-missing",
+                RecordType::A,
+                "missing",
+                ResponseCode::NXDomain,
             ),
-        });
-
-        let empty_name = Name::from_str("empty.sec.test").unwrap();
-        let empty_nodata = layer
-            .resolve(&query("empty.sec.test", RecordType::AAAA))
-            .unwrap();
-        let empty_proof = denial(&empty_nodata);
-        assert!(match &mode {
-            DenialMode::Nsec =>
-                onetdns_dnssec::prove_nodata(&empty_proof, &empty_name, RecordType::AAAA.0,),
-            DenialMode::Nsec3(_) =>
-                onetdns_dnssec::prove_nodata_nsec3(&empty_proof, &empty_name, RecordType::AAAA.0,),
-        });
-
-        let terminal_nodata_name = Name::from_str("target-nodata.sec.test").unwrap();
-        let terminal_nodata = layer
-            .resolve(&query("alias-nodata.sec.test", RecordType::A))
-            .unwrap();
-        let terminal_nodata_proof = denial(&terminal_nodata);
-        assert!(match &mode {
-            DenialMode::Nsec => onetdns_dnssec::prove_nodata(
-                &terminal_nodata_proof,
-                &terminal_nodata_name,
-                RecordType::A.0,
-            ),
-            DenialMode::Nsec3(_) => onetdns_dnssec::prove_nodata_nsec3(
-                &terminal_nodata_proof,
-                &terminal_nodata_name,
-                RecordType::A.0,
-            ),
-        });
-
-        let missing_name = Name::from_str("missing.sec.test").unwrap();
-        let terminal_nxdomain = layer
-            .resolve(&query("alias-nx.sec.test", RecordType::A))
-            .unwrap();
-        let terminal_nxdomain_proof = denial(&terminal_nxdomain);
-        assert!(match &mode {
-            DenialMode::Nsec =>
-                onetdns_dnssec::prove_name_nonexistent(&terminal_nxdomain_proof, &missing_name,),
-            DenialMode::Nsec3(_) => onetdns_dnssec::prove_name_nonexistent_nsec3(
-                &terminal_nxdomain_proof,
-                &missing_name,
-            ),
-        });
+            ("nope", RecordType::A, "nope", ResponseCode::NXDomain),
+        ] {
+            let answer = zone.ask(asked, rtype);
+            assert_eq!(answer.header.rcode, rcode.0, "{asked} {mode:?}");
+            assert!(zone.denies(denied, rtype, &answer), "{asked} {mode:?}");
+        }
     }
 }
 
 #[test]
 fn a_signed_wildcard_answer_carries_each_proof_record_once() {
-    use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
-
-    let zone_text = "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n*.wild IN A 10.0.0.2\n*.alias IN CNAME gone\n";
-    let unsigned = onetdns_authority::parse_zone(zone_text, "sec.test").unwrap();
-    let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [19u8; 32]);
-    let mut records = unsigned.axfr_records();
-    records.pop();
-    let nsec3 = DenialMode::Nsec3(Nsec3Params {
-        iterations: 0,
-        salt: vec![0xab, 0xcd],
-    });
-    for mode in [DenialMode::Nsec, nsec3] {
-        let signed = sign_zone_with(&records, &signer, 1_700_000_000, &mode);
-        let zones =
-            onetdns_authority::ZoneStore::from_iter([onetdns_authority::Zone::from_records(
-                signed,
-            )
-            .unwrap()]);
-        let layer = over(
-            Mock::new(9, 0),
-            AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)))),
-        );
-        for qname in ["host.wild.sec.test", "host.alias.sec.test"] {
-            let mut query = Message::query(7, Name::from_str(qname).unwrap(), RecordType::A);
-            let edns = Edns {
-                dnssec_ok: true,
-                ..Default::default()
-            };
-            query.additionals.push(edns.try_to_record().unwrap());
-            let response = layer.resolve(&query).unwrap();
-            let section = &response.authorities;
+    for mode in denial_modes() {
+        let zone = Signed::new(HOSTS, SignAlgorithm::EcdsaP256, &mode);
+        for asked in ["host.wild", "host.wildalias"] {
+            let section = zone.ask(asked, RecordType::A).authorities;
             assert!(
                 !section.is_empty()
                     && (0..section.len()).all(|at| !section[..at].contains(&section[at])),
-                "{qname} 의 증명에 같은 레코드가 두 번 들었습니다"
+                "{asked} 의 증명에 같은 레코드가 두 번 들었습니다"
             );
         }
     }
 }
 
 #[test]
+fn a_post_quantum_signed_answer_moves_to_tcp() {
+    let zone = Signed::new(HOSTS, SignAlgorithm::MlDsa44, &DenialMode::Nsec);
+    let request = zone.asking("www", RecordType::A);
+    let full = zone.layer.resolve(&request).unwrap();
+
+    let mut writer = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
+    let udp = onetdns_runtime::Transport::Do53Udp;
+    let udp = onetdns_runtime::encode_for(udp, &request, &full, &mut writer);
+    let udp = Message::parse(udp).unwrap();
+    assert!(
+        udp.header.truncated && udp.answers.is_empty(),
+        "UDP 는 TC 와 빈 답"
+    );
+
+    let tcp = Message::parse(&full.try_encode().unwrap()).unwrap();
+    assert!(zone.vouches("www", RecordType::A, &tcp.answers, &[]));
+    let mut signatures = tcp.answers.iter().filter_map(Rrsig::from_record);
+    assert!(signatures.all(|signature| signature.algorithm == 18));
+}
+
+#[test]
 fn signed_delegation_serves_ds_and_its_signature() {
-    use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
+    let delegations = "child IN NS ns.child\nchild IN NS ns2.child\nns.child IN A 10.0.0.2\nns2.child IN A 10.0.0.3\nchild IN TYPE43 \\# 4 000d0200\nplain IN NS ns.plain\nns.plain IN A 10.0.0.4\n";
+    let zone = Signed::new(delegations, SignAlgorithm::EcdsaP256, &DenialMode::Nsec);
+    let has = |section: &[Record], rtype| section.iter().any(|record| record.rtype == rtype);
 
-    let zone_text = "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nchild IN NS ns.child\nchild IN NS ns2.child\nns.child IN A 10.0.0.2\nns2.child IN A 10.0.0.3\nchild IN TYPE43 \\# 4 000d0200\nplain IN NS ns.plain\nns.plain IN A 10.0.0.4\n";
-    let unsigned = onetdns_authority::parse_zone(zone_text, "sec.test").unwrap();
-    let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [12u8; 32]);
-    let now = 1_700_000_000u64;
-    let mut records = unsigned.axfr_records();
-    records.pop();
-    let signed = onetdns_authority::Zone::from_records(sign_zone(&records, &signer, now)).unwrap();
-    let zones = onetdns_authority::ZoneStore::from_iter([signed]);
-    let layer = over(
-        Mock::new(9, 0),
-        AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)))),
-    );
-
-    let mut query = Message::query(
-        7,
-        Name::from_str("host.child.sec.test").unwrap(),
-        RecordType::A,
-    );
-    query.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
-    let referral = layer.resolve(&query).unwrap();
-    assert!(!referral.header.authoritative);
-    let ds: Vec<Record> = referral
-        .authorities
-        .iter()
-        .filter(|record| record.rtype == RecordType::DS)
-        .cloned()
-        .collect();
-    let signatures: Vec<onetdns_dnssec::Rrsig> = referral
-        .authorities
-        .iter()
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .filter(|signature| signature.type_covered == RecordType::DS.0)
-        .collect();
-    assert_eq!(ds.len(), 1);
-    assert!(!signatures.is_empty());
-    onetdns_dnssec::validate_rrset(&ds, &signatures, &[signer.dnskey()], now as u32)
-        .expect("referral DS 서명 검증");
-    assert_eq!(
-        referral
-            .authorities
-            .iter()
-            .filter_map(onetdns_dnssec::Rrsig::from_record)
-            .filter(|signature| signature.type_covered == RecordType::NS.0)
-            .count(),
-        0,
+    let secure = zone.ask("host.child", RecordType::A);
+    assert!(!secure.header.authoritative);
+    let section = &secure.authorities;
+    assert!(zone.vouches("child", RecordType::DS, section, &[]));
+    assert!(!has(section, RecordType::NSEC));
+    assert!(
+        rrsigs_over(section, &Signed::named("child"), RecordType::NS).is_empty(),
         "부모 zone의 delegation NS RRset은 서명하지 않음"
     );
-    assert!(!referral
-        .authorities
-        .iter()
-        .any(|record| record.rtype == RecordType::NSEC));
 
-    query.questions[0].name = Name::from_str("host.plain.sec.test").unwrap();
-    query.questions[0].qtype = RecordType::A;
-    let insecure_referral = layer.resolve(&query).unwrap();
-    assert!(!insecure_referral.header.authoritative);
-    assert!(!insecure_referral
-        .authorities
-        .iter()
-        .any(|record| record.rtype == RecordType::DS));
-    let denial: Vec<Record> = insecure_referral
-        .authorities
-        .iter()
-        .filter(|record| record.rtype == RecordType::NSEC)
-        .cloned()
-        .collect();
-    assert_eq!(denial.len(), 1, "위임점 DS 부재증명만 첨부");
-    assert!(onetdns_dnssec::prove_nodata(
-        &denial,
-        &Name::from_str("plain.sec.test").unwrap(),
-        RecordType::DS.0,
-    ));
-    let denial_signatures: Vec<onetdns_dnssec::Rrsig> = insecure_referral
-        .authorities
-        .iter()
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .filter(|signature| signature.type_covered == RecordType::NSEC.0)
-        .collect();
-    onetdns_dnssec::validate_rrset(&denial, &denial_signatures, &[signer.dnskey()], now as u32)
-        .expect("insecure delegation NSEC 검증");
+    let insecure = zone.ask("host.plain", RecordType::A);
+    assert!(!insecure.header.authoritative);
+    assert!(!has(&insecure.authorities, RecordType::DS));
+    let mut proof = insecure.authorities.clone();
+    assert!(zone.vouches("plain", RecordType::NSEC, &proof, &[]));
+    proof.retain(|record| record.rtype == RecordType::NSEC);
+    assert_eq!(proof.len(), 1, "위임점 DS 부재증명만 첨부");
+    let plain = Signed::named("plain");
+    assert!(prove_nodata(&proof, &plain, RecordType::DS.0));
 
-    query.questions[0].name = Name::from_str("child.sec.test").unwrap();
-    query.questions[0].qtype = RecordType::DS;
-    let direct = layer.resolve(&query).unwrap();
+    let direct = zone.ask("child", RecordType::DS);
     assert!(direct.header.authoritative);
-    assert!(direct
-        .answers
-        .iter()
-        .any(|record| record.rtype == RecordType::DS));
-    assert!(direct
-        .answers
-        .iter()
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .any(|signature| signature.type_covered == RecordType::DS.0));
-}
-
-#[test]
-fn wildcard_answer_carries_reowned_rrsig() {
-    use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
-
-    let zone_text = "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n*.w IN A 10.0.0.77\n";
-    let unsigned = onetdns_authority::parse_zone(zone_text, "sec.test").unwrap();
-    let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [11u8; 32]);
-    let now = 1_700_000_000u64;
-    let mut recs = unsigned.axfr_records();
-    recs.pop();
-    let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
-    let zs = onetdns_authority::ZoneStore::from_iter([signed]);
-    let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
-    let layer = over(Mock::new(9, 0), AuthorityLayer::new(store));
-
-    let mut q = Message::query(7, Name::from_str("abc.w.sec.test").unwrap(), RecordType::A);
-    q.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
-    let resp = layer.resolve(&q).unwrap();
-
-    let rrset: Vec<Record> = resp
-        .answers
-        .iter()
-        .filter(|r| r.rtype == RecordType::A)
-        .cloned()
-        .collect();
-    assert!(!rrset.is_empty(), "합성 A 답");
-    let sigs: Vec<onetdns_dnssec::Rrsig> = resp
-        .answers
-        .iter()
-        .filter(|r| r.rtype.0 == 46 && r.name.eq_ignore_case(&rrset[0].name))
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .collect();
-    assert!(!sigs.is_empty(), "와일드카드 RRSIG 재부착");
-    assert!(sigs[0].labels < 4, "labels 필드 < qname 라벨 수(확장 신호)");
-    onetdns_dnssec::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
-        .expect("와일드카드 합성 답 검증(검증기의 owner_for_signing 재구성)");
-
-    assert!(
-        resp.authorities.iter().any(|r| r.rtype.0 == 47),
-        "qname 부재 NSEC 부착"
-    );
-}
-
-#[test]
-fn a_wildcard_answer_behind_an_alias_proves_its_own_name() {
-    use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
-
-    let unsigned = onetdns_authority::parse_zone(
-        "$ORIGIN sec.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n*.wild IN A 10.0.0.2\nalias IN CNAME host.wild\n",
-        "sec.test",
-    )
-    .unwrap();
-    let signer = ZoneSigner::generate(Name::from_str("sec.test").unwrap(), [19u8; 32]);
-    let target = Name::from_str("host.wild.sec.test").unwrap();
-    let modes = [
-        ("NSEC", DenialMode::Nsec),
-        (
-            "NSEC3",
-            DenialMode::Nsec3(Nsec3Params {
-                iterations: 0,
-                salt: vec![0xab],
-            }),
-        ),
-    ];
-    for (label, mode) in modes {
-        let mut records = unsigned.axfr_records();
-        records.pop();
-        let signed = onetdns_authority::Zone::from_records(sign_zone_with(
-            &records,
-            &signer,
-            1_700_000_000,
-            &mode,
-        ))
-        .unwrap();
-        let layer = over(
-            Mock::new(9, 0),
-            AuthorityLayer::new(Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
-                onetdns_authority::ZoneStore::from_iter([signed]),
-            )))),
-        );
-        let mut query = Message::query(7, Name::from_str("alias.sec.test").unwrap(), RecordType::A);
-        query.additionals.push(
-            Edns {
-                dnssec_ok: true,
-                ..Default::default()
-            }
-            .try_to_record()
-            .unwrap(),
-        );
-        let answer = layer.resolve(&query).unwrap();
-        assert!(
-            answer
-                .answers
-                .iter()
-                .any(|r| r.rtype == RecordType::A && r.name.eq_ignore_case(&target)),
-            "{label}: 대조군이 무효입니다: 별칭이 와일드카드 답에 닿지 않았습니다"
-        );
-        let proof: Vec<Record> = answer
-            .authorities
-            .iter()
-            .filter(|r| matches!(r.rtype, RecordType::NSEC | RecordType::NSEC3))
-            .cloned()
-            .collect();
-        let proved = match &mode {
-            DenialMode::Nsec => onetdns_dnssec::prove_wildcard_expansion(&proof, &target, 3),
-            DenialMode::Nsec3(_) => {
-                onetdns_dnssec::prove_wildcard_expansion_nsec3(&proof, &target, 3)
-            }
-        };
-        assert!(
-            proved,
-            "{label}: 와일드카드가 만든 이름 자체를 증명해야 합니다"
-        );
-    }
+    assert!(zone.vouches("child", RecordType::DS, &direct.answers, &[]));
 }

@@ -289,11 +289,6 @@ fn encode_sockets(pool: SocketPool) -> Frame {
             ListeningSocket::Tcp(socket) => socket.into(),
         });
     }
-    out.u32(pool.dnscrypt_keys.len() as u32);
-    for (addr, key) in &pool.dnscrypt_keys {
-        out.addr(*addr);
-        out.key(key);
-    }
     for key in pool.tickets.each() {
         out.optional_key(key.map(|key| &**key));
     }
@@ -320,10 +315,6 @@ fn decode_sockets(frame: Frame) -> Result<SocketPool, LinkError> {
             _ => return Err(LinkError::Unreadable),
         };
         pool.put(role, addr, socket);
-    }
-    for _ in 0..input.u32()? {
-        let addr = input.addr()?;
-        pool.put_dnscrypt_key(addr, input.key()?);
     }
     pool.put_ticket_keys(TicketKeys::from_each([
         input.optional_key()?,

@@ -20,7 +20,7 @@ zeroize.workspace = true
 denial-test-proofs = []
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["rsa-test-sign"] }
+onetdns-core = { workspace = true, features = ["rsa-test-sign", "test-alloc"] }
 
 [[bench]]
 name = "sign"

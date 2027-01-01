@@ -252,12 +252,7 @@ fn unimplemented_opcodes_answer_not_implemented() {
 #[test]
 fn special_opcodes_require_exactly_one_well_formed_zone_question() {
     let srv = server("");
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
-    };
+    let tcp = tcp_ctx();
     let zone_question = onetdns_proto::Question {
         name: ApName::from_str("example.com").unwrap(),
         qtype: ApRt::SOA,

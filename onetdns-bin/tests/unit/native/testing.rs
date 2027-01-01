@@ -4,8 +4,7 @@ use crate::native::net::LaneNet;
 use crate::native::observe::QueryLog;
 use crate::native::response::base_response;
 use crate::resolver::chain::Chain;
-use crate::resolver::testing::{over, Over};
-use crate::resolver::testing::{ClientRoute, Resolver};
+use crate::resolver::testing::{over, zone_layer, ClientRoute, Over, Resolver};
 use crate::testing::upstream_answering;
 use onetdns_config::Config;
 use onetdns_core::test_sockets::udp_server;
@@ -247,6 +246,13 @@ pub(super) fn ctx<'a>() -> RequestCtx<'a> {
         transport: RtTransport::Do53Udp,
         raw: None,
         auth_identity: None,
+    }
+}
+
+pub(super) fn tcp_ctx<'a>() -> RequestCtx<'a> {
+    RequestCtx {
+        transport: RtTransport::Do53Tcp,
+        ..ctx()
     }
 }
 
@@ -627,6 +633,11 @@ impl Resolver for FixedAnswer {
         ));
         Some(response)
     }
+}
+
+pub(super) fn zone_server(origin: &str, text: &str) -> NativeServer {
+    let zone = onetdns_authority::parse_zone(text, origin);
+    server_over("", over(Arc::new(FixedAnswer), zone_layer(zone)))
 }
 
 pub(super) fn fixed_answer_cache() -> Over<crate::cache::CacheLayer> {

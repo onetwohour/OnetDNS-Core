@@ -13,7 +13,8 @@ use onetdns_runtime::stream::StreamListener;
 use crate::api::caller::{control_caller, HostRejection, ProxyPolicy, Route};
 use crate::api::http::SECURE_SESSION_COOKIE;
 use crate::api::testing::{
-    control_error_count, exchange, proxied_policy, serve, test_state, TEST_REQUEST_BYTES,
+    control_error_count, exchange, proxied_policy, serve, state_over, test_state, Sample,
+    TEST_REQUEST_BYTES,
 };
 
 const HEALTH: &[u8] = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -60,16 +61,18 @@ fn a_request_after_the_stop_is_answered() {
 
 #[test]
 fn a_request_that_stops_its_listener_is_answered_however_long_it_works() {
-    let mut st = test_state("adm", "ro");
     let listening = Arc::new(Mutex::new(None::<StreamListener>));
     let stopped = listening.clone();
     let (tell, stopped_reading) = mpsc::channel();
-    Arc::get_mut(&mut st.controls).unwrap().config_reload = Box::new(move || {
-        let mut listener = stopped.lock_recover().take().unwrap();
-        listener.stop_reading();
-        tell.send(()).unwrap();
-        std::thread::sleep(DRAIN_LIMIT + Duration::from_secs(1));
-        Ok("{\"accepted\":true}".to_string())
+    let st = state_over(Sample {
+        reload: Box::new(move || {
+            let mut listener = stopped.lock_recover().take().unwrap();
+            listener.stop_reading();
+            tell.send(()).unwrap();
+            std::thread::sleep(DRAIN_LIMIT + Duration::from_secs(1));
+            Ok("{\"accepted\":true}".to_string())
+        }),
+        ..Sample::default()
     });
     let served = serve(&st);
     let addr = served.listener.addr();
@@ -92,10 +95,12 @@ fn a_request_that_stops_its_listener_is_answered_however_long_it_works() {
 
 #[test]
 fn a_response_of_several_pieces_arrives_whole() {
-    let mut st = test_state("adm", "ro");
-    let backup = "x".repeat(3 * MAX_DNS_WIRE_LEN);
-    let exported = backup.clone();
-    Arc::get_mut(&mut st.controls).unwrap().export = Box::new(move |out| out.write_str(&exported));
+    let rule = "x".repeat(3 * MAX_DNS_WIRE_LEN);
+    let backup = format!("{{\"block\":[\"{rule}\"],\"allow\":[]}}");
+    let st = state_over(Sample {
+        lists: Mutex::new((vec![rule], Vec::new())),
+        ..Sample::default()
+    });
     let request = "GET /v1/backup HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\r\n";
     let response = exchange(&st, request);
     assert!(
@@ -107,9 +112,11 @@ fn a_response_of_several_pieces_arrives_whole() {
 
 #[test]
 fn a_request_whose_handling_panics_is_answered() {
-    let mut st = test_state("adm", "ro");
-    Arc::get_mut(&mut st.controls).unwrap().export = Box::new(|_| panic!("시험이 낸 패닉"));
-    let request = "GET /v1/backup HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\r\n";
+    let st = state_over(Sample {
+        zones_list: Box::new(|_| panic!("시험이 낸 패닉")),
+        ..Sample::default()
+    });
+    let request = "GET /v1/zones HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\r\n";
     let failed = exchange(&st, request);
     assert!(failed.starts_with("HTTP/1.1 500 "), "{failed}");
     assert_eq!(st.requests.used(), 0);

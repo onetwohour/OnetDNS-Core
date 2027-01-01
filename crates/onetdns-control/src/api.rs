@@ -4,7 +4,7 @@ mod auth;
 mod body;
 mod caller;
 mod connection;
-mod controls;
+pub mod controls;
 mod failures;
 mod guesses;
 mod head;
@@ -29,10 +29,7 @@ pub use auth::{
 };
 pub use caller::ProxyPolicy;
 pub use connection::ControlConnection;
-pub use controls::{
-    cluster_status_without_raft, ChangeError, ClusterWrite, Controls, FilterApply, ListCounts,
-    Listing,
-};
+pub use controls::{cluster_status_without_raft, ChangeError, Controls, FilterApply, ListCounts};
 pub use guesses::PasswordGuesses;
 pub use http::Response;
 pub use precondition::config_etag;
@@ -53,7 +50,7 @@ pub struct AppState {
     pub stats: Stats,
     pub auth: Arc<Auth>,
     pub audit: AuditLog,
-    pub controls: Arc<Controls>,
+    pub controls: Arc<dyn Controls>,
 
     pub readiness: Arc<std::sync::atomic::AtomicBool>,
 

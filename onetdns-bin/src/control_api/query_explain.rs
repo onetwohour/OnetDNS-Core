@@ -1,89 +1,92 @@
-use onetdns_config::{BackendKind, Config};
-use onetdns_core::json::{escape, nullable};
+use std::borrow::Cow;
+use std::fmt;
+use std::net::IpAddr;
+use std::time::SystemTime;
 
-use crate::native::config::qtype_numbers;
-use crate::{native, os::localtime};
+use onetdns_authority::ZoneStore;
+use onetdns_config::{BackendKind, Config, StubZone};
+use onetdns_core::json::{self, escape, nullable, Json};
+use onetdns_core::{
+    canonical_client_id, BlockResponse, ClientId, ClientIndex, ClientInfo, FilterExplanation,
+    FilterVerdict, SnapshotCell, Transport,
+};
+use onetdns_filter::BlockEngine;
+use onetdns_policy::{Action, PolicyEngine, PolicyInput, QueryTransport};
+use onetdns_proto::{Name, RecordType};
+
+use crate::native::{self, config::qtype_numbers};
+use crate::os::localtime;
 
 pub(crate) fn simulate_policy(
-    policy: &onetdns_policy::PolicyEngine,
-    filter: &onetdns_core::SnapshotCell<onetdns_filter::BlockEngine>,
+    policy: &PolicyEngine,
+    filter: &SnapshotCell<BlockEngine>,
     body: &str,
 ) -> String {
-    use onetdns_core::{canonical_client_id, ClientId, ClientInfo, FilterVerdict, Transport};
-    let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
-    let gets = |k: &str, d: &str| -> String {
-        j.get(k)
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_else(|| d.to_string())
+    let asked = match Asked::read(body) {
+        Ok(asked) => asked,
+        Err(refusal) => return refused(refusal),
     };
-    let Ok(client) = gets("client", "127.0.0.1").parse::<std::net::IpAddr>() else {
-        return "{\"error\":\"client is malformed\"}".to_string();
+    let engine = filter.load();
+    let judged = Judged {
+        policy: asked.policy(policy),
+        filter: engine.explain(&asked.name, asked.qtype, &asked.client()),
     };
+    format!("{{{judged},\"decision\":{}}}", escape(judged.decision()))
+}
 
-    let client_id = j
-        .get("client_id")
-        .and_then(|v| v.as_str())
-        .map(canonical_client_id);
-    let qname = gets("qname", "");
-    if qname.is_empty() {
-        return "{\"error\":\"qname is required\"}".to_string();
-    }
-    let Some(qtype) = requested_qtype(&gets("qtype", "A")) else {
-        return "{\"error\":\"qtype is malformed\"}".to_string();
+pub(crate) fn explain_query(
+    policy: &PolicyEngine,
+    filter: &SnapshotCell<BlockEngine>,
+    cfg: &Config,
+    zones: &ZoneStore,
+    body: &str,
+) -> String {
+    let asked = match Asked::read(body) {
+        Ok(asked) => asked,
+        Err(refusal) => return refused(refusal),
     };
-
-    let name = match onetdns_proto::Name::from_str(&qname) {
-        Ok(n) => n,
-        Err(_) => return "{\"error\":\"qname is malformed\"}".to_string(),
+    let engine = filter.load();
+    let client = engine.client(asked.client());
+    let judged = Judged {
+        policy: asked.policy(policy),
+        filter: client.explain(&asked.name, asked.qtype),
     };
-
-    let now = std::time::SystemTime::now();
-    let pin = onetdns_policy::PolicyInput {
-        client,
-        qname: &name,
-        qtype,
-        unix_time: localtime::unix_seconds(now),
-        local_minute_of_week: localtime::local_minute_of_week(now),
-        transport: onetdns_policy::QueryTransport::Do53Udp,
-        client_id: client_id.as_deref(),
-        authenticated: false,
-    };
-    let pol = match policy.evaluate(&pin) {
-        onetdns_policy::Action::Continue => "continue".to_string(),
-        onetdns_policy::Action::Allow => "allow".to_string(),
-        onetdns_policy::Action::Block => "block".to_string(),
-        onetdns_policy::Action::Refuse => "refuse".to_string(),
-        onetdns_policy::Action::Rewrite(ip) => format!("rewrite:{ip}"),
-    };
-    let ci = ClientInfo {
-        source_ip: client,
-        client_id: client_id.as_deref().map(ClientId::from),
-        transport: Transport::Do53Udp,
-        authenticated: false,
-    };
-
-    let eng = filter.load();
-    let exp = eng.explain(&name, onetdns_proto::RecordType(qtype), &ci);
-    let flt = match &exp.verdict {
-        FilterVerdict::Allow => "allow",
-        FilterVerdict::Block(_) | FilterVerdict::Drop => "block",
-        FilterVerdict::Rewrite(_) => "rewrite",
-    };
-    let stage = exp.stage.as_str();
-    let matched_json = nullable(exp.matched.as_deref().map(escape));
-    let list_json = nullable(exp.source.map(escape));
-
-    let decision = if pol != "continue" {
-        pol.clone()
+    let aaaa_off = cfg.block_aaaa && asked.qtype == RecordType::AAAA;
+    let (decision, rcode, stages) = if aaaa_off {
+        let stage = "{\"stage\":\"block_aaaa\"}".to_string();
+        ("block", Cow::Borrowed("NOERROR"), stage)
     } else {
-        flt.to_string()
+        let rcode = judged.rcode(engine.default_block(), asked.qtype);
+        (judged.decision(), rcode, judged.stages())
+    };
+    let (route, resolution) = match decision {
+        "allow" => route(cfg, zones, &asked),
+        "rewrite" => ("rewrite", "answered by rewrite rule".to_string()),
+        "refuse" => ("refused", "refused before resolution".to_string()),
+        "block" if !aaaa_off && judged.dropped() => (
+            "blocked",
+            "dropped before resolution without a response".to_string(),
+        ),
+        "block" => ("blocked", "blocked before resolution".to_string()),
+        _ => ("rewrite", "answered by policy rewrite".to_string()),
     };
     format!(
-        "{{\"policy\":{},\"filter\":{},\"filter_stage\":{},\"filter_matched\":{matched_json},\"filter_list\":{list_json},\"decision\":{}}}",
-        onetdns_core::json::escape(&pol),
-        onetdns_core::json::escape(flt),
-        onetdns_core::json::escape(stage),
-        onetdns_core::json::escape(&decision),
+        "{{\"client\":{},\"client_id\":{},\"transport\":{},\"qname\":{},\"qtype\":{},\
+\"decision\":{},\"rcode\":{},{judged},\"client_safe_search\":{},\"matched\":[{stages}],\
+\"backend\":{},\"route\":{},\"dnssec\":{},\"resolution\":{},\"note\":{}}}",
+        escape(asked.address),
+        nullable(asked.id.as_deref().map(escape)),
+        escape(Transport::Do53Udp.name()),
+        escape(&asked.qname),
+        escape(asked.qtype.text()),
+        escape(decision),
+        escape(rcode),
+        nullable(client.safe_search()),
+        escape(backend_label(cfg.backend)),
+        escape(route),
+        cfg.dnssec_validation_active(),
+        escape(resolution),
+        escape("This is a preview; the cache, upstream DNS servers, and DNSSEC validation were not consulted"),
     )
 }
 
@@ -95,260 +98,65 @@ pub(crate) fn backend_label(kind: BackendKind) -> &'static str {
     }
 }
 
-#[expect(clippy::too_many_lines)]
-pub(crate) fn explain_query(
-    policy: &onetdns_policy::PolicyEngine,
-    filter: &onetdns_core::SnapshotCell<onetdns_filter::BlockEngine>,
-    cfg: &Config,
-    zones: &onetdns_authority::ZoneStore,
-    body: &str,
-) -> String {
-    use onetdns_core::{canonical_client_id, ClientId, ClientInfo, FilterVerdict, Transport};
-    let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
-    let gets = |k: &str, d: &str| -> String {
-        j.get(k)
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_else(|| d.to_string())
-    };
-    let Ok(client) = gets("client", "127.0.0.1").parse::<std::net::IpAddr>() else {
-        return "{\"error\":\"client is malformed\"}".to_string();
-    };
-    let client_id = j
-        .get("client_id")
-        .and_then(|v| v.as_str())
-        .map(canonical_client_id);
-    let qname = gets("qname", "");
-    if qname.is_empty() {
-        return "{\"error\":\"qname is required\"}".to_string();
-    }
-    let Some(qtype) = requested_qtype(&gets("qtype", "A")) else {
-        return "{\"error\":\"qtype is malformed\"}".to_string();
-    };
-    let name = match onetdns_proto::Name::from_str(&qname) {
-        Ok(n) => n,
-        Err(_) => return "{\"error\":\"qname is malformed\"}".to_string(),
-    };
-    let ci = ClientInfo {
-        source_ip: client,
-        client_id: client_id.as_deref().map(ClientId::from),
-        transport: Transport::Do53Udp,
-        authenticated: false,
-    };
+fn refused(refusal: &str) -> String {
+    format!("{{\"error\":{}}}", escape(refusal))
+}
 
-    let now = std::time::SystemTime::now();
-    let pin = onetdns_policy::PolicyInput {
-        client,
-        qname: &name,
-        qtype,
-        unix_time: localtime::unix_seconds(now),
-        local_minute_of_week: localtime::local_minute_of_week(now),
-        transport: onetdns_policy::QueryTransport::Do53Udp,
-        client_id: client_id.as_deref(),
-        authenticated: false,
-    };
-    let pol = match policy.evaluate(&pin) {
-        onetdns_policy::Action::Continue => "continue".to_string(),
-        onetdns_policy::Action::Allow => "allow".to_string(),
-        onetdns_policy::Action::Block => "block".to_string(),
-        onetdns_policy::Action::Refuse => "refuse".to_string(),
-        onetdns_policy::Action::Rewrite(ip) => format!("rewrite:{ip}"),
-    };
+struct Asked {
+    address: IpAddr,
+    id: Option<String>,
+    qname: String,
+    name: Name,
+    qtype: RecordType,
+}
 
-    let eng = filter.load();
-    let filter_client = eng.client(ci);
-    let exp = filter_client.explain(&name, onetdns_proto::RecordType(qtype));
-    let flt = match &exp.verdict {
-        FilterVerdict::Allow => "allow",
-        FilterVerdict::Block(_) | FilterVerdict::Drop => "block",
-        FilterVerdict::Rewrite(_) => "rewrite",
-    };
-    let stage = exp.stage.as_str();
-    let matched_json = nullable(exp.matched.as_deref().map(escape));
-    let list_json = nullable(exp.source.map(escape));
-    let safe_search = filter_client.safe_search();
-
-    let decided = if cfg.block_aaaa && qtype == onetdns_proto::RecordType::AAAA.0 {
-        Decided {
-            decision: "block".to_string(),
-            rcode: "NOERROR".to_string(),
-            dropped: false,
-            stages: vec!["{\"stage\":\"block_aaaa\"}".to_string()],
+impl Asked {
+    fn read(body: &str) -> Result<Self, &'static str> {
+        let body = json::parse(body).unwrap_or(Json::Null);
+        let text = |key| body.get(key).and_then(Json::as_str);
+        let address = text("client").unwrap_or("127.0.0.1").parse();
+        let address = address.map_err(|_| "client is malformed")?;
+        let qname = text("qname").unwrap_or_default();
+        if qname.is_empty() {
+            return Err("qname is required");
         }
-    } else {
-        Decided::by(&pol, &exp, eng.default_block(), qtype)
-    };
-    let Decided {
-        decision,
-        rcode,
-        dropped,
-        stages,
-    } = decided;
-
-    let backend = backend_label(cfg.backend);
-    let authority = cfg
-        .has_zone_sources()
-        .then(|| zones.zone_answering(&name, onetdns_proto::RecordType(qtype)))
-        .flatten()
-        .map(|zone| zone.origin().to_ascii_lower());
-    // The stub layer wraps the server's chain and every client route.
-    let stub = cfg
-        .stub_zones
-        .iter()
-        .filter_map(|zone| {
-            Some((
-                onetdns_proto::Name::from_str(zone.suffix.trim()).ok()?,
-                zone,
-            ))
+        let qtype = requested_qtype(text("qtype").unwrap_or("A")).ok_or("qtype is malformed")?;
+        Ok(Self {
+            address,
+            id: text("client_id").map(canonical_client_id),
+            qname: qname.to_string(),
+            name: Name::from_str(qname).map_err(|_| "qname is malformed")?,
+            qtype: RecordType(qtype),
         })
-        .filter(|(suffix, _)| name.ends_with_ignore_case(suffix))
-        .max_by_key(|(suffix, _)| suffix.num_labels())
-        .map(|(_, zone)| zone);
-    // As `Chains` picks them.
-    let routing = cfg.routing_clients();
-    let profile_upstreams = onetdns_core::ClientIndex::new(
-        routing
-            .iter()
-            .map(|profile| (profile.ids.as_slice(), profile.matched_ids())),
-    )
-    .first(&ci)
-    .map(|at| &routing[at].upstreams)
-    .filter(|upstreams| !upstreams.is_empty());
-    // Which addresses it answers depends on health checks.
-    let qname_key = name.canonical_key();
-    let qtype_text = onetdns_proto::RecordType(qtype).text();
-    let dynamic = cfg.dynamic_records.iter().any(|record| {
-        record.qtype == *qtype_text
-            && onetdns_config::configured_name_key(&record.name).as_deref() == Some(&qname_key[..])
-    });
-    let (route, resolution) = match decision.as_str() {
-        "allow" | "continue" if dynamic => {
-            ("dynamic_record", "answered by dynamic record".to_string())
-        }
-        "allow" | "continue" => match (&authority, stub, profile_upstreams) {
-            (Some(origin), _, _) => ("authority", format!("local authoritative zone {origin}")),
-            (None, Some(zone), _) => (
-                "stub_zone",
-                format!(
-                    "forward to [{}] for stub zone {}",
-                    zone.servers.join(", "),
-                    zone.suffix
-                ),
-            ),
-            (None, None, Some(upstreams)) => (
-                "client_route",
-                format!("forward to [{}]", upstreams.join(", ")),
-            ),
-            (None, None, None) => (
-                backend,
-                match cfg.backend {
-                    BackendKind::Recurse => "recursive root resolution".to_string(),
-                    BackendKind::Split => "split (forward/recurse by zone)".to_string(),
-                    BackendKind::Forward => {
-                        let upstreams: Vec<String> = cfg
-                            .upstreams
-                            .iter()
-                            .map(|ip| ip.to_string())
-                            .chain(cfg.upstream_urls.iter().cloned())
-                            .collect();
-                        format!("forward to [{}]", upstreams.join(", "))
-                    }
-                },
-            ),
-        },
-        "rewrite" => ("rewrite", "answered by rewrite rule".to_string()),
-        d if d.starts_with("rewrite:") => ("rewrite", "answered by policy rewrite".to_string()),
-        "refuse" => ("refused", "refused before resolution".to_string()),
-        _ if dropped => (
-            "blocked",
-            "dropped before resolution without a response".to_string(),
-        ),
-        _ => ("blocked", "blocked before resolution".to_string()),
-    };
-    let ss = nullable(safe_search);
-    let cid = nullable(client_id.as_deref().map(escape));
+    }
 
-    format!(
-        "{{\"client\":{},\"client_id\":{cid},\"transport\":{transport},\"qname\":{qn},\"qtype\":{qt},\
-\"decision\":{},\"rcode\":{},\
-\"policy\":{},\"filter\":{},\"filter_stage\":{},\"filter_matched\":{matched_json},\
-\"filter_list\":{list_json},\"client_safe_search\":{ss},\"matched\":[{matched_arr}],\
-\"backend\":{},\"route\":{},\"dnssec\":{dnssec},\"resolution\":{},\
-\"note\":{}}}",
-        escape(client),
-        escape(&decision),
-        escape(&rcode),
-        escape(&pol),
-        escape(flt),
-        escape(stage),
-        escape(backend),
-        escape(route),
-        escape(&resolution),
-        escape("This is a preview; the cache, upstream DNS servers, and DNSSEC validation were not consulted"),
-        transport = escape(ci.transport.name()),
-        qn = escape(&qname),
-        qt = escape(onetdns_proto::RecordType(qtype).text()),
-        matched_arr = stages.join(","),
-        dnssec = cfg.dnssec_validation_active(),
-    )
-}
-
-struct Decided {
-    decision: String,
-    rcode: String,
-    dropped: bool,
-    stages: Vec<String>,
-}
-
-impl Decided {
-    fn by(
-        pol: &str,
-        exp: &onetdns_core::FilterExplanation<'_>,
-        default_block: onetdns_core::BlockResponse,
-        qtype: u16,
-    ) -> Self {
-        use onetdns_core::FilterVerdict;
-        let decision = match (pol, &exp.verdict) {
-            ("continue", FilterVerdict::Allow) => "allow",
-            ("continue", FilterVerdict::Block(_) | FilterVerdict::Drop) => "block",
-            ("continue", FilterVerdict::Rewrite(_)) => "rewrite",
-            (pol, _) => pol,
+    fn client(&self) -> ClientInfo<'_> {
+        ClientInfo {
+            source_ip: self.address,
+            client_id: self.id.as_deref().map(ClientId::from),
+            transport: Transport::Do53Udp,
+            authenticated: false,
         }
-        .to_string();
-        // A policy action skips the filter, so a drop only follows a query it passed on.
-        let dropped = pol == "continue" && matches!(exp.verdict, FilterVerdict::Drop);
-        let rcode = match (&exp.verdict, decision.as_str()) {
-            (_, "refuse") => "REFUSED".to_string(),
-            _ if dropped => "DROPPED".to_string(),
-            (verdict, "block") => {
-                let response = match verdict {
-                    FilterVerdict::Block(response) if pol == "continue" => *response,
-                    _ => default_block,
-                };
-                native::rcode_str(native::block_rcode(
-                    &response,
-                    onetdns_proto::RecordType(qtype),
-                ))
-                .into_owned()
-            }
-            _ => "NOERROR".to_string(),
-        };
-        let mut stages = Vec::new();
-        if pol != "continue" {
-            stages.push(format!(
-                "{{\"stage\":\"policy\",\"action\":{}}}",
-                escape(pol)
-            ));
-        }
-        let rule = nullable(exp.matched.as_deref().map(escape));
-        stages.push(format!(
-            "{{\"stage\":{},\"rule\":{rule}}}",
-            escape(format_args!("filter:{}", exp.stage.as_str()))
-        ));
-        Self {
-            decision,
-            rcode,
-            dropped,
-            stages,
+    }
+
+    fn policy(&self, engine: &PolicyEngine) -> Cow<'static, str> {
+        let now = SystemTime::now();
+        let action = engine.evaluate(&PolicyInput {
+            client: self.address,
+            qname: &self.name,
+            qtype: self.qtype.0,
+            unix_time: localtime::unix_seconds(now),
+            local_minute_of_week: localtime::local_minute_of_week(now),
+            transport: QueryTransport::Do53Udp,
+            client_id: self.id.as_deref(),
+            authenticated: false,
+        });
+        match action {
+            Action::Continue => "continue".into(),
+            Action::Allow => "allow".into(),
+            Action::Block => "block".into(),
+            Action::Refuse => "refuse".into(),
+            Action::Rewrite(address) => format!("rewrite:{address}").into(),
         }
     }
 }
@@ -356,6 +164,142 @@ impl Decided {
 /// Falling back to A would explain a type nobody asked about.
 fn requested_qtype(text: &str) -> Option<u16> {
     qtype_numbers(&[text.to_string()]).first().copied()
+}
+
+struct Judged<'a> {
+    policy: Cow<'static, str>,
+    filter: FilterExplanation<'a>,
+}
+
+impl Judged<'_> {
+    fn filtered(&self) -> &'static str {
+        match self.filter.verdict {
+            FilterVerdict::Allow => "allow",
+            FilterVerdict::Block(_) | FilterVerdict::Drop => "block",
+            FilterVerdict::Rewrite(_) => "rewrite",
+        }
+    }
+
+    fn passed_policy(&self) -> bool {
+        self.policy == "continue"
+    }
+
+    fn decision(&self) -> &str {
+        if self.passed_policy() {
+            self.filtered()
+        } else {
+            &self.policy
+        }
+    }
+
+    fn dropped(&self) -> bool {
+        self.passed_policy() && matches!(self.filter.verdict, FilterVerdict::Drop)
+    }
+
+    fn rcode(&self, default_block: BlockResponse, qtype: RecordType) -> Cow<'static, str> {
+        match self.decision() {
+            "refuse" => "REFUSED".into(),
+            "block" if self.dropped() => "DROPPED".into(),
+            "block" => {
+                let response = match self.filter.verdict {
+                    FilterVerdict::Block(response) if self.passed_policy() => response,
+                    _ => default_block,
+                };
+                native::rcode_str(native::block_rcode(&response, qtype))
+            }
+            _ => "NOERROR".into(),
+        }
+    }
+
+    fn stages(&self) -> String {
+        let filter = format!(
+            "{{\"stage\":{},\"rule\":{}}}",
+            escape(format_args!("filter:{}", self.filter.stage.as_str())),
+            nullable(self.filter.matched.as_deref().map(escape)),
+        );
+        if self.passed_policy() {
+            return filter;
+        }
+        let policy = escape(&self.policy);
+        format!("{{\"stage\":\"policy\",\"action\":{policy}}},{filter}")
+    }
+}
+
+impl fmt::Display for Judged<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "\"policy\":{},\"filter\":{},\"filter_stage\":{},\"filter_matched\":{},\"filter_list\":{}",
+            escape(&self.policy),
+            escape(self.filtered()),
+            escape(self.filter.stage.as_str()),
+            nullable(self.filter.matched.as_deref().map(escape)),
+            nullable(self.filter.source.map(escape)),
+        )
+    }
+}
+
+/// In the order `Chains` answers.
+fn route(cfg: &Config, zones: &ZoneStore, asked: &Asked) -> (&'static str, String) {
+    if is_dynamic(cfg, asked) {
+        return ("dynamic_record", "answered by dynamic record".to_string());
+    }
+    if cfg.has_zone_sources() {
+        if let Some(zone) = zones.zone_answering(&asked.name, asked.qtype) {
+            let origin = zone.origin().to_ascii_lower();
+            return ("authority", format!("local authoritative zone {origin}"));
+        }
+    }
+    let forward = |servers: &[String]| format!("forward to [{}]", servers.join(", "));
+    if let Some(zone) = stub_zone(cfg, &asked.name) {
+        let servers = forward(&zone.servers);
+        return (
+            "stub_zone",
+            format!("{servers} for stub zone {}", zone.suffix),
+        );
+    }
+    if let Some(upstreams) = client_upstreams(cfg, &asked.client()) {
+        return ("client_route", forward(upstreams));
+    }
+    let resolution = match cfg.backend {
+        BackendKind::Recurse => "recursive root resolution".to_string(),
+        BackendKind::Split => "split (forward/recurse by zone)".to_string(),
+        BackendKind::Forward => {
+            let addresses = cfg.upstreams.iter().map(IpAddr::to_string);
+            let upstreams: Vec<_> = addresses.chain(cfg.upstream_urls.iter().cloned()).collect();
+            forward(&upstreams)
+        }
+    };
+    (backend_label(cfg.backend), resolution)
+}
+
+/// Which addresses it answers depends on health checks.
+fn is_dynamic(cfg: &Config, asked: &Asked) -> bool {
+    let (name, qtype) = (asked.name.canonical_key(), asked.qtype.text());
+    cfg.dynamic_records.iter().any(|record| {
+        record.qtype == *qtype
+            && onetdns_config::configured_name_key(&record.name).as_deref() == Some(&name[..])
+    })
+}
+
+fn stub_zone<'a>(cfg: &'a Config, name: &Name) -> Option<&'a StubZone> {
+    let zones = cfg.stub_zones.iter().filter_map(|zone| {
+        let suffix = Name::from_str(zone.suffix.trim()).ok()?;
+        let holds = name.ends_with_ignore_case(&suffix);
+        holds.then(|| (suffix.num_labels(), zone))
+    });
+    zones
+        .max_by_key(|(labels, _)| *labels)
+        .map(|(_, zone)| zone)
+}
+
+fn client_upstreams<'a>(cfg: &'a Config, client: &ClientInfo) -> Option<&'a [String]> {
+    let clients = cfg.routing_clients();
+    let ids = clients
+        .iter()
+        .map(|each| (each.ids.as_slice(), each.matched_ids()));
+    let upstreams = &clients[ClientIndex::new(ids).first(client)?].upstreams;
+    (!upstreams.is_empty()).then_some(upstreams)
 }
 
 #[cfg(test)]

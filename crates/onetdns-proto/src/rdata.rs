@@ -279,6 +279,21 @@ fn read_char_string(r: &mut Reader) -> Result<Vec<u8>, ProtoError> {
     Ok(r.bytes(n)?.to_vec())
 }
 
+type SvcbParams = Box<[(u16, Box<[u8]>)]>;
+
+fn read_svcb(r: &mut Reader) -> Result<(u16, Name, SvcbParams), ProtoError> {
+    let priority = r.u16()?;
+    let target = Name::parse_uncompressed(r)?;
+    let mut params = Vec::new();
+    while r.remaining() > 0 {
+        let key = r.u16()?;
+        let len = r.u16()? as usize;
+        params.push((key, Box::from(r.bytes(len)?)));
+    }
+    validate_svcb_params(priority, &params)?;
+    Ok((priority, target, params.into_boxed_slice()))
+}
+
 /// RFC 9460: keys strictly increase, 65535 is reserved, and AliasMode ignores parameters.
 fn validate_svcb_params(priority: u16, params: &[(u16, Box<[u8]>)]) -> Result<(), ProtoError> {
     if params.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
@@ -424,37 +439,28 @@ impl RData {
         }
     }
 
-    pub fn parse(rtype: RecordType, r: &mut Reader, rdlen: usize) -> Result<RData, ProtoError> {
-        Self::parse_with(rtype, r, rdlen, Name::parse)
+    /// Reads up to the reader's limit.
+    pub fn parse(rtype: RecordType, r: &mut Reader) -> Result<RData, ProtoError> {
+        Self::parse_with(rtype, r, Name::parse)
     }
 
     pub fn from_uncompressed_wire(rtype: RecordType, bytes: &[u8]) -> Result<RData, ProtoError> {
         let mut r = Reader::new(bytes);
-        let rdata = Self::parse_with(rtype, &mut r, bytes.len(), Name::parse_uncompressed)?;
+        let rdata = Self::parse_with(rtype, &mut r, Name::parse_uncompressed)?;
         if r.remaining() != 0 {
             return Err(ProtoError::Message("RDATA length does not match".into()));
         }
         Ok(rdata)
     }
 
-    #[expect(clippy::too_many_lines)]
     fn parse_with(
         rtype: RecordType,
         r: &mut Reader,
-        rdlen: usize,
         name: impl Fn(&mut Reader) -> Result<Name, ProtoError>,
     ) -> Result<RData, ProtoError> {
         Ok(match rtype {
-            RecordType::A => {
-                let b = r.bytes(4)?;
-                RData::A(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
-            }
-            RecordType::AAAA => {
-                let b = r.bytes(16)?;
-                let mut a = [0u8; 16];
-                a.copy_from_slice(b);
-                RData::Aaaa(Ipv6Addr::from(a))
-            }
+            RecordType::A => RData::A(Ipv4Addr::from(r.array::<4>()?)),
+            RecordType::AAAA => RData::Aaaa(Ipv6Addr::from(r.array::<16>()?)),
             RecordType::NS => RData::Ns(name(r)?),
             RecordType::CNAME => RData::Cname(name(r)?),
             RecordType::DNAME => RData::Dname(name(r)?),
@@ -464,11 +470,9 @@ impl RData {
                 exchange: name(r)?,
             },
             RecordType::TXT => {
-                let end = r.pos + rdlen;
                 let mut chunks = vec![];
-                while r.pos < end {
-                    let n = r.u8()? as usize;
-                    chunks.push(r.bytes(n)?.to_vec());
+                while r.remaining() > 0 {
+                    chunks.push(read_char_string(r)?);
                 }
                 RData::Txt(chunks)
             }
@@ -490,87 +494,55 @@ impl RData {
             RecordType::CAA => {
                 let flags = r.u8()?;
                 let tag_len = r.u8()? as usize;
-                let tag = Box::from(r.bytes(tag_len)?);
-                let vlen = rdlen.checked_sub(2 + tag_len).ok_or(ProtoError::Eof)?;
-                let value = Box::from(r.bytes(vlen)?);
-                RData::Caa { flags, tag, value }
-            }
-            RecordType::TLSA => {
-                let usage = r.u8()?;
-                let selector = r.u8()?;
-                let matching = r.u8()?;
-                let dlen = rdlen.checked_sub(3).ok_or(ProtoError::Eof)?;
-                RData::Tlsa {
-                    usage,
-                    selector,
-                    matching,
-                    data: r.bytes(dlen)?.to_vec(),
-                }
-            }
-            RecordType::SSHFP => {
-                let algorithm = r.u8()?;
-                let fp_type = r.u8()?;
-                let flen = rdlen.checked_sub(2).ok_or(ProtoError::Eof)?;
-                RData::Sshfp {
-                    algorithm,
-                    fp_type,
-                    fingerprint: r.bytes(flen)?.to_vec(),
-                }
-            }
-            RecordType::NAPTR => {
-                let order = r.u16()?;
-                let preference = r.u16()?;
-                let flags = read_char_string(r)?;
-                let services = read_char_string(r)?;
-                let regexp = read_char_string(r)?;
-                let replacement = name(r)?;
-                RData::Naptr(Box::new(Naptr {
-                    order,
-                    preference,
+                RData::Caa {
                     flags,
-                    services,
-                    regexp,
-                    replacement,
-                }))
+                    tag: Box::from(r.bytes(tag_len)?),
+                    value: Box::from(r.rest()),
+                }
             }
-            RecordType::URI => {
-                let priority = r.u16()?;
-                let weight = r.u16()?;
-                let tlen = rdlen.checked_sub(4).ok_or(ProtoError::Eof)?;
-                RData::Uri {
+            RecordType::TLSA => RData::Tlsa {
+                usage: r.u8()?,
+                selector: r.u8()?,
+                matching: r.u8()?,
+                data: r.rest().to_vec(),
+            },
+            RecordType::SSHFP => RData::Sshfp {
+                algorithm: r.u8()?,
+                fp_type: r.u8()?,
+                fingerprint: r.rest().to_vec(),
+            },
+            RecordType::NAPTR => RData::Naptr(Box::new(Naptr {
+                order: r.u16()?,
+                preference: r.u16()?,
+                flags: read_char_string(r)?,
+                services: read_char_string(r)?,
+                regexp: read_char_string(r)?,
+                replacement: name(r)?,
+            })),
+            RecordType::URI => RData::Uri {
+                priority: r.u16()?,
+                weight: r.u16()?,
+                target: r.rest().to_vec(),
+            },
+            RecordType::SVCB => {
+                let (priority, target, params) = read_svcb(r)?;
+                RData::Svcb {
                     priority,
-                    weight,
-                    target: r.bytes(tlen)?.to_vec(),
+                    target,
+                    params,
                 }
             }
-            RecordType::SVCB | RecordType::HTTPS => {
-                let end = r.pos + rdlen;
-                let priority = r.u16()?;
-                let target = Name::parse_uncompressed(r)?;
-                let mut params = Vec::new();
-                while r.pos < end {
-                    let key = r.u16()?;
-                    let plen = r.u16()? as usize;
-                    params.push((key, Box::from(r.bytes(plen)?)));
-                }
-                validate_svcb_params(priority, &params)?;
-                if rtype == RecordType::SVCB {
-                    RData::Svcb {
-                        priority,
-                        target,
-                        params: params.into_boxed_slice(),
-                    }
-                } else {
-                    RData::Https {
-                        priority,
-                        target,
-                        params: params.into_boxed_slice(),
-                    }
+            RecordType::HTTPS => {
+                let (priority, target, params) = read_svcb(r)?;
+                RData::Https {
+                    priority,
+                    target,
+                    params,
                 }
             }
-            other => match obsolete::expand(other, r, rdlen, name) {
+            other => match obsolete::expand(other, r, name) {
                 Some(expanded) => RData::Unknown(other.0, expanded?),
-                None => RData::Unknown(other.0, r.bytes(rdlen)?.to_vec()),
+                None => RData::Unknown(other.0, r.rest().to_vec()),
             },
         })
     }
@@ -656,7 +628,7 @@ impl Record {
         let parsed = if rdlen == 0 && empty_rdata_classes.contains(&class.0) {
             Ok(RData::Unknown(rtype.0, Vec::new()))
         } else {
-            RData::parse(rtype, r, rdlen)
+            RData::parse(rtype, r)
         };
         r.limit = previous_limit;
         let rdata = parsed?;

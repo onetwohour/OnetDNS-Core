@@ -208,7 +208,7 @@ pub(super) fn metrics_text(st: &AppState, out: &mut dyn Write) -> fmt::Result {
             "onetdns_queries_by_transport{{transport=\"{name}\"}} {count}"
         )?;
     }
-    (st.controls.metrics_extra)(out)
+    st.controls.metrics_extra(out)
 }
 
 #[cfg(test)]

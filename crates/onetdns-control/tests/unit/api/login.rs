@@ -7,11 +7,11 @@ use onetdns_core::SnapshotCell;
 use crate::api::audit::AuditLog;
 use crate::api::auth::{Auth, UserCred};
 use crate::api::caller::{ProxyPolicy, Route};
-use crate::api::controls::{Controls, FilterApply};
+use crate::api::controls::FilterApply;
 use crate::api::route::route;
 use crate::api::testing::{
     call, exchange, exchange_eventually, hash_eventually, login_eventually, proxied_policy,
-    test_state, TEST_REQUEST_BYTES,
+    test_state, Sample, TEST_REQUEST_BYTES,
 };
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -21,15 +21,15 @@ const TEST_SETUP_FILE: &str = "/etc/onetdns/setup-code.txt";
 fn state_without_accounts(
     user_create: Box<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
 ) -> AppState {
-    let base = test_state("adm", "ro");
-    let mut controls = Controls::noop();
-    controls.user_create = user_create;
     let auth = Auth::new(vec![], vec![]);
     auth.set_setup_code(TEST_SETUP_CODE, TEST_SETUP_FILE.to_string());
     AppState {
         auth: Arc::new(auth),
-        controls: Arc::new(controls),
-        ..base
+        controls: Arc::new(Sample {
+            user_create,
+            ..Sample::default()
+        }),
+        ..test_state("adm", "ro")
     }
 }
 
@@ -136,7 +136,7 @@ fn user_login_session_grants_role_and_logout_revokes() {
         },
         auth: Arc::new(auth),
         audit: AuditLog::new(100),
-        controls: Arc::new(Controls::noop()),
+        controls: Arc::new(Sample::default()),
         readiness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
         requests: Arc::new(Budget::new(TEST_REQUEST_BYTES)),

@@ -28,7 +28,7 @@ impl ServeShared {
         cfg: &Config,
         config_path: Option<&Path>,
         stats: onetdns_control::Stats,
-        controls: onetdns_control::Controls,
+        controls: Arc<dyn onetdns_control::Controls>,
         readiness: Arc<std::sync::atomic::AtomicBool>,
         proxy: Arc<SnapshotCell<onetdns_control::ProxyPolicy>>,
     ) -> BoxResult<AppState> {
@@ -49,7 +49,7 @@ impl ServeShared {
             stats,
             auth: Arc::new(auth),
             audit,
-            controls: Arc::new(controls),
+            controls,
             readiness,
             proxy,
             requests: onetdns_control::request_budget(),

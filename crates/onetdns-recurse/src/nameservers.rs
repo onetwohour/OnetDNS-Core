@@ -36,6 +36,12 @@ impl NsLookups {
     }
 }
 
+pub(crate) struct Glue {
+    pub(crate) addrs: Vec<SocketAddr>,
+    pub(crate) missing: Vec<Name>,
+    pub(crate) ttl: Option<u32>,
+}
+
 pub(crate) struct NsAddrEntry {
     addrs: Box<[IpAddr]>,
     pub(crate) lifetime: TtlLifetime,
@@ -62,12 +68,7 @@ impl DelegationEntry {
 
 impl Recursor {
     /// Glue out of bailiwick would let one delegation plant any address for any name.
-    pub(crate) fn glue_addrs(
-        &self,
-        resp: &Message,
-        ns_names: &[Name],
-        zone: &Name,
-    ) -> (Vec<SocketAddr>, Vec<Name>, Option<u32>) {
+    pub(crate) fn glue_addrs(&self, resp: &Message, ns_names: &[Name], zone: &Name) -> Glue {
         fn order(a: &Name, b: &Name) -> std::cmp::Ordering {
             let (a, b) = (a.as_uncompressed_wire(), b.as_uncompressed_wire());
             let folded = |name| <[u8]>::iter(name).map(u8::to_ascii_lowercase);
@@ -77,8 +78,8 @@ impl Recursor {
         let mut servers: Vec<_> = servers.map(|(at, name)| (name, at, false)).collect();
         servers.sort_by(|(a, ..), (b, ..)| order(a, b));
         servers.dedup_by(|(a, ..), (b, ..)| a.eq_ignore_case(b));
-        let mut out = Vec::new();
-        let mut min_ttl = None;
+        let mut addrs = Vec::new();
+        let mut ttl = None;
         for r in resp.additionals.iter().filter(|r| r.class == DnsClass::IN) {
             let ip = match &r.rdata {
                 RData::A(ip) => IpAddr::V4(*ip),
@@ -90,16 +91,20 @@ impl Recursor {
             }
             if let Ok(found) = servers.binary_search_by(|(name, ..)| order(name, &r.name)) {
                 servers[found].2 = true;
-                out.push(SocketAddr::new(ip, self.port));
-                min_ttl = min_optional_ttl(min_ttl, Some(r.ttl));
+                addrs.push(SocketAddr::new(ip, self.port));
+                ttl = min_optional_ttl(ttl, Some(r.ttl));
             }
         }
-        out.sort_unstable();
-        out.dedup();
+        addrs.sort_unstable();
+        addrs.dedup();
         servers.retain(|&(.., covered)| !covered);
         servers.sort_unstable_by_key(|&(_, at, _)| at);
         let missing = servers.into_iter().map(|(name, ..)| name.clone());
-        (out, missing.collect(), min_ttl)
+        Glue {
+            addrs,
+            missing: missing.collect(),
+            ttl,
+        }
     }
 
     fn ns_address_types(&self) -> impl Iterator<Item = RecordType> {

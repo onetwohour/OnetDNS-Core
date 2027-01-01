@@ -32,8 +32,8 @@ use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path}
 use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
 use crate::threads::ServiceCleanup;
 use crate::tls_material::install_upstream_tls_policy;
-use crate::transport::dnscrypt::{reconcile_dnscrypt, DnscryptIdentitySlot};
-use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots};
+use crate::transport::listeners::{ListenerSet, ListenerSlot};
+use crate::transport::{reconcile_listeners, spawn_tls_cert_watch, TlsSlots};
 use crate::zones::signing::rollover_restart;
 use crate::zones::{spawn_zone_watch, ZoneState};
 use crate::{
@@ -379,14 +379,12 @@ struct Generation {
 struct Slots {
     tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     forward: native::ForwardSlot,
-    listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
-    dnscrypt_identity: DnscryptIdentitySlot,
     dhcp: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
     native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     cache: Arc<cache::CacheSlot>,
     query_handler: Arc<std::sync::OnceLock<std::sync::Weak<native::NativeServer>>>,
-    listeners: Arc<std::sync::OnceLock<std::sync::Weak<ListenerSet>>>,
+    listeners: ListenerSlot,
     console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
 }
 
@@ -432,7 +430,7 @@ impl Generation {
         *shared.console.lock_recover() = Some(tui::Generation {
             cfg: runtime_cfg.clone(),
             ready: readiness.clone(),
-            listeners: slots.listener_reg.clone(),
+            listeners: slots.listeners.clone(),
             forward: slots.forward.clone(),
         });
         Self {
@@ -637,7 +635,7 @@ impl Generation {
         let control_proxy = Arc::new(SnapshotCell::from_pointee(control_proxy_policy(&self.cfg)));
         let hot_appliers = hot_apply::build(self.hot_apply_deps(parts, control_proxy.clone()));
         // Built without an address too, so adding one later only opens the listener.
-        let controls = control_api::build(self.control_deps(shared, parts, &hot_appliers));
+        let controls = Arc::new(self.control_deps(shared, parts, &hot_appliers));
         let state = shared.control_state(
             &self.cfg,
             self.config_path.as_deref(),
@@ -731,9 +729,8 @@ impl Generation {
             cache_slot: self.slots.cache.clone(),
             query_handler: self.slots.query_handler.clone(),
             forward_slot: self.slots.forward.clone(),
-            listener_reg: self.slots.listener_reg.clone(),
+            listeners: self.slots.listeners.clone(),
             tls_slot_handle: self.slots.tls.clone(),
-            dnscrypt_identity: self.slots.dnscrypt_identity.clone(),
             jobs: shared.jobs.clone(),
             service_threads: self.service_cleanup.tracker(),
             shutdown: self.shutdown.clone(),
@@ -803,12 +800,11 @@ impl Generation {
             hot_apply,
         } = control;
         let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
-        let _ = self.slots.listeners.set(Arc::downgrade(&listeners));
+        self.slots.listeners.set(&listeners);
         let listeners_restart = self.listeners_restart(&listeners, native_handler);
         let handover = handoff::Handoff {
             listeners: listeners.clone(),
             listeners_slot: self.restarts.listeners.clone(),
-            registry: self.slots.listener_reg.clone(),
             exclusive: self.exclusive,
             recorder: parts.recorder.clone(),
             stats: parts.stats.clone(),
@@ -863,13 +859,10 @@ impl Generation {
     ) -> RestartHook {
         let set = listeners.clone();
         let slots = self.slots.tls.clone();
-        let registry = self.slots.listener_reg.clone();
         let path = self.config_path.clone();
         let tracker = self.service_cleanup.tracker();
-        let identity = self.slots.dnscrypt_identity.clone();
         Arc::new(move |next: &Config| -> Result<(), String> {
-            reconcile_listeners(next, &set, &handler, &slots, &registry, path.as_deref())?;
-            reconcile_dnscrypt(next, &set, &handler, &path, &tracker, &registry, &identity)
+            reconcile_listeners(next, &set, &handler, &slots, path.as_deref(), &tracker)
         })
     }
 }

@@ -302,6 +302,12 @@ fn top_level(req: &Message) -> String {
     qname.rsplit('.').next().unwrap().to_owned()
 }
 
+fn cut_in_the_answer(req: &Message, server: &str) -> Message {
+    let mut m = nodata(req);
+    m.answers = glueless(req, "a", &[server]).authorities;
+    m
+}
+
 fn refused(req: &Message) -> Message {
     let mut m = base(req);
     m.header.rcode = ResponseCode::Refused.0;
@@ -434,9 +440,20 @@ fn a_zone_served_with_its_parent_needs_no_glue() {
         if req.questions[0].qtype == RecordType::A {
             return a_answer(req, TARGET);
         }
-        let mut m = nodata(req);
-        m.answers = glueless(req, "a", &["ns.a"]).authorities;
-        m
+        cut_in_the_answer(req, "ns.a")
     });
     assert_eq!(asked, (1, true));
+}
+
+#[test]
+fn a_zone_served_with_its_parent_but_named_elsewhere_has_its_server_looked_up() {
+    const PORT: u16 = 5498;
+    let leaf = Ipv4Addr::new(127, 0, 0, 254);
+    spawn_server(&leaf.to_string(), PORT, |req| a_answer(req, TARGET));
+    let asked = ask_www_a(PORT, 253, move |req| match asked(req).as_str() {
+        "a" => cut_in_the_answer(req, "ns.b"),
+        "b" => nodata(req),
+        _ => a_answer(req, leaf),
+    });
+    assert_eq!(asked, (2, true));
 }

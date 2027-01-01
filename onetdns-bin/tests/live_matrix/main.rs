@@ -14,7 +14,7 @@ mod server;
 mod values;
 
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -48,14 +48,12 @@ enum Mode {
     Random { seed: u64, rows: usize },
 }
 
-#[expect(clippy::too_many_lines)]
 fn run_matrix(mode: Mode) {
     let external = matches!(mode, Mode::External);
     let root = ScratchDir::new();
     let fixtures = Fixtures::create(&root);
     let secrets = Secrets::new();
-    let listed: Vec<usize> = params(external).iter().map(|p| p.values.len()).collect();
-    let (matrix, mut traffic_rng) = match mode {
+    let (matrix, traffic) = match mode {
         Mode::Random { seed, rows } => {
             eprintln!("live matrix: 무작위 시드 {seed} (ONETDNS_LIVE_SEED 로 다시 돌립니다)");
             (
@@ -66,160 +64,204 @@ fn run_matrix(mode: Mode) {
         _ => (plan(external, &fixtures.dir, &secrets), None),
     };
     print_plan(&matrix, external);
-    let only: Option<Vec<usize>> = std::env::var("ONETDNS_LIVE_ROW").ok().map(|rows| {
+    let trust_file = trust_file(&fixtures, external);
+    let stop = Arc::new(AtomicBool::new(false));
+    let upstream = UpstreamServer::start(&root, &fixtures, &trust_file, external);
+    let mut rows = Rows {
+        matrix: &matrix,
+        listed: params(external).iter().map(|p| p.values.len()).collect(),
+        env: Env {
+            upstream: &upstream,
+            secrets: &secrets,
+            socks: serve_socks(stop.clone()),
+        },
+        probe: Probe {
+            fixtures: &fixtures,
+            upstream: &upstream,
+            secrets: &secrets,
+            external,
+        },
+        root: &root,
+        trust_file: &trust_file,
+        traffic,
+        failed: Vec::new(),
+        noted: Vec::new(),
+    };
+    let only = std::env::var("ONETDNS_LIVE_ROW").ok();
+    let only: Option<Vec<usize>> = only.map(|rows| {
         rows.split(',')
             .filter_map(|row| row.trim().parse().ok())
             .collect()
     });
-
-    let trust_file = if external {
-        let found = Command::new("kdig").arg("-V").stdin(Stdio::null()).output();
-        assert!(
-            found.is_ok_and(|output| output.status.success()),
-            "외부 실행에는 kdig 가 필요합니다 (knot-dnsutils)"
-        );
-        external_trust_file(&fixtures)
-    } else {
-        fixtures.dir.join("upstream.pem")
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let upstream = UpstreamServer::start(&root, &fixtures, &trust_file, external);
-    let env = Env {
-        upstream: &upstream,
-        secrets: &secrets,
-        socks: serve_socks(stop.clone()),
-    };
-    let probe = Probe {
-        fixtures: &fixtures,
-        upstream: &upstream,
-        secrets: &secrets,
-        external,
-    };
-    let mut failures: Vec<String> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    for (index, row) in matrix.rows.iter().enumerate() {
-        if only.as_ref().is_some_and(|only| !only.contains(&index)) {
-            continue;
-        }
-        let dir = root.join(format!("row-{index:03}"));
-        fixtures.copy_to(&dir);
-        let config_path = dir.join("onetdns.toml");
-        let current = row_config(&matrix.params, row, &env, &dir);
-        std::fs::write(&config_path, &current.text).unwrap();
-        let mut server = Server::start(&config_path, &trust_file);
-        let started = Instant::now();
-        let upstream_log_start = upstream.server.log_lines();
-        let mut row_failures = Vec::new();
-        let mut row_notes = Vec::new();
-        let mut reloaded = None;
-        match server.wait_ready(&current.cfg) {
-            Err(error) => row_failures.push(format!("시작: {error}")),
-            Ok(_) => {
-                let probed = probe.run(&current, &dir);
-                match traffic_rng.as_mut() {
-                    Some(rng) => {
-                        row_notes.extend(probed);
-                        let traffic = random::traffic(&current.cfg, rng);
-                        eprintln!(
-                            "행 {index:03}: 무작위 질의 {} 개 중 {} 개 응답; {}",
-                            traffic.sent,
-                            traffic.answered,
-                            random::describe(&matrix.params, &listed, row)
-                        );
-                    }
-                    None => row_failures.extend(probed),
-                }
-                let next_index = (index + 1) % matrix.rows.len();
-                if let Some(port) = control_port(&current) {
-                    let next = row_config(&matrix.params, &matrix.rows[next_index], &env, &dir);
-                    std::fs::write(&config_path, &next.text).unwrap();
-                    reloaded = Some((next_index, next.text.clone()));
-                    match reload(&mut server, port, &secrets.token, &next) {
-                        Ok(()) => {
-                            let probed = probe.run(&next, &dir).into_iter().map(|failure| {
-                                format!("행 {next_index} 로 다시 읽은 뒤 {failure}")
-                            });
-                            if traffic_rng.is_some() {
-                                row_notes.extend(probed);
-                            } else {
-                                row_failures.extend(probed);
-                            }
-                        }
-                        Err(error) => {
-                            row_failures.push(format!("행 {next_index} 로 다시 읽기: {error}"))
-                        }
-                    }
-                }
-                if !server.running() {
-                    row_failures.push("검사가 끝나기 전에 서버가 끝났습니다".into());
-                }
-            }
-        }
-        if !row_failures.is_empty() {
-            server.settle_log();
-        }
-        row_failures.extend(
-            unexpected_lines(&server.log_text())
-                .into_iter()
-                .map(|line| format!("기록: {line:.400}")),
-        );
-        eprintln!(
-            "행 {index:03}: {} ({:.1}s)",
-            if row_failures.is_empty() {
-                "통과"
-            } else {
-                "실패"
-            },
-            started.elapsed().as_secs_f32()
-        );
-        // At once too, so a later panic does not lose them.
-        for failure in &row_failures {
-            eprintln!("  {failure}");
-        }
-        for note in &row_notes {
-            eprintln!("  탐침: {note}");
-        }
-        let reported = if row_failures.is_empty() {
-            &row_notes
-        } else {
-            &row_failures
-        };
-        if !reported.is_empty() {
-            let report = row_report(
-                index,
-                &dir,
-                reported,
-                &current.text,
-                reloaded,
-                &server.log_text(),
-                &upstream.server.log_after(upstream_log_start, 40),
-            );
-            if row_failures.is_empty() {
-                notes.push(report);
-            } else {
-                failures.push(report);
-            }
+    for index in 0..matrix.rows.len() {
+        if only.as_ref().is_none_or(|only| only.contains(&index)) {
+            rows.run(index);
         }
     }
     stop.store(true, Ordering::Relaxed);
-    if !notes.is_empty() {
-        eprintln!(
-            "탐침이 기대와 다르게 받은 무작위 행 {} 개:\n\n{}",
-            notes.len(),
-            notes.join("\n\n")
-        );
-    }
-    assert!(
-        failures.is_empty(),
-        "실패한 행 {} 개\n\n{}",
-        failures.len(),
-        failures.join("\n\n")
-    );
+    rows.report();
     drop(upstream);
     // The supervisor's worker may hold its files a moment after the supervisor is gone.
     let deadline = Instant::now() + Duration::from_secs(10);
     while root.exists() && std::fs::remove_dir_all(&root).is_err() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn trust_file(fixtures: &Fixtures, external: bool) -> PathBuf {
+    if !external {
+        return fixtures.dir.join("upstream.pem");
+    }
+    let found = Command::new("kdig").arg("-V").stdin(Stdio::null()).output();
+    assert!(
+        found.is_ok_and(|output| output.status.success()),
+        "외부 실행에는 kdig 가 필요합니다 (knot-dnsutils)"
+    );
+    external_trust_file(fixtures)
+}
+
+struct Rows<'a> {
+    matrix: &'a Matrix,
+    listed: Vec<usize>,
+    env: Env<'a>,
+    probe: Probe<'a>,
+    root: &'a Path,
+    trust_file: &'a Path,
+    traffic: Option<onetdns_core::fuzz::Rng>,
+    failed: Vec<String>,
+    noted: Vec<String>,
+}
+
+#[derive(Default)]
+struct Found {
+    failures: Vec<String>,
+    notes: Vec<String>,
+    reloaded: Option<(usize, String)>,
+}
+
+impl Rows<'_> {
+    fn config(&self, index: usize, dir: &Path) -> RowConfig {
+        let row = &self.matrix.rows[index];
+        let config = row_config(&self.matrix.params, row, &self.env, dir);
+        std::fs::write(dir.join("onetdns.toml"), &config.text).unwrap();
+        config
+    }
+
+    fn run(&mut self, index: usize) {
+        let dir = self.root.join(format!("row-{index:03}"));
+        self.probe.fixtures.copy_to(&dir);
+        let current = self.config(index, &dir);
+        let mut server = Server::start(&dir.join("onetdns.toml"), self.trust_file);
+        let started = Instant::now();
+        let upstream = &self.env.upstream.server;
+        let upstream_log_start = upstream.log_lines();
+        let mut found = Found::default();
+        match server.wait_ready(&current.cfg) {
+            Err(error) => found.failures.push(format!("시작: {error}")),
+            Ok(_) => self.check(index, &current, &dir, &mut server, &mut found),
+        }
+        if !found.failures.is_empty() {
+            server.settle_log();
+        }
+        let log = server.log_text();
+        let unexpected = unexpected_lines(&log).into_iter();
+        found
+            .failures
+            .extend(unexpected.map(|line| format!("기록: {line:.400}")));
+        let passed = found.failures.is_empty();
+        eprintln!(
+            "행 {index:03}: {} ({:.1}s)",
+            if passed { "통과" } else { "실패" },
+            started.elapsed().as_secs_f32()
+        );
+        // At once too, so a later panic does not lose them.
+        for failure in &found.failures {
+            eprintln!("  {failure}");
+        }
+        for note in &found.notes {
+            eprintln!("  탐침: {note}");
+        }
+        let (findings, reports) = if passed {
+            (&found.notes, &mut self.noted)
+        } else {
+            (&found.failures, &mut self.failed)
+        };
+        if !findings.is_empty() {
+            reports.push(row_report(
+                index,
+                &dir,
+                findings,
+                &current.text,
+                found.reloaded,
+                &log,
+                &upstream.log_after(upstream_log_start, 40),
+            ));
+        }
+    }
+
+    fn check(
+        &mut self,
+        index: usize,
+        current: &RowConfig,
+        dir: &Path,
+        server: &mut Server,
+        found: &mut Found,
+    ) {
+        self.probe(current, dir, "", found);
+        if let Some(rng) = &mut self.traffic {
+            let traffic = random::traffic(&current.cfg, rng);
+            let row = &self.matrix.rows[index];
+            eprintln!(
+                "행 {index:03}: 무작위 질의 {} 개 중 {} 개 응답; {}",
+                traffic.sent,
+                traffic.answered,
+                random::describe(&self.matrix.params, &self.listed, row)
+            );
+        }
+        if let Some(port) = control_port(current) {
+            let next_index = (index + 1) % self.matrix.rows.len();
+            let next = self.config(next_index, dir);
+            found.reloaded = Some((next_index, next.text.clone()));
+            match reload(server, port, &self.env.secrets.token, &next) {
+                Ok(()) => {
+                    let after = format!("행 {next_index} 로 다시 읽은 뒤 ");
+                    self.probe(&next, dir, &after, found);
+                }
+                Err(error) => {
+                    let failure = format!("행 {next_index} 로 다시 읽기: {error}");
+                    found.failures.push(failure);
+                }
+            }
+        }
+        if !server.running() {
+            let failure = "검사가 끝나기 전에 서버가 끝났습니다";
+            found.failures.push(failure.into());
+        }
+    }
+
+    fn probe(&self, config: &RowConfig, dir: &Path, when: &str, found: &mut Found) {
+        let findings = match self.traffic {
+            Some(_) => &mut found.notes,
+            None => &mut found.failures,
+        };
+        let probed = self.probe.run(config, dir).into_iter();
+        findings.extend(probed.map(|failure| format!("{when}{failure}")));
+    }
+
+    fn report(self) {
+        if !self.noted.is_empty() {
+            eprintln!(
+                "탐침이 기대와 다르게 받은 무작위 행 {} 개:\n\n{}",
+                self.noted.len(),
+                self.noted.join("\n\n")
+            );
+        }
+        assert!(
+            self.failed.is_empty(),
+            "실패한 행 {} 개\n\n{}",
+            self.failed.len(),
+            self.failed.join("\n\n")
+        );
     }
 }
 

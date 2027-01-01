@@ -270,195 +270,56 @@ fn rcode_str_labels() {
     assert_eq!(rcode_str(ResponseCode(4095)), "UNKNOWN(4095)");
 }
 
-#[test]
-#[expect(clippy::too_many_lines)]
-fn axfr_tsig_signed_roundtrip_and_required_mode() {
+fn tsig_key(name: &str) -> tsig::TsigKey {
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    tsig::TsigKey::new(ApName::from_str(name).unwrap(), secret).unwrap()
+}
+
+fn transfer_server(required: bool) -> (NativeServer, tsig::TsigKey) {
     let zone_text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n";
     let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
-    let zs = onetdns_authority::ZoneStore::from_iter([zone]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
-    let key = tsig::TsigKey::new(
-        ApName::from_str("xfer-key").unwrap(),
-        b"0123456789abcdef0123456789abcdef".to_vec(),
-    )
-    .unwrap();
-    let srv = server("")
-        .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
-        .with_tsig(vec![key.clone()], true);
-    let tcp = RequestCtx {
+    let zones = onetdns_authority::ZoneStore::from_iter([zone]);
+    let key = tsig_key("xfer-key");
+    let server = server("")
+        .with_xfr(
+            Arc::new(SnapshotCell::new(Arc::new(zones))),
+            vec!["127.0.0.0/8".parse().unwrap()],
+        )
+        .with_tsig(vec![key.clone()], required);
+    (server, key)
+}
+
+fn transfer(rtype: ApRt) -> Message {
+    Message::query(8, ApName::from_str("example.com").unwrap(), rtype)
+}
+
+fn signed(mut request: Message, key: &tsig::TsigKey, at: u64) -> (Message, Vec<u8>) {
+    let mac = tsig::sign_message(&mut request, key, at, None).unwrap();
+    (request, mac)
+}
+
+fn handled(server: &NativeServer, request: &Message, transport: RtTransport) -> Message {
+    let raw = request.try_encode().unwrap();
+    let ctx = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
+        transport,
+        raw: Some(&raw),
         auth_identity: None,
     };
+    server.handle(request, &ctx).unwrap()
+}
 
-    let unsigned = Message::query(7, ApName::from_str("example.com").unwrap(), ApRt(252));
-    let resp = srv.handle(&unsigned, &tcp).unwrap();
-    assert_eq!(resp.header.rcode, ResponseCode::Refused.0, "비서명 거부");
+const AXFR: ApRt = ApRt(252);
+const IXFR: ApRt = ApRt(251);
+const NOTAUTH: u16 = 9;
 
-    let mut signed = Message::query(8, ApName::from_str("example.com").unwrap(), ApRt(252));
-    let req_mac = tsig::sign_message(&mut signed, &key, onetdns_core::unix_now(), None).unwrap();
-    let signed_wire = signed.try_encode().unwrap();
-    let tcp_raw = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: Some(signed_wire.as_slice()),
-        auth_identity: None,
-    };
-    let resp = srv.handle(&signed, &tcp_raw).unwrap();
-    assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
-    assert!(
-        resp.answers.iter().any(|r| r.rtype == RecordType::SOA),
-        "SOA 포함"
-    );
-    tsig::verify_message(&resp, &key, onetdns_core::unix_now(), Some(&req_mac))
-        .expect("응답 TSIG 검증");
-
-    let mut ordinary = q("ordinary.example");
-    let ordinary_mac =
-        tsig::sign_message(&mut ordinary, &key, onetdns_core::unix_now(), None).unwrap();
-    let ordinary_wire = ordinary.try_encode().unwrap();
-    let ordinary_ctx = RequestCtx {
-        raw: Some(&ordinary_wire),
-        ..tcp_raw
-    };
-    let ordinary_resp = srv.handle(&ordinary, &ordinary_ctx).unwrap();
-    tsig::verify_message(
-        &ordinary_resp,
-        &key,
-        onetdns_core::unix_now(),
-        Some(&ordinary_mac),
-    )
-    .expect("일반 DNS 응답도 요청 TSIG에 연쇄 서명");
-
-    let bad = tsig::TsigKey::new(key.name.clone(), b"wrong-wrong-wrong!".to_vec()).unwrap();
-    let mut forged = Message::query(9, ApName::from_str("example.com").unwrap(), ApRt(252));
-    tsig::sign_message(&mut forged, &bad, onetdns_core::unix_now(), None).unwrap();
-    let forged_wire = forged.try_encode().unwrap();
-    let forged_ctx = RequestCtx {
-        raw: Some(&forged_wire),
-        ..tcp.clone()
-    };
-    let resp = srv.handle(&forged, &forged_ctx).unwrap();
-    assert_eq!(resp.header.rcode, 9, "BADSIG → NOTAUTH");
-    assert_eq!(
-        resp.additionals.last().map(|record| record.rtype),
-        Some(ApRt(250)),
-        "BADSIG 응답은 빈 MAC의 TSIG 오류 레코드를 포함해야 합니다"
-    );
-    let error = tsig::response_data(&resp).expect("BADSIG TSIG");
-    assert_eq!(error.error(), tsig::TSIG_ERROR_BADSIG);
-    assert!(error.mac().is_empty(), "BADSIG 오류는 서명하면 안 됩니다");
-    assert!(error.other().is_empty());
-
-    let unknown = tsig::TsigKey::new(
-        ApName::from_str("unknown-key").unwrap(),
-        b"0123456789abcdef0123456789abcdef".to_vec(),
-    )
-    .unwrap();
-    let mut unknown_request =
-        Message::query(10, ApName::from_str("example.com").unwrap(), ApRt(252));
-    tsig::sign_message(
-        &mut unknown_request,
-        &unknown,
-        onetdns_core::unix_now(),
-        None,
-    )
-    .unwrap();
-    let unknown_wire = unknown_request.try_encode().unwrap();
-    let unknown_ctx = RequestCtx {
-        raw: Some(&unknown_wire),
-        ..tcp.clone()
-    };
-    let resp = srv.handle(&unknown_request, &unknown_ctx).unwrap();
-    assert_eq!(resp.header.rcode, 9, "BADKEY → NOTAUTH");
-    assert_eq!(
-        resp.additionals.last().map(|record| record.rtype),
-        Some(ApRt(250)),
-        "BADKEY 응답은 빈 MAC의 TSIG 오류 레코드를 포함해야 합니다"
-    );
-    let error = tsig::response_data(&resp).expect("BADKEY TSIG");
-    assert_eq!(error.error(), tsig::TSIG_ERROR_BADKEY);
-    assert_eq!(error.key_name(), &unknown.name);
-    assert!(error.mac().is_empty(), "BADKEY 오류는 서명하면 안 됩니다");
-    assert!(error.other().is_empty());
-
-    let mut unsupported = Message::query(11, ApName::from_str("example.com").unwrap(), ApRt(252));
-    tsig::sign_message(&mut unsupported, &key, onetdns_core::unix_now(), None).unwrap();
-    let raw = match &mut unsupported.additionals.last_mut().unwrap().rdata {
-        ApRData::Unknown(250, raw) => raw,
-        _ => panic!("TSIG RDATA가 아닙니다"),
-    };
-    let algorithm = raw
-        .windows(b"hmac-sha256".len())
-        .position(|window| window == b"hmac-sha256")
-        .expect("알고리즘 이름");
-    raw[algorithm..algorithm + b"hmac-sha512".len()].copy_from_slice(b"hmac-sha512");
-    let unsupported_wire = unsupported.try_encode().unwrap();
-    let unsupported_ctx = RequestCtx {
-        raw: Some(&unsupported_wire),
-        ..tcp.clone()
-    };
-    let resp = srv.handle(&unsupported, &unsupported_ctx).unwrap();
-    let error = tsig::response_data(&resp).expect("unsupported algorithm BADKEY TSIG");
-    assert_eq!(error.error(), tsig::TSIG_ERROR_BADKEY);
-    assert_eq!(error.algorithm().to_ascii_lower(), "hmac-sha512");
-    assert!(error.mac().is_empty());
-
-    let client_time = onetdns_core::unix_now().saturating_sub(301);
-    let mut expired = Message::query(12, ApName::from_str("example.com").unwrap(), ApRt(252));
-    let expired_mac = tsig::sign_message(&mut expired, &key, client_time, None).unwrap();
-    let expired_wire = expired.try_encode().unwrap();
-    let expired_ctx = RequestCtx {
-        raw: Some(&expired_wire),
-        ..tcp.clone()
-    };
-    let resp = srv.handle(&expired, &expired_ctx).unwrap();
-    assert_eq!(resp.header.rcode, 9, "BADTIME → NOTAUTH");
-    assert_eq!(
-        resp.additionals.last().map(|record| record.rtype),
-        Some(ApRt(250)),
-        "BADTIME 응답은 서명된 TSIG 오류 레코드를 포함해야 합니다"
-    );
-    let error = tsig::response_data(&resp).expect("BADTIME TSIG");
-    assert_eq!(error.error(), tsig::TSIG_ERROR_BADTIME);
-    assert_eq!(error.time_signed(), client_time);
-    assert_eq!(error.fudge(), 300);
-    assert_eq!(error.other().len(), 6);
-    assert_eq!(error.mac().len(), 32, "BADTIME 오류는 서명해야 합니다");
-    let server_time = error
-        .other()
-        .iter()
-        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
-    assert!(onetdns_core::unix_now().abs_diff(server_time) <= 1);
-    assert_eq!(
-        tsig::verify_message(&resp, &key, client_time, Some(&expired_mac)).unwrap_err(),
-        tsig::TsigError::BadTime {
-            peer: server_time,
-            local: client_time
-        },
-        "MAC 이 맞는 BADTIME 응답은 서버의 시각을 알립니다"
-    );
-
-    let stale_bad = tsig::TsigKey::new(key.name.clone(), b"wrong-wrong-wrong!".to_vec()).unwrap();
-    let mut stale_forged = Message::query(13, ApName::from_str("example.com").unwrap(), ApRt(252));
-    tsig::sign_message(&mut stale_forged, &stale_bad, client_time, None).unwrap();
-    let stale_forged_wire = stale_forged.try_encode().unwrap();
-    let stale_forged_ctx = RequestCtx {
-        raw: Some(&stale_forged_wire),
-        ..tcp.clone()
-    };
-    let resp = srv.handle(&stale_forged, &stale_forged_ctx).unwrap();
-    let error = tsig::response_data(&resp).expect("stale BADSIG TSIG");
-    assert_eq!(
-        error.error(),
-        tsig::TSIG_ERROR_BADSIG,
-        "시간보다 MAC을 먼저 검증해야 합니다"
-    );
-    assert!(error.mac().is_empty());
-
-    let mut unsigned_ixfr = Message::query(14, ApName::from_str("example.com").unwrap(), ApRt(251));
-    unsigned_ixfr.authorities.push(ApRecord {
+#[test]
+fn a_required_tsig_refuses_unsigned_transfers() {
+    let (srv, _) = transfer_server(true);
+    let axfr = handled(&srv, &transfer(AXFR), RtTransport::Do53Tcp);
+    assert_eq!(axfr.header.rcode, ResponseCode::Refused.0);
+    let mut ixfr = transfer(IXFR);
+    ixfr.authorities.push(ApRecord {
         name: ApName::from_str("example.com").unwrap(),
         rtype: ApRt::SOA,
         class: DnsClass::IN,
@@ -473,35 +334,116 @@ fn axfr_tsig_signed_roundtrip_and_required_mode() {
             minimum: 60,
         }),
     });
-    let udp = RequestCtx {
-        transport: RtTransport::Do53Udp,
-        ..tcp
-    };
-    let resp = srv.handle(&unsigned_ixfr, &udp).unwrap();
+    let ixfr = handled(&srv, &ixfr, RtTransport::Do53Udp);
     assert_eq!(
-        resp.header.rcode,
+        ixfr.header.rcode,
         ResponseCode::Refused.0,
         "UDP IXFR도 필수 TSIG를 우회할 수 없습니다"
     );
 }
 
 #[test]
-fn malformed_tsig_layout_cannot_fall_back_to_unsigned_axfr() {
-    let zone_text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n";
-    let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
-    let zones = onetdns_authority::ZoneStore::from_iter([zone]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let key = tsig::TsigKey::new(
-        ApName::from_str("xfer-key").unwrap(),
-        b"0123456789abcdef0123456789abcdef".to_vec(),
-    )
-    .unwrap();
-    let srv = server("")
-        .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
-        .with_tsig(vec![key.clone()], false);
+fn every_answer_to_a_signed_request_is_signed() {
+    let (srv, key) = transfer_server(true);
+    for request in [transfer(AXFR), q("ordinary.example")] {
+        let now = onetdns_core::unix_now();
+        let (request, mac) = signed(request, &key, now);
+        let answer = handled(&srv, &request, RtTransport::Do53Tcp);
+        assert_eq!(answer.header.rcode, ResponseCode::NoError.0);
+        let transferred = answer.answers.iter().any(|r| r.rtype == RecordType::SOA);
+        assert_eq!(transferred, request.questions[0].qtype == AXFR);
+        tsig::verify_message(&answer, &key, now, Some(&mac)).expect("응답 TSIG 검증");
+    }
+}
 
-    let mut request = Message::query(8, ApName::from_str("example.com").unwrap(), ApRt(252));
-    tsig::sign_message(&mut request, &key, onetdns_core::unix_now(), None).unwrap();
+#[test]
+fn a_rejected_tsig_tells_why_without_a_signature() {
+    let (srv, key) = transfer_server(true);
+    let now = onetdns_core::unix_now();
+    let forged = tsig::TsigKey::new(key.name.clone(), b"wrong-wrong-wrong!".to_vec()).unwrap();
+    let mut unsupported = signed(transfer(AXFR), &key, now).0;
+    let ApRData::Unknown(250, raw) = &mut unsupported.additionals.last_mut().unwrap().rdata else {
+        panic!("TSIG RDATA가 아닙니다");
+    };
+    let algorithm = raw
+        .windows(b"hmac-sha256".len())
+        .position(|window| window == b"hmac-sha256")
+        .expect("알고리즘 이름");
+    raw[algorithm..algorithm + b"hmac-sha512".len()].copy_from_slice(b"hmac-sha512");
+    let by = |key: &tsig::TsigKey, at| signed(transfer(AXFR), key, at).0;
+    for (request, code, key_name, algorithm) in [
+        (
+            by(&forged, now),
+            tsig::TSIG_ERROR_BADSIG,
+            "xfer-key",
+            "hmac-sha256",
+        ),
+        (
+            by(&forged, now - 301),
+            tsig::TSIG_ERROR_BADSIG,
+            "xfer-key",
+            "hmac-sha256",
+        ),
+        (
+            by(&tsig_key("unknown-key"), now),
+            tsig::TSIG_ERROR_BADKEY,
+            "unknown-key",
+            "hmac-sha256",
+        ),
+        (
+            unsupported,
+            tsig::TSIG_ERROR_BADKEY,
+            "xfer-key",
+            "hmac-sha512",
+        ),
+    ] {
+        let answer = handled(&srv, &request, RtTransport::Do53Tcp);
+        assert_eq!(answer.header.rcode, NOTAUTH);
+        let last = answer.additionals.last().map(|record| record.rtype);
+        assert_eq!(last, Some(ApRt(250)), "오류를 알릴 TSIG 레코드가 없습니다");
+        let error = tsig::response_data(&answer).unwrap();
+        assert_eq!(error.error(), code);
+        assert_eq!(error.key_name().to_ascii_lower(), key_name);
+        assert_eq!(error.algorithm().to_ascii_lower(), algorithm);
+        assert!(error.mac().is_empty(), "확인하지 못한 키로 서명했습니다");
+        assert!(error.other().is_empty());
+    }
+}
+
+#[test]
+fn a_tsig_from_another_time_is_told_this_servers_clock() {
+    let (srv, key) = transfer_server(true);
+    let client_time = onetdns_core::unix_now().saturating_sub(301);
+    let (expired, mac) = signed(transfer(AXFR), &key, client_time);
+    let resp = handled(&srv, &expired, RtTransport::Do53Tcp);
+    assert_eq!(resp.header.rcode, NOTAUTH);
+    let last = resp.additionals.last().map(|record| record.rtype);
+    assert_eq!(last, Some(ApRt(250)));
+    let error = tsig::response_data(&resp).expect("BADTIME TSIG");
+    assert_eq!(error.error(), tsig::TSIG_ERROR_BADTIME);
+    assert_eq!(error.time_signed(), client_time);
+    assert_eq!(error.fudge(), 300);
+    assert_eq!(error.other().len(), 6);
+    assert_eq!(error.mac().len(), 32, "BADTIME 오류는 서명해야 합니다");
+    let server_time = error
+        .other()
+        .iter()
+        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+    assert!(onetdns_core::unix_now().abs_diff(server_time) <= 1);
+    assert_eq!(
+        tsig::verify_message(&resp, &key, client_time, Some(&mac)).unwrap_err(),
+        tsig::TsigError::BadTime {
+            peer: server_time,
+            local: client_time
+        },
+        "MAC 이 맞는 BADTIME 응답은 서버의 시각을 알립니다"
+    );
+}
+
+#[test]
+fn malformed_tsig_layout_cannot_fall_back_to_unsigned_axfr() {
+    let (srv, key) = transfer_server(false);
+    let (mut request, _) = signed(transfer(AXFR), &key, onetdns_core::unix_now());
     request.additionals.push(ApRecord {
         name: ApName::from_str("padding.example.com").unwrap(),
         rtype: ApRt(65_000),
@@ -509,15 +451,7 @@ fn malformed_tsig_layout_cannot_fall_back_to_unsigned_axfr() {
         ttl: 0,
         rdata: ApRData::Unknown(65_000, Vec::new()),
     });
-    let raw = request.try_encode().unwrap();
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: Some(&raw),
-        auth_identity: None,
-    };
-
-    let response = srv.handle(&request, &tcp).unwrap();
+    let response = handled(&srv, &request, RtTransport::Do53Tcp);
     assert_eq!(
         response.header.rcode,
         ResponseCode::FormErr.0,
@@ -528,11 +462,7 @@ fn malformed_tsig_layout_cannot_fall_back_to_unsigned_axfr() {
 #[test]
 fn axfr_multi_envelope_tsig_chain_verifies() {
     let store = big_zone_store(2000);
-    let key = tsig::TsigKey::new(
-        ApName::from_str("xfer-key").unwrap(),
-        b"0123456789abcdef0123456789abcdef".to_vec(),
-    )
-    .unwrap();
+    let key = tsig_key("xfer-key");
     let srv = server("")
         .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
         .with_tsig(vec![key.clone()], true);

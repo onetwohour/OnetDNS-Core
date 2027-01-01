@@ -147,11 +147,14 @@ impl Connection {
         }
     }
 
-    /// A peer may update keys only after the handshake completes.
+    /// RFC 9001: not before the handshake completes, or an ACK retires the Handshake keys early.
     pub(super) fn unprotect_one_rtt<'a>(
         &mut self,
         pkt: &'a mut [u8],
     ) -> Result<Option<(packet::ShortPacket<'a>, bool)>, QuicError> {
+        if !self.handshake_complete {
+            return Ok(None);
+        }
         let app = &self.spaces.app;
         let (Some(keys), Some(update)) = (&app.recv_keys, &self.key_update) else {
             return Ok(None);
@@ -165,10 +168,7 @@ impl Connection {
             self.local_cid.len(),
             largest,
         ) {
-            // After opening, so the time taken does not tell whether the bit was flipped.
-            Ok((packet, next_phase)) => {
-                Ok((self.handshake_complete || !next_phase).then_some((packet, next_phase)))
-            }
+            Ok(opened) => Ok(Some(opened)),
             Err(error) => self.note_unopened(error).map(|()| None),
         }
     }

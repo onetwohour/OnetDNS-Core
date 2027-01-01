@@ -6,7 +6,9 @@ use onetdns_core::test_sockets::deadline_connect;
 use onetdns_core::SecretString;
 use onetdns_runtime::stream::TestQueries;
 
-use crate::api::testing::{exchange, masked_frame, serve, test_state, NoQueries, Served};
+use crate::api::testing::{
+    exchange, masked_frame, serve, state_over, test_state, NoQueries, Sample, Served,
+};
 use crate::api::websocket::{CLOSE, CLOSE_PROTOCOL_ERROR, PING, PONG, TEXT};
 use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
 
@@ -333,8 +335,10 @@ fn the_publisher_hears_of_each_message_that_has_left() {
 
 #[test]
 fn dashboards_hear_that_their_publisher_failed() {
-    let mut st = test_state("adm", "ro");
-    Arc::get_mut(&mut st.controls).unwrap().jobs_list = Box::new(|| panic!("시험이 낸 패닉"));
+    let st = state_over(Sample {
+        jobs_list: Box::new(|| panic!("시험이 낸 패닉")),
+        ..Sample::default()
+    });
     let served = serve(&st);
     let mut ws = open_dashboard(served.listener.addr(), "onetdns.v1");
     assert_eq!(closing_code(&mut ws), CLOSE_INTERNAL_ERROR);
@@ -442,16 +446,16 @@ fn every_bin_of_the_graph_goes_out_once_it_is_whole() {
 
 #[test]
 fn a_topic_is_made_once_a_period() {
-    let mut st = test_state("adm", "ro");
     let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = made.clone();
-    Arc::get_mut(&mut st.controls).unwrap().jobs_list = Box::new(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-        "[]".to_string()
+    let st = state_over(Sample {
+        jobs_list: Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            "[]".to_string()
+        }),
+        ..Sample::default()
     });
-    let mut topic = Topic::new("jobs", 2, |st, out| {
-        out.write_str(&(st.controls.jobs_list)())
-    });
+    let mut topic = Topic::new("jobs", 2, |st, out| out.write_str(&st.controls.jobs_list()));
     for (now_sec, times) in [(10, 1), (10, 1), (11, 1), (12, 2), (15, 3), (9, 4)] {
         topic.renew(&st, now_sec);
         assert_eq!(made.load(Ordering::Relaxed), times, "{now_sec}초");

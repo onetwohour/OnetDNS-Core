@@ -2,9 +2,10 @@ use super::*;
 use crate::tls_material::{
     acme_issue, inspect_chain, load_identity, tls_configure, AcmeFiles, AcmeRequest, TlsSource,
 };
+use onetdns_control::controls::Tls;
 
-impl ControlDeps {
-    pub(super) fn tls_status(&self) -> String {
+impl Tls for ControlDeps {
+    fn tls_status(&self) -> String {
         let current = self.runtime_cfg.load();
         let (cert, key) = (&current.tls_cert, &current.tls_key);
         let listen_doh = current.listen_doh.len();
@@ -21,7 +22,7 @@ impl ControlDeps {
     }
 
     /// Does not check trust or names.
-    pub(super) fn tls_validate(&self) -> Result<String, String> {
+    fn tls_validate(&self) -> Result<String, String> {
         let served = self
             .tls_slot_handle
             .lock_recover()
@@ -69,7 +70,7 @@ impl ControlDeps {
         ))
     }
 
-    pub(super) fn tls_configure(&self, body: &str) -> Result<String, String> {
+    fn tls_configure(&self, body: &str) -> Result<String, String> {
         let current = self.runtime_cfg.load();
         tls_configure(
             body,
@@ -81,7 +82,7 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn tls_revocation_check(&self, body: &str) -> Result<String, String> {
+    fn tls_revocation_check(&self, body: &str) -> Result<String, String> {
         let j = onetdns_core::json::parse(body)
             .map_err(|e| format!("Could not parse the JSON request body: {e}"))?;
         let pem = j
@@ -92,7 +93,7 @@ impl ControlDeps {
     }
 
     /// Reads the live config, as the ACME settings may have changed since startup.
-    pub(super) fn acme_issue(&self, body: &str) -> Result<String, String> {
+    fn acme_issue(&self, body: &str) -> Result<String, String> {
         let request = AcmeRequest::parse(body, &self.runtime_cfg.load())?;
         if !request.recorded_in(&self.runtime_cfg.load()) {
             self.edit_config(|text| request.record(text))?;

@@ -32,7 +32,7 @@ fn non_in_records_cannot_drive_answers_referrals_or_glue() {
     assert!(referral_zone(&response, &qname).is_none());
 
     let rec = Recursor::new(vec![], Duration::from_secs(1));
-    assert!(rec.glue_addrs(&response, &[ns], &zone).0.is_empty());
+    assert!(rec.glue_addrs(&response, &[ns], &zone).addrs.is_empty());
 }
 
 #[test]
@@ -152,6 +152,41 @@ fn a_negative_answer_from_a_hidden_child_is_usable() {
     }
 }
 
+fn signed_by(zone: &str) -> Record {
+    let signer = Name::from_str(zone).unwrap();
+    let signature = onetdns_dnssec::Rrsig {
+        type_covered: 0,
+        algorithm: 0,
+        labels: 0,
+        original_ttl: 0,
+        expiration: 0,
+        inception: 0,
+        key_tag: 0,
+        signer: signer.clone(),
+        signature: vec![0],
+    };
+    let rdata = RData::Unknown(RecordType::RRSIG.0, signature.rdata_bytes());
+    Record::new(signer, 300, rdata)
+}
+
+#[test]
+fn only_a_signature_names_the_zone_that_signed() {
+    let zone = Name::from_str("parent.test").unwrap();
+    let qname = Name::from_str("l.parent.test").unwrap();
+    let mut resp = Message::query(1, qname.clone(), RecordType::A);
+    resp.header.response = true;
+    resp.header.authoritative = true;
+    let signature = signed_by("l.parent.test");
+    let RData::Unknown(_, rdata) = signature.rdata.clone() else {
+        unreachable!();
+    };
+    let other = Record::new(qname.clone(), 300, RData::Unknown(65_280, rdata));
+    for (record, cut) in [(signature, Some(qname.clone())), (other, None)] {
+        resp.answers = vec![record];
+        assert_eq!(hidden_zone_cut(&resp, &qname, &zone), cut);
+    }
+}
+
 #[test]
 fn bare_authoritative_nodata_is_terminal_and_usable() {
     let qname = Name::from_str("host.gslb.test").unwrap();
@@ -262,8 +297,7 @@ fn out_of_bailiwick_dname_is_stripped() {
 #[test]
 fn unrelated_positive_answer_is_not_terminal() {
     const PORT: u16 = 5396;
-    let root_ip = Ipv4Addr::new(127, 0, 0, 60);
-    spawn_server("127.0.0.60", PORT, move |req| {
+    let root = spawn_server("127.0.0.60", PORT, move |req| {
         let mut response = base(req);
         response.header.authoritative = true;
         response.answers.push(Record::new(
@@ -271,17 +305,23 @@ fn unrelated_positive_answer_is_not_terminal() {
             3600,
             RData::A(Ipv4Addr::new(127, 0, 0, 61)),
         ));
+        let asked = &req.questions[0].name;
+        if asked.to_ascii_lower().ends_with("signed") {
+            response.answers.push(signed_by("signed"));
+        }
         response
     });
 
-    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
+    let rec = Recursor::new(vec![root], AMPLE)
         .with_port(PORT)
         .with_test_loopback();
-    let result = rec.resolve(&Name::from_str("victim.test").unwrap(), RecordType::A);
-    assert!(
-        matches!(result, Err(RecurseError::NoReachableNs)),
-        "무관한 A 레코드는 최종 답이 아니어야 함: {result:?}"
-    );
+    for victim in ["victim.test", "victim.signed"] {
+        let result = rec.resolve(&Name::from_str(victim).unwrap(), RecordType::A);
+        assert!(
+            matches!(result, Err(RecurseError::NoReachableNs)),
+            "{victim}: {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -331,8 +371,7 @@ fn terminal_response_strips_unrelated_sections() {
 #[test]
 fn unrelated_soa_cannot_prove_nxdomain() {
     const PORT: u16 = 5397;
-    let root_ip = Ipv4Addr::new(127, 0, 0, 62);
-    spawn_server("127.0.0.62", PORT, move |req| {
+    let root = spawn_server("127.0.0.62", PORT, move |req| {
         let mut response = base(req);
         response.header.authoritative = true;
         response.header.rcode = ResponseCode::NXDomain.0;
@@ -352,12 +391,15 @@ fn unrelated_soa_cannot_prove_nxdomain() {
         response
     });
 
-    let rec = Recursor::new(vec![SocketAddr::new(IpAddr::V4(root_ip), PORT)], AMPLE)
-        .with_port(PORT)
-        .with_test_loopback();
-    let result = rec.resolve(&Name::from_str("victim.test").unwrap(), RecordType::A);
-    assert!(
-        matches!(result, Err(RecurseError::NoReachableNs)),
-        "무관한 SOA는 NXDOMAIN을 증명하지 못해야 함: {result:?}"
-    );
+    for strict in [false, true] {
+        let rec = Recursor::new(vec![root], AMPLE)
+            .with_port(PORT)
+            .with_test_loopback()
+            .with_qname_min_strict(strict);
+        let result = rec.resolve(&Name::from_str("victim.test").unwrap(), RecordType::A);
+        assert!(
+            matches!(result, Err(RecurseError::NoReachableNs)),
+            "{strict}: {result:?}"
+        );
+    }
 }

@@ -145,11 +145,20 @@ fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
 #[test]
 fn a_server_that_refuses_minimized_names_is_asked_for_the_whole_one() {
     const PORT: u16 = 5447;
-    let root = serve(194, PORT, |req| match req.questions[0].qtype {
-        RecordType::A => a_answer(req, TARGET),
-        _ => answering(ResponseCode::Refused)(req),
+    let root = serve(194, PORT, |req| {
+        let name = req.questions[0].name.to_ascii_lower();
+        match name.rsplit('.').next().unwrap() {
+            _ if req.questions[0].qtype == RecordType::A => a_answer(req, TARGET),
+            "refused" => answering(ResponseCode::Refused)(req),
+            "missing" => answering(ResponseCode::NXDomain)(req),
+            "upward" => referral(req, ".", "ns.test", loopback(193)),
+            _ => base(req),
+        }
     });
-    assert!(finds_target(&recursor(vec![root], AMPLE), "www.zone.test"));
+    serve(193, PORT, |req| a_answer(req, loopback(1)));
+    for name in ["www.refused", "www.missing", "www.upward", "www.empty"] {
+        assert!(finds_target(&recursor(vec![root], AMPLE), name), "{name}");
+    }
 }
 
 #[test]

@@ -306,8 +306,220 @@ fn run_wasm_exports(bytes: &[u8]) {
 
 const RPZ_SEED: &str = "$ORIGIN rpz.example.\n@ SOA ns1.rpz.example. a.rpz.example. 1 2 3 4 5\nbad.example CNAME .\nnodata.example CNAME *.\npassthru.example CNAME rpz-passthru.\n32.1.0.0.127.rpz-client-ip CNAME .\n24.0.0.0.10.rpz-ip CNAME .\nrewrite.example A 127.0.0.1\n";
 
+struct Target {
+    name: &'static str,
+    input: Box<dyn Fn(&mut Rng, u64) -> Vec<u8>>,
+    parse: Box<dyn Fn(&[u8])>,
+}
+
+impl Target {
+    fn new(
+        name: &'static str,
+        input: impl Fn(&mut Rng, u64) -> Vec<u8> + 'static,
+        parse: impl Fn(&[u8]) + 'static,
+    ) -> Self {
+        Self {
+            name,
+            input: Box::new(input),
+            parse: Box::new(parse),
+        }
+    }
+
+    fn text(name: &'static str, seed: &'static str, parse: fn(&str)) -> Self {
+        Self::new(name, mutated(seed.into()), move |input| {
+            parse(&String::from_utf8_lossy(input))
+        })
+    }
+}
+
+fn mutated(seed: Vec<u8>) -> impl Fn(&mut Rng, u64) -> Vec<u8> {
+    move |rng, round| match round % 3 {
+        0 => random_bytes(rng),
+        _ => havoc(rng, &seed),
+    }
+}
+
+fn built(build: fn(&mut Rng) -> Vec<u8>) -> impl Fn(&mut Rng, u64) -> Vec<u8> {
+    move |rng, round| match round % 2 {
+        0 => random_bytes(rng),
+        _ => build(rng),
+    }
+}
+
+fn parse_dns(input: &[u8]) {
+    if let Ok(message) = onetdns_proto::Message::parse(input) {
+        let encoded = message
+            .try_encode()
+            .expect("파싱에 성공한 DNS 메시지는 엄격하게 재인코딩");
+        onetdns_proto::Message::parse(&encoded).expect("엄격하게 인코딩한 DNS 메시지는 재파싱");
+    }
+}
+
+fn parse_tls(input: &[u8]) {
+    use onetdns_tls::cert::{CertificateList, CertificateRequestMsg, CertificateVerify};
+    use onetdns_tls::handshake::HandshakeMsg;
+    use onetdns_tls::msg::{ClientHello, Extension, NewSessionTicket, ServerHello};
+    use onetdns_tls::record::TlsRecord;
+    use onetdns_tls::x509::X509;
+    let _ = TlsRecord::parse(&mut input.to_vec());
+    let _ = HandshakeMsg::parse(input);
+    let _ = ClientHello::parse(input);
+    let _ = ServerHello::parse(input);
+    let _ = Extension::parse_list(input);
+    let _ = NewSessionTicket::parse(input);
+    let _ = CertificateList::tls13(input).map(|list| list.iter().count());
+    let _ = CertificateList::tls12(input).map(|list| list.iter().count());
+    let _ = CertificateRequestMsg::parse(input);
+    let _ = CertificateVerify::parse(input);
+    let _ = X509::parse(input);
+    let _ = onetdns_tls::tls12::parse_server_key_exchange(input);
+    let _ = onetdns_tls::tls12::parse_client_key_exchange(input);
+}
+
+fn parse_quic(input: &[u8]) {
+    onetdns_quic::frame::frames(input).for_each(drop);
+    let _ = onetdns_quic::varint::read(input);
+    let _ = RequestHead::lend(|head| {
+        onetdns_quic::qpack::decode(input, &mut Vec::new(), |line| head.read(line))?;
+        head.content().ok()
+    });
+    let _ = onetdns_quic::params::TransportParams::decode(input);
+}
+
+fn parse_http2(input: &[u8]) {
+    let _ = onetdns_http2::frame::FrameHeader::parse(input);
+    let _ = onetdns_http2::hpack::decode_int(input, 5);
+    let _ = onetdns_http2::huffman::decode(&mut Vec::new(), input);
+    let mut decoder = onetdns_http2::hpack::Decoder::new(4096);
+    let _ = RequestHead::lend(|head| {
+        decoder.decode(input, &mut Vec::new(), |line| head.read(line))?;
+        head.content().ok()
+    });
+}
+
+fn parse_rules(input: &str) {
+    for line in input.lines() {
+        let _ = onetdns_filter::validate_rule(line, false);
+    }
+    for (block, allow) in [(input, ""), ("", input)] {
+        let answer = onetdns_core::BlockResponse::NxDomain;
+        let _ = onetdns_filter::build_from_str(block, allow, answer);
+    }
+}
+
+fn parse_rpz(input: &str) {
+    let mut parts = onetdns_filter::EngineParts::default();
+    onetdns_filter::parse_rpz_text(input, &mut parts);
+    let _ = onetdns_filter::BlockEngine::new(parts, onetdns_core::BlockResponse::NxDomain);
+}
+
+fn dnscrypt() -> Target {
+    let provider =
+        onetdns_dnscrypt::Provider::with_signing_seed(&[7u8; 32], "2.dnscrypt-cert.test", 86_400);
+    let input = |rng: &mut Rng, round| match round % 3 {
+        0 => random_bytes(rng),
+        1 => havoc(rng, &dns_query_seed()),
+        _ => havoc(rng, &dns_response_seed()),
+    };
+    Target::new("dnscrypt", input, move |input| {
+        let _ = provider.cert_txt_response(input);
+        let mut nonce = [0u8; 12];
+        for (slot, byte) in nonce.iter_mut().zip(input) {
+            *slot = *byte;
+        }
+        let _ = onetdns_dnscrypt::decrypt_query(&[0x5a; 32], &nonce, &mut input.to_vec());
+        let _ = onetdns_dnscrypt::server::open(&provider, &mut input.to_vec(), 65535, || true);
+    })
+}
+
+fn wasm() -> Target {
+    let seed = wat::parse_str(WASM3_SEED).unwrap();
+    assert!(
+        onetdns_policy::wasmrt::Module::parse(&seed, usize::MAX).is_ok(),
+        "WASM 3.0 시드가 유효해야 변이가 깊은 경로까지 닿습니다"
+    );
+    let input = move |rng: &mut Rng, round| match round % 3 {
+        0 => random_bytes(rng),
+        1 => havoc(rng, WASM_SEED),
+        _ if rng.below(2) == 0 => havoc(rng, &seed),
+        // In place, so every length stays intact and more mutants validate and run.
+        _ => {
+            let mut module = seed.clone();
+            let at = rng.below(module.len());
+            module[at] = rng.byte();
+            module
+        }
+    };
+    Target::new("wasm", input, |input| {
+        let _ = onetdns_policy::WasmPolicy::from_wasm(input);
+        run_wasm_exports(input);
+    })
+}
+
+fn raft() -> Target {
+    use onetdns_cluster::raft::Kind;
+    use onetdns_cluster::{decode_msg, encode_msg, LogEntry, Msg};
+    let entry = |index, kind, data| LogEntry {
+        term: 7,
+        index,
+        kind,
+        data,
+    };
+    let voters = [3u64, 5].map(u64::to_be_bytes).concat();
+    let seed = encode_msg(&Msg::AppendEntries {
+        term: 7,
+        prev_log_index: 11,
+        prev_log_term: 6,
+        entries: vec![
+            entry(12, Kind::Part, b"key=value".to_vec()),
+            entry(13, Kind::Voters, voters),
+        ],
+        leader_commit: 11,
+    });
+    Target::new("raft", mutated(seed), |input| {
+        let _ = decode_msg(input);
+    })
+}
+
+fn targets() -> Vec<Target> {
+    let dns = |rng: &mut Rng, round| match round % 4 {
+        0 => random_bytes(rng),
+        1 => dns_structured(rng),
+        2 => havoc(rng, &dns_query_seed()),
+        _ => havoc(rng, &dns_response_seed()),
+    };
+    let tls = |rng: &mut Rng, round| match round % 3 {
+        0 => random_bytes(rng),
+        1 => tls_record(rng),
+        _ => tls_handshake(rng),
+    };
+    vec![
+        Target::new("dns", dns, parse_dns),
+        Target::new("tls", tls, parse_tls),
+        Target::new("quic", built(quic_frame), parse_quic),
+        Target::new("http2", built(http2_frame), parse_http2),
+        Target::new(
+            "proxy",
+            |rng, _| proxy_prologue(rng),
+            |input| {
+                let _ = onetdns_runtime::proxy::parse(input);
+            },
+        ),
+        Target::text("zone", ZONE_SEED, |input| {
+            let _ = onetdns_authority::parse_zone(input, "example.com");
+        }),
+        Target::text("config", CONFIG_SEED, |input| {
+            let _ = onetdns_config::Config::from_toml_str(input);
+        }),
+        Target::text("rules", RULES_SEED, parse_rules),
+        Target::text("rpz", RPZ_SEED, parse_rpz),
+        dnscrypt(),
+        wasm(),
+        raft(),
+    ]
+}
+
 #[test]
-#[expect(clippy::too_many_lines)]
 fn parsers_never_panic_on_malformed_input() {
     panic::set_hook(Box::new(|info| {
         let loc = info
@@ -329,224 +541,11 @@ fn parsers_never_panic_on_malformed_input() {
         .unwrap_or(25_000);
     let mut rng = Rng::new(0xDEAD_BEEF_CAFE_F00D);
     let mut rec = Rec { fails: Vec::new() };
-    let (q_seed, r_seed) = (dns_query_seed(), dns_response_seed());
-    let wasm3_seed = wat::parse_str(WASM3_SEED).unwrap();
-    assert!(
-        onetdns_policy::wasmrt::Module::parse(&wasm3_seed, usize::MAX).is_ok(),
-        "WASM 3.0 시드가 유효해야 변이가 깊은 경로까지 닿습니다"
-    );
-    let provider =
-        onetdns_dnscrypt::Provider::with_signing_seed(&[7u8; 32], "2.dnscrypt-cert.test", 86_400);
-
-    let raft_seed = onetdns_cluster::encode_msg(&onetdns_cluster::Msg::AppendEntries {
-        term: 7,
-        leader: 3,
-        prev_log_index: 11,
-        prev_log_term: 6,
-        entries: vec![
-            onetdns_cluster::LogEntry {
-                term: 7,
-                index: 12,
-                kind: onetdns_cluster::raft::Kind::Part,
-                data: b"key=value".to_vec(),
-            },
-            onetdns_cluster::LogEntry {
-                term: 7,
-                index: 13,
-                kind: onetdns_cluster::raft::Kind::Voters,
-                data: [3u64, 5].map(u64::to_be_bytes).concat(),
-            },
-        ],
-        leader_commit: 11,
-    });
-
-    for i in 0..iters {
-        let dns = match i % 4 {
-            0 => random_bytes(&mut rng),
-            1 => dns_structured(&mut rng),
-            2 => havoc(&mut rng, &q_seed),
-            _ => havoc(&mut rng, &r_seed),
-        };
-        rec.run("dns", &dns, || {
-            if let Ok(m) = onetdns_proto::Message::parse(&dns) {
-                let encoded = m
-                    .try_encode()
-                    .expect("파싱에 성공한 DNS 메시지는 엄격하게 재인코딩");
-                onetdns_proto::Message::parse(&encoded)
-                    .expect("엄격하게 인코딩한 DNS 메시지는 재파싱");
-            }
-        });
-
-        let tls = match i % 3 {
-            0 => random_bytes(&mut rng),
-            1 => tls_record(&mut rng),
-            _ => tls_handshake(&mut rng),
-        };
-        {
-            use onetdns_tls::cert::{CertificateList, CertificateRequestMsg, CertificateVerify};
-            use onetdns_tls::handshake::HandshakeMsg;
-            use onetdns_tls::msg::{ClientHello, Extension, NewSessionTicket, ServerHello};
-            use onetdns_tls::record::TlsRecord;
-            use onetdns_tls::x509::X509;
-            let t = &tls;
-            rec.run("tls", t, || {
-                let _ = TlsRecord::parse(&mut t.clone());
-                let _ = HandshakeMsg::parse(t);
-                let _ = ClientHello::parse(t);
-                let _ = ServerHello::parse(t);
-                let _ = Extension::parse_list(t);
-                let _ = NewSessionTicket::parse(t);
-                let _ = CertificateList::tls13(t).map(|list| list.iter().count());
-                let _ = CertificateList::tls12(t).map(|list| list.iter().count());
-                let _ = CertificateRequestMsg::parse(t);
-                let _ = CertificateVerify::parse(t);
-                let _ = X509::parse(t);
-
-                let _ = onetdns_tls::tls12::parse_server_key_exchange(t);
-                let _ = onetdns_tls::tls12::parse_client_key_exchange(t);
-            });
-        }
-
-        let q = if i % 2 == 0 {
-            random_bytes(&mut rng)
-        } else {
-            quic_frame(&mut rng)
-        };
-        {
-            let qq = &q;
-            rec.run("quic", qq, || {
-                onetdns_quic::frame::frames(qq).for_each(drop);
-                let _ = onetdns_quic::varint::read(qq);
-                let _ = RequestHead::lend(|head| {
-                    onetdns_quic::qpack::decode(qq, &mut Vec::new(), |line| head.read(line))?;
-                    head.content().ok()
-                });
-                let _ = onetdns_quic::params::TransportParams::decode(qq);
-            });
-        }
-
-        let h = if i % 2 == 0 {
-            random_bytes(&mut rng)
-        } else {
-            http2_frame(&mut rng)
-        };
-        {
-            let hh = &h;
-            rec.run("http2", hh, || {
-                let _ = onetdns_http2::frame::FrameHeader::parse(hh);
-                let _ = onetdns_http2::hpack::decode_int(hh, 5);
-                let _ = onetdns_http2::huffman::decode(&mut Vec::new(), hh);
-                let mut d = onetdns_http2::hpack::Decoder::new(4096);
-                let _ = RequestHead::lend(|head| {
-                    d.decode(hh, &mut Vec::new(), |line| head.read(line))?;
-                    head.content().ok()
-                });
-            });
-        }
-
-        let proxy = proxy_prologue(&mut rng);
-        {
-            let pp = &proxy;
-            rec.run("proxy", pp, || {
-                let _ = onetdns_runtime::proxy::parse(pp);
-            });
-        }
-
-        let z = if i % 3 == 0 {
-            random_bytes(&mut rng)
-        } else {
-            havoc(&mut rng, ZONE_SEED.as_bytes())
-        };
-
-        let ss = String::from_utf8_lossy(&z).into_owned();
-        rec.run("zone", &z, || {
-            let _ = onetdns_authority::parse_zone(&ss, "example.com");
-        });
-
-        let c = if i % 3 == 0 {
-            random_bytes(&mut rng)
-        } else {
-            havoc(&mut rng, CONFIG_SEED.as_bytes())
-        };
-        let ss = String::from_utf8_lossy(&c).into_owned();
-        rec.run("config", &c, || {
-            let _ = onetdns_config::Config::from_toml_str(&ss);
-        });
-
-        let r = if i % 3 == 0 {
-            random_bytes(&mut rng)
-        } else {
-            havoc(&mut rng, RULES_SEED.as_bytes())
-        };
-        let ss = String::from_utf8_lossy(&r).into_owned();
-        rec.run("rules", &r, || {
-            for line in ss.lines() {
-                let _ = onetdns_filter::validate_rule(line, false);
-            }
-            let _ = onetdns_filter::build_from_str(&ss, "", onetdns_core::BlockResponse::NxDomain);
-            let _ = onetdns_filter::build_from_str("", &ss, onetdns_core::BlockResponse::NxDomain);
-        });
-
-        let rpz = if i % 3 == 1 {
-            random_bytes(&mut rng)
-        } else {
-            havoc(&mut rng, RPZ_SEED.as_bytes())
-        };
-        let ss = String::from_utf8_lossy(&rpz).into_owned();
-        rec.run("rpz", &rpz, || {
-            let mut parts = onetdns_filter::EngineParts::default();
-            onetdns_filter::parse_rpz_text(&ss, &mut parts);
-            let _ = onetdns_filter::BlockEngine::new(parts, onetdns_core::BlockResponse::NxDomain);
-        });
-
-        let dc = match i % 3 {
-            0 => random_bytes(&mut rng),
-            1 => havoc(&mut rng, &q_seed),
-            _ => havoc(&mut rng, &r_seed),
-        };
-        {
-            let dd = &dc;
-            rec.run("dnscrypt", dd, || {
-                let _ = provider.cert_txt_response(dd);
-                let mut nonce = [0u8; 12];
-                for (slot, byte) in nonce.iter_mut().zip(dd.iter()) {
-                    *slot = *byte;
-                }
-                let _ = onetdns_dnscrypt::decrypt_query(&[0x5a; 32], &nonce, &mut dd.clone());
-                let _ = onetdns_dnscrypt::server::open(&provider, &mut dd.clone(), 65535, || true);
-            });
-        }
-
-        let wasm = match i % 3 {
-            0 => random_bytes(&mut rng),
-            1 => havoc(&mut rng, WASM_SEED),
-            _ if rng.below(2) == 0 => havoc(&mut rng, &wasm3_seed),
-            // In place, so every length stays intact and more mutants validate and run.
-            _ => {
-                let mut b = wasm3_seed.clone();
-                let at = rng.below(b.len());
-                b[at] = rng.byte();
-                b
-            }
-        };
-        {
-            let ww = &wasm;
-            rec.run("wasm", ww, || {
-                let _ = onetdns_policy::WasmPolicy::from_wasm(ww);
-                run_wasm_exports(ww);
-            });
-        }
-
-        let raft = if i % 3 == 1 {
-            random_bytes(&mut rng)
-        } else {
-            havoc(&mut rng, &raft_seed)
-        };
-        {
-            let rr = &raft;
-            rec.run("raft", rr, || {
-                let _ = onetdns_cluster::decode_msg(rr);
-            });
+    let targets = targets();
+    for round in 0..iters {
+        for target in &targets {
+            let input = (target.input)(&mut rng, round);
+            rec.run(target.name, &input, || (target.parse)(&input));
         }
     }
 

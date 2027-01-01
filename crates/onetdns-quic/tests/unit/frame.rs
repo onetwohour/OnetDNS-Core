@@ -125,6 +125,9 @@ fn close_and_simple_roundtrip() {
     });
     roundtrip(Frame::HandshakeDone);
     roundtrip(Frame::Ping);
+    roundtrip(Frame::Padding(3));
+    roundtrip(Frame::PathChallenge([1; 8]));
+    roundtrip(Frame::PathResponse([2; 8]));
     roundtrip(Frame::MaxStreams {
         uni: true,
         max: 100,

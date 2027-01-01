@@ -11,21 +11,17 @@ impl Default for Config {
 }
 
 #[test]
-fn message_identity_must_match_transport_sender() {
-    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
-
-    assert!(node
-        .step(
-            2,
-            Msg::RequestVote {
-                term: 99,
-                candidate: 3,
-                last_log_index: 0,
-                last_log_term: 0,
-            },
-        )
-        .is_empty());
-    assert_eq!(node.term(), 0);
+fn only_a_listed_node_is_heard() {
+    let request = Msg::RequestVote {
+        term: 9,
+        last_log_index: 0,
+        last_log_term: 0,
+    };
+    for (from, term) in [(3, 9), (4, 0)] {
+        let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+        let answered = !node.step(from, request.clone()).is_empty();
+        assert_eq!((answered, node.term()), (term == 9, term), "노드 {from}");
+    }
 }
 
 #[test]

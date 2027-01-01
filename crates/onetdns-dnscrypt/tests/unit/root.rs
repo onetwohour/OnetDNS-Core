@@ -26,14 +26,6 @@ fn client_parse_cert(cert: &[u8], provider_pub: &[u8; 32]) -> ([u8; 32], [u8; 8]
 }
 
 #[test]
-fn persisted_signing_seed_keeps_provider_pubkey_stable() {
-    let a = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
-    let seed = a.signing_seed();
-    let b = Provider::with_signing_seed(&seed, "2.dnscrypt-cert.onetdns", 86400);
-    assert_eq!(a.provider_public_key(), b.provider_public_key());
-}
-
-#[test]
 /// HChaCha20 from the XChaCha draft, the layout from libsodium's crypto_secretbox.
 fn secretbox_matches_libsodium_layout() {
     let key: [u8; 32] = core::array::from_fn(|i| i as u8);
@@ -83,32 +75,6 @@ fn reissue_cert_keeps_keys_and_refreshes_window() {
 }
 
 #[test]
-fn the_resolver_secret_answers_clients_holding_the_old_certificate() {
-    let first = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
-    let successor =
-        Provider::with_signing_seed(&first.signing_seed(), "2.dnscrypt-cert.onetdns", 86400)
-            .with_resolver_secret(&first.resolver_secret(), 86400);
-
-    let (resolver_pk, client_magic) =
-        client_parse_cert(&first.cert_bytes(), &first.provider_public_key());
-    assert_eq!(
-        client_parse_cert(&successor.cert_bytes(), &first.provider_public_key()),
-        (resolver_pk, client_magic)
-    );
-    let client_sk = StaticSecret::from([9u8; 32]);
-    let client_shared = box_beforenm(
-        &client_sk
-            .diffie_hellman(&PublicKey::from(resolver_pk))
-            .to_bytes(),
-    );
-    let client_pk = PublicKey::from(&client_sk).to_bytes();
-    assert_eq!(
-        successor.shared_key(&client_pk).as_slice(),
-        client_shared.as_slice()
-    );
-}
-
-#[test]
 fn shared_keys_are_computed_once_per_client_key() {
     let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
     let client_sk = StaticSecret::from([9u8; 32]);
@@ -129,23 +95,15 @@ fn shared_keys_are_computed_once_per_client_key() {
             .sum::<usize>(),
         1
     );
-
-    let rotated = provider.with_resolver_secret(&[5u8; 32], 86400);
-    let rotated_expected = box_beforenm(
-        &client_sk
-            .diffie_hellman(&PublicKey::from(rotated.resolver_pk))
-            .to_bytes(),
-    );
-    assert_eq!(*rotated.shared_key(&client_pk), rotated_expected);
 }
 
 #[test]
 fn a_restarted_server_answers_clients_holding_the_old_certificate() {
-    let first = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
+    let started = || Provider::with_signing_seed(&[7; 32], "2.dnscrypt-cert.onetdns", 86400);
+    let (first, restarted) = (started(), started());
+    assert_eq!(first.provider_public_key(), restarted.provider_public_key());
     let (resolver_pk, client_magic) =
         client_parse_cert(&first.cert_bytes(), &first.provider_public_key());
-    let restarted =
-        Provider::with_signing_seed(&first.signing_seed(), "2.dnscrypt-cert.onetdns", 86400);
 
     let client_sk = StaticSecret::from([9u8; 32]);
     let shared = box_beforenm(

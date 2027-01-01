@@ -11,6 +11,16 @@ fn decode(stamp: &str) -> Vec<u8> {
     onetdns_core::from_base64url(body).expect("base64url 해독")
 }
 
+fn listener(kind: &str, bound: &str) -> OpenAddress {
+    let mut transports = onetdns_core::Transport::ALL.into_iter();
+    let bound = bound.parse().unwrap();
+    OpenAddress {
+        transport: transports.find(|each| each.name() == kind).unwrap(),
+        configured: bound,
+        bound,
+    }
+}
+
 fn endpoints(dnssec: bool, address: Option<&str>) -> Endpoints {
     Endpoints {
         address: address.map(|text| text.parse().unwrap()),
@@ -131,7 +141,7 @@ fn a_relaying_dnscrypt_listener_gets_a_relay_stamp() {
             ..Config::default()
         };
         let served = Served {
-            listeners: vec![("dnscrypt", String::new(), "0.0.0.0:5443".to_string())],
+            listeners: vec![listener("dnscrypt", "0.0.0.0:5443")],
             identity: None,
             chain_changes_on_restart: false,
             dnscrypt: Some(DnscryptIdentity {
@@ -171,7 +181,7 @@ fn serving(host: &str, kinds: &[(&'static str, &str)]) -> (Served, Vec<u8>) {
     let served = Served {
         listeners: kinds
             .iter()
-            .map(|(kind, bound)| (*kind, bound.to_string(), bound.to_string()))
+            .map(|(kind, bound)| listener(kind, bound))
             .collect(),
         identity: Some(Arc::new(made.into_identity())),
         chain_changes_on_restart: false,
@@ -188,7 +198,7 @@ fn listeners_collapse_to_one_entry_per_transport_and_port() {
             ("do53-udp", "0.0.0.0:53"),
             ("do53-tcp", "0.0.0.0:53"),
             ("do53-udp", "[::]:53"),
-            ("doh3", "0.0.0.0:443"),
+            ("doh3", "0.0.0.0:8443"),
             ("doh", "0.0.0.0:443"),
             ("dot", "0.0.0.0:853"),
         ],
@@ -215,9 +225,9 @@ fn listeners_collapse_to_one_entry_per_transport_and_port() {
 #[test]
 fn a_listener_on_one_address_needs_no_address_from_the_request() {
     let listeners = vec![
-        ("do53-udp", String::new(), "127.0.0.1:53".to_string()),
-        ("do53-udp", String::new(), "0.0.0.0:5353".to_string()),
-        ("dnscrypt", String::new(), "127.0.0.1:5443".to_string()),
+        listener("do53-udp", "127.0.0.1:53"),
+        listener("do53-udp", "0.0.0.0:5353"),
+        listener("dnscrypt", "127.0.0.1:5443"),
     ];
     let stamps = |requested: Option<&str>| {
         let served = Served {
@@ -418,21 +428,111 @@ fn profile_is_refused_where_apple_devices_would_fail() {
     assert!(e.apple_profile(Transport::Dot, &[]).is_ok());
     assert!(e.apple_profile(Transport::Doq, &[]).is_err());
 
-    let (mut e, _) = profile_endpoints(&[("doh", "0.0.0.0:443")]);
-    assert!(e.apple_profile(Transport::Doh, &["x".repeat(33)]).is_err());
-    if let Some(cert) = &mut e.certificate {
-        cert.parsed[0].eku_server_auth = None;
+    type Change = fn(&mut ServedCertificate);
+    let changes: [(Change, Option<&str>); 6] = [
+        (|_| {}, None),
+        (
+            |cert| cert.parsed[0].eku_server_auth = None,
+            Some("serverAuth"),
+        ),
+        (|cert| lasts(cert, 825 * 86_400 - 1), None),
+        (|cert| lasts(cert, 825 * 86_400), Some("825 days or less")),
+        (
+            |cert| cert.parsed[0].tbs_raw[0] ^= 1,
+            Some("does not include its root"),
+        ),
+        (|cert| cert.ephemeral = true, Some("changes at every start")),
+    ];
+    for (change, refused) in changes {
+        let (mut e, _) = profile_endpoints(&[("doh", "0.0.0.0:443")]);
+        change(e.certificate.as_mut().unwrap());
+        let made = e.apple_profile(Transport::Doh, &[]);
+        match refused {
+            Some(reason) => assert!(made.unwrap_err().contains(reason), "{reason}"),
+            None => assert!(made.is_ok(), "{made:?}"),
+        }
     }
-    assert!(
-        e.apple_profile(Transport::Doh, &[]).is_err(),
-        "EKU 없는 인증서를 받았습니다"
-    );
-    if let Some(cert) = &mut e.certificate {
-        cert.parsed[0].eku_server_auth = Some(true);
-        cert.ephemeral = true;
+}
+
+fn lasts(cert: &mut ServedCertificate, seconds: i64) {
+    let leaf = &mut cert.parsed[0];
+    leaf.not_after = leaf.not_before + seconds;
+}
+
+#[test]
+fn a_profile_names_only_networks_a_device_can_match() {
+    let (e, _) = profile_endpoints(&[("doh", "0.0.0.0:443")]);
+    let named = |ssids: &[&str]| {
+        let ssids: Vec<_> = ssids.iter().map(ToString::to_string).collect();
+        e.apple_profile(Transport::Doh, &ssids)
+    };
+    assert!(!named(&[]).unwrap().contains("OnDemandRules"));
+    let longest = "x".repeat(32);
+    let profile = named(&["Home", &longest]).unwrap();
+    assert!(profile.contains(&format!(
+        "<array>\n<string>Home</string>\n<string>{longest}</string>\n</array>"
+    )));
+    for refused in ["", "a\nb", &"x".repeat(33)] {
+        assert!(named(&["Home", refused]).is_err(), "{refused:?}");
     }
-    assert!(
-        e.apple_profile(Transport::Doh, &[]).is_err(),
-        "매번 바뀌는 인증서를 받았습니다"
-    );
+}
+
+#[test]
+fn a_profile_carries_the_certificate_at_the_top_of_the_chain() {
+    let made = onetdns_tls::SelfSigned::server("dns.example");
+    let above = onetdns_tls::SelfSigned::server("above.example");
+    let chain = made.certificate_pem() + &above.certificate_pem();
+    let identity = Identity::from_pem(chain.as_bytes(), made.key_pem().as_bytes()).unwrap();
+    let served = Served {
+        listeners: vec![listener("doh", "0.0.0.0:443")],
+        identity: Some(Arc::new(identity)),
+        chain_changes_on_restart: false,
+        dnscrypt: None,
+    };
+    let store = TrustStore::empty();
+    let e = Endpoints::new(&Config::default(), served, None, None, &store, now()).unwrap();
+    let profile = e.apple_profile(Transport::Doh, &[]).unwrap();
+    let carries = |der: &[u8]| profile.contains(&onetdns_core::to_base64(der));
+    assert!(carries(above.certificate()));
+    assert!(!carries(made.certificate()));
+}
+
+#[test]
+fn a_profile_points_at_the_listener_it_names() {
+    let cases: [(&[(&str, &str)], &str, &str); 3] = [
+        (
+            &[
+                ("dnscrypt", "192.0.2.3:443"),
+                ("doh", "192.0.2.4:442"),
+                ("doh", "192.0.2.5:443"),
+            ],
+            "https://dns.example/dns-query",
+            "192.0.2.5",
+        ),
+        (
+            &[("dnscrypt", "192.0.2.3:443"), ("doh", "192.0.2.4:8443")],
+            "https://dns.example:8443/dns-query",
+            "192.0.2.4",
+        ),
+        (
+            &[("doh", "192.0.2.4:8443"), ("doh", "192.0.2.5:8444")],
+            "https://dns.example:8443/dns-query",
+            "192.0.2.4",
+        ),
+    ];
+    for (kinds, url, address) in cases {
+        let (served, _) = serving("dns.example", kinds);
+        let store = TrustStore::empty();
+        let e = Endpoints::new(&Config::default(), served, None, None, &store, now()).unwrap();
+        let profile = e.apple_profile(Transport::Doh, &[]).unwrap();
+        assert!(
+            profile.contains(&format!("<string>{url}</string>")),
+            "{url}"
+        );
+        assert!(
+            profile.contains(&format!("<array>\n<string>{address}</string>\n</array>")),
+            "{address}"
+        );
+        assert!(e.apple_profile(Transport::Dot, &[]).is_err());
+    }
 }

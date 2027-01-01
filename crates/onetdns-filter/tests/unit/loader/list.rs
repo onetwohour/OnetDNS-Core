@@ -1,15 +1,15 @@
 use super::*;
-use crate::engine::testing::{branching_names, least_room};
+use crate::engine::testing::{branching_names, client, least_room};
 use crate::loader::testing::zone_of_addresses;
 use crate::loader::RpzZones;
 use std::net::IpAddr;
 
 use onetdns_core::test_alloc::{kept, peak};
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::{BlockResponse, ClientInfo, Transport};
+use onetdns_core::{BlockResponse, ClientInfo};
 use onetdns_proto::{Name, RecordType};
 
-use crate::engine::{BlockEngine, DomainSet};
+use crate::engine::BlockEngine;
 use crate::loader::{load_parts, FilterSources, Subscription};
 
 const LIST_A: &str = "\
@@ -198,28 +198,27 @@ fn reference(files: &ListFiles, b_text: &str) -> EngineParts {
     ])
 }
 
-#[expect(clippy::too_many_lines)]
-fn describe(parts: EngineParts) -> Vec<String> {
+fn described_names(parts: &EngineParts) -> Vec<String> {
     let source = |id: u32| parts.sources.get(id as usize).cloned();
-    let set = |label: String, set: &DomainSet| {
-        let entries: Vec<_> = set
-            .entries()
-            .into_iter()
+    let sets = [
+        ("block", &parts.block),
+        ("allow", &parts.allow),
+        ("block_important", &parts.block_important),
+        ("allow_important", &parts.allow_important),
+        ("refuse", &parts.refuse),
+        ("no_response", &parts.no_response),
+        ("rewrite_refuse", &parts.rewrite_refuse),
+        ("rewrite_nodata", &parts.rewrite_nodata),
+        ("rewrite_nxdomain", &parts.rewrite_nxdomain),
+    ];
+    let sets = sets.into_iter().map(|(label, set)| {
+        let entries = set.entries().into_iter();
+        let entries: Vec<_> = entries
             .map(|(exact, key, id)| (exact, key, source(id)))
             .collect();
         format!("{label}: {entries:?}")
-    };
-    let mut out = vec![
-        set("block".into(), &parts.block),
-        set("allow".into(), &parts.allow),
-        set("block_important".into(), &parts.block_important),
-        set("allow_important".into(), &parts.allow_important),
-        set("refuse".into(), &parts.refuse),
-        set("no_response".into(), &parts.no_response),
-        set("rewrite_refuse".into(), &parts.rewrite_refuse),
-        set("rewrite_nodata".into(), &parts.rewrite_nodata),
-        set("rewrite_nxdomain".into(), &parts.rewrite_nxdomain),
-    ];
+    });
+    let mut out: Vec<_> = sets.collect();
     for (label, names) in [("block", &parts.typed_block), ("allow", &parts.typed_allow)] {
         for (name, types) in names.entries() {
             let listed = types.listed.iter();
@@ -229,37 +228,36 @@ fn describe(parts: EngineParts) -> Vec<String> {
             out.push(format!("typed {label}: {name} {listed:?} {others:?}"));
         }
     }
-    let mut rewrites: Vec<_> = parts
-        .rewrites
+    out
+}
+
+fn described_rules(parts: &EngineParts) -> Vec<String> {
+    let rewrites = &parts.rewrites;
+    let exact = rewrites
         .exact
         .iter()
-        .map(|(name, target)| format!("= {name} {target:?}"))
-        .chain(
-            parts
-                .rewrites
-                .suffix
-                .iter()
-                .map(|(name, target)| format!("* {name} {target:?}")),
-        )
-        .chain(
-            parts
-                .rewrites
-                .rules
-                .iter()
-                .map(|(name, targets)| format!("rule {name} {targets:?}")),
-        )
-        .collect();
+        .map(|(name, target)| format!("= {name} {target:?}"));
+    let suffix = rewrites
+        .suffix
+        .iter()
+        .map(|(name, target)| format!("* {name} {target:?}"));
+    let rules = rewrites
+        .rules
+        .iter()
+        .map(|(name, targets)| format!("rule {name} {targets:?}"));
+    let mut rewrites: Vec<_> = exact.chain(suffix).chain(rules).collect();
     rewrites.sort();
-    out.push(format!("rewrites: {rewrites:?}"));
-    out.push(format!(
-        "rewrite exceptions: {:?}",
-        parts.rewrite_exceptions
-    ));
-    out.push(format!("regexes: {:?}", parts.regexes));
-    out.push(format!("clients: {:?}", parts.client_rules));
-    out.push(format!("sources: {:?}", parts.sources));
+    vec![
+        format!("rewrites: {rewrites:?}"),
+        format!("rewrite exceptions: {:?}", parts.rewrite_exceptions),
+        format!("regexes: {:?}", parts.regexes),
+        format!("clients: {:?}", parts.client_rules),
+        format!("sources: {:?}", parts.sources),
+    ]
+}
 
-    let probes: Vec<String> = [LIST_A, LIST_B, LIST_B_CHANGED, LIST_C, LIST_D]
+fn listed_names() -> Vec<Name> {
+    [LIST_A, LIST_B, LIST_B_CHANGED, LIST_C, LIST_D]
         .iter()
         .flat_map(|text| text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')))
         .chain(EXTRA_BLOCK.iter().copied())
@@ -268,26 +266,18 @@ fn describe(parts: EngineParts) -> Vec<String> {
         .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
         .filter(|token| token.contains('.') && token.parse::<IpAddr>().is_err())
         .flat_map(|token| [token.to_string(), format!("deep.{token}")])
-        .collect();
-    let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
-    out.push(format!("report: {}", engine.load_report().to_json()));
-    out.push(format!(
-        "counts: {} {} {:?}",
-        engine.block_count(),
-        engine.allow_count(),
-        engine.source_stats()
-    ));
+        .filter_map(|name| Name::from_str(&name).ok())
+        .collect()
+}
+
+fn described_verdicts(engine: &BlockEngine) -> Vec<String> {
+    let mut out = Vec::new();
     for address in ["127.0.0.1", "192.168.1.5"] {
         let client = ClientInfo {
             source_ip: address.parse().unwrap(),
-            client_id: None,
-            transport: Transport::Do53Udp,
-            authenticated: false,
+            ..client()
         };
-        for probe in &probes {
-            let Ok(name) = Name::from_str(probe) else {
-                continue;
-            };
+        for name in &listed_names() {
             for rtype in [
                 RecordType::A,
                 RecordType::AAAA,
@@ -296,13 +286,28 @@ fn describe(parts: EngineParts) -> Vec<String> {
                 RecordType::HTTPS,
             ] {
                 out.push(format!(
-                    "{address} {probe} {rtype:?}: {:?} {:?}",
-                    engine.verdict(&name, rtype, &client),
-                    engine.explain(&name, rtype, &client)
+                    "{address} {name} {rtype:?}: {:?} {:?}",
+                    engine.verdict(name, rtype, &client),
+                    engine.explain(name, rtype, &client)
                 ));
             }
         }
     }
+    out
+}
+
+fn describe(parts: EngineParts) -> Vec<String> {
+    let mut out = described_names(&parts);
+    out.extend(described_rules(&parts));
+    let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
+    out.push(format!("report: {}", engine.load_report().to_json()));
+    out.push(format!(
+        "counts: {} {} {:?}",
+        engine.block_count(),
+        engine.allow_count(),
+        engine.source_stats()
+    ));
+    out.extend(described_verdicts(&engine));
     out
 }
 

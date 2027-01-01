@@ -49,7 +49,6 @@ impl Recursor {
             prefer_ip6: false,
             prefer_ip4: false,
             qname_min_strict: false,
-            harden_referral_path: false,
             domain_insecure: Vec::new(),
             root_key_sentinel: true,
             nsec3_max_iterations: DEFAULT_NSEC3_MAX_ITERATIONS,
@@ -167,11 +166,6 @@ impl Recursor {
         } else {
             name.clone()
         }
-    }
-
-    pub fn with_harden_referral_path(mut self, on: bool) -> Self {
-        self.harden_referral_path = on;
-        self
     }
 
     pub fn with_domain_insecure(mut self, domains: Vec<Name>) -> Self {

@@ -1,68 +1,16 @@
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::System;
 use std::hint::black_box;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use onetdns_core::test_alloc::{peak, Counting};
 use onetdns_dnssec::sign::{
     sign_zone_with, DenialMode, Nsec3Params, Plan, SignAlgorithm, ZoneSigner,
 };
 use onetdns_proto::{Name, RData, Record, Soa};
 
-struct TrackingAllocator;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn add_allocation(size: usize) {
-    let current = CURRENT.fetch_add(size, Ordering::Relaxed) + size;
-    PEAK.fetch_max(current, Ordering::Relaxed);
-}
-
-// SAFETY: Only counts; every allocation is passed to the system allocator.
-unsafe impl GlobalAlloc for TrackingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() {
-            add_allocation(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        if !pointer.is_null() {
-            add_allocation(layout.size());
-        }
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(pointer, layout) };
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
-        let new_pointer = unsafe { System.realloc(pointer, old, new_size) };
-        if new_pointer.is_null() {
-            return new_pointer;
-        }
-        if new_pointer == pointer {
-            if new_size >= old.size() {
-                add_allocation(new_size - old.size());
-            } else {
-                CURRENT.fetch_sub(old.size() - new_size, Ordering::Relaxed);
-            }
-        } else {
-            add_allocation(new_size);
-            CURRENT.fetch_sub(old.size(), Ordering::Relaxed);
-        }
-        new_pointer
-    }
-}
-
 #[global_allocator]
-static ALLOCATOR: TrackingAllocator = TrackingAllocator;
+static ALLOCATOR: Counting<System> = Counting(System);
 
 fn zone_records(origin: &Name, host_count: usize) -> Vec<Record> {
     let origin_text = origin.to_ascii_lower();
@@ -94,25 +42,16 @@ fn zone_records(origin: &Name, host_count: usize) -> Vec<Record> {
     records
 }
 
-fn reset_peak() {
-    PEAK.store(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed);
-}
-
-fn peak_mib(baseline: usize) -> f64 {
-    PEAK.load(Ordering::Relaxed).saturating_sub(baseline) as f64 / (1024.0 * 1024.0)
-}
-
 fn measure(records: &[Record], signer: &ZoneSigner, mode: &DenialMode) -> (f64, f64, usize) {
-    let baseline = CURRENT.load(Ordering::Relaxed);
-    reset_peak();
-    let started = Instant::now();
-    let signed = sign_zone_with(black_box(records), signer, 1_700_000_000, mode);
-    let elapsed = started.elapsed().as_secs_f64();
-    let peak = peak_mib(baseline);
-    let count = signed.len();
-    black_box(&signed);
-    drop(signed);
-    (elapsed, peak, count)
+    let (mut secs, mut count) = (0.0, 0);
+    let peak = peak(|| {
+        let started = Instant::now();
+        let signed = sign_zone_with(black_box(records), signer, 1_700_000_000, mode);
+        secs = started.elapsed().as_secs_f64();
+        count = signed.len();
+        signed
+    });
+    (secs, peak as f64 / (1024.0 * 1024.0), count)
 }
 
 fn breakdown(signer: &ZoneSigner) {

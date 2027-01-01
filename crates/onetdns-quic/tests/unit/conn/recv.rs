@@ -6,7 +6,7 @@ use crate::conn::testing::{
 };
 use crate::frame;
 use crate::params::TransportParams;
-use crate::protect::Suite;
+use crate::protect::{PacketKeys, Suite};
 use crate::testing::{build_retry, packet_keys, protect_long};
 
 impl Connection {
@@ -456,6 +456,62 @@ fn packet_after_undecryptable_long_packet_is_processed() {
 
     let responses = client.take_stream_requests();
     assert_eq!(responses.len(), 1, "앞의 Initial 에서 처리를 멈췄습니다");
+}
+
+fn client_and_server_keys() -> (Connection, PacketKeys) {
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    client.flush();
+    let [_, server] = crate::initial_secrets(b"INITDCID");
+    (client, packet_keys(Suite::INITIAL, &server))
+}
+
+#[test]
+fn a_packet_behind_one_that_fails_authentication_is_processed() {
+    let (mut client, server) = client_and_server_keys();
+    let forged = packet_keys(Suite::INITIAL, &[9; 32]);
+    let ping = encode_frames(&[Frame::Ping, Frame::Padding(8)]);
+    let initial = |keys: &PacketKeys, pn: u64| {
+        protect_long(
+            keys,
+            ptype::INITIAL,
+            b"CLIENTID",
+            b"SERVERID",
+            &[],
+            pn,
+            4,
+            &ping,
+        )
+    };
+    let datagram = [initial(&forged, 0), initial(&server, 1)].concat();
+    client.recv_copy(&datagram).unwrap();
+    assert_eq!(client.auth_failures, 1);
+    assert_eq!(client.spaces[INITIAL].largest_recv, Some(1));
+}
+
+#[test]
+fn a_short_packet_number_continues_from_the_largest_one_received() {
+    let (mut client, server) = client_and_server_keys();
+    let ping = encode_frames(&[Frame::Ping, Frame::Padding(8)]);
+    for (pn, length) in [(300, 2), (301, 1)] {
+        let initial = protect_long(
+            &server,
+            ptype::INITIAL,
+            b"CLIENTID",
+            b"SERVERID",
+            &[],
+            pn,
+            length,
+            &ping,
+        );
+        client.recv_copy(&initial).unwrap();
+        assert_eq!(client.spaces[INITIAL].largest_recv, Some(pn));
+    }
 }
 
 fn ping_initial(sender: &Connection, dcid: &[u8], scid: &[u8], pn: u64) -> Vec<u8> {

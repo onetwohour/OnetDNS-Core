@@ -205,15 +205,16 @@ fn a_ds_belongs_to_the_zone_above_its_owner() {
     );
 }
 
-#[test]
-#[expect(clippy::too_many_lines)]
-fn a_denial_keeps_only_the_records_it_validated() {
-    let apex = name("example.test");
-    let signer = ZoneSigner::generate(apex.clone(), [45u8; 32]);
-    let soa = Record::new(
-        apex.clone(),
-        300,
-        RData::soa(Soa {
+struct Denied {
+    signer: ZoneSigner,
+    authorities: Vec<Record>,
+}
+
+impl Denied {
+    fn new() -> Self {
+        let apex = name("example.test");
+        let signer = ZoneSigner::generate(apex.clone(), [45u8; 32]);
+        let soa = RData::soa(Soa {
             mname: name("ns.example.test"),
             rname: name("admin.example.test"),
             serial: 1,
@@ -221,122 +222,120 @@ fn a_denial_keeps_only_the_records_it_validated() {
             retry: 600,
             expire: 86400,
             minimum: 300,
-        }),
-    );
-    let host = |owner: &str| Record::new(name(owner), 300, RData::A(Ipv4Addr::new(192, 0, 2, 1)));
-    let signed = sign_zone(
-        &[
-            soa,
-            host("a.example.test"),
-            host("m.example.test"),
-            host("z.example.test"),
-        ],
-        &signer,
-        NOW,
-    );
-    let authorities = with_signatures(
-        &signed,
-        &[
-            of_type(&signed, RecordType::SOA),
-            of_type(&signed, RecordType::NSEC),
-        ]
-        .concat(),
-    );
-    let keys = [signer.dnskey()];
-    let zone = ZoneKeys {
-        apex: &apex,
-        keys: &keys,
-        now: NOW as u32,
-        nsec3_max_iterations: 0,
-    };
+        });
+        let host = |owner| Record::new(name(owner), 300, RData::A(Ipv4Addr::new(192, 0, 2, 1)));
+        let mut records = vec![Record::new(apex, 300, soa)];
+        records.extend(["a.example.test", "m.example.test", "z.example.test"].map(host));
+        let signed = sign_zone(&records, &signer, NOW);
+        let proof = [RecordType::SOA, RecordType::NSEC].map(|rtype| of_type(&signed, rtype));
+        let authorities = with_signatures(&signed, &proof.concat());
+        Self {
+            signer,
+            authorities,
+        }
+    }
 
-    let missing = name("b.example.test");
-    let Denial::Proven { records, opt_out } = validate_denial(
-        &missing,
-        RecordType::A,
-        true,
-        &authorities,
-        &zone,
-        &mut VerificationBudget::new(),
-    ) else {
+    fn validate(
+        &self,
+        qname: &str,
+        qtype: RecordType,
+        nxdomain: bool,
+        budget: &mut VerificationBudget,
+    ) -> Denial {
+        let keys = [self.signer.dnskey()];
+        let zone = ZoneKeys {
+            apex: &name("example.test"),
+            keys: &keys,
+            now: NOW as u32,
+            nsec3_max_iterations: 0,
+        };
+        validate_denial(
+            &name(qname),
+            qtype,
+            nxdomain,
+            &self.authorities,
+            &zone,
+            budget,
+        )
+    }
+}
+
+#[test]
+fn a_denial_keeps_only_the_records_it_validated() {
+    let budget = &mut VerificationBudget::new();
+    let denial = Denied::new().validate("b.example.test", RecordType::A, true, budget);
+    let Denial::Proven { records, opt_out } = denial else {
         panic!("서명된 부재 증명을 받아들이지 않았습니다");
     };
     assert!(!opt_out);
-    let nsec_owners: Vec<String> = records
+    let nsecs = of_type(&records, RecordType::NSEC);
+    let owners: Vec<String> = nsecs
         .iter()
-        .filter(|record| record.rtype == RecordType::NSEC)
-        .map(|record| record.name.to_ascii_lower())
+        .map(|nsec| nsec.name.to_ascii_lower())
         .collect();
-    assert_eq!(nsec_owners, ["a.example.test", "example.test"]);
+    assert_eq!(owners, ["a.example.test", "example.test"]);
     assert_eq!(of_type(&records, RecordType::SOA).len(), 1);
-    assert_eq!(
-        of_type(&records, RecordType::RRSIG).len(),
-        3,
-        "SOA 와 증명에 쓴 NSEC 의 서명만 남아야 합니다"
-    );
+    assert_eq!(of_type(&records, RecordType::RRSIG).len(), 1 + nsecs.len());
+}
 
+#[test]
+fn a_name_with_records_is_denied_only_the_types_it_lacks() {
+    let zone = Denied::new();
+    let budget = &mut VerificationBudget::new();
     assert_eq!(
-        validate_denial(
-            &name("m.example.test"),
-            RecordType::A,
-            true,
-            &authorities,
-            &zone,
-            &mut VerificationBudget::new(),
-        ),
+        zone.validate("m.example.test", RecordType::A, true, budget),
         Denial::Unproven {
             excessive_nsec3: false
-        },
-        "있는 이름의 NXDOMAIN 을 증명했습니다"
+        }
     );
-    assert!(
-        matches!(
-            validate_denial(
-                &name("m.example.test"),
-                RecordType::AAAA,
-                false,
-                &authorities,
-                &zone,
-                &mut VerificationBudget::new(),
-            ),
-            Denial::Proven { .. }
-        ),
-        "있는 이름에 없는 형식의 NODATA 를 증명하지 못했습니다"
-    );
+    let lacking = zone.validate("m.example.test", RecordType::AAAA, false, budget);
+    assert!(matches!(lacking, Denial::Proven { .. }), "{lacking:?}");
+}
 
-    let unsigned_soa: Vec<Record> = authorities
-        .iter()
-        .filter(|record| {
-            !(record.rtype == RecordType::RRSIG
-                && Rrsig::from_record(record)
-                    .is_some_and(|rrsig| rrsig.type_covered == RecordType::SOA.0))
-        })
-        .cloned()
-        .collect();
-    assert!(
-        matches!(
-            validate_denial(
-                &missing,
-                RecordType::A,
-                true,
-                &unsigned_soa,
-                &zone,
-                &mut VerificationBudget::new(),
-            ),
-            Denial::Unproven { .. }
-        ),
-        "서명 없는 SOA 로 부재를 증명했습니다"
-    );
+#[test]
+fn a_denial_needs_a_signed_soa() {
+    let mut zone = Denied::new();
+    zone.authorities.retain(|record| {
+        let signature = Rrsig::from_record(record);
+        signature.is_none_or(|signature| signature.type_covered != RecordType::SOA.0)
+    });
+    let budget = &mut VerificationBudget::new();
+    let denial = zone.validate("b.example.test", RecordType::A, true, budget);
+    assert!(matches!(denial, Denial::Unproven { .. }), "{denial:?}");
+}
 
+#[test]
+fn a_denial_needs_every_record_of_its_proof_signed() {
+    for unsigned in ["a.example.test", "example.test"] {
+        let mut zone = Denied::new();
+        zone.authorities.retain(|record| {
+            record.name != name(unsigned)
+                || Rrsig::from_record(record)
+                    .is_none_or(|signature| signature.type_covered != RecordType::NSEC.0)
+        });
+        let budget = &mut VerificationBudget::new();
+        let denial = zone.validate("b.example.test", RecordType::A, true, budget);
+        assert!(matches!(denial, Denial::Unproven { .. }), "{unsigned}");
+    }
+    let zone = ZoneKeys {
+        apex: &name("example.test"),
+        keys: &[],
+        now: NOW as u32,
+        nsec3_max_iterations: 0,
+    };
+    assert!(
+        !proof_validates(&[], &[], &zone, &mut VerificationBudget::new()),
+        "레코드가 없는 증명을 받아들였습니다"
+    );
+}
+
+#[test]
+fn a_signature_that_verifies_costs_a_denial_nothing() {
+    let zone = Denied::new();
     let budget = &mut VerificationBudget::new();
     for _ in 0..64 {
-        assert!(
-            matches!(
-                validate_denial(&missing, RecordType::A, true, &authorities, &zone, budget),
-                Denial::Proven { .. }
-            ),
-            "앞선 검증에서 서명이 맞은 연산까지 세어 부재 증명을 거부했습니다"
-        );
+        let denial = zone.validate("b.example.test", RecordType::A, true, budget);
+        assert!(matches!(denial, Denial::Proven { .. }), "{denial:?}");
     }
 }
 

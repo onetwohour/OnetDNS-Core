@@ -1,14 +1,16 @@
 use super::query_explain::{backend_label, explain_query, simulate_policy};
+use super::subscriptions::error_response;
 use super::*;
 use crate::cluster::{
     change_voters, peer_cluster_status_json, propose_config_patch, raft_handle,
     standalone_cluster_status_json, with_raft_identity,
 };
+use onetdns_control::controls::Runtime;
 use onetdns_control::ChangeError;
 use std::sync::atomic::Ordering;
 
-impl ControlDeps {
-    pub(super) fn cache_flush(&self) -> String {
+impl Runtime for ControlDeps {
+    fn cache_flush(&self) -> String {
         let n = self.cache_slot.clear();
         onetdns_core::info!(
             event = "cache.flushed",
@@ -18,11 +20,11 @@ impl ControlDeps {
         format!("{{\"flushed\":{n}}}")
     }
 
-    pub(super) fn policy_simulate(&self, body: &str) -> String {
+    fn policy_simulate(&self, body: &str) -> String {
         simulate_policy(&self.policy_engine.load(), &self.filters.filter, body)
     }
 
-    pub(super) fn resolve_probe(&self, body: &str) -> Result<String, String> {
+    fn resolve_probe(&self, body: &str) -> Result<String, String> {
         let handler = self
             .query_handler
             .get()
@@ -31,7 +33,7 @@ impl ControlDeps {
         resolve_probe(&handler, &self.runtime_cfg.load().listen, body)
     }
 
-    pub(super) fn explain(&self, body: &str) -> String {
+    fn explain(&self, body: &str) -> String {
         explain_query(
             &self.policy_engine.load(),
             &self.filters.filter,
@@ -41,7 +43,7 @@ impl ControlDeps {
         )
     }
 
-    pub(super) fn cluster_status(&self) -> String {
+    fn cluster_status(&self) -> String {
         let current = self.runtime_cfg.load();
         let backend = backend_label(current.backend);
         let peers = &current.cluster_peers;
@@ -54,32 +56,31 @@ impl ControlDeps {
         with_raft_identity(&status, &current)
     }
 
-    pub(super) fn listeners_status(&self) -> String {
-        use onetdns_core::MutexExt;
-        let listeners = self.listener_reg.lock_recover();
-        let listeners = array(listeners.iter(), |(proto, configured, bound), out| {
+    fn listeners_status(&self) -> String {
+        let listeners = self.listeners.open_addresses();
+        let listeners = array(&listeners, |open, out| {
             write!(
                 out,
                 "{{\"protocol\":{},\"configured\":{},\"bound\":{},\"state\":\"listening\"}}",
-                escape(proto),
-                escape(configured),
-                escape(bound)
+                escape(open.transport.name()),
+                escape(open.configured),
+                escape(open.bound)
             )
         });
         listeners.to_string()
     }
 
-    pub(super) fn jobs_list(&self) -> String {
+    fn jobs_list(&self) -> String {
         self.jobs.list_json()
     }
 
-    pub(super) fn job_get(&self, id: u64) -> Result<String, String> {
+    fn job_get(&self, id: u64) -> Result<String, String> {
         self.jobs
             .get_json(id)
             .ok_or_else(|| format!("Job not found: {id}"))
     }
 
-    pub(super) fn plugins_metrics(&self) -> String {
+    fn plugins_metrics(&self) -> String {
         let items: Vec<String> = self
             .policy_engine
             .load()
@@ -99,61 +100,78 @@ impl ControlDeps {
             .collect();
         format!("[{}]", items.join(","))
     }
-}
 
-pub(super) fn cluster_propose(body: &str) -> Result<String, String> {
-    propose_config_patch(body).map(agreed)
-}
+    fn cluster_propose(&self, body: &str) -> Result<String, String> {
+        propose_config_patch(body).map(agreed)
+    }
 
-pub(super) fn cluster_voters(body: &str) -> Result<String, ChangeError> {
-    change_voters(body).map(agreed)
+    fn cluster_voters(&self, body: &str) -> Result<String, ChangeError> {
+        change_voters(body).map(agreed)
+    }
+
+    fn metrics_extra(&self, out: &mut dyn Write) -> fmt::Result {
+        let failures = onetdns_runtime::observe::snapshot();
+        if !failures.is_empty() {
+            out.write_str(
+                "# TYPE onetdns_transport_errors_total counter\n# HELP onetdns_transport_errors_total Total handling failures by transport stage\n",
+            )?;
+        }
+        for (transport, stage, count) in failures {
+            writeln!(
+                out,
+                "onetdns_transport_errors_total{{transport=\"{transport}\",stage=\"{stage}\"}} {count}"
+            )?;
+        }
+        let bogus = native::DNSSEC_BOGUS_TOTAL.load(Ordering::Relaxed)
+            + onetdns_recurse::validation_bogus_total();
+        let (batches, datagrams) = onetdns_runtime::recv_batch_counters();
+        for (name, help, count) in [
+            (
+                "onetdns_dnssec_bogus_total",
+                "Responses blocked because DNSSEC validation failed",
+                bogus,
+            ),
+            (
+                "onetdns_udp_recv_batches_total",
+                "UDP batch receive calls",
+                batches,
+            ),
+            (
+                "onetdns_udp_recv_datagrams_total",
+                "Datagrams returned by those calls",
+                datagrams,
+            ),
+        ] {
+            if count > 0 {
+                write!(
+                    out,
+                    "# TYPE {name} counter\n# HELP {name} {help}\n{name} {count}\n"
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A successor may already have read the config, so changes wait for the handoff to end.
+    fn cluster_write(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        dispatch: &mut dyn FnMut() -> ApiResponse,
+    ) -> ApiResponse {
+        if crate::supervisor::handing_over() {
+            return error_response(
+                "409 Conflict",
+                "OnetDNS is switching to the new version. Try again in a moment",
+            );
+        }
+        cluster_routed_write(method, path, body, dispatch)
+    }
 }
 
 fn agreed(index: u64) -> String {
     format!("{{\"committed\":true,\"applied\":true,\"index\":{index}}}")
-}
-
-pub(super) fn metrics_extra(out: &mut dyn Write) -> fmt::Result {
-    let failures = onetdns_runtime::observe::snapshot();
-    if !failures.is_empty() {
-        out.write_str(
-            "# TYPE onetdns_transport_errors_total counter\n# HELP onetdns_transport_errors_total Total handling failures by transport stage\n",
-        )?;
-    }
-    for (transport, stage, count) in failures {
-        writeln!(
-            out,
-            "onetdns_transport_errors_total{{transport=\"{transport}\",stage=\"{stage}\"}} {count}"
-        )?;
-    }
-    let bogus = native::DNSSEC_BOGUS_TOTAL.load(Ordering::Relaxed)
-        + onetdns_recurse::validation_bogus_total();
-    let (batches, datagrams) = onetdns_runtime::recv_batch_counters();
-    for (name, help, count) in [
-        (
-            "onetdns_dnssec_bogus_total",
-            "Responses blocked because DNSSEC validation failed",
-            bogus,
-        ),
-        (
-            "onetdns_udp_recv_batches_total",
-            "UDP batch receive calls",
-            batches,
-        ),
-        (
-            "onetdns_udp_recv_datagrams_total",
-            "Datagrams returned by those calls",
-            datagrams,
-        ),
-    ] {
-        if count > 0 {
-            write!(
-                out,
-                "# TYPE {name} counter\n# HELP {name} {help}\n{name} {count}\n"
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// In process: what intercepts port 53, such as a VPN, also takes queries to itself.

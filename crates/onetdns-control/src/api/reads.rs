@@ -3,7 +3,6 @@ use std::fmt::{self, Write};
 use onetdns_core::memory::Share;
 
 use super::body::Writing;
-use super::controls::Listing;
 use super::http::unpayable;
 use super::route::{json_error, lookup_resp, ok_json, result_resp, Answer, Request};
 use super::stats::{
@@ -45,9 +44,9 @@ fn monitoring(r: &Request) -> Option<Answer> {
         "/v1/querylog/search" => search(r),
         "/v1/top" => written(r, |out| top_json(st, out)),
         "/v1/audit" => written(r, |out| st.audit.write_json(out)),
-        "/v1/plugins" => ok(&controls.plugins_metrics),
-        "/v1/listeners" => ok(&controls.listeners_status),
-        "/v1/jobs" => ok(&controls.jobs_list),
+        "/v1/plugins" => ok(controls.plugins_metrics()),
+        "/v1/listeners" => ok(controls.listeners_status()),
+        "/v1/jobs" => ok(controls.jobs_list()),
         _ => return None,
     })
 }
@@ -57,7 +56,7 @@ fn job(r: &Request, id: &str) -> Option<Answer> {
         return None;
     }
     Some(match id.parse() {
-        Ok(id) => lookup_resp((r.st.controls.job_get)(id)).into(),
+        Ok(id) => lookup_resp(r.st.controls.job_get(id)).into(),
         Err(_) => json_error("400 Bad Request", "Invalid job ID").into(),
     })
 }
@@ -79,15 +78,15 @@ fn settings(r: &Request) -> Option<Answer> {
         "/v1/config" => {
             // The tag must come from the text the values were read from.
             let mut body = Writing::new(&r.st.requests);
-            let etag = (controls.config_desired)(&mut body);
+            let etag = controls.config_desired(&mut body);
             finished(r, body, etag)
         }
-        "/v1/config/effective" => list(r, &controls.config_effective),
-        "/v1/config/status" => ok(&controls.config_status),
-        "/v1/config/schema" => list(r, &controls.config_schema),
-        "/v1/backup" => list(r, &controls.export),
-        "/v1/tokens" => list(r, &controls.tokens_list),
-        "/v1/tls" => ok(&controls.tls_status),
+        "/v1/config/effective" => written(r, |out| controls.config_effective(out)),
+        "/v1/config/status" => ok(controls.config_status()),
+        "/v1/config/schema" => written(r, |out| controls.config_schema(out)),
+        "/v1/backup" => written(r, |out| controls.export(out)),
+        "/v1/tokens" => written(r, |out| controls.tokens_list(out)),
+        "/v1/tls" => ok(controls.tls_status()),
         _ => return None,
     })
 }
@@ -95,16 +94,16 @@ fn settings(r: &Request) -> Option<Answer> {
 fn filtering(r: &Request) -> Option<Answer> {
     let controls = &r.st.controls;
     Some(match r.path {
-        "/v1/filter/report" => ok(&controls.filter_report),
-        "/v1/filter/top-rules" => ok(&controls.filter_top_rules),
-        "/v1/filter/sources" => list(r, &controls.filter_sources),
-        "/v1/filter/apply" => ok(&controls.filter_apply_status),
-        "/v1/filter/rules" => list(r, &controls.filter_rules_list),
-        "/v1/filter/subscriptions" => list(r, &controls.subscriptions_list),
-        "/v1/rewrites" => list(r, &controls.rewrites_list),
-        "/v1/clients" => list(r, &controls.clients_list),
-        "/v1/services" => list(r, &controls.services_catalog),
-        "/v1/access" => list(r, &controls.access_list),
+        "/v1/filter/report" => ok(controls.filter_report()),
+        "/v1/filter/top-rules" => ok(controls.filter_top_rules()),
+        "/v1/filter/sources" => written(r, |out| controls.filter_sources(out)),
+        "/v1/filter/apply" => ok(controls.filter_apply_status()),
+        "/v1/filter/rules" => written(r, |out| controls.filter_rules_list(out)),
+        "/v1/filter/subscriptions" => written(r, |out| controls.subscriptions_list(out)),
+        "/v1/rewrites" => written(r, |out| controls.rewrites_list(out)),
+        "/v1/clients" => written(r, |out| controls.clients_list(out)),
+        "/v1/services" => written(r, |out| controls.services_catalog(out)),
+        "/v1/access" => written(r, |out| controls.access_list(out)),
         _ => return None,
     })
 }
@@ -115,9 +114,11 @@ fn resolution(r: &Request) -> Option<Answer> {
         return zone(r, rest);
     }
     Some(match r.path {
-        "/v1/upstreams" => list(r, &controls.upstreams_list),
-        "/v1/upstreams/authority-encryption" => list(r, &controls.authority_encryption),
-        "/v1/zones" => list(r, &controls.zones_list),
+        "/v1/upstreams" => written(r, |out| controls.upstreams_list(out)),
+        "/v1/upstreams/authority-encryption" => {
+            written(r, |out| controls.authority_encryption(out))
+        }
+        "/v1/zones" => written(r, |out| controls.zones_list(out)),
         _ => return None,
     })
 }
@@ -126,14 +127,14 @@ fn zone(r: &Request, rest: &str) -> Option<Answer> {
     let controls = &r.st.controls;
     match rest.rsplit_once('/') {
         Some((origin, "dnssec")) if !origin.is_empty() => {
-            return Some(lookup_resp((controls.zone_dnssec)(origin)).into())
+            return Some(lookup_resp(controls.zone_dnssec(origin)).into())
         }
         Some((origin, "records")) if !origin.is_empty() => return None,
         _ if rest.is_empty() => return None,
         _ => {}
     }
     let mut body = Writing::new(&r.st.requests);
-    Some(match (controls.zone_get)(rest, &mut body) {
+    Some(match controls.zone_get(rest, &mut body) {
         Ok(_) => finished(r, body, None),
         Err(error) => json_error("404 Not Found", &error).into(),
     })
@@ -142,22 +143,18 @@ fn zone(r: &Request, rest: &str) -> Option<Answer> {
 fn system(r: &Request) -> Option<Answer> {
     let controls = &r.st.controls;
     Some(match r.path {
-        "/v1/system/network-adapters" => result_resp((controls.net_adapters)()).into(),
-        "/v1/system/service" => ok(&controls.boot_service_status),
-        "/v1/system/update" => ok(&controls.update_status),
-        "/v1/cluster/nodes" => ok(&controls.cluster_status),
-        "/v1/dhcp/leases" => list(r, &controls.dhcp_leases),
-        "/v1/dhcp/static" => list(r, &controls.dhcp_static_list),
+        "/v1/system/network-adapters" => result_resp(controls.net_adapters()).into(),
+        "/v1/system/service" => ok(controls.boot_service_status()),
+        "/v1/system/update" => ok(controls.update_status()),
+        "/v1/cluster/nodes" => ok(controls.cluster_status()),
+        "/v1/dhcp/leases" => written(r, |out| controls.dhcp_leases(out)),
+        "/v1/dhcp/static" => written(r, |out| controls.dhcp_static_list(out)),
         _ => return None,
     })
 }
 
-fn ok(answer: &dyn Fn() -> String) -> Answer {
-    ok_json(answer()).into()
-}
-
-fn list(r: &Request, list: &Listing) -> Answer {
-    written(r, |out| list(out))
+fn ok(body: String) -> Answer {
+    ok_json(body).into()
 }
 
 fn written(r: &Request, write: impl FnOnce(&mut dyn Write) -> fmt::Result) -> Answer {

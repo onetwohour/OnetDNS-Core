@@ -251,7 +251,6 @@ static KEYS: &[KeySpec] = &[
     key!(prefer_ip4, Hot(Chain), Shared, Lanes::OPEN),
     key!(prefer_ip6, Hot(Chain), Shared, Lanes::OPEN),
     key!(qname_minimisation_strict, Hot(Chain), Shared, Lanes::OPEN),
-    key!(harden_referral_path, Hot(Chain), Shared, Lanes::OPEN),
     key!(use_caps_for_id, Hot(Chain), Shared, Lanes::OPEN),
     key!(lowercase_outgoing, Hot(Chain), Shared, Lanes::OPEN),
     key!(harden_large_queries, Hot(Native), Shared, Lanes::OPEN),

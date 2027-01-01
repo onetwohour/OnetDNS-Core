@@ -834,7 +834,7 @@ fn turning_signing_off_removes_what_signing_added_under_a_new_serial() {
         onetdns_authority::parse_zone(&std::fs::read_to_string(&file).unwrap(), "unsigned.test")
             .unwrap();
     assert_eq!(
-        requested_ds(&parsed.axfr_records(), &origin),
+        requested_ds(&parsed),
         [ds_record_text(
             "unsigned.test",
             &signers.only().signer.ds().unwrap()

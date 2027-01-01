@@ -8,6 +8,7 @@ use onetdns_tls::{Identity, TrustStore, X509};
 use sha2::{Digest, Sha256};
 
 use super::dnscrypt::DnscryptIdentity;
+use super::listeners::OpenAddress;
 
 /// Apple devices have no port setting for DNS over TLS.
 const DOT_PORT: u16 = 853;
@@ -28,14 +29,15 @@ pub(crate) enum Transport {
 
 impl Transport {
     /// DoH3 has no stamp type; clients reach it through the DoH listener.
-    fn from_listener_kind(kind: &str) -> Option<Self> {
-        match kind {
-            "do53-udp" | "do53-tcp" => Some(Transport::Plain),
-            "dnscrypt" => Some(Transport::Dnscrypt),
-            "doh" => Some(Transport::Doh),
-            "dot" => Some(Transport::Dot),
-            "doq" => Some(Transport::Doq),
-            _ => None,
+    fn of_listener(transport: onetdns_core::Transport) -> Option<Self> {
+        use onetdns_core::Transport as Listener;
+        match transport {
+            Listener::Do53Udp | Listener::Do53Tcp => Some(Transport::Plain),
+            Listener::DnsCrypt => Some(Transport::Dnscrypt),
+            Listener::DoH => Some(Transport::Doh),
+            Listener::DoT => Some(Transport::Dot),
+            Listener::DoQ => Some(Transport::Doq),
+            Listener::DoH3 => None,
         }
     }
 
@@ -82,8 +84,7 @@ impl Transport {
 }
 
 pub(crate) struct Served {
-    /// Kind, configured address, bound address.
-    pub(crate) listeners: Vec<(&'static str, String, String)>,
+    pub(crate) listeners: Vec<OpenAddress>,
     pub(crate) identity: Option<Arc<Identity>>,
     pub(crate) chain_changes_on_restart: bool,
     pub(crate) dnscrypt: Option<DnscryptIdentity>,
@@ -94,6 +95,59 @@ struct ServedCertificate {
     parsed: Vec<X509>,
     trusted: bool,
     ephemeral: bool,
+}
+
+impl ServedCertificate {
+    fn accepted_by_apple(&self) -> Result<(), String> {
+        if self.ephemeral {
+            return Err("The tls_self_signed_host certificate could not be kept in a file, so it changes at every start and a profile made from it would stop working after a restart. Run with a config file, or create a certificate with `OnetDNS --cli cert --host <name>` and set tls_cert and tls_key".to_string());
+        }
+        let leaf = &self.parsed[0];
+        let max_days = onetdns_tls::x509::MAX_VALIDITY_DAYS;
+        if leaf.eku_server_auth == Some(true) && leaf.not_after - leaf.not_before < max_days * 86400
+        {
+            return Ok(());
+        }
+        Err(format!("Apple devices reject the served certificate: it needs the serverAuth extended key usage and a validity of {max_days} days or less. Create one with `OnetDNS --cli cert --host <name>`"))
+    }
+
+    fn root_payload(&self, hostname: &str, identifier: &str) -> Result<String, String> {
+        let top = &self.parsed[self.parsed.len() - 1];
+        if top.verify_self_signed().is_err() {
+            return Err("The served chain does not include its root certificate, so the profile cannot carry it. Append the root to the tls_cert file".to_string());
+        }
+        let chain = self.identity.chain();
+        let name = top.subject_label().unwrap_or_else(|| hostname.to_string());
+        Ok(format!(
+            "<dict>\n{}<key>PayloadContent</key>\n<data>{}</data>\n{}</dict>\n",
+            plist_entries(&[("PayloadCertificateFileName", &format!("{hostname}.cer"))]),
+            onetdns_core::to_base64(&chain[chain.len() - 1]),
+            payload_header(
+                &name,
+                &format!("{identifier}.root"),
+                "com.apple.security.root"
+            ),
+        ))
+    }
+}
+
+/// Without a network name the profile applies everywhere.
+fn on_demand_rules(ssids: &[String]) -> Result<String, String> {
+    let mut names = String::new();
+    for ssid in ssids {
+        if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(char::is_control) {
+            return Err(format!(
+                "A Wi-Fi network name must be 1 to 32 bytes without control characters: {ssid:?}"
+            ));
+        }
+        names.push_str(&format!("<string>{}</string>\n", plist_escape(ssid)));
+    }
+    if names.is_empty() {
+        return Ok(names);
+    }
+    Ok(format!(
+        "<key>OnDemandRules</key>\n<array>\n<dict>\n<key>Action</key>\n<string>Connect</string>\n<key>SSIDMatch</key>\n<array>\n{names}</array>\n</dict>\n<dict>\n<key>Action</key>\n<string>Disconnect</string>\n</dict>\n</array>\n"
+    ))
 }
 
 pub(crate) struct Endpoints {
@@ -120,11 +174,13 @@ impl Endpoints {
         let mut listeners: Vec<(Transport, u16, Option<IpAddr>)> = served
             .listeners
             .iter()
-            .filter_map(|(kind, _, bound)| {
-                let transport = Transport::from_listener_kind(kind)?;
-                let bound = bound.parse::<SocketAddr>().ok()?;
-                let ip = Some(bound.ip()).filter(|ip| !ip.is_unspecified());
-                Some((transport, bound.port(), ip))
+            .filter_map(|open| {
+                let ip = Some(open.bound.ip()).filter(|ip| !ip.is_unspecified());
+                Some((
+                    Transport::of_listener(open.transport)?,
+                    open.bound.port(),
+                    ip,
+                ))
             })
             .collect();
         if cfg.dnscrypt_relay {
@@ -309,7 +365,6 @@ impl Endpoints {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     pub(crate) fn apple_profile(
         &self,
         transport: Transport,
@@ -320,118 +375,66 @@ impl Endpoints {
             .as_ref()
             .ok_or("No DoH or DoT listener is open")?;
         let hostname = self.hostname.as_deref().ok_or(NO_HOSTNAME)?;
-        if cert.ephemeral {
-            return Err("The tls_self_signed_host certificate could not be kept in a file, so it changes at every start and a profile made from it would stop working after a restart. Run with a config file, or create a certificate with `OnetDNS --cli cert --host <name>` and set tls_cert and tls_key".to_string());
-        }
-        let leaf = &cert.parsed[0];
-        let max_days = onetdns_tls::x509::MAX_VALIDITY_DAYS;
-        if leaf.eku_server_auth != Some(true)
-            || leaf.not_after - leaf.not_before >= max_days * 86400
-        {
-            return Err(format!("Apple devices reject the served certificate: it needs the serverAuth extended key usage and a validity of {max_days} days or less. Create one with `OnetDNS --cli cert --host <name>`"));
-        }
-        for ssid in ssids {
-            if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(char::is_control) {
-                return Err(format!(
-                    "A Wi-Fi network name must be 1 to 32 bytes without control characters: {ssid:?}"
-                ));
-            }
-        }
-        let ports: Vec<u16> = self
-            .listeners
-            .iter()
-            .filter(|(listener, _, _)| *listener == transport)
-            .map(|(_, port, _)| *port)
-            .collect();
-        let (port, dns_settings) = match transport {
-            Transport::Doh => {
-                let port = if ports.contains(&443) {
-                    443
-                } else {
-                    *ports.first().ok_or("No DoH listener is open")?
-                };
-                let url = self.doh_url(port).ok_or(NO_HOSTNAME)?;
-                (
-                    port,
-                    plist_entries(&[("DNSProtocol", "HTTPS"), ("ServerURL", &url)]),
-                )
-            }
-            Transport::Dot => {
-                if !ports.contains(&DOT_PORT) {
-                    return Err(format!(
-                        "Apple devices use DNS over TLS on port {DOT_PORT} only, and no DoT listener is open on it"
-                    ));
-                }
-                (
-                    DOT_PORT,
-                    plist_entries(&[("DNSProtocol", "TLS"), ("ServerName", hostname)]),
-                )
-            }
-            _ => return Err("Apple devices take DoH or DoT only".to_string()),
-        };
+        cert.accepted_by_apple()?;
+        let on_demand = on_demand_rules(ssids)?;
+        let (port, dns_settings) = self.apple_dns_settings(transport, hostname)?;
 
         let identifier = format!("onetdns.{hostname}");
         let display_name = format!("OnetDNS ({hostname})");
-        let mut payloads = String::new();
-        if !cert.trusted {
-            let top = cert.parsed.last().unwrap_or(leaf);
-            if top.verify_self_signed().is_err() {
-                return Err("The served chain does not include its root certificate, so the profile cannot carry it. Append the root to the tls_cert file".to_string());
-            }
-            let chain = cert.identity.chain();
-            let name = top.subject_label().unwrap_or_else(|| hostname.to_string());
-            payloads.push_str("<dict>\n");
-            payloads.push_str(&plist_entries(&[(
-                "PayloadCertificateFileName",
-                &format!("{hostname}.cer"),
-            )]));
-            payloads.push_str(&format!(
-                "<key>PayloadContent</key>\n<data>{}</data>\n",
-                onetdns_core::to_base64(&chain[chain.len() - 1])
-            ));
-            payloads.push_str(&payload_header(
-                &name,
-                &format!("{identifier}.root"),
-                "com.apple.security.root",
-            ));
-            payloads.push_str("</dict>\n");
-        }
-
-        payloads.push_str("<dict>\n<key>DNSSettings</key>\n<dict>\n");
-        payloads.push_str(&dns_settings);
-        let address = self
-            .listeners
-            .iter()
+        let root = if cert.trusted {
+            String::new()
+        } else {
+            cert.root_payload(hostname, &identifier)?
+        };
+        let open = self.listeners.iter();
+        let address = open
             .filter(|&&(listener, at, _)| listener == transport && at == port)
-            .find_map(|&(_, _, bound)| self.client_address(bound));
-        if let Some(address) = address {
-            payloads.push_str(&format!(
-                "<key>ServerAddresses</key>\n<array>\n<string>{address}</string>\n</array>\n"
-            ));
-        }
-        payloads.push_str("</dict>\n");
-        if !ssids.is_empty() {
-            let names: String = ssids
-                .iter()
-                .map(|ssid| format!("<string>{}</string>\n", plist_escape(ssid)))
-                .collect();
-            payloads.push_str(&format!(
-                "<key>OnDemandRules</key>\n<array>\n<dict>\n<key>Action</key>\n<string>Connect</string>\n<key>SSIDMatch</key>\n<array>\n{names}</array>\n</dict>\n<dict>\n<key>Action</key>\n<string>Disconnect</string>\n</dict>\n</array>\n"
-            ));
-        }
-        payloads.push_str(&payload_header(
+            .find_map(|&(_, _, bound)| self.client_address(bound))
+            .map(|address| {
+                format!(
+                    "<key>ServerAddresses</key>\n<array>\n<string>{address}</string>\n</array>\n"
+                )
+            });
+        let dns = payload_header(
             &display_name,
             &format!("{identifier}.dns"),
             "com.apple.dnsSettings.managed",
-        ));
-        payloads.push_str("</dict>\n");
-
+        );
         Ok(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\">\n<dict>\n<key>PayloadContent</key>\n<array>\n{payloads}</array>\n{}</dict>\n</plist>\n",
+             <plist version=\"1.0\">\n<dict>\n<key>PayloadContent</key>\n<array>\n{root}\
+             <dict>\n<key>DNSSettings</key>\n<dict>\n{dns_settings}{}</dict>\n{on_demand}{dns}</dict>\n\
+             </array>\n{}</dict>\n</plist>\n",
+            address.unwrap_or_default(),
             payload_header(&display_name, &identifier, "Configuration")
         ))
+    }
+
+    fn apple_dns_settings(
+        &self,
+        transport: Transport,
+        hostname: &str,
+    ) -> Result<(u16, String), String> {
+        let open = self.listeners.iter();
+        let mut ports = open.filter_map(|&(at, port, _)| (at == transport).then_some(port));
+        match transport {
+            Transport::Doh => {
+                let first = ports.next().ok_or("No DoH listener is open")?;
+                let port = ports.find(|port| *port == 443).unwrap_or(first);
+                let url = self.doh_url(port).ok_or(NO_HOSTNAME)?;
+                let settings = [("DNSProtocol", "HTTPS"), ("ServerURL", url.as_str())];
+                Ok((port, plist_entries(&settings)))
+            }
+            Transport::Dot if ports.any(|port| port == DOT_PORT) => {
+                let settings = [("DNSProtocol", "TLS"), ("ServerName", hostname)];
+                Ok((DOT_PORT, plist_entries(&settings)))
+            }
+            Transport::Dot => Err(format!(
+                "Apple devices use DNS over TLS on port {DOT_PORT} only, and no DoT listener is open on it"
+            )),
+            _ => Err("Apple devices take DoH or DoT only".to_string()),
+        }
     }
 
     /// A device would not trust a signature from a certificate that is not trusted.

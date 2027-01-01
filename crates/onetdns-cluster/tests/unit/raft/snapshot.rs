@@ -165,7 +165,6 @@ fn lagging_follower_installs_chunked_snapshot_before_log_suffix() {
 fn whole_snapshot(index: u64) -> Msg {
     Msg::InstallSnapshot {
         term: 1,
-        leader: 1,
         last_included_index: index,
         last_included_term: 1,
         offset: 0,
@@ -177,7 +176,6 @@ fn whole_snapshot(index: u64) -> Msg {
 fn heartbeat_from_a_later_leader() -> Msg {
     Msg::AppendEntries {
         term: 2,
-        leader: 3,
         prev_log_index: 0,
         prev_log_term: 0,
         entries: Vec::new(),
@@ -219,7 +217,6 @@ fn a_snapshot_behind_the_applied_index_is_not_installed() {
         1,
         Msg::AppendEntries {
             term: 1,
-            leader: 1,
             prev_log_index: 0,
             prev_log_term: 0,
             entries: (1..=5)
@@ -259,7 +256,6 @@ fn a_node_stops_at_a_snapshot_it_has_no_memory_for() {
             1,
             Msg::InstallSnapshot {
                 term: 1,
-                leader: 1,
                 last_included_index: 10,
                 last_included_term: 1,
                 offset,
@@ -283,7 +279,6 @@ fn a_node_stops_at_a_snapshot_it_has_no_memory_for() {
             1,
             Msg::InstallSnapshot {
                 term: 1,
-                leader: 1,
                 last_included_index: 10,
                 last_included_term: 1,
                 offset: offset as u64,
@@ -304,7 +299,6 @@ fn a_node_stops_at_a_snapshot_it_has_no_memory_for() {
         1,
         Msg::InstallSnapshot {
             term: 1,
-            leader: 1,
             last_included_index: 10,
             last_included_term: 1,
             offset: CAPACITY as u64,

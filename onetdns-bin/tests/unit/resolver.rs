@@ -233,11 +233,6 @@ fn only_what_routes_a_client_rebuilds_the_chains() {
     assert!(rebuilds(
         |cfg| cfg.clients[0].upstreams = vec!["198.51.100.2".into()]
     ));
-    assert!(rebuilds(|cfg| cfg.query_timeout_secs += 1));
-    assert!(rebuilds(
-        |cfg| cfg.upstream_strategy = UpstreamStrategy::UserOrder
-    ));
-    assert!(rebuilds(|cfg| cfg.upstream_concurrency += 1));
 }
 
 fn shared_context(cfg: &Config) -> String {
@@ -283,75 +278,213 @@ fn the_shared_scope_follows_upstream_order_and_proxy() {
     assert!(!context(&proxied).contains("proxy-password"));
 }
 
+type Change = (&'static str, fn(&mut Config));
+
+fn changed(cfg: &Config, change: impl FnOnce(&mut Config)) -> Config {
+    let mut cfg = cfg.clone();
+    change(&mut cfg);
+    cfg
+}
+
+fn redis_config() -> Config {
+    let mut cfg = forward_config();
+    cfg.cachedb_redis_host = Some("127.0.0.1".to_string());
+    cfg.upstreams = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
+    cfg
+}
+
+const RESOLUTION: [Change; 13] = [
+    ("upstreams", |c| {
+        c.upstreams = vec!["198.51.100.1".parse().unwrap()]
+    }),
+    ("upstream_urls", |c| {
+        c.upstream_urls = vec!["https://dns.example/dns-query".into()]
+    }),
+    ("bootstrap", |c| {
+        c.bootstrap = vec!["192.0.2.53".parse().unwrap()]
+    }),
+    ("fallback_upstreams", |c| {
+        c.fallback_upstreams = vec!["192.0.2.54".into()]
+    }),
+    ("backend", |c| c.backend = BackendKind::Recurse),
+    ("split_forward", |c| {
+        c.backend = BackendKind::Split;
+        c.split_forward = vec!["corp.test".into()];
+    }),
+    ("dnssec", |c| c.dnssec = !c.dnssec),
+    ("dnssec_strict", |c| {
+        c.dnssec = true;
+        c.dnssec_strict = !c.dnssec_strict;
+    }),
+    ("domain_needed", |c| c.domain_needed = !c.domain_needed),
+    ("bogus_priv", |c| c.bogus_priv = !c.bogus_priv),
+    ("empty_zones", |c| c.empty_zones = !c.empty_zones),
+    ("min_ttl", |c| c.min_ttl += 1),
+    ("max_ttl", |c| c.max_ttl -= 1),
+];
+
+/// Another value of a setting's type.
+trait Other {
+    fn other(&self) -> Self;
+}
+
+macro_rules! other {
+    ($($kind:ty: |$now:ident| $other:expr),+ $(,)?) => {
+        $(impl Other for $kind {
+            fn other(&self) -> Self {
+                let $now = self;
+                $other
+            }
+        })+
+    };
+}
+
+other! {
+    bool: |now| !now,
+    u16: |now| now + 1,
+    u32: |now| now - 1,
+    u64: |now| now + 1,
+    usize: |now| now + 1,
+    UpstreamStrategy: |now| match now {
+        UpstreamStrategy::UserOrder => UpstreamStrategy::RoundRobin,
+        _ => UpstreamStrategy::UserOrder,
+    },
+    onetdns_core::SecretString: |now| format!("{}another", now.as_str()).into(),
+    Vec<IpAddr>: |now| now.iter().copied().chain([[192, 0, 2, 53].into()]).collect(),
+    Vec<IpNet>: |now| now.iter().copied().chain(["192.0.2.0/24".parse().unwrap()]).collect(),
+    Vec<SocketAddr>: |now| now.iter().copied().chain([([127, 0, 0, 1], 5398).into()]).collect(),
+    Vec<String>: |now| now.iter().cloned().chain(["another.test".to_string()]).collect(),
+}
+
+impl<T: From<String>> Other for Option<T> {
+    fn other(&self) -> Self {
+        self.is_none().then(|| "another".to_string().into())
+    }
+}
+
+macro_rules! settings {
+    ($($key:ident),+ $(,)?) => {
+        [$((stringify!($key), (|cfg| cfg.$key = cfg.$key.other()) as fn(&mut Config))),+]
+    };
+}
+
 #[test]
-#[expect(clippy::too_many_lines)]
-fn external_cache_context_follows_the_resolution_context() {
-    let mut base = forward_config();
-    base.cachedb_redis_host = Some("127.0.0.1".to_string());
-    base.upstreams = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
-    let context = shared_context;
-    let original = context(&base);
+fn each_part_of_a_plan_follows_the_settings_it_is_built_from() {
+    let mut base = redis_config();
+    base.dnssec = true;
+    base.fallback_upstreams = vec!["192.0.2.54".into()];
+    base.clients = vec![client("198.51.100.1/32", &["192.0.2.9"])];
+    base.stub_zones = vec![onetdns_config::StubZone {
+        suffix: "corp.test".into(),
+        servers: vec!["192.0.2.55".into()],
+    }];
+    let differs = |base: &Config, changes: &[Change], part: fn(&ChainPlan, &ChainPlan) -> bool| {
+        for (key, change) in changes {
+            let next = changed(base, change);
+            assert!(part(&ChainPlan::new(base), &ChainPlan::new(&next)), "{key}");
+        }
+    };
 
-    let changes: Vec<(&str, fn(&mut Config))> = vec![
-        ("upstreams", |c| {
-            c.upstreams = vec!["198.51.100.1".parse().unwrap()]
-        }),
-        ("upstream_urls", |c| {
-            c.upstream_urls = vec!["https://dns.example/dns-query".into()]
-        }),
-        ("bootstrap", |c| {
-            c.bootstrap = vec!["192.0.2.53".parse().unwrap()]
-        }),
-        ("fallback_upstreams", |c| {
-            c.fallback_upstreams = vec!["192.0.2.54".into()]
-        }),
-        ("backend", |c| c.backend = BackendKind::Recurse),
-        ("split_forward", |c| {
-            c.backend = BackendKind::Split;
-            c.split_forward = vec!["corp.test".into()];
-        }),
-        ("dnssec", |c| c.dnssec = !c.dnssec),
-        ("dnssec_strict", |c| {
-            c.dnssec = true;
-            c.dnssec_strict = !c.dnssec_strict;
-        }),
-        ("domain_needed", |c| c.domain_needed = !c.domain_needed),
-        ("bogus_priv", |c| c.bogus_priv = !c.bogus_priv),
-        ("empty_zones", |c| c.empty_zones = !c.empty_zones),
-        ("min_ttl", |c| c.min_ttl += 1),
-        ("max_ttl", |c| c.max_ttl -= 1),
+    let proxied = changed(&base, |cfg| {
+        cfg.upstream_proxy = Some("192.0.2.80:1080".parse().unwrap())
+    });
+    let servers = settings![
+        listen,
+        query_timeout_secs,
+        upstream_strategy,
+        upstream_concurrency
     ];
-    for (key, change) in changes {
-        let mut changed = base.clone();
-        change(&mut changed);
-        assert_ne!(context(&changed), original, "{key}");
-    }
-
-    let unchanged: Vec<(&str, fn(&mut Config))> = vec![
-        ("upstream order", |c| c.upstreams.reverse()),
-        ("query_timeout_secs", |c| c.query_timeout_secs += 3),
-        ("cache_size", |c| c.cache_size += 1),
-        ("cachedb_redis_expire_secs", |c| {
-            c.cachedb_redis_expire_secs += 1
-        }),
-        ("cachedb_redis_port", |c| c.cachedb_redis_port += 1),
-    ];
-    for (key, change) in unchanged {
-        let mut changed = base.clone();
-        change(&mut changed);
-        assert_eq!(context(&changed), original, "{key}");
-    }
-    let mut reordered = base.clone();
-    reordered.upstreams.reverse();
+    differs(&proxied, &servers, |a, b| a.fallback != b.fallback);
+    differs(&proxied, &servers, |a, b| {
+        a.client_upstreams != b.client_upstreams
+    });
+    differs(&proxied, &servers, |a, b| a.stub_zones != b.stub_zones);
+    let (plan, proxied) = (ChainPlan::new(&base), ChainPlan::new(&proxied));
+    assert_ne!(plan.fallback, proxied.fallback);
+    assert_ne!(plan.client_upstreams, proxied.client_upstreams);
     assert_eq!(
-        ChainPlan::new(&base),
-        ChainPlan::new(&reordered),
-        "upstream order alone leaves the chain alone"
+        plan.stub_zones, proxied.stub_zones,
+        "스텁 영역의 서버는 프록시를 거치지 않습니다"
     );
 
-    let mut recurse = base.clone();
-    recurse.backend = BackendKind::Recurse;
-    let recursion_changes: Vec<(&str, fn(&mut Config))> = vec![
+    let validation = settings![
+        dnssec,
+        dnssec_strict,
+        val_permissive_mode,
+        ignore_cd_flag,
+        domain_insecure,
+        root_key_sentinel,
+        dnssec_anchor_file,
+        val_nsec3_max_iterations,
+        query_timeout_secs,
+        max_ttl,
+    ];
+    differs(&base, &validation, |a, b| a.validation != b.validation);
+
+    let cachedb = settings![
+        cachedb_redis_host,
+        cachedb_redis_port,
+        bootstrap,
+        cachedb_redis_expire_secs,
+        cachedb_redis_secret,
+        cachedb_redis_username,
+        cachedb_redis_password,
+        cachedb_redis_tls,
+        cachedb_redis_tls_ca,
+        upstreams,
+        upstream_urls,
+        upstream_strategy,
+        query_timeout_secs,
+        domain_needed,
+        bogus_priv,
+        empty_zones,
+    ];
+    differs(&base, &cachedb, |a, b| a.cachedb != b.cachedb);
+
+    let recursion = settings![
+        query_timeout_secs,
+        prefer_ip4,
+        prefer_ip6,
+        do_ip4,
+        do_ip6,
+        domain_insecure,
+        recurse_deny_server,
+        recurse_allow_server,
+        recurse_opportunistic_encryption,
+        qname_minimisation_strict,
+        root_key_sentinel,
+        val_nsec3_max_iterations,
+        ns_cache_size,
+        use_caps_for_id,
+        lowercase_outgoing,
+        dnssec,
+        dnssec_strict,
+        val_permissive_mode,
+        ignore_cd_flag,
+        dnssec_anchor_file,
+        dnssec_rfc5011,
+        trust_anchor_signaling,
+        harden_below_nxdomain,
+        aggressive_nsec,
+        cache_size,
+        max_ttl,
+        neg_max_ttl,
+    ];
+    for backend in [BackendKind::Recurse, BackendKind::Split] {
+        let base = changed(&base, |cfg| cfg.backend = backend);
+        differs(&base, &recursion, |a, b| a.base != b.base);
+    }
+}
+
+#[test]
+fn external_cache_context_follows_the_resolution_context() {
+    let base = redis_config();
+    let original = shared_context(&base);
+    for (key, change) in RESOLUTION {
+        assert_ne!(shared_context(&changed(&base, change)), original, "{key}");
+    }
+    let recurse = changed(&base, |c| c.backend = BackendKind::Recurse);
+    let recursion: [Change; 3] = [
         ("harden_below_nxdomain", |c| {
             c.harden_below_nxdomain = !c.harden_below_nxdomain
         }),
@@ -362,63 +495,85 @@ fn external_cache_context_follows_the_resolution_context() {
             c.qname_minimisation_strict = !c.qname_minimisation_strict
         }),
     ];
-    for (key, change) in recursion_changes {
-        let mut changed = recurse.clone();
-        change(&mut changed);
-        assert_ne!(context(&changed), context(&recurse), "{key}");
+    for (key, change) in recursion {
+        let context = shared_context(&changed(&recurse, change));
+        assert_ne!(context, shared_context(&recurse), "{key}");
     }
-    let mut encrypted = recurse.clone();
-    encrypted.recurse_opportunistic_encryption = true;
-    assert_eq!(
-        context(&encrypted),
-        context(&recurse),
-        "the transport to authorities leaves answers alone"
-    );
+}
+
+#[test]
+fn what_leaves_answers_alone_keeps_the_external_cache_context() {
+    let base = redis_config();
+    let kept: [Change; 5] = [
+        ("upstream order", |c| c.upstreams.reverse()),
+        ("query_timeout_secs", |c| c.query_timeout_secs += 3),
+        ("cache_size", |c| c.cache_size += 1),
+        ("cachedb_redis_expire_secs", |c| {
+            c.cachedb_redis_expire_secs += 1
+        }),
+        ("cachedb_redis_port", |c| c.cachedb_redis_port += 1),
+    ];
+    for (key, change) in kept {
+        let context = shared_context(&changed(&base, change));
+        assert_eq!(context, shared_context(&base), "{key}");
+    }
+    let reordered = changed(&base, |c| c.upstreams.reverse());
+    assert_eq!(ChainPlan::new(&base), ChainPlan::new(&reordered));
+
+    let recurse = changed(&base, |c| c.backend = BackendKind::Recurse);
+    let encrypted = changed(&recurse, |c| c.recurse_opportunistic_encryption = true);
+    assert_eq!(shared_context(&encrypted), shared_context(&recurse));
     assert_ne!(ChainPlan::new(&encrypted), ChainPlan::new(&recurse));
 
-    let mut split = base.clone();
-    split.backend = BackendKind::Split;
-    split.split_forward = vec!["corp.test".into()];
-    let mut split_case = split.clone();
-    split_case.split_forward = vec!["CORP.test.".into()];
-    assert_eq!(context(&split), context(&split_case));
-
-    let routed = |cfg: &Config, upstreams: &[&str]| {
-        let mut cfg = cfg.clone();
-        cfg.clients = vec![client("198.51.100.1/32", upstreams)];
-        context(&cfg)
+    let split = |suffix: &str| {
+        shared_context(&changed(&base, |c| {
+            c.backend = BackendKind::Split;
+            c.split_forward = vec![suffix.into()];
+        }))
     };
-    let route_a = routed(&base, &["192.0.2.9"]);
-    assert_ne!(route_a, original, "client route");
-    assert_ne!(route_a, routed(&base, &["192.0.2.10"]), "route upstreams");
+    assert_eq!(split("corp.test"), split("CORP.test."));
+}
+
+#[test]
+fn a_client_route_has_an_external_cache_context_of_its_own() {
+    let base = redis_config();
+    let routed = |cfg: &Config, upstreams: &[&str]| {
+        shared_context(&changed(cfg, |c| {
+            c.clients = vec![client("198.51.100.1/32", upstreams)]
+        }))
+    };
+    let one = routed(&base, &["192.0.2.9"]);
+    assert_ne!(one, shared_context(&base));
+    assert_ne!(one, routed(&base, &["192.0.2.10"]));
     let pair = routed(&base, &["192.0.2.9", "192.0.2.10"]);
     let reversed = routed(&base, &["192.0.2.10", "192.0.2.9", "192.0.2.10"]);
-    assert_eq!(pair, reversed, "route upstream order");
-    let mut validating = recurse.clone();
-    validating.dnssec = true;
-    let mut stricter = validating.clone();
-    stricter.dnssec_strict = !stricter.dnssec_strict;
+    assert_eq!(pair, reversed);
+
+    let validating = changed(&base, |c| {
+        c.backend = BackendKind::Recurse;
+        c.dnssec = true;
+    });
+    let stricter = changed(&validating, |c| c.dnssec_strict = !c.dnssec_strict);
     assert_ne!(
         routed(&validating, &["192.0.2.9"]),
         routed(&stricter, &["192.0.2.9"]),
         "the recursive backend validates client route answers too"
     );
+}
 
-    let mut local = base;
-    local.cachedb_redis_host = None;
-    assert!(ChainPlan::new(&local).cachedb.is_none());
-    let local_changes: [fn(&mut Config); 2] = [
-        |c| c.upstreams = vec!["198.51.100.1".parse().unwrap()],
-        |c| c.bogus_priv = !c.bogus_priv,
+#[test]
+fn without_an_external_cache_its_context_rebuilds_nothing() {
+    let local = changed(&redis_config(), |c| c.cachedb_redis_host = None);
+    let plan = ChainPlan::new(&local);
+    assert!(plan.cachedb.is_none());
+    let changes: [Change; 2] = [
+        ("upstreams", |c| {
+            c.upstreams = vec!["198.51.100.1".parse().unwrap()]
+        }),
+        ("bogus_priv", |c| c.bogus_priv = !c.bogus_priv),
     ];
-    for change in local_changes {
-        let mut changed = local.clone();
-        change(&mut changed);
-        assert_eq!(
-            ChainPlan::new(&local),
-            ChainPlan::new(&changed),
-            "without Redis these settings leave the chain alone"
-        );
+    for (key, change) in changes {
+        assert_eq!(ChainPlan::new(&changed(&local, change)), plan, "{key}");
     }
 }
 

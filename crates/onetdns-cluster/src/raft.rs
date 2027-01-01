@@ -70,7 +70,6 @@ pub struct Snapshot {
 pub enum Msg {
     RequestVote {
         term: u64,
-        candidate: NodeId,
         last_log_index: u64,
         last_log_term: u64,
     },
@@ -80,7 +79,6 @@ pub enum Msg {
     },
     PreVote {
         term: u64,
-        candidate: NodeId,
         last_log_index: u64,
         last_log_term: u64,
     },
@@ -90,7 +88,6 @@ pub enum Msg {
     },
     AppendEntries {
         term: u64,
-        leader: NodeId,
         prev_log_index: u64,
         prev_log_term: u64,
         entries: Vec<LogEntry>,
@@ -105,7 +102,6 @@ pub enum Msg {
     },
     InstallSnapshot {
         term: u64,
-        leader: NodeId,
         last_included_index: u64,
         last_included_term: u64,
         offset: u64,
@@ -118,6 +114,22 @@ pub enum Msg {
         next_offset: u64,
         installed: bool,
     },
+}
+
+impl Msg {
+    /// A pre-vote names a term nobody holds yet; only a refusal carries the sender's real term.
+    fn term(&self) -> u64 {
+        match self {
+            Self::PreVote { .. } | Self::PreVoteResp { granted: true, .. } => 0,
+            Self::RequestVote { term, .. }
+            | Self::RequestVoteResp { term, .. }
+            | Self::PreVoteResp { term, .. }
+            | Self::AppendEntries { term, .. }
+            | Self::AppendEntriesResp { term, .. }
+            | Self::InstallSnapshot { term, .. }
+            | Self::InstallSnapshotResp { term, .. } => *term,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,76 +477,54 @@ impl RaftNode {
         }
     }
 
-    /// A message that names a leader or candidate other than `from` is refused.
-    #[expect(clippy::too_many_lines)]
-    pub fn step(&mut self, from: NodeId, msg: Msg) -> Vec<Output> {
-        if self.fatal.is_some() || self.peer(from).is_none() {
-            return Vec::new();
+    fn take_term(&mut self, term: u64) -> Result<(), String> {
+        if term <= self.current_term {
+            return Ok(());
         }
-        if matches!(&msg, Msg::RequestVote { candidate, .. } if *candidate != from)
-            || matches!(&msg, Msg::PreVote { candidate, .. } if *candidate != from)
-            || matches!(&msg, Msg::AppendEntries { leader, .. } if *leader != from)
-            || matches!(&msg, Msg::InstallSnapshot { leader, .. } if *leader != from)
+        if self.role == Role::Leader {
+            onetdns_core::warn!(
+                event = "raft.stepped_down",
+                node = self.id,
+                term = term,
+                "Saw a higher term; stepping down as Raft leader"
+            );
+        }
+        self.current_term = term;
+        self.role = Role::Follower;
+        self.voted_for = None;
+        self.leader_id = None;
+        self.pre_votes = None;
+        self.reset_election_timeout();
+        self.persist()
+    }
+
+    pub fn step(&mut self, from: NodeId, msg: Msg) -> Vec<Output> {
+        if self.fatal.is_some() || self.peer(from).is_none() || self.take_term(msg.term()).is_err()
         {
             return Vec::new();
         }
-        // A pre-vote names a term nobody holds yet; only a refusal carries the sender's real term.
-        let msg_term = match &msg {
-            Msg::PreVote { .. } | Msg::PreVoteResp { granted: true, .. } => 0,
-            Msg::RequestVote { term, .. }
-            | Msg::RequestVoteResp { term, .. }
-            | Msg::PreVoteResp { term, .. }
-            | Msg::AppendEntries { term, .. }
-            | Msg::AppendEntriesResp { term, .. }
-            | Msg::InstallSnapshot { term, .. }
-            | Msg::InstallSnapshotResp { term, .. } => *term,
-        };
-        if msg_term > self.current_term {
-            if self.role == Role::Leader {
-                onetdns_core::warn!(
-                    event = "raft.stepped_down",
-                    node = self.id,
-                    term = msg_term,
-                    "Saw a higher term; stepping down as Raft leader"
-                );
-            }
-            self.current_term = msg_term;
-            self.role = Role::Follower;
-            self.voted_for = None;
-            self.leader_id = None;
-            self.pre_votes = None;
-            self.incoming_snapshot = None;
-            self.reset_election_timeout();
-            if self.persist().is_err() {
-                return Vec::new();
-            }
-        }
-
         match msg {
             Msg::RequestVote {
                 term,
-                candidate,
                 last_log_index,
                 last_log_term,
-            } => self.handle_request_vote(term, candidate, last_log_index, last_log_term),
+            } => self.handle_request_vote(from, term, last_log_index, last_log_term),
             Msg::RequestVoteResp { term, granted } => self.handle_vote_resp(from, term, granted),
             Msg::PreVote {
                 term,
-                candidate,
                 last_log_index,
                 last_log_term,
-            } => self.handle_pre_vote(term, candidate, last_log_index, last_log_term),
+            } => self.handle_pre_vote(from, term, last_log_index, last_log_term),
             Msg::PreVoteResp { term, granted } => self.handle_pre_vote_resp(from, term, granted),
             Msg::AppendEntries {
                 term,
-                leader,
                 prev_log_index,
                 prev_log_term,
                 entries,
                 leader_commit,
             } => self.handle_append(
+                from,
                 term,
-                leader,
                 prev_log_index,
                 prev_log_term,
                 entries,
@@ -549,15 +539,14 @@ impl RaftNode {
             } => self.handle_append_resp(from, term, success, match_index, capacity, listed),
             Msg::InstallSnapshot {
                 term,
-                leader,
                 last_included_index,
                 last_included_term,
                 offset,
                 data,
                 done,
             } => self.handle_install_snapshot(
+                from,
                 term,
-                leader,
                 last_included_index,
                 last_included_term,
                 offset,

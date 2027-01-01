@@ -102,6 +102,10 @@ pub struct Message {
     pub additionals: Vec<Record>,
 }
 
+fn count_of(entries: usize, of: &str) -> Result<u16, ProtoError> {
+    u16::try_from(entries).map_err(|_| ProtoError::Message(format!("More than 65,535 DNS {of}")))
+}
+
 #[derive(Clone, Copy)]
 enum OptAs {
     Held,
@@ -285,77 +289,21 @@ impl Message {
         self.encode_checked_into(w, opt)
     }
 
-    #[expect(clippy::too_many_lines)]
     fn encode_checked_into(&self, w: &mut Writer, opt_as: OptAs) -> Result<(), ProtoError> {
-        if self.header.opcode > 0x0f {
-            return Err(ProtoError::Message(
-                "DNS opcode does not fit in 4 bits".into(),
-            ));
-        }
-        if self.header.rcode > 0x0fff {
-            return Err(ProtoError::Message(
-                "DNS rcode does not fit in 12 bits".into(),
-            ));
-        }
-        let qd = u16::try_from(self.questions.len())
-            .map_err(|_| ProtoError::Message("More than 65,535 DNS questions".into()))?;
-        let an = u16::try_from(self.answers.len())
-            .map_err(|_| ProtoError::Message("More than 65,535 DNS answer records".into()))?;
-        let ns = u16::try_from(self.authorities.len())
-            .map_err(|_| ProtoError::Message("More than 65,535 DNS authority records".into()))?;
-        let opt_count = self
-            .additionals
-            .iter()
-            .filter(|record| record.rtype == RecordType::OPT)
-            .count();
-        if opt_count > 1 {
-            return Err(ProtoError::Message(
-                "A DNS message can have only one OPT record".into(),
-            ));
-        }
-        if self
-            .answers
-            .iter()
-            .chain(&self.authorities)
-            .any(|record| record.rtype == RecordType::OPT)
-        {
-            return Err(ProtoError::Message(
-                "OPT record is only allowed in the Additional section".into(),
-            ));
-        }
-        for record in self
-            .answers
-            .iter()
-            .chain(&self.authorities)
-            .chain(&self.additionals)
-        {
-            if record.rtype != record.rdata.record_type() {
-                return Err(ProtoError::Message(format!(
-                    "DNS record TYPE {} does not match RDATA TYPE {}",
-                    record.rtype.0,
-                    record.rdata.record_type().0
-                )));
-            }
-        }
-        if let Some(opt) = self
-            .additionals
-            .iter()
-            .find(|record| record.rtype == RecordType::OPT)
-        {
-            if !opt.name.is_root() {
-                return Err(ProtoError::Message("OPT owner must be root".into()));
-            }
-            Edns::validate_record(opt)?;
-        }
+        let held = self.checked_opt()?.is_some();
         let omitted = matches!(opt_as, OptAs::Omitted);
-        let needs_synthetic_opt = self.header.rcode > 0x0f && opt_count == 0 && !omitted;
-        let left = if omitted { opt_count } else { 0 };
-        let ar_len = self.additionals.len() - left + usize::from(needs_synthetic_opt);
-        let ar = u16::try_from(ar_len)
-            .map_err(|_| ProtoError::Message("More than 65,535 DNS additional records".into()))?;
+        let made = self.header.rcode > 0x0f && !held && !omitted;
+        let additionals = self.additionals.len() - usize::from(held && omitted) + usize::from(made);
 
         let mut header = [0; 12];
-        let fields = [self.header.id, self.header.flags(), qd, an, ns, ar];
+        let fields = [
+            self.header.id,
+            self.header.flags(),
+            count_of(self.questions.len(), "questions")?,
+            count_of(self.answers.len(), "answer records")?,
+            count_of(self.authorities.len(), "authority records")?,
+            count_of(additionals, "additional records")?,
+        ];
         for (bytes, field) in header.as_chunks_mut().0.iter_mut().zip(fields) {
             *bytes = field.to_be_bytes();
         }
@@ -366,14 +314,11 @@ impl Message {
             w.push_u32(u32::from(q.qtype.0) << 16 | u32::from(q.qclass.0));
             Self::stop_on_writer_error(w)?;
         }
-        for record in &self.answers {
+        for record in self.answers.iter().chain(&self.authorities) {
             record.encode(w);
             Self::stop_on_writer_error(w)?;
         }
-        for record in &self.authorities {
-            record.encode(w);
-            Self::stop_on_writer_error(w)?;
-        }
+        let extended_rcode = ((self.header.rcode >> 4) & 0xff) as u8;
         for record in &self.additionals {
             if record.rtype == RecordType::OPT {
                 let udp_size = match opt_as {
@@ -381,21 +326,55 @@ impl Message {
                     OptAs::Offering(udp_size) => udp_size,
                     OptAs::Omitted => continue,
                 };
-                let ttl = (record.ttl & 0x00ff_ffff)
-                    | (u32::from(((self.header.rcode >> 4) & 0xff) as u8) << 24);
+                let ttl = (record.ttl & 0x00ff_ffff) | (u32::from(extended_rcode) << 24);
                 record.encode_as(w, udp_size, ttl);
             } else {
                 record.encode(w);
             }
             Self::stop_on_writer_error(w)?;
         }
-        if needs_synthetic_opt {
+        if made {
             let mut edns = Edns::default();
-            edns.extended_rcode = ((self.header.rcode >> 4) & 0xff) as u8;
+            edns.extended_rcode = extended_rcode;
             edns.try_to_record()?.encode(w);
             Self::stop_on_writer_error(w)?;
         }
         Ok(())
+    }
+
+    fn checked_opt(&self) -> Result<Option<&Record>, ProtoError> {
+        let refused = |text: &str| Err(ProtoError::Message(text.into()));
+        if self.header.opcode > 0x0f {
+            return refused("DNS opcode does not fit in 4 bits");
+        }
+        if self.header.rcode > 0x0fff {
+            return refused("DNS rcode does not fit in 12 bits");
+        }
+        let mut opt = None;
+        let answered = self.answers.iter().chain(&self.authorities);
+        let additional = self.additionals.iter().map(|record| (true, record));
+        for (may_be_opt, record) in answered.map(|record| (false, record)).chain(additional) {
+            let held = record.rdata.record_type();
+            if record.rtype != held {
+                return Err(ProtoError::Message(format!(
+                    "DNS record TYPE {} does not match RDATA TYPE {}",
+                    record.rtype.0, held.0
+                )));
+            }
+            if held != RecordType::OPT {
+                continue;
+            }
+            if !may_be_opt {
+                return refused("OPT record is only allowed in the Additional section");
+            }
+            if opt.replace(record).is_some() {
+                return refused("A DNS message can have only one OPT record");
+            }
+        }
+        if let Some(opt) = opt {
+            Edns::validate_record(opt)?;
+        }
+        Ok(opt)
     }
 
     fn stop_on_writer_error(w: &Writer) -> Result<(), ProtoError> {

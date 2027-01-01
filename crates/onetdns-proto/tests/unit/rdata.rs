@@ -234,7 +234,7 @@ fn svcb_wire_rejects_compressed_target_and_non_increasing_keys() {
 #[test]
 fn rdata_outside_a_message_takes_no_compression_pointer() {
     let pointer = [0, 10, 0xc0, 0x00];
-    let in_message = RData::parse(RecordType::MX, &mut Reader::new(&pointer), pointer.len());
+    let in_message = RData::parse(RecordType::MX, &mut Reader::new(&pointer));
     assert!(in_message.is_ok(), "a message follows it: {in_message:?}");
     let alone = RData::from_uncompressed_wire(RecordType::MX, &pointer);
     assert!(alone.is_err(), "nothing to point into: {alone:?}");

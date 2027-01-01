@@ -50,128 +50,114 @@ impl Connection {
         received
     }
 
-    /// A packet that does not decrypt is dropped in silence: an error would be a signal.
-    #[expect(clippy::too_many_lines)]
     fn recv_packets(&mut self, dg: &mut [u8]) -> Result<(), QuicError> {
-        let len = dg.len();
         if let Some(token) = &self.peer_cids.in_use.reset_token {
-            if len >= 16 && onetdns_core::ct_eq(&dg[len - 16..], token) {
+            let last = dg.last_chunk::<16>();
+            if last.is_some_and(|last| onetdns_core::ct_eq(last, token)) {
                 self.enter_draining(Cause::Reset);
                 return Ok(());
             }
         }
-        let mut pos = 0usize;
-        while pos < len && !self.is_closed() {
+        let mut pos = 0;
+        while pos < dg.len() && !self.is_closed() {
             let rest = &mut dg[pos..];
-            let first = rest[0];
-            if first & 0x80 == 0 {
-                if first & 0x40 == 0 {
-                    break;
-                }
-                // RFC 9001. An ACK here would let the client drop its Handshake keys too early.
-                if self.role == Role::Server && !self.handshake_complete {
-                    break;
-                }
-                let Some((sp, phase_changed)) = self.unprotect_one_rtt(rest)? else {
-                    break;
-                };
-                if phase_changed {
-                    self.commit_key_update();
-                }
-                pos = len;
-                if sp.reserved_bits != 0 {
-                    return Err(QuicError::Frame);
-                }
-                self.process_packet_kind(APP, sp.pn, sp.payload, PacketKind::OneRtt)?;
-            } else {
-                if first & 0x40 == 0 {
-                    break;
-                }
-                let ptype_val = (first & 0x30) >> 4;
-                if ptype_val == ptype::RETRY {
-                    self.handle_retry(rest);
-                    break;
-                }
-                // A Handshake packet often follows one from the discarded Initial space.
-                let Some(packet_len) = packet::long_packet_len(rest) else {
-                    break;
-                };
-                let space = match ptype_val {
-                    ptype::INITIAL => INITIAL,
-                    ptype::HANDSHAKE => HANDSHAKE,
-
-                    ptype::ZERO_RTT if self.role == Role::Server => APP,
-                    _ => {
-                        pos += packet_len;
-                        continue;
-                    }
-                };
-
-                if space == INITIAL {
-                    let opening = self.opening.as_mut();
-                    if let Some((cfg, tp)) = opening.and_then(|opening| opening.server.take()) {
-                        let dcid = packet::destination_connection_id(rest, 0);
-                        self.start_server(cfg, tp, dcid.unwrap_or_default())?;
-                    }
-                }
-                let state = self.spaces.get(space);
-                let keys = if ptype_val == ptype::ZERO_RTT {
-                    let opening = self.opening.as_ref();
-                    opening.and_then(|opening| opening.early_keys.as_ref())
-                } else {
-                    state.and_then(|state| state.recv_keys.as_ref())
-                };
-                let Some(keys) = keys else {
-                    pos += packet_len;
-                    continue;
-                };
-                let largest = state.and_then(|state| state.largest_recv).unwrap_or(0);
-                let lp = match packet::unprotect_long(keys, rest, largest) {
-                    Ok(lp) => lp,
-                    Err(error) => {
-                        self.note_diagnostic(QuicDiagnostic::LongPacketProtection);
-                        self.note_unopened(error)?;
-                        pos += packet_len;
-                        continue;
-                    }
-                };
-                pos += lp.consumed;
-
-                if space == INITIAL {
-                    // RFC 9000: a client discards a server Initial with a token.
-                    if self.role == Role::Client && !lp.token.is_empty() {
-                        continue;
-                    }
-                    // Only the first sets the destination: whoever knows the ID can forge one.
-                    let scid = Cid::new(lp.scid);
-                    if let (Some(opening), Some(scid)) = (&mut self.opening, scid) {
-                        match opening.peer_scid {
-                            None => {
-                                opening.peer_scid = Some(scid);
-                                self.peer_cids.in_use.cid = scid;
-                            }
-                            Some(first) if first != scid => continue,
-                            Some(_) => {}
-                        }
-                    }
-                }
-                let kind = match ptype_val {
-                    ptype::INITIAL => PacketKind::Initial,
-                    ptype::HANDSHAKE => PacketKind::Handshake,
-                    ptype::ZERO_RTT => PacketKind::ZeroRtt,
-                    _ => unreachable!(),
-                };
-                if lp.reserved_bits != 0 {
-                    return Err(QuicError::Frame);
-                }
-                self.process_packet_kind(space, lp.pn, lp.payload, kind)?;
-            }
+            let taken = match rest[0] >> 6 {
+                0b01 => self.recv_one_rtt(rest)?,
+                0b11 => self.recv_long(rest)?,
+                _ => None,
+            };
+            let Some(taken) = taken else { break };
+            pos += taken;
         }
-        if self.is_closed() && pos < len {
+        if self.is_closed() && pos < dg.len() {
             self.take_one_rtt_close(&mut dg[pos..]);
         }
         self.discard_finished_spaces();
         Ok(())
+    }
+
+    /// A packet that does not decrypt is dropped in silence: an error would be a signal.
+    fn recv_one_rtt(&mut self, rest: &mut [u8]) -> Result<Option<usize>, QuicError> {
+        let taken = rest.len();
+        let Some((packet, phase_changed)) = self.unprotect_one_rtt(rest)? else {
+            return Ok(None);
+        };
+        if phase_changed {
+            self.commit_key_update();
+        }
+        if packet.reserved_bits != 0 {
+            return Err(QuicError::Frame);
+        }
+        self.process_packet_kind(APP, packet.pn, packet.payload, PacketKind::OneRtt)?;
+        Ok(Some(taken))
+    }
+
+    fn recv_long(&mut self, rest: &mut [u8]) -> Result<Option<usize>, QuicError> {
+        let packet_type = (rest[0] & 0x30) >> 4;
+        if packet_type == ptype::RETRY {
+            self.handle_retry(rest);
+            return Ok(None);
+        }
+        // A Handshake packet often follows one from the discarded Initial space.
+        let Some(len) = packet::long_packet_len(rest) else {
+            return Ok(None);
+        };
+        let (space, kind) = match packet_type {
+            ptype::INITIAL => (INITIAL, PacketKind::Initial),
+            ptype::HANDSHAKE => (HANDSHAKE, PacketKind::Handshake),
+            ptype::ZERO_RTT if self.role == Role::Server => (APP, PacketKind::ZeroRtt),
+            _ => return Ok(Some(len)),
+        };
+        if kind == PacketKind::Initial {
+            let opening = self.opening.as_mut();
+            if let Some((cfg, tp)) = opening.and_then(|opening| opening.server.take()) {
+                let dcid = packet::destination_connection_id(rest, 0);
+                self.start_server(cfg, tp, dcid.unwrap_or_default())?;
+            }
+        }
+        let state = self.spaces.get(space);
+        let keys = if kind == PacketKind::ZeroRtt {
+            let opening = self.opening.as_ref();
+            opening.and_then(|opening| opening.early_keys.as_ref())
+        } else {
+            state.and_then(|state| state.recv_keys.as_ref())
+        };
+        let Some(keys) = keys else {
+            return Ok(Some(len));
+        };
+        let largest = state.and_then(|state| state.largest_recv).unwrap_or(0);
+        let packet = match packet::unprotect_long(keys, &mut rest[..len], largest) {
+            Ok(packet) => packet,
+            Err(error) => {
+                self.note_diagnostic(QuicDiagnostic::LongPacketProtection);
+                self.note_unopened(error)?;
+                return Ok(Some(len));
+            }
+        };
+        if kind == PacketKind::Initial && !self.accepts_initial(&packet) {
+            return Ok(Some(len));
+        }
+        if packet.reserved_bits != 0 {
+            return Err(QuicError::Frame);
+        }
+        self.process_packet_kind(space, packet.pn, packet.payload, kind)?;
+        Ok(Some(len))
+    }
+
+    fn accepts_initial(&mut self, packet: &packet::LongPacket<'_>) -> bool {
+        // RFC 9000: a client discards a server Initial with a token.
+        if self.role == Role::Client && !packet.token.is_empty() {
+            return false;
+        }
+        let (Some(opening), Some(scid)) = (&mut self.opening, Cid::new(packet.scid)) else {
+            return true;
+        };
+        // Only the first sets the destination: whoever knows the ID can forge one.
+        let first = *opening.peer_scid.get_or_insert_with(|| {
+            self.peer_cids.in_use.cid = scid;
+            scid
+        });
+        first == scid
     }
 
     pub(super) fn process_packet_kind(

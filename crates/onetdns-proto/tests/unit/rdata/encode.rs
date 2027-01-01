@@ -10,6 +10,12 @@ fn obsolete_types_lowercase_the_names_rfc_3597_lists() {
         [1, b'm', 0, 2, b't', b'x', 0],
         "both RP names must be lowercased"
     );
+    let sig = |signer| [&[b'F'; 18][..], signer, b"SIGNATURE"].concat();
+    assert_eq!(
+        RData::Unknown(24, sig(b"\x01M\0")).canonical(),
+        sig(b"\x01m\0"),
+        "only the signer of a SIG must be lowercased"
+    );
     let nsap_ptr = [1, b'M', 0];
     assert_eq!(
         RData::Unknown(23, nsap_ptr.to_vec()).canonical(),

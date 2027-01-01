@@ -1,5 +1,5 @@
 use super::*;
-use crate::resolver::testing::over;
+use crate::resolver::testing::{over, zone_layer};
 use onetdns_proto::Record as ApRecord;
 
 #[test]
@@ -756,23 +756,7 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     for index in 1..=60 {
         zone_text.push_str(&format!("many IN A 198.51.100.{index}\n"));
     }
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        &zone_text,
-        "wide.test",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        authority,
-        60,
-    );
+    let server = zone_server("wide.test", &zone_text);
 
     let request = Message::query(
         0x5150,
@@ -789,12 +773,7 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     );
     assert!(output.buf.is_empty(), "물러설 때 절반 쓴 응답을 남겼습니다");
 
-    let tcp = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Tcp,
-        raw: None,
-        auth_identity: None,
-    };
+    let tcp = tcp_ctx();
     let mut tcp_output = onetdns_proto::Writer::with_limit(65535);
     assert_eq!(
         server.handle_wire(&packet, &tcp, &mut tcp_output, onetdns_runtime::Now::read()),
@@ -1078,16 +1057,8 @@ fn cached_wire_server(beside_zone: bool) -> NativeServer {
         "fast.test",
     )
     .unwrap();
-    let zones = onetdns_authority::ZoneStore::from_iter(beside_zone.then_some(zone));
-    let zones = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = crate::resolver::layers::AuthorityLayer::new(zones);
-    NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        over(fixed_answer_cache(), authority),
-        60,
-    )
+    let zone = beside_zone.then_some(zone);
+    server_over("", over(fixed_answer_cache(), zone_layer(zone)))
 }
 
 fn ok_example_wire() -> Vec<u8> {
@@ -1116,10 +1087,7 @@ fn a_query_beside_an_authority_zone_is_scanned_once() {
 fn a_tcp_query_hits_what_a_udp_one_stored() {
     let server = cached_wire_server(false);
     let packet = ok_example_wire();
-    let tcp = RequestCtx {
-        transport: RtTransport::Do53Tcp,
-        ..ctx()
-    };
+    let tcp = tcp_ctx();
     let mut out = onetdns_proto::Writer::new();
     let mut local = |ctx| {
         out.clear();

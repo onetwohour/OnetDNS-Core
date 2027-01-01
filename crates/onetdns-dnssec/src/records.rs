@@ -1,6 +1,13 @@
-use onetdns_proto::{Name, RData, Reader, Record};
+use onetdns_proto::{Name, RData, Reader, Record, RecordType};
 
 use crate::DnssecError;
+
+pub(crate) fn raw(record: &Record, rtype: RecordType) -> Option<&[u8]> {
+    match &record.rdata {
+        RData::Unknown(kind, raw) if *kind == rtype.0 => Some(raw),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dnskey {
@@ -26,10 +33,7 @@ impl Dnskey {
     }
 
     pub fn from_record(rec: &Record) -> Option<Dnskey> {
-        match &rec.rdata {
-            RData::Unknown(_, raw) => Dnskey::parse(raw),
-            _ => None,
-        }
+        Dnskey::parse(raw(rec, RecordType::DNSKEY)?)
     }
 
     pub fn footprint(&self) -> usize {
@@ -102,10 +106,7 @@ impl Ds {
     }
 
     pub fn from_record(rec: &Record) -> Option<Ds> {
-        match &rec.rdata {
-            RData::Unknown(_, raw) => Ds::parse(raw),
-            _ => None,
-        }
+        Ds::parse(raw(rec, RecordType::DS)?)
     }
 
     pub fn from_dnskey(key: &Dnskey, owner: &Name, digest_type: u8) -> Option<Ds> {
@@ -167,10 +168,7 @@ impl Rrsig {
     }
 
     pub fn from_record(rec: &Record) -> Option<Rrsig> {
-        match &rec.rdata {
-            RData::Unknown(_, raw) => Rrsig::parse(raw),
-            _ => None,
-        }
+        Rrsig::parse(raw(rec, RecordType::RRSIG)?)
     }
 
     pub fn footprint(&self) -> usize {

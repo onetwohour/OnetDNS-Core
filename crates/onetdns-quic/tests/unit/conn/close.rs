@@ -558,16 +558,21 @@ fn transport_code_for(payload: &[u8]) -> u64 {
     close.error_code
 }
 
+fn assert_close_codes(cases: &[(&str, Vec<u8>, u64)]) {
+    for (case, payload, code) in cases {
+        assert_eq!(transport_code_for(payload), *code, "{case}");
+    }
+}
+
 #[test]
-#[expect(clippy::too_many_lines)]
-fn peer_errors_reach_the_peer_with_their_transport_codes() {
+fn unreadable_frames_reach_the_peer_with_their_transport_codes() {
     let count_frame = |frame_type: u64, count: u64| {
         let mut payload = Vec::new();
         crate::varint::write(&mut payload, frame_type);
         crate::varint::write(&mut payload, count);
         payload
     };
-    let cases = [
+    assert_close_codes(&[
         ("빈 패킷", Vec::new(), PROTOCOL_VIOLATION),
         ("모르는 프레임 종류", vec![0x21], FRAME_ENCODING_ERROR),
         (
@@ -588,6 +593,12 @@ fn peer_errors_reach_the_peer_with_their_transport_codes() {
             ),
             FRAME_ENCODING_ERROR,
         ),
+    ]);
+}
+
+#[test]
+fn stream_errors_reach_the_peer_with_their_transport_codes() {
+    assert_close_codes(&[
         (
             "열지 않은 서버 스트림의 데이터",
             encode_frames(&[Frame::Stream {
@@ -629,6 +640,12 @@ fn peer_errors_reach_the_peer_with_their_transport_codes() {
             ]),
             FINAL_SIZE_ERROR,
         ),
+    ]);
+}
+
+#[test]
+fn connection_errors_reach_the_peer_with_their_transport_codes() {
+    assert_close_codes(&[
         (
             "핸드셰이크를 마친 서버에 보낸 핸드셰이크 데이터",
             encode_frames(&[Frame::Crypto {
@@ -677,10 +694,7 @@ fn peer_errors_reach_the_peer_with_their_transport_codes() {
             encode_frames(&[Frame::RetireConnectionId(1)]),
             PROTOCOL_VIOLATION,
         ),
-    ];
-    for (case, payload, code) in cases {
-        assert_eq!(transport_code_for(&payload), code, "{case}");
-    }
+    ]);
 }
 
 #[test]

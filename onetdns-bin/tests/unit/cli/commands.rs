@@ -99,6 +99,38 @@ fn the_check_counts_every_upstream_the_forwarder_asks() {
 }
 
 #[test]
+fn the_check_names_each_feature_that_is_on() {
+    let features = |text: &str| {
+        let mut on = additional_features(&Config::from_toml_str(text).unwrap());
+        let plain = additional_features(&Config::default());
+        on.retain(|feature| !plain.contains(feature));
+        on
+    };
+    assert_eq!(features(""), [""; 0]);
+    for (text, feature) in [
+        ("block_aaaa = true", "AAAA responses disabled"),
+        ("ecs_mode = \"strip\"", "remove client subnet"),
+        (
+            "ecs_mode = \"send\"\necs_custom_ip = \"192.0.2.0\"",
+            "send client subnet",
+        ),
+        ("safe_browsing = true", "dangerous-site blocking"),
+        ("parental_control = true", "parental control"),
+        ("anonymize_client_ip = true", "query log anonymization"),
+        (
+            "fallback_upstreams = [\"192.0.2.1\"]",
+            "fallback upstream DNS servers",
+        ),
+        (
+            "[[stub_zones]]\nsuffix = \"lan\"\nservers = [\"192.0.2.1\"]",
+            "1 stub zones sent to separate DNS servers",
+        ),
+    ] {
+        assert_eq!(features(text), [feature], "{text}");
+    }
+}
+
+#[test]
 fn a_printed_account_reads_back_whatever_its_name_holds() {
     let login = "a\"b\\c\td";
     let parsed = onetdns_config::toml::parse(&user_snippet(login, "hash")).unwrap();

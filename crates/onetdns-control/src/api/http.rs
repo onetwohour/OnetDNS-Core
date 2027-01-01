@@ -173,7 +173,7 @@ fn read_body(
     let parse = match media_type(head.content_type.as_deref()) {
         _ if !given => 0,
         "application/json" => json::memory_bound(&text),
-        _ if takes_config_fragment(head.path()) => (st.controls.config_parse_memory)(&text),
+        _ if takes_config_fragment(head.path()) => st.controls.config_parse_memory(&text),
         _ => 0,
     };
     if !paid.resize(0, parse) {

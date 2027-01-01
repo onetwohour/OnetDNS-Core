@@ -360,7 +360,6 @@ fn an_overwritten_change_gives_the_earlier_voters_back() {
     let mut append = |leader, prev_log_index, prev_log_term, entries| {
         let append = Msg::AppendEntries {
             term: leader,
-            leader,
             prev_log_index,
             prev_log_term,
             entries,
@@ -481,7 +480,6 @@ fn malformed_voter_lists_are_refused() {
         let mut node = RaftNode::new(2, vec![1, 2], Config::default());
         let install = Msg::InstallSnapshot {
             term: 1,
-            leader: 1,
             last_included_index: 1,
             last_included_term: 1,
             offset: 0,

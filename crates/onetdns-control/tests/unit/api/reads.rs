@@ -1,10 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use onetdns_core::memory::{Budget, Share};
 
-use crate::api::controls::Controls;
-use crate::api::testing::{exchange, test_state};
+use crate::api::testing::{exchange, state_over, test_state, Sample};
 use crate::api::AppState;
 
 const LIMIT: usize = 64 * 1024;
@@ -16,7 +15,7 @@ fn listing(pieces: usize) -> (AppState, Arc<AtomicUsize>) {
     let count = written.clone();
     let st = AppState {
         requests: Arc::new(Budget::new(LIMIT)),
-        controls: Arc::new(Controls {
+        controls: Arc::new(Sample {
             zones_list: Box::new(move |out| {
                 for _ in 0..pieces {
                     out.write_str(&"x".repeat(1024))?;
@@ -24,7 +23,7 @@ fn listing(pieces: usize) -> (AppState, Arc<AtomicUsize>) {
                 }
                 Ok(())
             }),
-            ..Controls::noop()
+            ..Sample::default()
         }),
         ..test_state("adm", "ro")
     };
@@ -73,20 +72,17 @@ fn the_metrics_name_the_format_they_are_in() {
 
 #[test]
 fn a_path_without_an_origin_names_no_zone() {
-    let st = AppState {
-        controls: Arc::new(Controls {
-            zone_get: Box::new(|origin, out| Ok(write!(out, "[{origin}]"))),
-            ..Controls::noop()
-        }),
-        ..test_state("adm", "ro")
-    };
+    let st = state_over(Sample {
+        zones: Mutex::new([("a.test".into(), "text".into())].into()),
+        ..Sample::default()
+    });
     let get = |path: &str| {
         exchange(
             &st,
             &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer adm\r\n\r\n"),
         )
     };
-    assert!(get("/v1/zones/a.test").ends_with("\r\n\r\n[a.test]"));
+    assert!(get("/v1/zones/a.test").ends_with(r#"{"origin":"a.test","zone":"text"}"#));
     let refused = get("/v1/zones/");
     assert!(refused.starts_with("HTTP/1.1 404 "), "{refused}");
 }

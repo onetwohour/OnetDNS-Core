@@ -50,6 +50,15 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtoError> {
+        let found = self.bytes(N)?;
+        Ok(*found.first_chunk().ok_or(ProtoError::Eof)?)
+    }
+
+    pub(crate) fn rest(&mut self) -> &'a [u8] {
+        self.bytes(self.remaining()).unwrap_or_default()
+    }
+
     pub fn remaining(&self) -> usize {
         self.limit.saturating_sub(self.pos)
     }

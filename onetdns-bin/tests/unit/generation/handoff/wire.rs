@@ -25,10 +25,8 @@ fn sockets_bytes() -> String {
         "00000002
              00 00 04 7f000001 0035
              06 01 06 {} 1f40 00000000 00000003
-             00000001 04 c0000201 0d05 {}
              01 {} 00 00 01 {}",
         "00".repeat(15) + "01",
-        "11".repeat(32),
         "22".repeat(32),
         "33".repeat(32),
     )
@@ -89,12 +87,6 @@ fn the_messages_read_and_write_fixed_bytes() {
     let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8000, 0, 3));
     assert_eq!(pool.take_tcp(SocketRole::Control, v6).len(), 1);
     assert!(pool.is_empty());
-    assert_eq!(
-        *pool
-            .take_dnscrypt_key("192.0.2.1:3333".parse().unwrap())
-            .unwrap(),
-        [0x11; 32]
-    );
     let [dot, doh, doq, doh3] = pool
         .take_ticket_keys()
         .each()
@@ -140,11 +132,7 @@ fn a_release_skips_what_a_later_one_adds_to_a_message() {
     );
     let later = sockets_bytes()
         .replacen("00000002", "00000003", 1)
-        .replacen(
-            "00000001 04 c0000201",
-            "07 00 04 7f000001 0036  00000001 04 c0000201",
-            1,
-        )
+        .replacen("01 2222", "07 00 04 7f000001 0036  01 2222", 1)
         + "  01 00000002 abcd  00";
     let fds = vec![
         onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into(),
@@ -164,15 +152,14 @@ fn a_release_skips_what_a_later_one_adds_to_a_message() {
     let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8000, 0, 3));
     assert_eq!(pool.take_tcp(SocketRole::Control, v6).len(), 1);
     assert!(pool.is_empty(), "모르는 역할의 소켓은 닫아야 합니다");
-    assert!(pool
-        .take_dnscrypt_key("192.0.2.1:3333".parse().unwrap())
-        .is_some());
+    let doh3 = pool.take_ticket_keys().each()[3].map(|key| **key);
+    assert_eq!(doh3, Some([0x33; 32]));
 }
 
 #[test]
 fn messages_off_the_format_are_unreadable() {
     let udp = || -> Passed { onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into() };
-    let entry = "00000001 00 00 04 7f000001 0035 00000000 00 00 00 00";
+    let entry = "00000001 00 00 04 7f000001 0035 00 00 00 00";
     let cases = [
         ("presence on a step not 0 or 1", frame(2, "02", Vec::new())),
         ("unknown kind", frame(9, "", Vec::new())),

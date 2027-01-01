@@ -1,5 +1,4 @@
 use super::*;
-use crate::resolver::testing::over;
 
 #[test]
 fn acl_denied_query_carries_prohibited_ede() {
@@ -159,23 +158,7 @@ fn acl_drop_withholds_cached_wire_answers() {
 #[test]
 fn acl_drop_withholds_authoritative_wire_answers() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
-    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
-        zone_text,
-        "fast.test",
-    )
-    .unwrap()]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = over(
-        Arc::new(FixedAnswer),
-        crate::resolver::layers::AuthorityLayer::new(store.clone()),
-    );
-    let server = NativeServer::over(
-        shared_filter(SnapshotCell::from_pointee(
-            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
-        )),
-        authority,
-        60,
-    );
+    let server = zone_server("fast.test", zone_text);
     let request = Message::query(
         0x4567,
         ApName::from_str("www.fast.test").unwrap(),
@@ -206,10 +189,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
 fn acl_drop_withholds_zone_transfers() {
     let srv = server("").with_xfr(big_zone_store(10), vec!["127.0.0.0/8".parse().unwrap()]);
     srv.set_acl(dropping_loopback());
-    let tcp = RequestCtx {
-        transport: RtTransport::Do53Tcp,
-        ..ctx()
-    };
+    let tcp = tcp_ctx();
     let axfr = Message::query(7, ApName::from_str("big.test").unwrap(), ApRt(252));
     let mut emitted = 0usize;
     let (packet, mut writer) = (axfr.try_encode().unwrap(), onetdns_proto::Writer::new());
