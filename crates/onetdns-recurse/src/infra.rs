@@ -51,29 +51,26 @@ pub(crate) struct InfraStat {
 }
 
 impl InfraStat {
-    fn cooling(&self, now: Instant) -> bool {
-        self.failed_within(INFRA_FAIL_COOLDOWN, now)
+    fn health(&self, now: Instant) -> Health {
+        if is_recent(self.last_fail, INFRA_FAIL_COOLDOWN, now) {
+            Health::Silent
+        } else if is_recent(self.last_protocol_error, INFRA_FAIL_COOLDOWN, now) {
+            Health::Lame
+        } else {
+            Health::Good
+        }
     }
 
     fn down(&self, now: Instant) -> bool {
-        let Some(extra) = self
-            .consecutive_failures
-            .checked_sub(SERVER_DOWN_AFTER_FAILURES)
-        else {
-            return false;
-        };
-        let period = 1u32
-            .checked_shl(u32::from(extra))
-            .and_then(|multiplier| SERVER_DOWN_BASE.checked_mul(multiplier))
-            .map_or(SERVER_DOWN_MAX, |period| period.min(SERVER_DOWN_MAX));
-        self.failed_within(period, now)
+        backoff(self.consecutive_failures)
+            .is_some_and(|period| is_recent(self.last_fail, period, now))
     }
 
     fn claim(&mut self, now: Instant, window: Duration) -> bool {
         if self.down(now) {
             return false;
         }
-        if self.consecutive_failures < SERVER_DOWN_AFTER_FAILURES {
+        if backoff(self.consecutive_failures).is_none() {
             return true;
         }
         if self.probing_until.is_some_and(|until| now < until) {
@@ -82,53 +79,49 @@ impl InfraStat {
         self.probing_until = now.checked_add(window);
         true
     }
+}
 
-    fn failed_within(&self, period: Duration, now: Instant) -> bool {
-        self.last_fail
-            .is_some_and(|failed_at| now.saturating_duration_since(failed_at) < period)
-    }
+fn is_recent(at: Option<Instant>, period: Duration, now: Instant) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) < period)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Health {
+    Good,
+    Lame,
+    Silent,
 }
 
 /// Low enough that a new server is asked.
-const DEFAULT_RTT_MS: u32 = 50;
+pub(crate) const DEFAULT_RTT_MS: u32 = 50;
 
 const INFRA_FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// One failure may be a lost packet; several mean this path does not reach the server.
-const SERVER_DOWN_AFTER_FAILURES: u8 = 3;
+const FAILURES_BEFORE_BACKOFF: u8 = 3;
 
 /// RFC 9520.
-const SERVER_DOWN_BASE: Duration = Duration::from_secs(1);
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
 
 /// RFC 9520.
-const SERVER_DOWN_MAX: Duration = Duration::from_secs(300);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(300);
 
-const INFRA_FAIL_PENALTY_MS: u64 = 100_000;
-const INFRA_PROTOCOL_PENALTY_MS: u64 = 10_000;
+pub(crate) fn backoff(failures: u8) -> Option<Duration> {
+    let doublings = failures.checked_sub(FAILURES_BEFORE_BACKOFF)?;
+    let times = 2u32.saturating_pow(doublings.into());
+    Some(BACKOFF_BASE.saturating_mul(times).min(BACKOFF_MAX))
+}
 
 impl Recursor {
-    pub(crate) fn rank(
-        &self,
-        ip: IpAddr,
-        zone: &Name,
-        srtt: Option<u32>,
-        now: Instant,
-    ) -> Option<(u8, u64)> {
-        if !self.server_eligible(ip) {
-            return None;
-        }
+    pub(crate) fn health(&self, ip: IpAddr, zone: &Name, now: Instant) -> Option<Health> {
         let mut key = [0; INFRA_KEY_MAX];
         let key = InfraKey::write(ip, zone, &mut key);
         let hash = self.infra.hash(key);
         let mut infra = self.infra.lock_hashed(hash);
-        let mut state = infra.get_mut_hashed(hash, key);
-        if let Some(state) = &mut state {
-            if !state.claim(now, self.timeout) {
-                return None;
-            }
-        }
-        let score = infra_score(state.as_deref(), srtt, now);
-        Some((self.family_rank(ip), score))
+        let Some(state) = infra.get_mut_hashed(hash, key) else {
+            return Some(Health::Good);
+        };
+        state.claim(now, self.timeout).then(|| state.health(now))
     }
 
     pub(crate) fn srtt(&self, ip: IpAddr) -> Option<u32> {
@@ -167,16 +160,14 @@ impl Recursor {
         self.infra.lock_hashed(hash).pop_hashed(hash, key);
     }
 
-    pub(crate) fn infra_protocol_error(&self, ip: IpAddr, zone: &Name) {
-        let now = Instant::now();
+    pub(crate) fn infra_protocol_error(&self, ip: IpAddr, zone: &Name, now: Instant) {
         self.edit_infra(ip, zone, |state| {
             state.last_protocol_error = Some(now);
             state.consecutive_failures = 0;
         });
     }
 
-    pub(crate) fn infra_fail(&self, ip: IpAddr, zone: &Name) {
-        let now = Instant::now();
+    pub(crate) fn infra_fail(&self, ip: IpAddr, zone: &Name, now: Instant) {
         self.edit_infra(ip, zone, |state| {
             if !state.down(now) {
                 state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -184,6 +175,7 @@ impl Recursor {
             state.last_fail = Some(now);
             state.probing_until = None;
         });
+        self.network.family(ip.is_ipv6()).unanswered(now);
     }
 
     /// One given less than its patience is not at fault, or slow servers could be used on it.
@@ -193,11 +185,12 @@ impl Recursor {
         zone: &Name,
         waited: Duration,
         per_server: Duration,
+        now: Instant,
     ) {
         if waited < self.server_patience(ip).min(per_server) {
             self.record_rtt_at_least(ip, waited);
         } else {
-            self.infra_fail(ip, zone);
+            self.infra_fail(ip, zone, now);
         }
     }
 
@@ -214,27 +207,6 @@ impl Recursor {
         edit(&mut state);
         infra.put_hashed(hash, InfraKey(key.into()), state, 0);
     }
-}
-
-fn infra_score(state: Option<&InfraStat>, srtt_ms: Option<u32>, now: Instant) -> u64 {
-    let base = u64::from(srtt_ms.unwrap_or(DEFAULT_RTT_MS));
-    let Some(state) = state else {
-        return base;
-    };
-    let recent = |at: Option<Instant>| {
-        at.is_some_and(|at| now.saturating_duration_since(at) < INFRA_FAIL_COOLDOWN)
-    };
-    let transport_penalty = if state.cooling(now) {
-        INFRA_FAIL_PENALTY_MS
-    } else {
-        0
-    };
-    let protocol_penalty = if recent(state.last_protocol_error) {
-        INFRA_PROTOCOL_PENALTY_MS
-    } else {
-        0
-    };
-    base + transport_penalty + protocol_penalty
 }
 
 #[cfg(test)]

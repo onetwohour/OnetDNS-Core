@@ -6,6 +6,7 @@ use onetdns_forward::{Encryption, MIN_PATIENCE};
 use onetdns_proto::labels::MAX_NAME_LEN;
 use onetdns_proto::{opt_head, Message, Name, Question, RecordType, EMPTY_OPT_LEN};
 
+use crate::infra::{Health, DEFAULT_RTT_MS};
 use crate::trace::rtrace;
 use crate::{RecurseError, Recursor};
 
@@ -26,7 +27,7 @@ pub(crate) enum Over {
 pub(crate) struct Rung {
     pub(crate) endpoint: SocketAddr,
     pub(crate) over: Over,
-    pub(crate) rank: (u8, u64),
+    pub(crate) health: Health,
     pub(crate) srtt: Option<u32>,
 }
 
@@ -63,36 +64,46 @@ impl Recursor {
     ) -> Result<(), RecurseError> {
         rungs.clear();
         rungs.reserve_exact(servers.len());
+        let mut may_ask = false;
         // Backwards, as the sort leaves equals in place.
         for &endpoint in servers.iter().rev() {
-            let srtt = self.srtt(endpoint.ip());
-            let Some(rank) = self.rank(endpoint.ip(), zone, srtt, now) else {
+            let ip = endpoint.ip();
+            if !self.server_eligible(ip) {
+                continue;
+            }
+            may_ask = true;
+            let Some(health) = self.health(ip, zone, now) else {
                 continue;
             };
+            let srtt = self.srtt(ip);
             rungs.push(Rung {
                 endpoint,
                 over: Over::Plain,
-                rank,
+                health,
                 srtt,
             });
             let known = self.opportunistic;
-            if let Some(route) = known.and_then(|routes| routes.route(endpoint.ip(), now)) {
+            if let Some(route) = known.and_then(|routes| routes.route(ip, now)) {
                 rungs.push(Rung {
                     endpoint: route.endpoint,
                     over: Over::Encrypted(route.encryption),
-                    rank,
+                    health,
                     srtt,
                 });
             }
         }
-        rungs.sort_by_key(|rung| Reverse((!rung.is_encrypted(), rung.rank)));
+        rungs.sort_by_key(|rung| {
+            Reverse((
+                !rung.is_encrypted(),
+                rung.health,
+                self.prefers_other_family(rung.endpoint.is_ipv6()),
+                rung.srtt.unwrap_or(DEFAULT_RTT_MS),
+            ))
+        });
         if !rungs.is_empty() {
             return Ok(());
         }
-        if !servers
-            .iter()
-            .any(|server| self.server_eligible(server.ip()))
-        {
+        if !may_ask {
             return Err(RecurseError::NoReachableNs);
         }
         rtrace!(

@@ -4,6 +4,7 @@ mod exchange;
 mod infra;
 mod keys;
 mod nameservers;
+mod network;
 pub mod reactor;
 mod resolve;
 mod response;
@@ -16,6 +17,7 @@ mod ttl;
 mod validate;
 mod walk;
 
+pub use network::Network;
 pub use reactor::{NameServers, Resolved};
 pub use settings::default_roots;
 pub use validate::{validation_bogus_total, VALIDATION_BOGUS_TOTAL};
@@ -82,8 +84,7 @@ pub struct Recursor {
 
     caps_for_id: bool,
 
-    /// Shared, so it survives a reload: interception belongs to the network, not the config.
-    authority_tcp: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    network: std::sync::Arc<Network>,
 
     /// Cannot be combined with 0x20.
     lowercase_outgoing: bool,

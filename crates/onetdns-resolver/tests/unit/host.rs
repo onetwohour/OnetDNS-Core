@@ -7,6 +7,7 @@ use onetdns_core::test_sockets::udp_server;
 use onetdns_core::test_time::{ago, wait_until, WAIT};
 use onetdns_proto::{RData, RecordType};
 
+use crate::backend::Base;
 use crate::upstream::ensure_resolution_sources_not_self;
 
 #[test]
@@ -262,6 +263,20 @@ fn blocklist_hosts_resolve_through_the_upstreams_not_bootstrap() {
     assert_eq!(
         resolve("lists.example", Duration::from_secs(2)),
         Ok(vec![IpAddr::from([192, 0, 2, 7])])
+    );
+}
+
+#[test]
+fn a_recursive_host_lookup_asks_no_server_the_config_denies() {
+    let denied = "root_hints = [\"9.9.9.9\"]\nrecurse_deny_server = [\"9.9.9.9/32\"]\n";
+    let backend = recursive_backend(&Config::from_toml_str(denied).unwrap());
+    let Base::Recurse(recursion) = backend.recursor else {
+        panic!("재귀 해석기가 아닙니다");
+    };
+    let host = Name::from_str("lists.example").unwrap();
+    assert_eq!(
+        recursion.recursor.resolve(&host, RecordType::A).err(),
+        Some(onetdns_recurse::RecurseError::NoReachableNs)
     );
 }
 

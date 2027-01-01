@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::LazyLock;
@@ -78,6 +78,10 @@ pub fn udp_server<A: Into<Option<Message>>>(
 
 /// Below the ranges systems assign ports from.
 pub fn tcp_udp_pair() -> (TcpListener, UdpSocket, SocketAddr) {
+    tcp_udp_pair_on(Ipv4Addr::LOCALHOST.into())
+}
+
+pub fn tcp_udp_pair_on(ip: IpAddr) -> (TcpListener, UdpSocket, SocketAddr) {
     // Odd, to try each of the 16,384 ports before one again; large, to skip reserved blocks.
     const STRIDE: u16 = 10_125;
     static NEXT: LazyLock<AtomicU16> =
@@ -85,7 +89,7 @@ pub fn tcp_udp_pair() -> (TcpListener, UdpSocket, SocketAddr) {
 
     for _ in 0..0x4000 {
         let port = 0x4000 | (NEXT.fetch_add(STRIDE, Ordering::Relaxed) & 0x3FFF);
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let addr = SocketAddr::new(ip, port);
         match TcpListener::bind(addr).and_then(|tcp| Ok((tcp, crate::udp::bind(addr)?))) {
             Ok((tcp, udp)) => return (tcp, udp, addr),
             Err(error)

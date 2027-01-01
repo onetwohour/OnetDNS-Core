@@ -69,7 +69,7 @@ fn caches_of_a_configured_size_shrink_with_the_memory_left() {
         for index in 0..4 * MAX as u32 {
             let ip = IpAddr::V4(Ipv4Addr::from(index));
             let zone = Name::from_str(&format!("z{index}.example")).unwrap();
-            rec.infra_fail(ip, &zone);
+            rec.infra_fail(ip, &zone, std::time::Instant::now());
             rec.record_rtt(ip, Duration::from_millis(1));
             rec.ns_addr_store(&zone, RecordType::A, &[ip], 300);
             rec.deleg_store(&zone, &[SocketAddr::new(ip, 53)], 300);

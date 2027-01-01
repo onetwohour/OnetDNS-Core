@@ -9,7 +9,7 @@ use onetdns_proto::{Message, Name, RecordType, ResponseCode};
 use crate::exchange::Case;
 use crate::infra::{InfraKey, InfraStat, INFRA_KEY_MAX};
 use crate::response::is_within;
-use crate::Recursor;
+use crate::{Network, Recursor};
 
 /// One datagram's largest answer.
 const ZONE_ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
@@ -38,7 +38,7 @@ impl Recursor {
             strict: false,
             permissive: false,
             caps_for_id: true,
-            authority_tcp: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            network: Arc::default(),
             lowercase_outgoing: false,
             opportunistic: None,
             ignore_cd: true,
@@ -64,14 +64,9 @@ impl Recursor {
         }
     }
 
-    pub fn with_authority_tcp(mut self, switch: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.authority_tcp = switch;
+    pub fn with_network(mut self, network: Arc<Network>) -> Self {
+        self.network = network;
         self
-    }
-
-    pub fn authority_over_tcp(&self) -> bool {
-        self.authority_tcp
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn with_nsec3_max_iterations(mut self, max: u16) -> Self {
@@ -183,12 +178,11 @@ impl Recursor {
         }
     }
 
-    pub(crate) fn family_rank(&self, ip: IpAddr) -> u8 {
-        let is_v6 = ip.is_ipv6();
-        if self.prefer_ip6 && is_v6 || self.prefer_ip4 && !is_v6 {
-            0
+    pub(crate) fn prefers_other_family(&self, ip6: bool) -> bool {
+        if ip6 {
+            self.prefer_ip4
         } else {
-            1
+            self.prefer_ip6
         }
     }
 

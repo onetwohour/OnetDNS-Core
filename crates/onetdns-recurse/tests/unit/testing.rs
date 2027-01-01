@@ -33,8 +33,17 @@ pub(crate) fn ns_addr_key(name: &str) -> Vec<u8> {
 }
 
 pub(crate) fn asking_order(r: &Recursor, servers: &[SocketAddr], zone: &Name) -> Vec<SocketAddr> {
+    asking_order_at(r, servers, zone, Instant::now())
+}
+
+pub(crate) fn asking_order_at(
+    r: &Recursor,
+    servers: &[SocketAddr],
+    zone: &Name,
+    now: Instant,
+) -> Vec<SocketAddr> {
     let mut rungs = Vec::new();
-    let _ = r.rungs(servers, zone, Instant::now(), &mut rungs);
+    let _ = r.rungs(servers, zone, now, &mut rungs);
     rungs.iter().rev().map(|rung| rung.endpoint).collect()
 }
 

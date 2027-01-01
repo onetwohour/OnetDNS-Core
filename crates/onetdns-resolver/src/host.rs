@@ -12,11 +12,11 @@ use onetdns_core::MutexExt;
 use onetdns_proto::{Message, Name, RData, RecordType};
 
 use super::chain::{Backend, Cached, Recursive};
-use super::recursion::{new_recursor, recursor_roots};
 use super::upstream;
 use crate::alone::Alone;
 use crate::net::{Cx, LaneNet};
 use crate::trace::Trace;
+use crate::RecursivePlan;
 
 pub fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let source = match cfg.backend {
@@ -98,10 +98,8 @@ fn configured_backend(cfg: &Config) -> Result<Backend, String> {
 }
 
 fn recursive_backend(cfg: &Config) -> Recursive {
-    let timeout = Duration::from_secs(cfg.query_timeout_secs);
     let recursion = crate::backend::Recursion {
-        recursor: new_recursor(recursor_roots(cfg), timeout)
-            .with_recursive_cache_ttl_max(cfg.max_ttl),
+        recursor: RecursivePlan::new(cfg).side_recursor(),
         ns_rpz: None,
         block_ttl: Arc::default(),
         local_ttl: Arc::default(),

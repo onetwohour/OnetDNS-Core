@@ -3,7 +3,7 @@ use super::*;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
@@ -285,8 +285,10 @@ fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
     for (tcp, sockets, beside) in [(true, 1, false), (true, 2, true), (false, 1, true)] {
         let timeout = Duration::from_secs(1);
         let per_server = timeout / servers.len() as u32;
-        let recursor =
-            recursor(servers.clone(), timeout).with_authority_tcp(Arc::new(AtomicBool::new(tcp)));
+        let recursor = recursor(servers.clone(), timeout);
+        if tcp {
+            recursor.network.family(false).use_tcp();
+        }
         recursor.record_rtt(slow.ip(), Duration::from_millis(1));
         let poller = Poller::new().unwrap();
         let mut reactor = Reactor::new(&poller);

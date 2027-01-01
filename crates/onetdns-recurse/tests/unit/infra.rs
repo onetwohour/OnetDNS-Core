@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use onetdns_proto::RecordType;
 
-use crate::testing::{a_answer, asking_order, spawn_server, AMPLE};
+use crate::testing::{a_answer, asking_order, asking_order_at, spawn_server, AMPLE};
 use crate::RecurseError;
 
 impl InfraKey {
@@ -21,7 +21,7 @@ fn infra_orders_fast_first_failed_last() {
     let zone = Name::from_str("example").unwrap();
     r.infra_success(fast.ip(), &zone, Duration::from_millis(5));
     r.infra_success(slow.ip(), &zone, Duration::from_millis(200));
-    r.infra_fail(dead.ip(), &zone);
+    r.infra_fail(dead.ip(), &zone, Instant::now());
 
     assert_eq!(
         asking_order(&r, &[dead, slow, fast], &zone),
@@ -34,36 +34,53 @@ fn infra_success_clears_fail_cooldown() {
     let r = Recursor::new(vec![], Duration::from_millis(100));
     let ip: IpAddr = "8.8.4.4".parse().unwrap();
     let zone = Name::from_str("example").unwrap();
-    let key = InfraKey::new(ip, &zone);
-    let score =
-        |r: &Recursor| infra_score(r.infra.lock(&key).peek(&key), r.srtt(ip), Instant::now());
-    r.infra_fail(ip, &zone);
-    assert!(score(&r) >= INFRA_FAIL_PENALTY_MS, "실패는 큰 점수");
-
+    let now = Instant::now();
+    r.infra_fail(ip, &zone, now);
+    assert_eq!(r.health(ip, &zone, now), Some(Health::Silent));
     r.infra_success(ip, &zone, Duration::from_millis(10));
-    assert!(score(&r) < 100, "성공 후 작은 점수");
+    assert_eq!(r.health(ip, &zone, now), Some(Health::Good));
 }
 
 #[test]
 fn failed_servers_are_asked_last_until_cooldown_expires() {
     let r = Recursor::new(vec![], Duration::from_millis(100));
-    let failed: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let silent: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let lame: SocketAddr = "9.9.9.9:53".parse().unwrap();
     let healthy: SocketAddr = "1.1.1.1:53".parse().unwrap();
     let zone = Name::from_str("example").unwrap();
-    let key = InfraKey::new(failed.ip(), &zone);
-    r.infra_fail(failed.ip(), &zone);
-    assert_eq!(
-        asking_order(&r, &[failed, healthy], &zone),
-        vec![healthy, failed]
-    );
-
-    {
-        let mut infra = r.infra.lock(&key);
-        infra.get_mut(&key).unwrap().last_fail =
-            Instant::now().checked_sub(INFRA_FAIL_COOLDOWN + Duration::from_secs(1));
+    let now = Instant::now();
+    r.infra_protocol_error(silent.ip(), &zone, now);
+    r.infra_fail(silent.ip(), &zone, now);
+    r.infra_protocol_error(lame.ip(), &zone, now);
+    r.record_rtt(healthy.ip(), AMPLE);
+    let order = |at| asking_order_at(&r, &[silent, lame, healthy], &zone, at);
+    let expires = now + INFRA_FAIL_COOLDOWN;
+    for at in [now, expires - Duration::from_nanos(1)] {
+        assert_eq!(order(at), [healthy, lame, silent]);
     }
-    let ordered = asking_order(&r, &[failed, healthy], &zone);
-    assert!(ordered.contains(&failed) && ordered.contains(&healthy));
+    assert_eq!(order(expires), [silent, lame, healthy]);
+}
+
+#[test]
+fn a_preferred_family_comes_first_among_servers_as_good() {
+    let ip4: SocketAddr = "1.1.1.1:53".parse().unwrap();
+    let ip6: SocketAddr = "[2606:4700::1111]:53".parse().unwrap();
+    let zone = Name::root();
+    let now = Instant::now();
+    for (preferred, other) in [(ip4, ip6), (ip6, ip4)] {
+        let r = Recursor::new(vec![], AMPLE).with_ip_family(true, true, Some(preferred.is_ipv6()));
+        r.record_rtt(preferred.ip(), Duration::from_secs(1));
+        let order = || asking_order_at(&r, &[other, preferred], &zone, now);
+        assert_eq!(order(), [preferred, other]);
+        r.infra_protocol_error(preferred.ip(), &zone, now);
+        assert_eq!(
+            order(),
+            [other, preferred],
+            "쓸모없는 답을 한 서버를 먼저 묻습니다"
+        );
+        r.infra_protocol_error(other.ip(), &zone, now);
+        assert_eq!(order(), [preferred, other]);
+    }
 }
 
 #[test]
@@ -83,7 +100,7 @@ fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
     let recursor = Recursor::new(vec![recovered, silent], AMPLE).with_test_loopback();
     let zone = Name::root();
     recursor.infra_success(silent.ip(), &zone, Duration::from_millis(5));
-    recursor.infra_fail(recovered.ip(), &zone);
+    recursor.infra_fail(recovered.ip(), &zone, Instant::now());
     assert_eq!(
         asking_order(&recursor, &[recovered, silent], &zone),
         vec![silent, recovered]
@@ -103,8 +120,10 @@ fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
     let recursor = Recursor::new(vec![server], AMPLE).with_test_loopback();
     let zone = Name::root();
 
-    for _ in 1..SERVER_DOWN_AFTER_FAILURES {
-        recursor.infra_fail(server.ip(), &zone);
+    let started = Instant::now();
+    let still_failing_at = started + AMPLE;
+    for _ in 1..FAILURES_BEFORE_BACKOFF {
+        recursor.infra_fail(server.ip(), &zone, still_failing_at);
     }
     assert_eq!(
         asking_order(&recursor, &[server], &zone),
@@ -112,8 +131,7 @@ fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
         "몇 번 실패했을 뿐인 서버는 여전히 물어야 합니다"
     );
 
-    recursor.infra_fail(server.ip(), &zone);
-    let started = Instant::now();
+    recursor.infra_fail(server.ip(), &zone, still_failing_at);
     assert_eq!(
         recursor
             .resolve(&Name::from_str("down").unwrap(), RecordType::A)
@@ -129,47 +147,42 @@ fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
 
 #[test]
 fn the_probe_result_decides_whether_other_queries_ask_again() {
-    let r = Recursor::new(vec![], Duration::from_secs(1));
+    let r = Recursor::new(vec![], AMPLE);
     let ip: IpAddr = "8.8.8.8".parse().unwrap();
     let server = SocketAddr::new(ip, 53);
     let zone = Name::from_str("example").unwrap();
-    let key = InfraKey::new(ip, &zone);
-    let end_back_off = |r: &Recursor| {
-        r.infra.lock(&key).get_mut(&key).unwrap().last_fail =
-            Instant::now().checked_sub(SERVER_DOWN_BASE * 4);
-    };
-    for _ in 0..SERVER_DOWN_AFTER_FAILURES {
-        r.infra_fail(ip, &zone);
+    let order = |at| asking_order_at(&r, &[server], &zone, at);
+    let failed_at = Instant::now();
+    for _ in 0..FAILURES_BEFORE_BACKOFF {
+        r.infra_fail(ip, &zone, failed_at);
     }
-    end_back_off(&r);
-    assert_eq!(asking_order(&r, &[server], &zone), vec![server]);
+    let probed_at = failed_at + BACKOFF_BASE;
+    assert_eq!(order(probed_at), [server]);
+    let given_up = probed_at + r.timeout;
     assert!(
-        asking_order(&r, &[server], &zone).is_empty(),
+        order(given_up - Duration::from_nanos(1)).is_empty(),
         "probe 가 끝나기 전에 다른 질의도 물었습니다"
     );
-
-    r.infra.lock(&key).get_mut(&key).unwrap().probing_until =
-        Instant::now().checked_sub(Duration::from_millis(1));
     assert_eq!(
-        asking_order(&r, &[server], &zone),
-        vec![server],
+        order(given_up),
+        [server],
         "결과가 오지 않은 probe 가 다음 probe 를 계속 막았습니다"
     );
 
-    r.infra_fail(ip, &zone);
-    assert!(asking_order(&r, &[server], &zone).is_empty());
-    end_back_off(&r);
+    r.infra_fail(ip, &zone, given_up);
+    assert!(order(given_up).is_empty());
+    let retried_at = given_up + BACKOFF_BASE * 2;
     assert_eq!(
-        asking_order(&r, &[server], &zone),
-        vec![server],
+        order(retried_at),
+        [server],
         "실패한 probe 가 backoff 뒤의 probe 를 막았습니다"
     );
 
-    r.infra_protocol_error(ip, &zone);
+    r.infra_protocol_error(ip, &zone, retried_at);
     for _ in 0..2 {
         assert_eq!(
-            asking_order(&r, &[server], &zone),
-            vec![server],
+            order(retried_at),
+            [server],
             "답한 서버를 계속 probe 로만 물었습니다"
         );
     }
@@ -185,12 +198,10 @@ fn a_server_whose_back_off_ended_is_probed_by_one_query() {
     let server = blackhole.local_addr().unwrap();
     let recursor = Recursor::new(vec![server], Duration::from_millis(600)).with_test_loopback();
     let zone = Name::root();
-    for _ in 0..SERVER_DOWN_AFTER_FAILURES {
-        recursor.infra_fail(server.ip(), &zone);
+    for _ in 0..FAILURES_BEFORE_BACKOFF {
+        recursor.infra_fail(server.ip(), &zone, Instant::now());
     }
-    let key = InfraKey::new(server.ip(), &zone);
-    recursor.infra.lock(&key).get_mut(&key).unwrap().last_fail =
-        Instant::now().checked_sub(SERVER_DOWN_BASE + Duration::from_secs(1));
+    std::thread::sleep(BACKOFF_BASE);
 
     let barrier = std::sync::Barrier::new(QUERIES);
     let waited: Vec<Duration> = std::thread::scope(|scope| {
@@ -225,49 +236,38 @@ fn a_server_whose_back_off_ended_is_probed_by_one_query() {
 }
 
 #[test]
+fn a_back_off_doubles_up_to_its_longest() {
+    let secs = |failures| backoff(failures).map(|period| period.as_secs());
+    assert_eq!([0, 2].map(secs), [None; 2]);
+    let periods = [3, 4, 5, 11, 12, u8::MAX].map(secs);
+    assert_eq!(periods, [1, 2, 4, 256, 300, 300].map(Some));
+}
+
+#[test]
 fn a_down_server_backs_off_exponentially() {
     let r = Recursor::new(vec![], Duration::from_millis(100));
-    let ip: IpAddr = "8.8.4.4".parse().unwrap();
-    let server = SocketAddr::new(ip, 53);
+    let server: SocketAddr = "8.8.4.4:53".parse().unwrap();
     let zone = Name::from_str("example").unwrap();
-    let key = InfraKey::new(ip, &zone);
-    let failed_ago = |r: &Recursor, ago: Duration| {
-        r.infra.lock(&key).get_mut(&key).unwrap().last_fail = Instant::now().checked_sub(ago);
-    };
-
-    for _ in 0..SERVER_DOWN_AFTER_FAILURES + 3 {
-        r.infra_fail(ip, &zone);
+    let fail = |at| r.infra_fail(server.ip(), &zone, at);
+    let order = |at| asking_order_at(&r, &[server], &zone, at);
+    let mut now = Instant::now();
+    for _ in 0..FAILURES_BEFORE_BACKOFF {
+        assert_eq!(order(now), [server]);
+        fail(now);
     }
-    assert_eq!(
-        r.infra.lock(&key).peek(&key).unwrap().consecutive_failures,
-        SERVER_DOWN_AFTER_FAILURES,
-        "내려가 있는 동안의 실패를 셌습니다"
-    );
-    assert!(asking_order(&r, &[server], &zone).is_empty());
-
-    let half = SERVER_DOWN_BASE / 2;
-    failed_ago(&r, SERVER_DOWN_BASE + half);
-    assert_eq!(asking_order(&r, &[server], &zone), vec![server]);
-
-    r.infra_fail(ip, &zone);
-    failed_ago(&r, SERVER_DOWN_BASE + half);
-    assert!(
-        asking_order(&r, &[server], &zone).is_empty(),
-        "다시 실패했는데 묻지 않는 기간이 늘지 않았습니다"
-    );
-    failed_ago(&r, SERVER_DOWN_BASE * 2 + half);
-    assert_eq!(asking_order(&r, &[server], &zone), vec![server]);
-
-    // Instant counts from around boot, so the failure time may not move back that far.
-    let mut infra = r.infra.lock(&key);
-    let state = infra.get_mut(&key).unwrap();
-    state.consecutive_failures = u8::MAX;
-    let failed_at = state.last_fail.expect("마지막 실패 시각");
-    assert!(state.down(failed_at + SERVER_DOWN_MAX - Duration::from_secs(1)));
-    assert!(
-        !state.down(failed_at + SERVER_DOWN_MAX + Duration::from_secs(1)),
-        "묻지 않는 기간이 상한을 넘었습니다"
-    );
+    for secs in (0..9).map(|doublings| 1 << doublings).chain([300; 256]) {
+        let period = Duration::from_secs(secs);
+        let of_an_earlier_query = now + period / 2;
+        fail(of_an_earlier_query);
+        let ends = of_an_earlier_query + period;
+        assert!(
+            order(ends - Duration::from_nanos(1)).is_empty(),
+            "{period:?} 가 지나기 전에 물었습니다"
+        );
+        assert_eq!(order(ends), [server], "{period:?} 가 지났습니다");
+        fail(ends);
+        now = ends;
+    }
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn dns_protocol_error_does_not_open_transport_cooldown() {
     let server: SocketAddr = "8.8.8.8:53".parse().unwrap();
     let zone = Name::from_str("example").unwrap();
 
-    recursor.infra_protocol_error(server.ip(), &zone);
+    recursor.infra_protocol_error(server.ip(), &zone, Instant::now());
     assert_eq!(
         asking_order(&recursor, &[server], &zone),
         vec![server],
@@ -306,13 +306,10 @@ fn a_server_asked_too_late_to_answer_is_not_at_fault() {
     let per_server = Duration::from_secs(1);
     for (waited, measured, blamed) in [(20, false, false), (200, true, false), (400, false, true)] {
         let recursor = Recursor::new(vec![], per_server);
-        for _ in 0..SERVER_DOWN_AFTER_FAILURES {
-            recursor.infra_timeout(
-                server.ip(),
-                &zone,
-                Duration::from_millis(waited),
-                per_server,
-            );
+        let now = Instant::now();
+        for _ in 0..FAILURES_BEFORE_BACKOFF {
+            let waited = Duration::from_millis(waited);
+            recursor.infra_timeout(server.ip(), &zone, waited, per_server, now);
         }
         assert_eq!(
             recursor.srtt(server.ip()).is_some(),
@@ -320,7 +317,7 @@ fn a_server_asked_too_late_to_answer_is_not_at_fault() {
             "기다린 {waited} ms 를 왕복 시간으로 셌는지"
         );
         assert_eq!(
-            asking_order(&recursor, &[server], &zone).is_empty(),
+            asking_order_at(&recursor, &[server], &zone, now).is_empty(),
             blamed,
             "서버에 준 시간 {waited} ms"
         );
@@ -335,7 +332,7 @@ fn infra_failure_is_scoped_to_zone() {
     let other_zone = Name::from_str("net").unwrap();
 
     let healthy: SocketAddr = "1.1.1.1:53".parse().unwrap();
-    recursor.infra_fail(server.ip(), &failed_zone);
+    recursor.infra_fail(server.ip(), &failed_zone, Instant::now());
 
     assert_eq!(
         asking_order(&recursor, &[server, healthy], &failed_zone),

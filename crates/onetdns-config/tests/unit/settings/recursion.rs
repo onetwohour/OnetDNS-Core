@@ -6,6 +6,8 @@ fn split_and_family_contradictions_are_rejected() {
     for text in [
         "do_ip4 = false\ndo_ip6 = false\n",
         "prefer_ip4 = true\nprefer_ip6 = true\n",
+        "root_hints = [\"192.0.2.1\", \"192.0.2.2\"]\ndo_ip4 = false\n",
+        "root_hints = [\"2001:db8::1\"]\ndo_ip6 = false\n",
         "backend = \"split\"\nsplit_recurse = [\"bad name\"]\n",
         "backend = \"split\"\nsplit_recurse = [\"corp.example\"]\nsplit_forward = [\"Corp.Example.\"]\n",
         "backend = \"split\"\nlocal_a = [[\"host.lan\", \"192.0.2.1\"], [\"HOST.lan.\", \"192.0.2.2\"]]\n",
@@ -18,6 +20,10 @@ fn split_and_family_contradictions_are_rejected() {
         "views = [{ name = \"lo\", clients = [\"127.0.0.1/32\"], local_a = [[\"host.lan\", \"192.0.2.1\"]] }]\n",
     )
     .expect("올바른 이름을 가진 뷰는 받아들인다");
+    for family in ["do_ip4", "do_ip6"] {
+        let text = format!("root_hints = [\"192.0.2.1\", \"2001:db8::1\"]\n{family} = false\n");
+        Config::from_toml_str(&text).expect("물을 수 있는 루트가 남은 설정은 받아들인다");
+    }
 }
 
 #[test]

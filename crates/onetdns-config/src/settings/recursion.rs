@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use onetdns_core::bounded_map::MAX_CAPACITY;
 
 use crate::choices::{BackendKind, EcsMode};
@@ -34,6 +36,18 @@ impl Config {
         if !self.do_ip4 && !self.do_ip6 {
             return Err(ConfigError::Invalid(
                 "With both do_ip4 and do_ip6 off, there is no address to send recursive queries from".into(),
+            ));
+        }
+        let is_asked = |root: &IpAddr| {
+            if root.is_ipv6() {
+                self.do_ip6
+            } else {
+                self.do_ip4
+            }
+        };
+        if !self.root_hints.is_empty() && !self.root_hints.iter().any(is_asked) {
+            return Err(ConfigError::Invalid(
+                "Every address in root_hints is of a family that do_ip4 or do_ip6 turns off".into(),
             ));
         }
         if self.prefer_ip4 && self.prefer_ip6 {

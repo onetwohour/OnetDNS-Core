@@ -10,12 +10,15 @@ use crate::{Recursor, MAX_TOTAL_QUERIES};
 #[derive(Clone, Default)]
 pub(crate) struct NsLookups {
     names: Vec<Name>,
-    done: usize,
+    done: [u32; 2],
 }
 
 impl NsLookups {
     pub(crate) fn of(names: Vec<Name>) -> Self {
-        Self { names, done: 0 }
+        Self {
+            names,
+            done: [0; 2],
+        }
     }
 
     pub(crate) fn footprint(&self) -> usize {
@@ -23,16 +26,21 @@ impl NsLookups {
     }
 
     pub(crate) fn next(&mut self, r: &Recursor) -> Option<(Name, RecordType)> {
-        let round = self.done.checked_div(self.names.len())?;
-        let rtype = r.ns_address_types().nth(round)?;
-        let name = self.names[self.done % self.names.len()].clone();
-        self.done += 1;
-        Some((name, rtype))
+        r.ns_address_types().find_map(|rtype| {
+            let done = &mut self.done[usize::from(rtype == RecordType::AAAA)];
+            let name = self.names.get(*done as usize)?.clone();
+            *done += 1;
+            Some((name, rtype))
+        })
     }
 
     pub(crate) fn left(&self, r: &Recursor) -> usize {
-        let all = self.names.len() * r.ns_address_types().count();
-        all.saturating_sub(self.done)
+        if self.names.is_empty() {
+            return 0;
+        }
+        let done = |rtype| self.done[usize::from(rtype == RecordType::AAAA)] as usize;
+        let types = r.ns_address_types();
+        types.map(|rtype| self.names.len() - done(rtype)).sum()
     }
 }
 
@@ -109,13 +117,17 @@ impl Recursor {
 
     fn ns_address_types(&self) -> impl Iterator<Item = RecordType> {
         let aaaa = self.do_ip6 && self.ipv6_route();
-        let mut types = [(self.do_ip4, RecordType::A), (aaaa, RecordType::AAAA)];
-        if self.prefer_ip6 {
-            types.reverse();
-        }
+        let mut types = [
+            (false, self.do_ip4, RecordType::A),
+            (true, aaaa, RecordType::AAAA),
+        ];
+        types.sort_by_key(|&(ip6, ..)| {
+            let down = self.network.family(ip6).is_down();
+            (down, self.prefers_other_family(ip6))
+        });
         types
             .into_iter()
-            .filter_map(|(asked, rtype)| asked.then_some(rtype))
+            .filter_map(|(_, asked, rtype)| asked.then_some(rtype))
     }
 
     fn ipv6_route(&self) -> bool {

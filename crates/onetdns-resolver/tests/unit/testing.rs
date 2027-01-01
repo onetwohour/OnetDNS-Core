@@ -47,7 +47,9 @@ impl<R: Resolver> From<Arc<R>> for Base {
         std::thread::spawn(move || {
             for connection in listener.incoming().map_while(Result::ok) {
                 let resolver = resolver.clone();
-                std::thread::spawn(move || answer_one(&*resolver, &connection));
+                std::thread::spawn(move || {
+                    answer_one(&connection, |query| resolver.resolve(query))
+                });
             }
         });
         Forwarder::with_upstreams(vec![upstream], WAIT).into()
@@ -55,15 +57,17 @@ impl<R: Resolver> From<Arc<R>> for Base {
 }
 
 /// Kept connections would let the forwarder ask twice when an answer is slow.
-fn answer_one(resolver: &impl Resolver, mut connection: &TcpStream) {
+pub(crate) fn answer_one(
+    mut connection: &TcpStream,
+    respond: impl FnOnce(&Message) -> Option<Message>,
+) {
     let mut length = [0; 2];
     if connection.read_exact(&mut length).is_err() {
         return;
     }
     let mut packet = vec![0; u16::from_be_bytes(length).into()];
     connection.read_exact(&mut packet).unwrap();
-    let request = Message::parse(&packet).unwrap();
-    let answer = resolver.resolve(&request);
+    let answer = respond(&Message::parse(&packet).unwrap());
     let answer = answer.map(|answer| answer.try_encode().unwrap());
     let unreadable = || [&packet[..2], &[0x80; 10]].concat();
     let answer = answer.unwrap_or_else(unreadable);

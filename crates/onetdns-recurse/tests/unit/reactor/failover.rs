@@ -1,8 +1,12 @@
+use std::net::Ipv6Addr;
 use std::sync::Mutex;
+
+use onetdns_core::poll::{AsSocket, Interest, PollSet};
 
 use super::*;
 use crate::exchange::UNKNOWN_SERVER_PATIENCE;
 use crate::testing::{asking_order, referral, spawn_tcp_server};
+use crate::Network;
 
 fn loopback(last: u8) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, last)
@@ -19,7 +23,7 @@ fn serve(
 /// Three failures in a row take a server out of rotation for its zone.
 fn take_down(recursor: &Recursor, server: SocketAddr, zone: &Name) {
     for _ in 0..3 {
-        recursor.infra_fail(server.ip(), zone);
+        recursor.infra_fail(server.ip(), zone, Instant::now());
     }
 }
 
@@ -105,7 +109,7 @@ fn a_reply_of_no_use_has_the_next_server_asked_at_once() {
             "{reply}: 쓸모없는 답을 한 서버를 뒤로 미루지 않았습니다"
         );
         for _ in 0..2 {
-            recursor.infra_fail(bad.ip(), &Name::root());
+            recursor.infra_fail(bad.ip(), &Name::root(), Instant::now());
         }
         assert_eq!(
             asking_order(&recursor, &[bad], &Name::root()),
@@ -116,22 +120,198 @@ fn a_reply_of_no_use_has_the_next_server_asked_at_once() {
 }
 
 #[test]
-fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
+fn a_family_found_intercepted_is_asked_over_tcp_from_then_on() {
     const PORT: u16 = 5422;
-    let switch = Arc::new(AtomicBool::new(false));
-    let flip = switch.clone();
+    let network = Arc::new(Network::default());
+    let found = network.clone();
     let refuse = answering(ResponseCode::Refused);
     let first = serve(88, PORT, move |req| {
-        flip.store(true, Ordering::Relaxed);
+        found.family(false).use_tcp();
         refuse(req)
     });
     let second = serve(89, PORT, |req| a_answer(req, Ipv4Addr::new(10, 9, 9, 88)));
     spawn_tcp_server(second, |req| a_answer(req, TARGET));
-    let recursor = recursor(vec![first, second], AMPLE).with_authority_tcp(switch);
+    let recursor = recursor(vec![first, second], AMPLE).with_network(network);
     assert!(
         finds_target_at_once(&recursor, "host"),
         "판정이 켜진 뒤에도 UDP로 물어 가로챈 답을 받았습니다"
     );
+}
+
+fn preferred_ip6_server_and_ip4_server() -> ([UdpSocket; 2], Recursor) {
+    let servers = [
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+        Ipv4Addr::LOCALHOST.into(),
+    ]
+    .map(|ip| onetdns_core::udp::bind((ip, 0)).unwrap());
+    let roots = servers.iter().map(|server| server.local_addr().unwrap());
+    let recursor = recursor(roots.collect(), AMPLE).with_ip_family(true, true, Some(true));
+    (servers, recursor)
+}
+
+fn next_query(servers: &[UdpSocket]) -> (usize, Message, SocketAddr) {
+    let mut poll = PollSet::default();
+    let sockets = servers.iter().map(|server| server as &dyn AsSocket);
+    poll.wait(sockets.map(|socket| (socket, Interest::Read)), AMPLE)
+        .unwrap();
+    let to = (0..servers.len()).find(|&at| poll.ready(at));
+    let to = to.expect("질의가 오지 않았습니다");
+    let mut buf = [0; 512];
+    let (n, from) = servers[to].recv_from(&mut buf).unwrap();
+    (to, Message::parse(&buf[..n]).unwrap(), from)
+}
+
+#[test]
+fn a_family_that_is_down_is_asked_last_and_tried_by_one_query() {
+    let (servers, recursor) = preferred_ip6_server_and_ip4_server();
+    let poller = Poller::new().unwrap();
+    let mut udp = UdpSockets::new(&poller);
+    let place = &mut place(&mut udp);
+    let mut asked_first = |now| {
+        let mut session = session(&recursor, now + AMPLE);
+        assert!(session.ask(&recursor, place, now).is_none());
+        session.close(place.udp);
+        next_query(&servers).0
+    };
+    let take_down = |ip6, now| {
+        for _ in 0..3 {
+            recursor.network.family(ip6).unanswered(now);
+        }
+    };
+    let now = Instant::now();
+    assert_eq!(asked_first(now), 0);
+    take_down(true, now);
+    assert_eq!(asked_first(now), 1);
+    let back_off_ends = now + Duration::from_secs(1);
+    assert_eq!([(); 3].map(|()| asked_first(back_off_ends)), [0, 1, 1]);
+    take_down(false, back_off_ends);
+    assert_eq!(
+        asked_first(back_off_ends),
+        0,
+        "두 계열이 모두 답하지 않을 때 가장 나은 서버에 묻지 않았습니다"
+    );
+}
+
+fn answer_past_the_patience_of_the_first(
+    server: &UdpSocket,
+    reactor: &mut Reactor,
+    recursor: &Recursor,
+) {
+    let late = Instant::now() + UNKNOWN_SERVER_PATIENCE;
+    pass_to(reactor, recursor, late);
+    let (_, query, from) = next_query(std::slice::from_ref(server));
+    let answer = a_answer(&query, TARGET).try_encode().unwrap();
+    server.send_to(&answer, from).unwrap();
+    assert!(answers_at(reactor, recursor, late, AMPLE));
+}
+
+#[test]
+fn a_family_goes_down_with_exchanges_that_a_later_one_beat() {
+    for (winner, blamed) in [(1, true), (0, false)] {
+        let network = Arc::new(Network::default());
+        let loser = network.family(winner == 1);
+        for _ in 0..3 {
+            assert!(!loser.is_down());
+            let (servers, recursor) = preferred_ip6_server_and_ip4_server();
+            let recursor = recursor.with_network(network.clone());
+            let poller = Poller::new().unwrap();
+            let mut reactor = Reactor::new(&poller);
+            start(&mut reactor, &recursor, "example");
+            answer_past_the_patience_of_the_first(&servers[winner], &mut reactor, &recursor);
+        }
+        assert_eq!(
+            loser.is_down(),
+            blamed,
+            "먼저 물은 서버가 {}",
+            if blamed {
+                "답하지 않았습니다"
+            } else {
+                "늦게 답했습니다"
+            }
+        );
+    }
+}
+
+#[test]
+fn a_server_that_took_the_connection_does_not_count_against_its_family() {
+    let network = Arc::new(Network::default());
+    let family = network.family(true);
+    family.use_tcp();
+    for _ in 0..3 {
+        let silent = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let good = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let roots = vec![silent.local_addr().unwrap(), good.local_addr().unwrap()];
+        let recursor = recursor(roots, AMPLE)
+            .with_ip_family(true, true, Some(true))
+            .with_network(network.clone());
+        let poller = Poller::new().unwrap();
+        let mut reactor = Reactor::new(&poller);
+        start(&mut reactor, &recursor, "example");
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = silent.accept().unwrap();
+            std::io::Read::read_exact(&mut stream, &mut [0; 2]).unwrap();
+            stream
+        });
+        let mut ready = Vec::new();
+        wait_until("TCP 로 묻지 않았습니다", || {
+            poller.wait(&mut ready, Some(Duration::ZERO)).unwrap();
+            reactor.advance(&recursor, &ready, Instant::now());
+            asked.is_finished()
+        });
+        let _open = asked.join().unwrap();
+        answer_past_the_patience_of_the_first(&good, &mut reactor, &recursor);
+    }
+    assert!(!family.is_down());
+}
+
+#[test]
+fn three_silent_servers_of_one_family_have_the_other_asked() {
+    let silent = [(); 5].map(|()| onetdns_core::udp::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+    let other = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let roots = silent.iter().chain([&other]);
+    let roots: Vec<_> = roots.map(|server| server.local_addr().unwrap()).collect();
+    let per_server = AMPLE / 4;
+    let recursor = recursor(roots, AMPLE).with_ip_family(true, true, Some(true));
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    start(&mut reactor, &recursor, "example");
+    pass_to(&mut reactor, &recursor, Instant::now() + 2 * per_server);
+    next_query(&[other]);
+    let [asked @ .., last] = &silent;
+    for server in asked {
+        next_query(std::slice::from_ref(server));
+    }
+    last.set_nonblocking(true).unwrap();
+    assert!(
+        last.recv_from(&mut [0; 512]).is_err(),
+        "답하지 않는 계열의 서버에 계속 물었습니다"
+    );
+}
+
+#[test]
+fn any_reply_shows_that_its_family_answers() {
+    const PORT: u16 = 5499;
+    let cut = |req: &Message| {
+        let mut m = base(req);
+        m.header.truncated = true;
+        m
+    };
+    let cut = serve(251, PORT, cut);
+    let closing = TcpListener::bind(cut).unwrap();
+    std::thread::spawn(move || closing.incoming().for_each(drop));
+    let refusing = serve(252, PORT, answering(ResponseCode::Refused));
+    let good = serve(253, PORT, |req| a_answer(req, TARGET));
+    for server in [cut, refusing, good] {
+        let recursor = recursor(vec![server], AMPLE);
+        let family = recursor.network.family(false);
+        for asked in 0..2 {
+            for _ in 0..2 {
+                family.unanswered(Instant::now());
+            }
+            let _ = recursor.resolve(&name(&format!("host{asked}")), RecordType::A);
+        }
+        assert!(!family.is_down(), "{server} 의 답을 세지 않았습니다");
+    }
 }
 
 #[test]
@@ -721,8 +901,8 @@ fn a_query_out_of_time_does_not_take_the_probe_of_a_server() {
         session(&recursor, backed_off).ask(&recursor, place, backed_off),
         Some(SessionEnd::Failed(RecurseError::NoResponse))
     ));
-    let rank = recursor.rank(root.ip(), &Name::root(), None, backed_off);
-    assert!(rank.is_some());
+    let health = recursor.health(root.ip(), &Name::root(), backed_off);
+    assert!(health.is_some());
 }
 
 #[test]

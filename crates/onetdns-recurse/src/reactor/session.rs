@@ -300,7 +300,7 @@ impl Session {
             if !due {
                 return None;
             }
-            let Some(rung) = self.left.pop() else {
+            let Some(rung) = self.next_rung(r, now) else {
                 return (under_way == 0)
                     .then(|| self.step_over(r, place, now))
                     .flatten();
@@ -314,6 +314,14 @@ impl Session {
         }
     }
 
+    fn next_rung(&mut self, r: &Recursor, now: Instant) -> Option<Rung> {
+        let may_answer = |rung: &Rung| r.network.family(rung.endpoint.is_ipv6()).claim(now);
+        match self.left.iter().rposition(may_answer) {
+            Some(at) => Some(self.left.remove(at)),
+            None => self.left.pop(),
+        }
+    }
+
     fn start_attempt(
         &mut self,
         r: &Recursor,
@@ -322,7 +330,8 @@ impl Session {
         now: Instant,
     ) -> Result<(), ForwardError> {
         let server = rung.endpoint;
-        let over_udp = matches!(rung.over, Over::Plain) && !r.authority_over_tcp();
+        let tcp_only = r.network.family(server.is_ipv6()).is_tcp_only();
+        let over_udp = matches!(rung.over, Over::Plain) && !tcp_only;
         self.close_idle(over_udp.then_some(server), place.udp);
         let udp = &mut self.udp[family(server)];
         if place.crowded && !self.attempts.is_empty() && !(over_udp && udp.is_some()) {
@@ -397,8 +406,8 @@ impl Session {
             // It says nothing about the server in plaintext, which is asked next.
             _ if rung.is_encrypted() => {}
             ForwardError::Busy => return Some(SessionEnd::Failed(RecurseError::Busy)),
-            ForwardError::Timeout => r.infra_timeout(ip, zone, given, self.per_server),
-            _ => r.infra_fail(ip, zone),
+            ForwardError::Timeout => r.infra_timeout(ip, zone, given, self.per_server, now),
+            _ => r.infra_fail(ip, zone, now),
         }
         None
     }
@@ -483,6 +492,7 @@ impl Session {
         if echoed {
             r.record_rtt(from.ip(), rtt);
         }
+        r.network.family(from.is_ipv6()).answered();
         self.left.push(Rung {
             over: Over::Tcp,
             srtt: r.srtt(from.ip()),
@@ -543,13 +553,14 @@ impl Session {
         now: Instant,
     ) -> Option<SessionEnd> {
         let (ip, zone) = (answered.rung.endpoint.ip(), self.walk.zone());
+        r.network.family(ip.is_ipv6()).answered();
         let encrypted = answered.rung.is_encrypted();
         if encrypted {
             // It would answer the same in plaintext.
             self.left.retain(|rung| rung.endpoint.ip() != ip);
         }
         if !response_usable_for_iteration(&reply, &answered.asked.question, zone) {
-            r.infra_protocol_error(ip, zone);
+            r.infra_protocol_error(ip, zone, now);
             if self.unusable.is_none() {
                 self.kept += reply.footprint();
                 self.unusable = Some(reply);
@@ -604,6 +615,9 @@ impl Session {
                         Via::Udp(_) => None,
                         Via::Connection(connected) => connected.exchange.rtt(),
                     };
+                    if connecting.is_none() && waited >= attempt.rung.patience() {
+                        r.network.family(endpoint.is_ipv6()).unanswered(now);
+                    }
                     let asked = waited.saturating_sub(connecting.unwrap_or_default());
                     r.record_rtt_at_least(endpoint.ip(), asked);
                 }

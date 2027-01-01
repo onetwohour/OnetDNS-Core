@@ -10,6 +10,7 @@ use crate::reactor::{Completion, Reactor};
 use crate::testing::{
     a_answer, asking_order, base, referral, spawn_server, spawn_tcp_server, AMPLE,
 };
+use crate::Network;
 
 fn ask(recursor: &Recursor, name: &str) -> Result<Message, RecurseError> {
     recursor.resolve(&Name::from_str(name).unwrap(), RecordType::A)
@@ -179,7 +180,7 @@ fn a_server_that_truncates_and_refuses_tcp_is_taken_out_of_rotation() {
 }
 
 #[test]
-fn authority_tcp_switch_bypasses_intercepted_udp() {
+fn an_intercepted_family_is_asked_over_tcp() {
     const PORT: u16 = 5412;
     const FORGED: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 9);
     const REAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 44);
@@ -196,11 +197,11 @@ fn authority_tcp_switch_bypasses_intercepted_udp() {
     let addr = spawn_server("127.0.0.44", PORT, move |req| answer(req, FORGED));
     spawn_tcp_server(addr, move |req| answer(req, REAL));
 
-    let switch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let network = Arc::new(Network::default());
     let rec = Recursor::new(vec![addr], AMPLE)
         .with_port(PORT)
         .with_test_loopback()
-        .with_authority_tcp(switch.clone());
+        .with_network(network.clone());
     let resolve = |name: &str| {
         let resp = rec
             .resolve(&Name::from_str(name).unwrap(), RecordType::A)
@@ -214,9 +215,9 @@ fn authority_tcp_switch_bypasses_intercepted_udp() {
             .expect("주소 답이 있어야 합니다")
     };
 
+    network.family(true).use_tcp();
     assert_eq!(resolve("udp.intercept"), FORGED);
-    switch.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(rec.authority_over_tcp());
+    network.family(false).use_tcp();
     assert_eq!(
         resolve("tcp.intercept"),
         REAL,
@@ -481,18 +482,14 @@ mod opportunistic_encryption {
         let rec = recursor(vec![server, other], encryption);
         rec.record_rtt(ip.into(), Duration::from_secs(1));
         dot.switch_to(Reply::HangUp);
-        let rank = || {
-            rec.rank(
-                ip.into(),
-                &Name::root(),
-                rec.srtt(ip.into()),
-                Instant::now(),
-            )
+        let known = || {
+            let health = rec.health(ip.into(), &Name::root(), Instant::now());
+            (health, rec.srtt(ip.into()))
         };
-        let (before, dot_before) = (rank(), dot.asked());
+        let (before, dot_before) = (known(), dot.asked());
         ask(&rec, "host").unwrap();
         assert!(dot.asked() > dot_before);
-        assert_eq!(rank(), before);
+        assert_eq!(known(), before);
     }
 
     #[test]

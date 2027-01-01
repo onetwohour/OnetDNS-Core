@@ -64,18 +64,6 @@ fn forwards(cfg: &Config, name: &str) -> bool {
     }
 }
 
-fn may_ask_a_root(cfg: &Config) -> bool {
-    let hints = &cfg.root_hints;
-    let may_ask = |root: &IpAddr| {
-        if root.is_ipv4() {
-            cfg.do_ip4
-        } else {
-            cfg.do_ip6
-        }
-    };
-    hints.is_empty() || hints.iter().any(may_ask)
-}
-
 pub fn expect_probe(cfg: &Config, external: bool) -> Expect {
     let falls_back = any_accepted(cfg, &cfg.fallback_upstreams);
     let accepted = !cfg.upstreams.is_empty() || any_accepted(cfg, &cfg.upstream_urls);
@@ -84,7 +72,7 @@ pub fn expect_probe(cfg: &Config, external: bool) -> Expect {
         let routed = || cfg.do_ip4 || route_source(PUBLIC_V6).is_some();
         return match forwards(cfg, PUBLIC_NAME) {
             true if !reachable => Expect::Unverified,
-            false if !may_ask_a_root(cfg) || !falls_back && !routed() => Expect::NoRoot,
+            false if !falls_back && !routed() => Expect::NoRoot,
             _ => Expect::Public,
         };
     }

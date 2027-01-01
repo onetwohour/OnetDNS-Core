@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
@@ -9,31 +9,25 @@ use onetdns_core::signal::Signal;
 use onetdns_core::tcp::time_left;
 use onetdns_core::udp;
 use onetdns_proto::{Message, Name, RData, RecordType};
+use onetdns_recurse::{Network, Recursor};
 
-/// One family, so a host with a broken IPv6 path does not wait on IPv6 roots.
 pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
-    if cfg.root_hints.is_empty() {
-        let ip6 = cfg.do_ip6 && (!cfg.do_ip4 || cfg.prefer_ip6);
-        onetdns_recurse::default_roots()
-            .into_iter()
-            .filter(|root| root.is_ipv6() == ip6)
-            .collect()
-    } else {
-        cfg.root_hints
-            .iter()
-            .map(|ip| SocketAddr::new(*ip, 53))
-            .collect()
+    let hints = cfg.root_hints.iter().map(|ip| SocketAddr::new(*ip, 53));
+    let mut roots: Vec<_> = hints.collect();
+    if roots.is_empty() {
+        roots = onetdns_recurse::default_roots();
     }
+    roots.retain(|root| match root {
+        SocketAddr::V4(_) => cfg.do_ip4,
+        SocketAddr::V6(_) => cfg.do_ip6,
+    });
+    roots
 }
 
-/// One a process: interception is a property of the host's network.
-fn authority_tcp_switch() -> Arc<AtomicBool> {
-    static SWITCH: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    SWITCH.get_or_init(Arc::default).clone()
-}
+static NETWORK: LazyLock<Arc<Network>> = LazyLock::new(Arc::default);
 
-pub(crate) fn new_recursor(roots: Vec<SocketAddr>, timeout: Duration) -> onetdns_recurse::Recursor {
-    onetdns_recurse::Recursor::new(roots, timeout).with_authority_tcp(authority_tcp_switch())
+pub(crate) fn new_recursor(roots: Vec<SocketAddr>, timeout: Duration) -> Recursor {
+    Recursor::new(roots, timeout).with_network(NETWORK.clone())
 }
 
 pub(crate) fn detect_dns53_interception(
@@ -45,15 +39,11 @@ pub(crate) fn detect_dns53_interception(
     if roots.is_empty() || PROBED.swap(true, Ordering::Relaxed) {
         return None;
     }
-    let check = RootCheck {
-        roots,
-        // RFC 1035 puts the shortest retransmission interval at 2 to 5 s.
-        timeout: timeout.min(Duration::from_secs(2)),
-        shutdown,
-    };
+    // RFC 1035 puts the shortest retransmission interval at 2 to 5 s.
+    let timeout = timeout.min(Duration::from_secs(2));
     match std::thread::Builder::new()
         .name("dns53-hijack-probe".into())
-        .spawn(move || heed(check.run()))
+        .spawn(move || check_port53(&NETWORK, roots, timeout, &shutdown))
     {
         Ok(thread) => Some(thread),
         Err(error) => {
@@ -64,19 +54,41 @@ pub(crate) fn detect_dns53_interception(
     }
 }
 
-fn heed(port53: Option<Port53>) {
+fn check_port53(
+    network: &Network,
+    roots: Vec<SocketAddr>,
+    timeout: Duration,
+    shutdown: &Arc<Signal>,
+) {
+    let (ip6, ip4): (Vec<_>, Vec<_>) = roots.into_iter().partition(SocketAddr::is_ipv6);
+    for roots in [ip4, ip6] {
+        let check = RootCheck {
+            roots,
+            timeout,
+            shutdown: shutdown.clone(),
+        };
+        heed(network, check.run());
+    }
+}
+
+fn heed(network: &Network, port53: Option<Port53>) {
+    let of = |root: SocketAddr| network.family(root.is_ipv6());
     match port53 {
         None | Some(Port53::Open) => {}
         Some(Port53::UdpIntercepted(root)) => {
-            authority_tcp_switch().store(true, Ordering::Relaxed);
-            onetdns_core::warn!(event = "net.port53_udp_intercepted", root = %root, "Outgoing UDP port 53 is intercepted; sending recursive queries to authoritative servers over TCP");
+            let family = of(root);
+            family.use_tcp();
+            onetdns_core::warn!(event = "net.port53_udp_intercepted", %family, %root, "Outgoing UDP port 53 is intercepted; asking authoritative servers of this address family over TCP");
         }
         Some(Port53::Intercepted(root)) => {
-            onetdns_core::warn!(event = "net.port53_intercepted", root = %root, "Outgoing port 53 is intercepted, so direct recursion is unavailable; use an encrypted upstream DNS server instead");
+            let family = of(root);
+            family.avoid();
+            onetdns_core::warn!(event = "net.port53_intercepted", %family, %root, "Outgoing port 53 is intercepted over both UDP and TCP; asking authoritative servers of this address family last. If recursion fails, use an encrypted upstream DNS server instead");
         }
         Some(Port53::UdpBlocked(root)) => {
-            authority_tcp_switch().store(true, Ordering::Relaxed);
-            onetdns_core::warn!(event = "net.port53_udp_blocked", root = %root, "Root servers do not answer on UDP port 53; sending recursive queries to authoritative servers over TCP");
+            let family = of(root);
+            family.use_tcp();
+            onetdns_core::warn!(event = "net.port53_udp_blocked", %family, %root, "Root servers do not answer on UDP port 53; asking authoritative servers of this address family over TCP");
         }
     }
 }
@@ -131,6 +143,9 @@ impl RootCheck {
                 Some((*root, socket))
             })
             .collect();
+        if asked.is_empty() {
+            return None;
+        }
         let deadline = Instant::now() + self.timeout;
         let mut poll = PollSet::default();
         while let Ok(left) = time_left(deadline) {

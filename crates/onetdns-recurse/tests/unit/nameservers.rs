@@ -405,10 +405,11 @@ fn recursive_state_caches_enforce_exact_lru_capacity() {
         2
     );
 
-    rec.infra_fail(ip1, &a);
-    rec.infra_fail(ip1, &b);
-    rec.infra_protocol_error(ip1, &a);
-    rec.infra_fail(ip1, &c);
+    let now = std::time::Instant::now();
+    rec.infra_fail(ip1, &a, now);
+    rec.infra_fail(ip1, &b, now);
+    rec.infra_protocol_error(ip1, &a, now);
+    rec.infra_fail(ip1, &c, now);
     let kept = |zone: &Name| {
         let key = InfraKey::new(ip1, zone);
         rec.infra.lock(&key).peek(&key).is_some()
@@ -625,6 +626,26 @@ fn name_server_addresses_are_asked_in_every_family_in_use() {
     assert_eq!(asked(true, true, true, false), of_each(A));
     assert_eq!(asked(false, true, false, true), of_each(AAAA));
     assert_eq!(asked(true, false, true, true), of_each(A));
+}
+
+#[test]
+fn addresses_of_a_family_that_is_down_are_looked_up_last_and_none_is_left_out() {
+    let rec = Recursor::new(vec![], Duration::from_secs(1))
+        .with_ip_family(true, true, Some(false))
+        .with_test_ipv6_route(true);
+    let names = ["ns1", "ns2"].map(|name| Name::from_str(name).unwrap());
+    let mut lookups = NsLookups::of(names.into());
+    let mut next = || {
+        let (name, rtype) = lookups.next(&rec)?;
+        Some((name.to_ascii_lower(), rtype, lookups.left(&rec)))
+    };
+    let asked = |name: &str, rtype, left| Some((name.to_string(), rtype, left));
+    assert_eq!(next(), asked("ns1", RecordType::A, 3));
+    rec.network.family(false).avoid();
+    assert_eq!(next(), asked("ns1", RecordType::AAAA, 2));
+    assert_eq!(next(), asked("ns2", RecordType::AAAA, 1));
+    assert_eq!(next(), asked("ns2", RecordType::A, 0));
+    assert_eq!(next(), None);
 }
 
 #[test]
