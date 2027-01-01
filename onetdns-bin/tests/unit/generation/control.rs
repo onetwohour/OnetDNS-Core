@@ -64,7 +64,7 @@ fn a_released_management_socket_is_no_longer_read() {
 
 fn https_client(addr: SocketAddr, alpn: &[u8]) -> TlsStream<TcpStream> {
     let mut tcp = TcpStream::connect(addr).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
     let config = ClientConfig {
         server_name: "admin.example.com".to_string(),
         roots: None,

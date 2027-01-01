@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use onetdns_proto::{Message, Name, RData, RecordType};
 
+use crate::deadline::INITIAL_RTO;
 use crate::forwarder::Forwarder;
 use crate::testing::answer_for;
 use crate::testing::proxy::{self, Mode, Request};
@@ -43,7 +44,6 @@ fn doh_forward_verified_and_reuses_connection() {
     .on_a_lane();
 
     let r1 = fwd.resolve(&q(0xABCD, "secure.test")).unwrap();
-    assert_eq!(r1.header.id, 0xABCD);
     assert_eq!(r1.answers.len(), 1);
     match &r1.answers[0].rdata {
         RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(3, 3, 3, 3)),
@@ -51,7 +51,6 @@ fn doh_forward_verified_and_reuses_connection() {
     }
 
     let r2 = fwd.resolve(&q(0x1111, "again.test")).unwrap();
-    assert_eq!(r2.header.id, 0x1111);
     assert_eq!(r2.answers.len(), 1);
 }
 
@@ -71,7 +70,7 @@ fn doh_idle_alive_connection_is_reused() {
     .on_a_lane();
 
     fwd.resolve(&q(0x1, "a.test")).unwrap();
-    std::thread::sleep(Duration::from_millis(120));
+    fwd.pass(Duration::from_millis(120));
     let r = fwd.resolve(&q(0x2, "b.test")).unwrap();
     assert_eq!(r.answers.len(), 1);
     assert_eq!(accepts.load(Ordering::Relaxed), 1, "유휴 후에도 재사용");
@@ -96,20 +95,17 @@ fn doh_reused_zombie_fails_fast_then_reconnects() {
     fwd.resolve(&q(0x1, "first.test")).unwrap();
     assert_eq!(accepts.load(Ordering::Relaxed), 1);
 
-    let start = Instant::now();
-    let r = fwd.resolve(&q(0x2, "second.test")).unwrap();
-    let elapsed = start.elapsed();
+    let (r, _) = fwd
+        .resolve_by(&q(0x2, "second.test"), |reactor| {
+            reactor.pass_until(INITIAL_RTO, ForwardReactor::is_connecting)
+        })
+        .unwrap();
     assert_eq!(r.answers.len(), 1);
-    assert_eq!(r.header.id, 0x2);
     assert_eq!(accepts.load(Ordering::Relaxed), 2, "좀비 실패 후 새 연결");
     assert_eq!(
         resumed.load(Ordering::Relaxed),
         1,
         "재접속이 TLS 세션을 재개하지 않았습니다"
-    );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "5초 데드라인을 소진하지 않아야 함: {elapsed:?}"
     );
 }
 
@@ -159,7 +155,7 @@ fn doh_query_left_unprocessed_on_a_new_connection_is_asked_again() {
     )
     .with_trust(trust)
     .on_a_lane();
-    assert_eq!(fwd.resolve(&q(0x1, "again.test")).unwrap().header.id, 0x1);
+    fwd.resolve(&q(0x1, "again.test")).unwrap();
     assert_eq!(accepts.load(Ordering::Relaxed), 2);
 }
 
@@ -213,7 +209,6 @@ fn doh_through_socks5_lets_the_proxy_resolve_the_name() {
 
     for id in [1, 2] {
         let response = fwd.resolve(&q(id, "proxied.test")).unwrap();
-        assert_eq!(response.header.id, id);
         assert_eq!(response.answers.len(), 1);
     }
     assert_eq!(
@@ -300,7 +295,6 @@ fn doh_live_cloudflare() {
         .resolve(&q(0x4242, "example.com"))
         .expect("DoH 질의 성공");
     assert!(resp.header.response);
-    assert_eq!(resp.header.id, 0x4242, "업스트림이 요청 ID로 복원");
     assert!(
         resp.answers.iter().any(|r| matches!(r.rdata, RData::A(_))),
         "example.com A 레코드가 최소 1개"

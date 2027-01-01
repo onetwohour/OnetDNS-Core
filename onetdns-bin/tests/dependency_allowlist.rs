@@ -54,7 +54,7 @@ fn manifests() -> Vec<PathBuf> {
         .expect("crates 디렉터리를 읽지 못했습니다")
         .flatten()
         .map(|entry| entry.path().join("Cargo.toml"))
-        .filter(|path| path.exists())
+        .filter(|path| path.try_exists().unwrap())
         .collect();
     crates.sort();
     found.extend(crates);

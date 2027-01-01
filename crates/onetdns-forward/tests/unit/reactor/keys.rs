@@ -1,15 +1,17 @@
 use super::*;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use onetdns_core::MutexExt;
 use onetdns_tls::TrustStore;
 
+use crate::deadline::INITIAL_RTO;
 use crate::forwarder::{Strategy, UpstreamQuery};
 use crate::reactor::{Completion, ForwardReactor, Io, Slot, Wanted};
 use crate::sealed::{Keeper, Sealed};
-use crate::testing::reactor::{answer, run};
+use crate::testing::reactor::{answer, TestReactor};
 use crate::testing::sealing::{landed, KeyServer, ANSWER};
 use crate::testing::{mock_udp, query, wait_until};
 use crate::upstream::Upstream;
@@ -34,27 +36,11 @@ fn asking(server: &Arc<KeyServer>) -> Ask {
     }
 }
 
-fn ask(poller: &Poller, reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>) -> Completion {
-    reactor.submit(forwarder, &query("sealed.test"), 1, Instant::now());
-    let mut done = run(poller, reactor, 1, LIMIT);
+fn ask(reactor: &mut TestReactor, forwarder: &Arc<Forwarder>) -> Completion {
+    reactor.submit(forwarder, &query("sealed.test"), 1);
+    let mut done = reactor.finish(1);
     assert_eq!(done.len(), 1);
     done.remove(0)
-}
-
-fn run_until(
-    poller: &Poller,
-    reactor: &mut ForwardReactor,
-    done: impl Fn(&ForwardReactor) -> bool,
-) {
-    let until = Instant::now() + LIMIT;
-    let mut ready = Vec::new();
-    while !done(reactor) {
-        assert!(Instant::now() < until);
-        let wake = reactor.next_wake().map_or(until, |at| at.min(until));
-        let left = wake.saturating_duration_since(Instant::now());
-        poller.wait(&mut ready, Some(left.min(SOON))).unwrap();
-        reactor.advance(&ready, Instant::now());
-    }
 }
 
 #[test]
@@ -65,24 +51,14 @@ fn a_query_waits_for_its_key_while_others_go_on() {
         Arc::new(sealing(&server, &[])),
         Arc::new(Forwarder::new(vec![mock_udp(plain)], LIMIT)),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     let going = server.fetching.lock_recover();
-    let now = Instant::now();
-    reactor.submit(&sealed, &query("sealed.test"), 1, now);
-    reactor.submit(&open, &query("open.test"), 2, now);
-    let first = run(&poller, &mut reactor, 1, LIMIT);
-    assert_eq!(
-        first.iter().map(answer).collect::<Vec<_>>(),
-        [(2, Some(plain), 0)]
-    );
+    reactor.submit(&sealed, &query("sealed.test"), 1);
+    reactor.submit(&open, &query("open.test"), 2);
+    assert_eq!(reactor.answers(1), [(2, Some(plain), 0)]);
     drop(going);
-    let second = run(&poller, &mut reactor, 1, LIMIT);
-    assert_eq!(
-        second.iter().map(answer).collect::<Vec<_>>(),
-        [(1, Some(ANSWER), 0)]
-    );
-    assert_eq!(answer(&ask(&poller, &mut reactor, &sealed)).1, Some(ANSWER));
+    assert_eq!(reactor.answers(1), [(1, Some(ANSWER), 0)]);
+    assert_eq!(answer(&ask(&mut reactor, &sealed)).1, Some(ANSWER));
     assert_eq!(server.fetched(), 1);
 }
 
@@ -92,10 +68,9 @@ fn a_late_query_that_got_its_key_is_still_the_only_one_waited_for() {
     let plain = Upstream::udp(mock_udp(Ipv4Addr::new(10, 0, 0, 9)));
     let forwarder = sealing(&server, &[plain]).with_strategy(Strategy::Parallel);
     let forwarder = Arc::new(forwarder);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     let going = server.fetching.lock_recover();
-    assert_eq!(answer(&ask(&poller, &mut reactor, &forwarder)).2, 1);
+    assert_eq!(answer(&ask(&mut reactor, &forwarder)).2, 1);
     let late = |reactor: &ForwardReactor| Some(*reactor.late.first()?);
     let waits_for_key = |reactor: &ForwardReactor| {
         let late = reactor.slots[late(reactor).unwrap()].as_ref();
@@ -104,9 +79,9 @@ fn a_late_query_that_got_its_key_is_still_the_only_one_waited_for() {
     };
     assert!(waits_for_key(&reactor));
     drop(going);
-    run_until(&poller, &mut reactor, |reactor| !waits_for_key(reactor));
+    reactor.wait_for(|reactor| !waits_for_key(reactor));
     assert!(forwarder.stat(0).await_late().is_none());
-    run_until(&poller, &mut reactor, |reactor| late(reactor).is_none());
+    reactor.wait_for(|reactor| late(reactor).is_none());
     assert_eq!(forwarder.stats()[0].ok, 1);
 }
 
@@ -134,12 +109,9 @@ fn a_key_that_landed_before_its_query_waited_still_wakes_it() {
     let server = KeyServer::renewed_in(DAY);
     let sealer = Arc::new(LandsAtOnce(Keeper::new(server.clone())));
     let forwarder = Arc::new(sealing(&server, &[]).with_sealer(0, sealer));
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    let started = Instant::now();
-    let done = ask(&poller, &mut reactor, &forwarder);
+    let mut reactor = TestReactor::new();
+    let done = ask(&mut reactor, &forwarder);
     assert_eq!(answer(&done).1, Some(ANSWER));
-    assert!(started.elapsed() < LIMIT / 2);
 }
 
 #[test]
@@ -147,13 +119,12 @@ fn a_key_no_one_can_fetch_moves_the_query_on() {
     let server = KeyServer::renewed_in(DAY);
     server.refuses.store(true, Ordering::SeqCst);
     let plain = Ipv4Addr::new(10, 0, 0, 9);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     let forwarder = Arc::new(sealing(&server, &[Upstream::udp(mock_udp(plain))]));
-    let done = ask(&poller, &mut reactor, &forwarder);
+    let done = ask(&mut reactor, &forwarder);
     assert_eq!(answer(&done), (1, Some(plain), 1));
 
-    let alone = ask(&poller, &mut reactor, &Arc::new(sealing(&server, &[])));
+    let alone = ask(&mut reactor, &Arc::new(sealing(&server, &[])));
     assert!(matches!(alone, Completion::Fail(1, ForwardError::Io(why)) if why == "no key today"));
 }
 
@@ -161,21 +132,18 @@ fn a_key_no_one_can_fetch_moves_the_query_on() {
 fn a_query_gives_up_on_a_key_at_its_deadline() {
     let server = KeyServer::renewed_in(DAY);
     let forwarder = Arc::new(sealing(&server, &[]));
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     let going = server.fetching.lock_recover();
-    let now = Instant::now();
-    reactor.submit(&forwarder, &query("sealed.test"), 1, now);
-    reactor.advance(&[], now + LIMIT / 2);
-    assert!(reactor.done.is_empty());
-    reactor.advance(&[], now + LIMIT);
+    reactor.submit(&forwarder, &query("sealed.test"), 1);
+    assert_eq!(reactor.pass(LIMIT / 2), 0);
+    assert_eq!(reactor.pass(LIMIT / 2), 1);
     let done = reactor.done.pop();
     assert!(matches!(
         done,
         Some(Completion::Fail(1, ForwardError::Timeout))
     ));
     drop(going);
-    let done = ask(&poller, &mut reactor, &forwarder);
+    let done = ask(&mut reactor, &forwarder);
     assert_eq!(answer(&done), (1, Some(ANSWER), 0));
     assert_eq!(server.fetched(), 1);
 }
@@ -184,11 +152,15 @@ fn a_query_gives_up_on_a_key_at_its_deadline() {
 fn a_key_that_was_used_is_renewed_once_without_another_query() {
     let server = KeyServer::renewed_in(SOON);
     let forwarder = Arc::new(sealing(&server, &[]));
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    ask(&poller, &mut reactor, &forwarder);
+    let mut reactor = TestReactor::new();
+    ask(&mut reactor, &forwarder);
     assert_eq!(server.fetched(), 1);
-    run_until(&poller, &mut reactor, |_| server.fetched() == 2);
+    let renewal = reactor.next_renewal().unwrap();
+    assert!(reactor.next_wake().unwrap() <= renewal);
+    onetdns_core::test_time::wait_until("쓴 키를 갱신하지 않았습니다", || {
+        reactor.pass(SOON);
+        server.fetched() == 2
+    });
     assert_eq!(reactor.next_renewal(), None);
 }
 
@@ -231,20 +203,28 @@ fn a_sealed_query_is_sent_again_as_it_was() {
     let upstream = Upstream::udp(silent.local_addr().unwrap());
     let forwarder = Forwarder::with_upstreams(vec![upstream], LIMIT);
     let forwarder = Arc::new(forwarder.with_sealer(0, Keeper::new(server)));
-    let heard = std::thread::spawn(move || {
-        [(); 2].map(|()| {
-            let mut packet = [0; 512];
-            let len = silent.recv(&mut packet).unwrap();
-            packet[..len].to_vec()
-        })
+    let (heard, hears) = channel();
+    std::thread::spawn(move || loop {
+        let mut packet = [0; 512];
+        let len = silent.recv(&mut packet).unwrap();
+        if heard.send(packet[..len].to_vec()).is_err() {
+            return;
+        }
     });
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    reactor.submit(&forwarder, &query("sealed.test"), 1, Instant::now());
-    run_until(&poller, &mut reactor, |_| heard.is_finished());
-    let [first, second] = heard.join().unwrap();
+    let next = |reactor: &mut TestReactor| {
+        let mut packet = None;
+        reactor.wait_for(|_| {
+            packet = hears.try_recv().ok();
+            packet.is_some()
+        });
+        packet.unwrap()
+    };
+    let mut reactor = TestReactor::new();
+    reactor.submit(&forwarder, &query("sealed.test"), 1);
+    let first = next(&mut reactor);
+    reactor.pass(INITIAL_RTO);
     assert!(!first.is_empty());
-    assert_eq!(first, second);
+    assert_eq!(first, next(&mut reactor));
 }
 
 #[test]

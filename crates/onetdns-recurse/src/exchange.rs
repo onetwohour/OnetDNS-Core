@@ -76,7 +76,7 @@ impl Recursor {
                 srtt,
             });
             let known = self.opportunistic;
-            if let Some(route) = known.and_then(|routes| routes.route(endpoint.ip())) {
+            if let Some(route) = known.and_then(|routes| routes.route(endpoint.ip(), now)) {
                 rungs.push(Rung {
                     endpoint: route.endpoint,
                     over: Over::Encrypted(route.encryption),

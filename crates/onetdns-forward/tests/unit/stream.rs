@@ -4,15 +4,13 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 use onetdns_core::poll::any_ready;
+use onetdns_core::test_time::WAIT;
 use onetdns_tls::{server_handshake, ServerConfig, TlsStream, TrustStore};
 
 use crate::connect::outgoing_bind;
 use crate::socks5::Socks5Proxy;
 use crate::testing::tls::server_config;
 use crate::testing::tls_first_read_recorder;
-
-const LIMIT: Duration = Duration::from_secs(10);
-const SETTLES: Duration = Duration::from_millis(100);
 
 fn server(
     config: Option<ServerConfig>,
@@ -45,24 +43,30 @@ fn client_config(trust: &Arc<TrustStore>) -> ClientConfig {
 }
 
 fn connect(addr: SocketAddr, tls: Option<ClientConfig>) -> Stream {
-    Stream::connect(addr, outgoing_bind(addr), None, tls).unwrap()
+    Stream::connect(addr, outgoing_bind(addr), None, tls, Instant::now()).unwrap()
 }
 
-fn through(proxy: SocketAddr) -> Stream {
+fn through(proxy: SocketAddr, now: Instant) -> Stream {
     let tunnel = Tunnel::to("dns.test", 853, &Arc::new(Socks5Proxy::new(proxy))).unwrap();
-    Stream::connect(proxy, outgoing_bind(proxy), Some(tunnel), None).unwrap()
+    Stream::connect(proxy, outgoing_bind(proxy), Some(tunnel), None, now).unwrap()
 }
 
 fn turn(stream: &mut Stream, got: &mut Vec<u8>) -> Result<bool, ForwardError> {
-    assert!(any_ready([stream.polled()], LIMIT).unwrap());
-    stream.drive(&mut |data| {
+    turn_at(stream, got, Instant::now())
+}
+
+fn turn_at(stream: &mut Stream, got: &mut Vec<u8>, now: Instant) -> Result<bool, ForwardError> {
+    assert!(any_ready([stream.polled()], WAIT).unwrap());
+    stream.drive(now, &mut |data| {
         got.extend_from_slice(data);
         Ok(())
     })
 }
 
 fn turn_idle(stream: &mut Stream) -> Result<bool, ForwardError> {
-    stream.drive(&mut |_| panic!("쓸 것이 남았는데 읽었습니다"))
+    stream.drive(Instant::now(), &mut |_| {
+        panic!("쓸 것이 남았는데 읽었습니다")
+    })
 }
 
 fn come_up(stream: &mut Stream) {
@@ -83,9 +87,9 @@ fn sides() -> [(Option<ServerConfig>, Option<ClientConfig>); 2] {
     [(None, None), (Some(config), Some(client_config(&trust)))]
 }
 
-fn sent_until_full(stream: &mut Stream) -> Vec<u8> {
+fn sent_past_full(stream: &mut Stream) -> Vec<u8> {
     let mut sent = Vec::new();
-    while stream.polled().1 == Interest::Read || any_ready([stream.polled()], SETTLES).unwrap() {
+    while stream.out.len() <= sent.len() / 2 {
         assert!(sent.len() < 1 << 28, "소켓이 끝없이 받습니다");
         let from = sent.len();
         sent.extend((from..from + 1_000_003).map(|i| (i % 251) as u8));
@@ -106,14 +110,14 @@ fn bytes_arrive_whole_however_much_the_socket_takes_at_once() {
             stream.write_all(&got).unwrap();
         });
         let mut stream = connected(addr, tls);
-        let mut sent = sent_until_full(&mut stream);
+        let mut sent = sent_past_full(&mut stream);
         assert!(!stream.rest(), "보내다 만 것이 있습니다");
-        assert!(any_ready([(stream.socket() as _, Interest::Read)], LIMIT).unwrap());
+        assert!(any_ready([(stream.socket() as _, Interest::Read)], WAIT).unwrap());
         assert_eq!(turn_idle(&mut stream), Ok(false), "보내다 말고 읽었습니다");
 
         const LAST: &[u8] = b"last";
         all.send(sent.len() + LAST.len()).unwrap();
-        assert!(any_ready([stream.polled()], LIMIT).unwrap());
+        assert!(any_ready([stream.polled()], WAIT).unwrap());
         stream.send(LAST).unwrap();
         sent.extend_from_slice(LAST);
         let mut got = Vec::new();
@@ -140,10 +144,11 @@ fn a_stream_at_rest_is_open_until_the_server_ends_it_or_says_more() {
                 }
             });
             let mut stream = connected(addr, tls);
-            assert!(stream.rest() && stream.still_open() && stream.still_open());
+            let now = Instant::now();
+            assert!(stream.rest() && stream.still_open(now) && stream.still_open(now));
             go.send(()).unwrap();
-            assert!(any_ready([stream.polled()], LIMIT).unwrap());
-            assert!(!stream.still_open());
+            assert!(any_ready([stream.polled()], WAIT).unwrap());
+            assert!(!stream.still_open(now));
         }
     }
 }
@@ -153,7 +158,9 @@ fn a_stream_starts_over_as_a_new_connection() {
     let (addr, trust, reads) = tls_first_read_recorder(b"dot");
     let mut stream = connected(addr, Some(client_config(&trust)));
     let again = Some(client_config(&trust));
-    stream.reconnect(addr, outgoing_bind(addr), again).unwrap();
+    stream
+        .reconnect(addr, outgoing_bind(addr), again, Instant::now())
+        .unwrap();
     assert!(!stream.is_up() && stream.rtt() == Duration::ZERO);
     assert_eq!(first_read(&reads), Err(TlsError::CloseNotify));
     come_up(&mut stream);
@@ -172,11 +179,13 @@ fn a_new_connection_carries_nothing_left_from_the_old_one() {
         heard.send(got).unwrap();
     });
     let mut stream = connected(full, None);
-    sent_until_full(&mut stream);
-    stream.reconnect(addr, outgoing_bind(addr), None).unwrap();
+    sent_past_full(&mut stream);
+    stream
+        .reconnect(addr, outgoing_bind(addr), None, Instant::now())
+        .unwrap();
     come_up(&mut stream);
     stream.send(b"new!").unwrap();
-    assert_eq!(&hears.recv_timeout(LIMIT).unwrap(), b"new!");
+    assert_eq!(&hears.recv_timeout(WAIT).unwrap(), b"new!");
     end.send(()).unwrap();
 }
 
@@ -209,7 +218,7 @@ fn a_stream_is_up_once_the_server_has_done_its_part() {
 
 fn first_read(reads: &Receiver<Result<Vec<u8>, TlsError>>) -> Result<Vec<u8>, TlsError> {
     reads
-        .recv_timeout(LIMIT)
+        .recv_timeout(WAIT)
         .expect("서버가 아무것도 읽지 못했습니다")
 }
 
@@ -273,7 +282,7 @@ fn a_server_that_breaks_the_handshake_is_told_why_it_is_given_up() {
         stream.flush().unwrap();
     }
     drop(stream);
-    let said = hears.recv_timeout(LIMIT).unwrap();
+    let said = hears.recv_timeout(WAIT).unwrap();
     // A fatal record_overflow alert.
     assert!(said.ends_with(&[21, 3, 3, 0, 2, 2, 22]), "{said:?}");
 }
@@ -283,13 +292,18 @@ fn the_time_a_proxy_took_counts_as_the_connections() {
     let addr = server(None, |socket| {
         for reply in [&[5, 0][..], &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]] {
             assert!(socket.read(&mut [0; 64]).unwrap() > 0);
-            std::thread::sleep(SETTLES);
             socket.write_all(reply).unwrap();
         }
     });
-    let mut stream = through(addr);
-    come_up(&mut stream);
-    assert!(stream.rtt() >= 2 * SETTLES);
+    let since = Instant::now();
+    let mut now = since;
+    let mut stream = through(addr, since);
+    while !stream.is_up() {
+        now += Duration::from_millis(100);
+        turn_at(&mut stream, &mut Vec::new(), now).unwrap();
+        stream.flush().unwrap();
+    }
+    assert_eq!(stream.rtt(), now - since);
 }
 
 #[test]
@@ -297,7 +311,7 @@ fn a_proxy_that_ends_the_connection_is_named() {
     let addr = server(None, |socket| {
         assert!(socket.read(&mut [0; 64]).unwrap() > 0);
     });
-    let mut stream = through(addr);
+    let mut stream = through(addr, Instant::now());
     let error = loop {
         if let Err(error) = turn(&mut stream, &mut Vec::new()).and_then(|_| stream.flush()) {
             break error.to_string();

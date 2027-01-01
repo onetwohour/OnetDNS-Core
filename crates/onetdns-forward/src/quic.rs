@@ -184,7 +184,7 @@ pub(crate) struct QuicConn {
 
 impl Drop for QuicConn {
     fn drop(&mut self) {
-        self.end();
+        self.end(Instant::now());
     }
 }
 
@@ -215,7 +215,7 @@ impl QuicConn {
         cfg: ClientConfig,
         now: Instant,
     ) -> Result<(), ForwardError> {
-        self.end();
+        self.end(now);
         self.sock.reopen(bind)?;
         aim(&self.sock, addr)?;
         self.client = Client::new(self.client.protocol(), cfg)?;
@@ -225,9 +225,9 @@ impl QuicConn {
     }
 
     /// Without the notice the server holds the connection until its idle deadline.
-    fn end(&mut self) {
+    fn end(&mut self, now: Instant) {
         self.client.close(Close::NoError);
-        let _ = self.transmit(Instant::now());
+        let _ = self.transmit(now);
     }
 
     pub(crate) fn socket(&self) -> &UdpSocket {

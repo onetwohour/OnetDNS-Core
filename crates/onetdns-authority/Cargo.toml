@@ -11,6 +11,7 @@ onetdns-core.workspace = true
 onetdns-dnssec.workspace = true
 onetdns-tls.workspace = true
 onetdns-http.workspace = true
+onetdns-security.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 hmac.workspace = true

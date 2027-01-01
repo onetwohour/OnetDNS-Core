@@ -160,9 +160,9 @@ impl SecondarySoaProber {
         Ok(())
     }
 
-    pub(super) fn wake_at(&self) -> Option<Instant> {
+    pub(super) fn wake_at(&self, now: Instant) -> Option<Instant> {
         if !self.queries.touched.is_empty() {
-            return Some(Instant::now());
+            return Some(now);
         }
         self.queries.due.first().map(|&(due, _)| due)
     }
@@ -296,10 +296,10 @@ impl SecondarySoaProber {
     pub(super) fn poll(
         &mut self,
         tsig_keys: &TsigKeys,
+        now: Instant,
         zones_at: impl Fn(SocketAddr) -> usize,
     ) -> Vec<SecondarySoaProbeResult> {
         let mut completed = Vec::new();
-        let now = Instant::now();
         for socket in [&self.ipv4, &self.ipv6].into_iter().flatten() {
             Self::receive_socket(socket, now, &mut self.queries, &mut completed);
         }
@@ -310,32 +310,19 @@ impl SecondarySoaProber {
             let Some(primary) = self.queries.primaries.get_mut(&address) else {
                 continue;
             };
-            let limit =
-                primary.window.in_flight() + primary.window.room(zones_at(address), self.timeout);
-            while primary.window.in_flight() < limit {
-                let Some(job) = primary.next() else {
+            let mut room = primary.window.room(zones_at(address), self.timeout);
+            let socket = if address.is_ipv4() {
+                self.ipv4.as_ref()
+            } else {
+                self.ipv6.as_ref()
+            };
+            while room > 0 {
+                let primary = self.queries.primaries.get_mut(&address);
+                let Some(job) = primary.and_then(Primary::next) else {
                     break;
                 };
-                let socket = if job.entry.primary.is_ipv4() {
-                    self.ipv4.as_ref()
-                } else {
-                    self.ipv6.as_ref()
-                };
-                let resend_after = primary.window.timeout(INITIAL_TIMEOUT);
-                match send(
-                    socket,
-                    &self.queries.pending,
-                    &self.queries.share,
-                    job,
-                    tsig_keys,
-                    resend_after,
-                    self.timeout,
-                ) {
-                    Ok((key, probe)) => {
-                        primary.window.departed();
-                        self.queries.due.insert((probe.due, key));
-                        self.queries.pending.insert(key, probe);
-                    }
+                match send(&mut self.queries, socket, job, tsig_keys, now, self.timeout) {
+                    Ok(()) => room -= 1,
                     Err(failed) => {
                         let (job, error) = *failed;
                         completed.push(SecondarySoaProbeResult {
@@ -352,14 +339,13 @@ impl SecondarySoaProber {
 }
 
 fn send(
+    queries: &mut Queries,
     socket: Option<&UdpSocket>,
-    pending: &HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
-    share: &Share,
     job: SecondaryRefreshJob,
     tsig_keys: &TsigKeys,
-    resend_after: Duration,
+    now: Instant,
     timeout: Duration,
-) -> Result<(SecondarySoaProbeKey, PendingSecondarySoa), Box<(SecondaryRefreshJob, String)>> {
+) -> Result<(), Box<(SecondaryRefreshJob, String)>> {
     use onetdns_proto::RecordType;
 
     let tsig_key = tsig_keys.find(job.entry.tsig_key.as_deref()).cloned();
@@ -376,7 +362,7 @@ fn send(
             source,
             id: start_id.wrapping_add(offset),
         };
-        (!pending.contains_key(&key)).then_some(key)
+        (!queries.pending.contains_key(&key)).then_some(key)
     }) else {
         return Err(Box::new((
             job,
@@ -409,26 +395,29 @@ fn send(
             )));
         }
     };
-    let sent = Instant::now();
-    let deadline = sent + timeout;
+    let window = &mut queries.primaries.entry(source).or_default().window;
+    let deadline = now + timeout;
     let probe = PendingSecondarySoa {
         job,
         tsig_key,
         request_mac,
         wire,
-        sent,
+        sent: now,
         resent: false,
-        due: (sent + resend_after).min(deadline),
+        due: (now + window.timeout(INITIAL_TIMEOUT)).min(deadline),
         deadline,
     };
-    if let Err(error) = budget::pay(share, probe.bytes()) {
+    if let Err(error) = budget::pay(&queries.share, probe.bytes()) {
         return Err(Box::new((probe.job, error)));
     }
     if let Err(error) = transmit(socket, &probe.wire, source) {
-        share.resize(probe.bytes(), 0);
+        queries.share.resize(probe.bytes(), 0);
         return Err(Box::new((probe.job, error)));
     }
-    Ok((key, probe))
+    window.departed();
+    queries.due.insert((probe.due, key));
+    queries.pending.insert(key, probe);
+    Ok(())
 }
 
 fn transmit(socket: Option<&UdpSocket>, wire: &[u8], to: SocketAddr) -> Result<(), String> {

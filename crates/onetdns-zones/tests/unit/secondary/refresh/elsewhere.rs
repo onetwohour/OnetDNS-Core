@@ -88,7 +88,7 @@ fn a_transfer_another_source_overtook_changes_neither_the_name_nor_the_cache_fil
         "다른 원본이 둔 영역을 전송 결과로 바꿨습니다"
     );
     assert!(
-        !path.exists(),
+        !path.try_exists().unwrap(),
         "적용하지 않은 전송을 캐시 파일에 남겼습니다"
     );
     assert_eq!(

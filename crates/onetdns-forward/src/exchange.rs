@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use onetdns_core::instant_after;
 use onetdns_core::places::{Place, Places, Room};
 use onetdns_core::poll::{self, handle, AsSocket, Handle, Interest, Poller, Watch};
 use onetdns_core::quota::EXCHANGES;
@@ -10,7 +11,7 @@ use onetdns_proto::Message;
 use onetdns_tls::TlsConnection;
 
 use crate::connect::outgoing_bind;
-use crate::deadline::{deadline_after, kept_try_until};
+use crate::deadline::kept_try_until;
 use crate::framing::{carry, first, framed};
 use crate::idle::{Idle, SharedIdle};
 use crate::opportunistic::{self, tickets, EncryptedRoute, Encryption};
@@ -35,9 +36,9 @@ impl Path {
         }
     }
 
-    fn settle(&self, timeout: Duration, error: Option<&ForwardError>) {
+    fn settle(&self, timeout: Duration, error: Option<&ForwardError>, now: Instant) {
         if let Some(encryption) = self.encryption {
-            opportunistic::settle((self.server, encryption), timeout, error);
+            opportunistic::settle((self.server, encryption), timeout, error, now);
         }
     }
 }
@@ -109,7 +110,7 @@ impl Conn {
                     resumable: false,
                 })
             }
-            over => Stream::connect(server, bind, None, over.map(config)).map(Conn::Stream),
+            over => Stream::connect(server, bind, None, over.map(config), now).map(Conn::Stream),
         }
     }
 
@@ -117,7 +118,9 @@ impl Conn {
         let &Path { bind, server, .. } = path;
         let config = |encryption| tickets::client_config(server, encryption);
         match self {
-            Conn::Stream(stream) => stream.reconnect(server, bind, path.encryption.map(config)),
+            Conn::Stream(stream) => {
+                stream.reconnect(server, bind, path.encryption.map(config), now)
+            }
             Conn::Doq { conn, resumable } => {
                 *resumable = false;
                 conn.reconnect(bind, server, config(Encryption::Doq), now)
@@ -158,10 +161,9 @@ impl Conn {
 }
 
 impl Idle<Path> for Conn {
-    fn still_open(&mut self, path: &Path) -> bool {
-        let now = Instant::now();
+    fn still_open(&mut self, path: &Path, now: Instant) -> bool {
         let open = match self {
-            Conn::Stream(stream) => stream.still_open(),
+            Conn::Stream(stream) => stream.still_open(now),
             Conn::Doq { conn, .. } => conn.still_open(now),
         };
         open && self.rest(path.server, now)
@@ -201,37 +203,55 @@ impl ConnectionExchange {
         server: SocketAddr,
         request: &Message,
         timeout: Duration,
+        now: Instant,
     ) -> Result<Self, ForwardError> {
-        Self::request(Path::to(server, None), request, timeout)
+        Self::request(Path::to(server, None), request, timeout, now)
     }
 
     pub fn encrypted(
         route: EncryptedRoute,
         request: &Message,
         timeout: Duration,
+        now: Instant,
     ) -> Result<Self, ForwardError> {
         let path = Path::to(route.endpoint, Some(route.encryption));
-        Self::request(path, request, timeout)
+        Self::request(path, request, timeout, now)
     }
 
-    fn request(path: Path, request: &Message, timeout: Duration) -> Result<Self, ForwardError> {
+    fn request(
+        path: Path,
+        request: &Message,
+        timeout: Duration,
+        now: Instant,
+    ) -> Result<Self, ForwardError> {
         with_query_wire(request, |wire| {
-            Self::start(path, wire, request.header.id, timeout)
+            Self::start(path, wire, request.header.id, timeout, now)
         })?
     }
 
-    fn start(path: Path, wire: &[u8], id: u16, timeout: Duration) -> Result<Self, ForwardError> {
-        Self::begin(path, framed(wire)?, id, timeout)
-            .inspect_err(|error| path.settle(timeout, Some(error)))
+    fn start(
+        path: Path,
+        wire: &[u8],
+        id: u16,
+        timeout: Duration,
+        now: Instant,
+    ) -> Result<Self, ForwardError> {
+        Self::begin(path, framed(wire)?, id, timeout, now)
+            .inspect_err(|error| path.settle(timeout, Some(error), now))
     }
 
-    fn begin(path: Path, query: Vec<u8>, id: u16, timeout: Duration) -> Result<Self, ForwardError> {
-        let now = Instant::now();
-        let deadline = deadline_after(timeout);
+    fn begin(
+        path: Path,
+        query: Vec<u8>,
+        id: u16,
+        timeout: Duration,
+        now: Instant,
+    ) -> Result<Self, ForwardError> {
+        let deadline = instant_after(now, timeout);
         if timeout.is_zero() {
             return Err(ForwardError::Timeout);
         }
-        let (conn, kept, handshake) = match pool().take(&path) {
+        let (conn, kept, handshake) = match pool().take(&path, now) {
             Some(conn) => (conn, true, None),
             None => {
                 let handshake = Handshake::on(&path)?;
@@ -239,7 +259,7 @@ impl ConnectionExchange {
             }
         };
         let until = if kept {
-            kept_try_until(conn.rtt(), deadline)
+            kept_try_until(conn.rtt(), deadline, now)
         } else {
             deadline
         };
@@ -285,8 +305,9 @@ impl ConnectionExchange {
         request: &Message,
         poller: &Poller,
         tag: u32,
+        now: Instant,
     ) -> Option<Result<Message, ForwardError>> {
-        self.go_on(request)
+        self.go_on(request, now)
             .or_else(|| self.follow(poller, tag).err().map(Err))
     }
 
@@ -295,25 +316,25 @@ impl ConnectionExchange {
         Ok(self.watch.follow(poller, socket, interest, tag)?)
     }
 
-    pub fn close(mut self, poller: &Poller, result: &Result<Message, ForwardError>) {
+    pub fn close(mut self, poller: &Poller, result: &Result<Message, ForwardError>, now: Instant) {
         let (socket, _) = self.conn.polled();
         // One the poller would not let go of would wake it for whoever uses it next.
         let released = self.watch.end(poller, socket).is_ok();
         self.reusable &= released;
-        self.finish(result);
+        self.finish(result, now);
     }
 
     /// The connection goes first: a query sent because of the record then finds it.
-    fn finish(self, result: &Result<Message, ForwardError>) {
+    fn finish(self, result: &Result<Message, ForwardError>, now: Instant) {
         if self.reusable {
-            pool().put(self.path, self.conn);
+            pool().put(self.path, self.conn, now);
         }
-        self.path.settle(self.timeout, result.as_ref().err());
+        self.path.settle(self.timeout, result.as_ref().err(), now);
     }
 
     pub fn run(mut self, request: &Message) -> Result<Message, ForwardError> {
         let result = loop {
-            if let Some(result) = self.go_on(request) {
+            if let Some(result) = self.go_on(request, Instant::now()) {
                 break result;
             }
             let left = self.wake_by().saturating_duration_since(Instant::now());
@@ -321,12 +342,11 @@ impl ConnectionExchange {
                 break Err(error.into());
             }
         };
-        self.finish(&result);
+        self.finish(&result, Instant::now());
         result
     }
 
-    fn go_on(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
-        let now = Instant::now();
+    fn go_on(&mut self, request: &Message, now: Instant) -> Option<Result<Message, ForwardError>> {
         let gone_on = match self.hear(request, now) {
             Ok(Some(answer)) => return Some(Ok(answer)),
             Ok(None) if now < self.until => self.ask(now),
@@ -339,7 +359,7 @@ impl ConnectionExchange {
 
     fn hear(&mut self, request: &Message, now: Instant) -> Result<Option<Message>, ForwardError> {
         let heard = match (&mut self.conn, self.asked) {
-            (Conn::Stream(stream), _) => hear_on(stream, &mut self.came, request, self.id)?,
+            (Conn::Stream(stream), _) => hear_on(stream, &mut self.came, request, self.id, now)?,
             (Conn::Doq { .. }, None) => None,
             (Conn::Doq { conn, .. }, Some(asked)) => match conn.poll_answer(asked, request, now) {
                 None => None,
@@ -403,9 +423,10 @@ fn hear_on(
     came: &mut Vec<u8>,
     request: &Message,
     id: u16,
+    now: Instant,
 ) -> Result<Option<(Message, bool)>, ForwardError> {
     let mut answer = None;
-    let driven = stream.drive(&mut |data| {
+    let driven = stream.drive(now, &mut |data| {
         carry(came, data, |bytes| match first(bytes) {
             Some(message) if answer.is_none() => {
                 answer = Some(read(message, request, id));

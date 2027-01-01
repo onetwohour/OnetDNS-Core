@@ -156,7 +156,7 @@ impl RootCheck {
     }
 
     fn refers_by_tcp(&self, root: SocketAddr, probe: &Message) -> bool {
-        onetdns_forward::ConnectionExchange::tcp(root, probe, self.timeout)
+        onetdns_forward::ConnectionExchange::tcp(root, probe, self.timeout, Instant::now())
             .and_then(|exchange| exchange.run(probe))
             .is_ok_and(|answer| !is_forged_root_answer(&answer))
     }

@@ -4,7 +4,6 @@ use std::fmt::{self, Write};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use onetdns_core::memory::Budget;
 use onetdns_core::test_sockets::deadline_connect;
@@ -22,6 +21,7 @@ use crate::api::route::route;
 use crate::api::serve::ControlServer;
 use crate::api::AppState;
 use crate::recording::{channel, PersistOpts, RecorderOpts};
+use crate::testing::alone_with_kdf;
 
 pub(super) use sample::Sample;
 
@@ -130,42 +130,20 @@ pub(super) fn exchange_bytes(st: &AppState, request: &[u8]) -> Vec<u8> {
     response
 }
 
-/// KDF slots are process-wide, so another test may hold them.
-pub(super) fn eventually<T>(mut attempt: impl FnMut() -> Result<T, Refusal>) -> Result<T, Refusal> {
-    loop {
-        match attempt() {
-            Err(Refusal::Busy) => std::thread::yield_now(),
-            result => return result,
-        }
-    }
-}
-
-pub(super) fn login_eventually(
+pub(super) fn login_alone(
     auth: &Auth,
     name: &str,
     password: &str,
 ) -> Result<(String, Role, String), Refusal> {
-    eventually(|| auth.login("local", name, password))
+    alone_with_kdf(|| auth.login("local", name, password))
 }
 
-pub(super) fn hash_eventually(password: &str) -> String {
-    loop {
-        match crate::password::hash_password(password) {
-            Err(crate::password::PasswordError::Busy) => std::thread::yield_now(),
-            result => return result.expect("A test password satisfies the length rule"),
-        }
-    }
+pub(super) fn hash_alone(password: &str) -> String {
+    alone_with_kdf(|| crate::password::hash_password(password)).unwrap()
 }
 
-/// Waits between tries, since each one leaves a local port in TIME_WAIT.
-pub(super) fn exchange_eventually(st: &AppState, request: &str) -> String {
-    loop {
-        let response = exchange(st, request);
-        if !response.starts_with("HTTP/1.1 503") {
-            return response;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
+pub(super) fn exchange_alone(st: &AppState, request: &str) -> String {
+    alone_with_kdf(|| exchange(st, request))
 }
 
 pub(super) fn production_source() -> String {

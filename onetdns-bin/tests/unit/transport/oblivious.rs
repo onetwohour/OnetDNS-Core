@@ -231,6 +231,9 @@ fn the_target_and_the_gateway_each_keep_a_key_of_their_own() {
     };
     let first = keys();
     assert_ne!(first[0], first[1]);
-    assert!(dir.join("odoh-target.key").exists() && dir.join("ohttp-gateway.key").exists());
+    assert!(
+        dir.join("odoh-target.key").try_exists().unwrap()
+            && dir.join("ohttp-gateway.key").try_exists().unwrap()
+    );
     assert_eq!(keys(), first);
 }

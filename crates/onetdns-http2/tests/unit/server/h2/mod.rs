@@ -7,6 +7,7 @@ use std::thread;
 use onetdns_core::memory::Budget;
 use onetdns_core::pace::MESSAGE_DEADLINE;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+use onetdns_core::test_time::WAIT;
 
 use crate::frame;
 use crate::hpack;
@@ -375,9 +376,7 @@ fn rapid_reset_cycles_do_not_leak_the_stream_budget() {
         .unwrap();
     }
 
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
     let query = b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01";
     let echoed = h2_exchange_on(&mut client, cycles * 2 + 1, query);
     assert_eq!(

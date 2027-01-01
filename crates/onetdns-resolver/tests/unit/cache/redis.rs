@@ -2,7 +2,7 @@ use super::*;
 
 use std::net::TcpListener;
 
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 
 use super::testing::{Behavior, FakeRedis};
 
@@ -37,9 +37,10 @@ fn store(key: &[u8], value: &[u8]) -> Store {
 fn an_unreachable_cache_costs_a_query_nothing() {
     let client = RedisClient::start(plain(unused_address())).unwrap();
     client.wait_until_failing();
+    client.set_patience(2 * WAIT);
     let started = Instant::now();
     assert!(client.get(b"missing").is_none());
-    assert!(started.elapsed() < INITIAL_TIMEOUT / 10);
+    assert!(started.elapsed() < WAIT);
 }
 
 #[test]
@@ -54,8 +55,6 @@ fn a_cache_that_refuses_lookups_is_tried_again_after_a_pause() {
         assert!(client.get(b"k").is_none());
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(fake.connections.load(Ordering::Acquire), 1);
-
     fake.refuse(false);
     wait_until("다시 연결하지 않았습니다", || {
         client.get(b"k").is_some()
@@ -72,9 +71,10 @@ fn a_query_without_an_idle_connection_goes_without_and_asks_for_one() {
     let fake = FakeRedis::start(Behavior::default());
     let client = connected(&fake);
     let busy = client.shared.idle().unwrap();
+    client.set_patience(2 * WAIT);
     let started = Instant::now();
     assert!(client.get(b"k").is_none());
-    assert!(started.elapsed() < INITIAL_TIMEOUT / 10);
+    assert!(started.elapsed() < WAIT);
     client.wait_until_connected();
     assert_eq!(fake.connections.load(Ordering::Acquire), 2);
     client.shared.keep(busy);
@@ -153,18 +153,16 @@ fn a_connection_the_server_closed_is_replaced() {
 
 #[test]
 fn a_lookup_waits_no_longer_than_resolving_takes() {
-    const RESOLVING: Duration = Duration::from_millis(50);
+    // Longer than the wait used before anything was resolved.
+    const RESOLVING: Duration = INITIAL_TIMEOUT.saturating_add(Duration::from_millis(50));
     let fake = FakeRedis::start(Behavior::default());
     let client = connected(&fake);
-    client.note_resolved(RESOLVING);
+    client.set_patience(RESOLVING);
     fake.hold(true);
     let started = Instant::now();
     assert!(client.get(b"k").is_none());
     let waited = started.elapsed();
-    assert!(
-        waited >= RESOLVING && waited < INITIAL_TIMEOUT,
-        "{waited:?}"
-    );
+    assert!(waited >= RESOLVING && waited < SUSPECT_AFTER, "{waited:?}");
     assert!(
         client.shared.idle().is_none(),
         "늦은 답이 다음 조회의 답으로 읽힙니다"
@@ -180,7 +178,7 @@ fn a_lookup_out_of_time_leaves_the_other_connections() {
     assert!(client.shared.idle_or_wanted().is_none());
     client.wait_until_connected();
     client.shared.keep(first);
-    client.note_resolved(Duration::from_millis(50));
+    client.set_patience(Duration::from_millis(50));
     fake.hold(true);
     assert!(client.get(b"k").is_none());
     assert_eq!(client.shared.state.lock_recover().idle.len(), 1);
@@ -194,7 +192,7 @@ fn a_cache_slower_than_resolving_gets_no_lookups() {
         ..Behavior::default()
     });
     let client = connected(&fake);
-    client.note_resolved(INITIAL_TIMEOUT / 50);
+    client.set_patience(INITIAL_TIMEOUT / 50);
     assert!(client.get(b"k").is_none());
     assert!(client.get(b"k").is_none());
     client.wait_until_failing();

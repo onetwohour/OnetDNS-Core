@@ -10,5 +10,5 @@ fn the_directory_goes_even_when_the_test_fails() {
     })
     .unwrap_err();
     let path = kept.downcast::<PathBuf>().unwrap();
-    assert!(!path.exists(), "{}", path.display());
+    assert!(!path.try_exists().unwrap(), "{}", path.display());
 }

@@ -27,14 +27,13 @@ impl Contacts {
         }
     }
 
-    pub(super) fn record(&self, from: NodeId, version: &str) -> bool {
+    pub(super) fn record(&self, from: NodeId, version: &str, now: Instant) -> bool {
         let Some(contact) = self.peers.get(&from) else {
             return false;
         };
-        let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
-        contact
-            .last
-            .store(elapsed.saturating_add(1), Ordering::Relaxed);
+        let at = now.saturating_duration_since(self.origin).as_millis();
+        let at = u64::try_from(at).unwrap_or(u64::MAX);
+        contact.last.store(at.saturating_add(1), Ordering::Relaxed);
         let mut seen = contact.version.lock_recover();
         if seen.as_deref() == Some(version) {
             return false;
@@ -43,14 +42,11 @@ impl Contacts {
         true
     }
 
-    pub(super) fn within(&self, peer: NodeId, window: Duration) -> bool {
+    pub(super) fn within(&self, peer: NodeId, window: Duration, now: Instant) -> bool {
         let last = |contact: &Contact| contact.last.load(Ordering::Relaxed).checked_sub(1);
         self.peers.get(&peer).and_then(last).is_some_and(|at| {
-            let age = self
-                .origin
-                .elapsed()
-                .saturating_sub(Duration::from_millis(at));
-            age <= window
+            let now = now.saturating_duration_since(self.origin);
+            now.saturating_sub(Duration::from_millis(at)) <= window
         })
     }
 

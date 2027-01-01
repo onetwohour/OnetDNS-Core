@@ -176,14 +176,12 @@ fn one_lane_waits_for_many_relays_each_as_long_as_for_a_query() {
         let taken = lane.relay(sealed(&host), &client());
         assert_eq!(taken, LaneDisposition::Submitted);
     }
-    lane.finish();
-    let elapsed = started.elapsed();
+    let submitted = Instant::now();
     let timeout = Duration::from_secs(cfg.query_timeout_secs);
-    assert!(
-        timeout <= elapsed && elapsed < timeout * 3,
-        "릴레이가 대상을 기다린 시간이 query_timeout_secs 와 다릅니다: {elapsed:?}"
-    );
-    assert_eq!(lane.out.relayed.len(), 32);
+    lane.pass_to(started + timeout - Duration::from_nanos(1));
+    assert!(lane.out.relayed.is_empty(), "질의보다 일찍 그만뒀습니다");
+    lane.pass_to(submitted + timeout);
+    assert_eq!(lane.out.relayed.len(), 32, "질의보다 오래 기다립니다");
     for reply in &lane.out.relayed {
         assert!(reply.starts_with("HTTP/1.1 504 "), "{reply}");
         assert!(reply.contains("error=connection_timeout\r\n"), "{reply}");

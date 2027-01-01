@@ -13,8 +13,8 @@ use super::message::{valid_host_label, valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, LeaseNames, NameMap, MAX_HOSTNAME};
 use super::store::{
     lease_file_text, load_leases, push_lease_line, push_removal_line, read_edited_reservations,
-    read_leases, read_reservations, reservation_file_text, write_leases, Assignments,
-    ReservationSave,
+    read_leases, read_reservations, read_saved_reservations, reservation_file_text, write_leases,
+    Assignments, ReservationSave,
 };
 use super::{DhcpConfig, Lease};
 use crate::lease_log::LeaseLog;
@@ -342,8 +342,8 @@ impl LeasePool {
         }
         if self.static_persist.as_ref().map(|file| file.path()) != cfg.static_file.as_deref() {
             if let Some(path) = cfg.static_file.as_deref() {
-                if path.exists() {
-                    self.reservations = read_reservations(path)?;
+                if let Some(saved) = read_saved_reservations(path)? {
+                    self.reservations = saved;
                     self.unapplied.clear();
                 }
             }

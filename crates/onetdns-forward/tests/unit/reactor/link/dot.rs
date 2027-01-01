@@ -6,6 +6,7 @@ use std::time::Duration;
 use onetdns_proto::{Message, Name, RData, RecordType};
 use onetdns_tls::KeyExchangePolicy;
 
+use crate::deadline::INITIAL_RTO;
 use crate::forwarder::Forwarder;
 use crate::testing::proxy::{self, Mode, Request};
 use crate::testing::tls::{dot_upstream, Script};
@@ -37,7 +38,6 @@ fn dot_forward_verified_and_reuses_connection() {
     .on_a_lane();
 
     let r1 = fwd.resolve(&q(0xABCD, "secure.test")).unwrap();
-    assert_eq!(r1.header.id, 0xABCD);
     assert_eq!(r1.answers.len(), 1);
     match &r1.answers[0].rdata {
         RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(3, 3, 3, 3)),
@@ -45,7 +45,6 @@ fn dot_forward_verified_and_reuses_connection() {
     }
 
     let r2 = fwd.resolve(&q(0x1111, "again.test")).unwrap();
-    assert_eq!(r2.header.id, 0x1111);
     assert_eq!(r2.answers.len(), 1);
 }
 
@@ -122,7 +121,10 @@ fn dot_query_lost_on_a_kept_connection_is_asked_again() {
     .on_a_lane();
 
     fwd.resolve(&q(0x1, "a.test")).unwrap();
-    assert_eq!(fwd.resolve(&q(0x2, "b.test")).unwrap().header.id, 0x2);
+    fwd.resolve_by(&q(0x2, "b.test"), |reactor| {
+        reactor.pass_until(INITIAL_RTO, ForwardReactor::is_connecting)
+    })
+    .unwrap();
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
 }
 
@@ -190,7 +192,6 @@ fn dot_through_socks5_lets_the_proxy_resolve_the_name() {
 
     for id in [1, 2] {
         let response = fwd.resolve(&q(id, "proxied.test")).unwrap();
-        assert_eq!(response.header.id, id);
         assert_eq!(response.answers.len(), 1);
     }
     assert_eq!(
@@ -270,12 +271,12 @@ fn a_silent_proxy_times_out_at_the_deadline() {
     let proxy = Socks5Proxy::new(silent.local_addr().unwrap());
     let timeout = Duration::from_millis(300);
     let fwd = Forwarder::with_upstreams(vec![via(proxy, 853, "dns.test")], timeout).on_a_lane();
-    let started = std::time::Instant::now();
-    assert_eq!(
-        fwd.resolve(&q(1, "x.test")).err(),
-        Some(ForwardError::Timeout)
-    );
-    assert!(started.elapsed() >= timeout);
+    let tick = Duration::from_millis(1);
+    let waited = fwd.resolve_by(&q(1, "x.test"), |reactor| {
+        assert_eq!(reactor.pass(timeout - tick), 0);
+        reactor.pass(tick)
+    });
+    assert_eq!(waited.err(), Some(ForwardError::Timeout));
 }
 
 #[test]

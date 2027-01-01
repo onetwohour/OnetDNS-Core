@@ -11,6 +11,7 @@ use onetdns_core::places::Pool;
 use onetdns_core::quota::EXCHANGE_BYTES;
 use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::deadline_accept;
+use onetdns_core::test_time::wait_until;
 use onetdns_tls::{server_handshake, TlsStream};
 
 use crate::testing::quic::{quic_upstream, Act};
@@ -18,16 +19,35 @@ use crate::testing::tls::{dot_upstream, server_config, Script};
 use crate::testing::{answer_for, query, spawn_tcp_answerer, AfterAnswer};
 
 const PATIENCE: Duration = Duration::from_secs(30);
-const SOON: Duration = Duration::from_secs(10);
 const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
 
-fn ask_over(path: Path, timeout: Duration) -> Result<Message, ForwardError> {
-    let request = query("zone.example");
-    ConnectionExchange::request(path, &request, timeout)?.run(&request)
+impl ConnectionExchange {
+    pub(crate) fn run_at(
+        mut self,
+        request: &Message,
+        now: Instant,
+    ) -> Result<Message, ForwardError> {
+        let poller = Poller::new().unwrap();
+        let result = driven(&mut self, request, &poller, now);
+        self.close(&poller, &result, now);
+        result
+    }
+
+    pub(crate) fn gives_up_at(&self) -> Instant {
+        self.until
+    }
 }
 
-fn ask(server: SocketAddr) -> Result<Message, ForwardError> {
-    ask_over(Path::to(server, None), PATIENCE)
+fn asked(path: Path, now: Instant) -> ConnectionExchange {
+    ConnectionExchange::request(path, &query("zone.example"), PATIENCE, now).unwrap()
+}
+
+fn ask_over(path: Path, now: Instant) -> Result<Message, ForwardError> {
+    asked(path, now).run_at(&query("zone.example"), now)
+}
+
+fn ask(server: SocketAddr, now: Instant) -> Result<Message, ForwardError> {
+    ask_over(Path::to(server, None), now)
 }
 
 fn framed_answer(stream: &mut impl Read) -> Vec<u8> {
@@ -69,37 +89,44 @@ fn scripted_dot(
 
 fn driven_until(
     exchange: &mut ConnectionExchange,
+    request: &Message,
     poller: &Poller,
+    now: Instant,
     enough: impl Fn(&ConnectionExchange) -> bool,
 ) -> Option<Result<Message, ForwardError>> {
-    let request = query("zone.example");
+    let mut result = None;
     let mut ready = Vec::new();
-    while !enough(exchange) {
-        let result = exchange.advance(&request, poller, 0);
-        if result.is_some() {
-            return result;
+    wait_until("교환이 끝나지 않습니다", || {
+        result = exchange.advance(request, poller, 0, now);
+        let ended = result.is_some() || enough(exchange);
+        if !ended {
+            let turn = Duration::from_millis(1);
+            poller.wait(&mut ready, Some(turn)).unwrap();
         }
-        if !enough(exchange) {
-            let left = exchange.wake_by().saturating_duration_since(Instant::now());
-            poller.wait(&mut ready, Some(left)).unwrap();
-        }
-    }
-    None
+        ended
+    });
+    result
 }
 
-fn driven(exchange: &mut ConnectionExchange, poller: &Poller) -> Result<Message, ForwardError> {
-    driven_until(exchange, poller, |_| false).unwrap()
+fn driven(
+    exchange: &mut ConnectionExchange,
+    request: &Message,
+    poller: &Poller,
+    now: Instant,
+) -> Result<Message, ForwardError> {
+    driven_until(exchange, request, poller, now, |_| false).unwrap()
 }
 
-fn started(server: SocketAddr) -> ConnectionExchange {
-    ConnectionExchange::tcp(server, &query("zone.example"), PATIENCE).unwrap()
+fn started(server: SocketAddr, now: Instant) -> ConnectionExchange {
+    asked(Path::to(server, None), now)
 }
 
 #[test]
 fn an_answered_exchange_keeps_its_connection_for_the_next() {
     let (server, accepted) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
+    let now = Instant::now();
     for _ in 0..3 {
-        ask(server).expect("TCP로 답을 받아야 합니다");
+        ask(server, now).expect("TCP로 답을 받아야 합니다");
     }
     assert_eq!(
         accepted.load(Ordering::SeqCst),
@@ -111,10 +138,9 @@ fn an_answered_exchange_keeps_its_connection_for_the_next() {
 #[test]
 fn a_kept_connection_the_server_closed_costs_the_query_nothing() {
     let (server, accepted) = spawn_tcp_answerer(AfterAnswer::Close);
+    let now = Instant::now();
     for _ in 0..3 {
-        let asked = Instant::now();
-        ask(server).expect("서버가 닫은 연결 때문에 질의가 실패했습니다");
-        assert!(asked.elapsed() < SOON, "닫힌 연결을 기다렸습니다");
+        ask(server, now).expect("서버가 닫은 연결 때문에 질의가 실패했습니다");
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 3);
 }
@@ -122,16 +148,20 @@ fn a_kept_connection_the_server_closed_costs_the_query_nothing() {
 #[test]
 fn connections_a_server_leaves_unanswered_are_given_up_and_kept_no_more() {
     let (server, accepted) = spawn_tcp_answerer(AfterAnswer::Ignore);
-    ask(server).expect("첫 질의");
-    let asked = Instant::now();
-    ask(server).expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
+    let now = Instant::now();
+    ask(server, now).expect("첫 질의");
+    let exchange = started(server, now);
+    let late = exchange.wake_by();
     assert!(
-        asked.elapsed() < SOON,
-        "침묵 한도에 깨어나지 않고 질의 기한까지 기다렸습니다"
+        exchange.kept && late < now + PATIENCE,
+        "이어 둔 연결에 질의의 시간을 모두 줬습니다"
     );
+    exchange
+        .run_at(&query("zone.example"), late)
+        .expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
     assert!(
-        !started(server).kept,
+        !started(server, late).kept,
         "답하지 않던 서버의 연결을 또 이어 썼습니다"
     );
 }
@@ -152,10 +182,11 @@ fn half_an_answer_goes_with_the_connection_it_came_on() {
         second.write_all(&answer).unwrap();
         let _ = second.read(&mut [0]);
     });
-    ask(server).expect("첫 질의");
-    ask(server).expect("끊긴 답을 버리고 새 연결로 물어야 합니다");
+    let now = Instant::now();
+    ask(server, now).expect("첫 질의");
+    ask(server, now).expect("끊긴 답을 버리고 새 연결로 물어야 합니다");
     assert!(
-        started(server).kept,
+        started(server, now).kept,
         "연결을 끊은 서버를 답하지 않는 서버로 적었습니다"
     );
 }
@@ -168,24 +199,28 @@ fn a_kept_connection_that_takes_no_query_gives_way_to_a_new_one() {
         stream.write_all(&answer).unwrap();
         let _ = ended.recv();
     });
-    ask(server).expect("첫 질의");
+    let now = Instant::now();
+    ask(server, now).expect("첫 질의");
     let path = Path::to(server, None);
-    let conn = pool().take(&path).expect("답한 연결을 두지 않았습니다");
+    let conn = pool()
+        .take(&path, now)
+        .expect("답한 연결을 두지 않았습니다");
     let socket = conn.polled().0.as_fd().try_clone_to_owned().unwrap();
     let stream = TcpStream::from(socket);
     stream.shutdown(std::net::Shutdown::Write).unwrap();
-    pool().put(path, conn);
-    assert!(!started(server).kept);
+    pool().put(path, conn, now);
+    assert!(!started(server, now).kept);
     drop(end);
 }
 
 #[test]
 fn a_query_with_no_time_left_says_nothing_about_the_kept_connection() {
     let (server, _) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
-    ask(server).expect("첫 질의");
-    let late = ask_over(Path::to(server, None), Duration::ZERO);
-    assert!(matches!(late, Err(ForwardError::Timeout)));
-    assert!(started(server).kept);
+    let now = Instant::now();
+    ask(server, now).expect("첫 질의");
+    let late = ConnectionExchange::tcp(server, &query("zone.example"), Duration::ZERO, now);
+    assert_eq!(late.err(), Some(ForwardError::Timeout));
+    assert!(started(server, now).kept);
 }
 
 #[test]
@@ -194,47 +229,44 @@ fn an_answer_with_another_id_is_refused() {
         answer[2] ^= 1;
         stream.write_all(&answer).unwrap();
     });
-    assert!(matches!(ask(server), Err(ForwardError::BadResponse)));
-}
-
-#[test]
-fn a_try_on_a_kept_connection_leaves_time_for_a_new_one() {
-    let (server, _) = spawn_tcp_answerer(AfterAnswer::Ignore);
-    ask(server).expect("첫 질의");
-    let exchange = started(server);
-    assert!(exchange.kept);
-    let given = exchange.until.saturating_duration_since(Instant::now());
-    assert!(
-        given < PATIENCE,
-        "이어 둔 연결에 질의의 시간을 모두 줬습니다"
-    );
-    assert_eq!(exchange.wake_by(), exchange.until);
+    let answered = ask(server, Instant::now());
+    assert!(matches!(answered, Err(ForwardError::BadResponse)));
 }
 
 #[test]
 fn an_answer_that_drips_in_does_not_extend_the_deadline() {
-    let server = scripted(|mut stream, answer| {
-        for byte in answer {
-            if stream.write_all(&[byte]).is_err() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
+    let (end, ended) = channel::<()>();
+    let server = scripted(move |mut stream, answer| {
+        stream.write_all(&answer[..answer.len() / 2]).unwrap();
+        let _ = ended.recv();
     });
-    let asked = Instant::now();
-    let result = ask_over(Path::to(server, None), Duration::from_millis(120));
-    assert!(matches!(result, Err(ForwardError::Timeout)));
-    assert!(asked.elapsed() < Duration::from_millis(500));
+    let (request, poller) = (query("zone.example"), Poller::new().unwrap());
+    let now = Instant::now();
+    let mut exchange = started(server, now);
+    let half = driven_until(
+        &mut exchange,
+        &request,
+        &poller,
+        now + PATIENCE / 2,
+        |exchange| !exchange.came.is_empty(),
+    );
+    assert!(half.is_none());
+    let late = now + PATIENCE;
+    assert_eq!(exchange.wake_by(), late);
+    let result = driven(&mut exchange, &request, &poller, late);
+    assert_eq!(result.err(), Some(ForwardError::Timeout));
+    drop(end);
 }
 
 #[test]
 fn a_kept_connection_wakes_the_poller_no_more() {
     let (server, _) = spawn_tcp_answerer(AfterAnswer::Close);
     let poller = Poller::new().unwrap();
-    let mut exchange = started(server);
-    let result = driven(&mut exchange, &poller);
+    let now = Instant::now();
+    let mut exchange = started(server, now);
+    let result = driven(&mut exchange, &query("zone.example"), &poller, now);
     result.as_ref().expect("TCP로 답을 받아야 합니다");
-    exchange.close(&poller, &result);
+    exchange.close(&poller, &result, now);
     let mut ready = Vec::new();
     let quiet = Duration::from_millis(200);
     poller.wait(&mut ready, Some(quiet)).unwrap();
@@ -245,10 +277,13 @@ fn a_kept_connection_wakes_the_poller_no_more() {
 fn a_connection_without_its_answer_is_not_kept() {
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = silent.local_addr().unwrap();
-    let unanswered = ask_over(Path::to(server, None), Duration::from_millis(50));
-    assert!(matches!(unanswered, Err(ForwardError::Timeout)));
+    let request = query("zone.example");
+    let timeout = Duration::from_millis(50);
+    let unanswered = ConnectionExchange::tcp(server, &request, timeout, Instant::now())
+        .and_then(|exchange| exchange.run(&request));
+    assert_eq!(unanswered.err(), Some(ForwardError::Timeout));
     assert!(
-        !started(server).kept,
+        !started(server, Instant::now()).kept,
         "답을 받지 못한 연결을 다음 질의에 썼습니다"
     );
 }
@@ -262,12 +297,15 @@ fn a_connection_with_more_than_the_answer_is_not_kept() {
             stream.write_all(&bytes).unwrap();
             sent.send(stream).unwrap();
         });
-        let mut exchange = started(server);
-        let poller = Poller::new().unwrap();
-        let unasked = driven_until(&mut exchange, &poller, |exchange| exchange.asked.is_some());
+        let now = Instant::now();
+        let mut exchange = started(server, now);
+        let (request, poller) = (query("zone.example"), Poller::new().unwrap());
+        let unasked = driven_until(&mut exchange, &request, &poller, now, |exchange| {
+            exchange.asked.is_some()
+        });
         assert!(unasked.is_none());
         let _open = all_sent.recv_timeout(PATIENCE).unwrap();
-        driven(&mut exchange, &poller).expect("답을 받아야 합니다");
+        driven(&mut exchange, &request, &poller, now).expect("답을 받아야 합니다");
         assert_eq!(exchange.reusable, more == 0, "답 뒤에 {more}바이트");
     }
 }
@@ -281,9 +319,10 @@ fn reusable_after(more: fn(&mut TlsConnection, &[u8], &mut Vec<u8>)) -> bool {
         let _ = socket.read(&mut [0]);
     });
     let path = Path::to(server, Some(Encryption::Dot));
-    let request = query("zone.example");
-    let mut exchange = ConnectionExchange::request(path, &request, PATIENCE).unwrap();
-    driven(&mut exchange, &Poller::new().unwrap()).expect("답을 받아야 합니다");
+    let (request, poller) = (query("zone.example"), Poller::new().unwrap());
+    let now = Instant::now();
+    let mut exchange = asked(path, now);
+    driven(&mut exchange, &request, &poller, now).expect("답을 받아야 합니다");
     exchange.reusable
 }
 
@@ -303,7 +342,7 @@ fn a_connection_that_answered_twice_is_not_kept() {
 fn a_doq_exchange_wakes_to_send_its_query_again() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let path = Path::to(silent.local_addr().unwrap(), Some(Encryption::Doq));
-    let exchange = ConnectionExchange::request(path, &query("zone.example"), PATIENCE).unwrap();
+    let exchange = asked(path, Instant::now());
     assert!(exchange.wake_by() < exchange.until);
 }
 
@@ -319,12 +358,15 @@ fn a_kept_connection_with_half_a_record_takes_no_query() {
         let _ = gone.recv();
     });
     let path = Path::to(server, Some(Encryption::Dot));
-    ask_over(path, PATIENCE).expect("답을 받아야 합니다");
-    let mut conn = pool().take(&path).expect("답한 연결을 두지 않았습니다");
-    assert!(conn.still_open(&path));
+    let now = Instant::now();
+    ask_over(path, now).expect("답을 받아야 합니다");
+    let mut conn = pool()
+        .take(&path, now)
+        .expect("답한 연결을 두지 않았습니다");
+    assert!(conn.still_open(&path, now));
     go.send(()).unwrap();
     assert!(poll::any_ready([conn.polled()], PATIENCE).unwrap());
-    assert!(!conn.still_open(&path));
+    assert!(!conn.still_open(&path, now));
 }
 
 #[test]
@@ -335,11 +377,13 @@ fn a_new_connection_is_asked_in_the_place_of_the_kept_one() {
     let request = query("zone.example");
     for (server, encryption) in [(tcp, None), (dot.addr, Some(Encryption::Dot))] {
         let path = Path::to(server, encryption);
-        ask_over(path, PATIENCE).expect("첫 질의");
-        let mut exchange = ConnectionExchange::request(path, &request, PATIENCE).unwrap();
+        let now = Instant::now();
+        ask_over(path, now).expect("첫 질의");
+        let mut exchange = asked(path, now);
         assert!(exchange.kept && exchange.handshake.is_none());
         let kept = handle(exchange.conn.polled().0);
-        driven(&mut exchange, &poller).expect("새 연결로 물어야 합니다");
+        let late = exchange.until;
+        driven(&mut exchange, &request, &poller, late).expect("새 연결로 물어야 합니다");
         assert!(!exchange.kept);
         assert!(!exchange.waits_on(kept));
         assert_eq!(exchange.handshake.is_some(), encryption.is_some());
@@ -348,21 +392,18 @@ fn a_new_connection_is_asked_in_the_place_of_the_kept_one() {
 
 #[test]
 fn only_a_tcp_connection_tells_its_round_trip() {
-    let (server, _) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
-    let poller = Poller::new().unwrap();
-    let mut exchange = started(server);
-    driven(&mut exchange, &poller).unwrap();
-    assert!(exchange.rtt().is_some_and(|rtt| rtt > Duration::ZERO));
-
-    let upstream = dot_upstream(ANSWER, Script::Each);
-    let route = EncryptedRoute {
-        endpoint: upstream.addr,
-        encryption: Encryption::Dot,
-    };
-    let request = query("zone.example");
-    let mut exchange = ConnectionExchange::encrypted(route, &request, PATIENCE).unwrap();
-    driven(&mut exchange, &poller).unwrap();
-    assert_eq!(exchange.rtt(), None);
+    let (tcp, _) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
+    let dot = dot_upstream(ANSWER, Script::Each);
+    let (request, poller) = (query("zone.example"), Poller::new().unwrap());
+    let (now, rtt) = (Instant::now(), Duration::from_millis(7));
+    for (path, told) in [
+        (Path::to(tcp, None), Some(rtt)),
+        (Path::to(dot.addr, Some(Encryption::Dot)), None),
+    ] {
+        let mut exchange = asked(path, now);
+        driven(&mut exchange, &request, &poller, now + rtt).unwrap();
+        assert_eq!(exchange.rtt(), told);
+    }
 }
 
 #[test]
@@ -381,12 +422,15 @@ fn an_exchange_that_waits_takes_no_more_than_it_weighs() {
     ] {
         let path = Path::to(server, encryption);
         let waiting = || {
-            let mut exchange = ConnectionExchange::request(path, &request, PATIENCE).unwrap();
+            let now = Instant::now();
+            let mut exchange = asked(path, now);
             let connected = |exchange: &ConnectionExchange| match &exchange.conn {
                 Conn::Stream(stream) => stream.rtt() > Duration::ZERO,
                 Conn::Doq { .. } => true,
             };
-            assert!(driven_until(&mut exchange, &poller, connected).is_none());
+            let later = now + Duration::from_millis(1);
+            let ended = driven_until(&mut exchange, &request, &poller, later, connected);
+            assert!(ended.is_none());
             assert_eq!(exchange.handshake.is_some(), encryption.is_some());
             assert_eq!(
                 exchange.conn.polled().1,
@@ -432,10 +476,13 @@ fn a_connection_at_rest_takes_no_more_than_the_pool_counts() {
         (doq.addr, Some(Encryption::Doq)),
     ] {
         let path = Path::to(server, encryption);
+        let now = Instant::now();
         for _ in 0..3 {
-            ask_over(path, PATIENCE).expect("답을 받아야 합니다");
+            ask_over(path, now).expect("답을 받아야 합니다");
         }
-        let mut conn = pool().take(&path).expect("답한 연결을 두지 않았습니다");
+        let mut conn = pool()
+            .take(&path, now)
+            .expect("답한 연결을 두지 않았습니다");
         match &mut conn {
             Conn::Stream(stream) => {
                 let ticket = stream.tls_mut().and_then(TlsConnection::take_session);
@@ -452,4 +499,24 @@ fn a_connection_at_rest_takes_no_more_than_the_pool_counts() {
             "쉬는 {encryption:?} 연결이 {takes}바이트를 쥡니다"
         );
     }
+}
+
+#[test]
+fn a_connection_is_kept_before_its_answer_is_recorded() {
+    let upstream = quic_upstream(b"doq", "unrelated.test", |query, _| {
+        Act::Answer(answer_for(query, ANSWER))
+    });
+    let path = Path::to(upstream.addr, Some(Encryption::Doq));
+    let now = Instant::now();
+    let unrecorded = opportunistic::memory().lock(&upstream.addr.ip());
+    let asking = std::thread::spawn(move || ask_over(path, now));
+    wait_until(
+        "답했다는 기록을 보고 온 질의가 연결을 새로 엽니다",
+        || {
+            let kept = pool().take(&path, now);
+            kept.map(|conn| pool().put(path, conn, now)).is_some()
+        },
+    );
+    drop(unrecorded);
+    asking.join().unwrap().expect("답을 받아야 합니다");
 }

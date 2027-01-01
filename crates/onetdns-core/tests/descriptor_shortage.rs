@@ -3,12 +3,13 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::admission::{ConnectionLimiter, Socket};
 use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
 use onetdns_core::test_sockets::{alone, every_upstream_place};
+use onetdns_core::test_time::WAIT;
 use onetdns_core::udp::descriptor_limit;
 use onetdns_core::upstream;
 
@@ -21,8 +22,8 @@ fn a_wait_the_os_refuses_pauses_and_every_socket_is_tried() {
     let too_many = std::iter::repeat_n(watched, descriptor_limit() + 1);
     let mut poll = PacedPoll::default();
     let started = Instant::now();
-    assert!(poll.wait(too_many, Duration::from_secs(30)).is_err());
-    assert!((ACCEPT_RETRY..Duration::from_secs(5)).contains(&started.elapsed()));
+    assert!(poll.wait(too_many, 2 * WAIT).is_err());
+    assert!((ACCEPT_RETRY..WAIT).contains(&started.elapsed()));
     assert!(poll.ready(0));
 }
 

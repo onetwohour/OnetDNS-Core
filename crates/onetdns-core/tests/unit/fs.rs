@@ -78,13 +78,13 @@ fn what_a_new_file_replaced_is_no_file() {
     let previous = staged.swap().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"text");
     previous.put().unwrap();
-    assert!(!path.exists());
+    assert!(!path.try_exists().unwrap());
 
     let (staged, ()) = Staged::write(&path, false, |file| file.write_all(b"text")).unwrap();
     let previous = staged.swap().unwrap();
     std::fs::remove_file(&path).unwrap();
     previous.put().unwrap();
-    assert!(!path.exists());
+    assert!(!path.try_exists().unwrap());
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn checking_a_replacement_writes_nothing() {
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
     assert_eq!(temporaries_of(&path), 0, "확인용 임시 파일이 남았습니다");
     check_replaceable(&dir.join("missing")).unwrap();
-    assert!(!dir.join("missing").exists());
+    assert!(!dir.join("missing").try_exists().unwrap());
     assert!(
         check_replaceable(&dir).is_err(),
         "폴더를 바꿀 수 있다고 했습니다"
@@ -425,7 +425,9 @@ fn a_file_longer_than_the_system_says_is_read_whole() {
 fn operator_files_refuse_fifos_and_devices_without_waiting() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc::RecvTimeoutError;
+
+    use crate::test_time::WAIT;
 
     let dir = ScratchDir::new();
     let fifo = dir.join("fifo");
@@ -434,17 +436,21 @@ fn operator_files_refuse_fifos_and_devices_without_waiting() {
     let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
     assert_eq!(made, 0, "{}", io::Error::last_os_error());
     let late_writer = fifo.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(late_writer);
+    let (returned, waiting) = std::sync::mpsc::channel::<()>();
+    let late = std::thread::spawn(move || {
+        let waits = waiting.recv_timeout(WAIT) == Err(RecvTimeoutError::Timeout);
+        if waits {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(late_writer);
+        }
+        waits
     });
-    let started = Instant::now();
     let error = read_regular(&fifo).unwrap_err();
+    drop(returned);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        !late.join().unwrap(),
         "FIFO 를 여는 데서 쓰는 쪽을 기다렸습니다"
     );
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

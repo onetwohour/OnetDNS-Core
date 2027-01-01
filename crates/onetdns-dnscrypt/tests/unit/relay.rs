@@ -4,7 +4,7 @@ use std::net::UdpSocket;
 use std::sync::{OnceLock, Weak};
 
 use onetdns_core::places::Pool;
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 
 use crate::client::{Certificate, Session};
 use crate::Provider;
@@ -334,7 +334,7 @@ fn a_stalled_relay_thread_is_handed_no_more_than_fit() {
             let _ = gate.recv();
         }),
     );
-    held.recv_timeout(Duration::from_secs(2))
+    held.recv_timeout(WAIT)
         .expect("릴레이 스레드가 답을 넘기지 않았습니다");
 
     let (tx, answers) = std::sync::mpsc::channel();
@@ -357,7 +357,7 @@ fn a_stalled_relay_thread_is_handed_no_more_than_fit() {
         }),
     );
     assert_eq!(
-        answers.recv_timeout(Duration::from_secs(2)),
+        answers.recv_timeout(WAIT),
         Ok("자리가 난 뒤의 질의"),
         "몫을 넘어 넘긴 질의가 소켓을 쥐었습니다"
     );
@@ -403,7 +403,7 @@ fn a_closed_target_port_ends_the_exchange_at_once() {
     let started = Instant::now();
     assert!(exchange(&open_relay(), target, &[0x11; 256]).is_none());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < RELAY_TIMEOUT,
         "닫힌 포트의 답을 시간 초과까지 기다렸습니다"
     );
 }

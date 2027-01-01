@@ -39,6 +39,8 @@ fn a_kept_connection_is_given_one_retransmission_and_a_round_trip() {
         "RFC 6298 의 첫 RTO 는 왕복 세 번입니다"
     );
     assert_eq!(silence_limit(Duration::MAX), Duration::MAX);
-    let deadline = Instant::now() + Duration::from_millis(10);
-    assert_eq!(kept_try_until(Duration::from_secs(5), deadline), deadline);
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(10);
+    let until = kept_try_until(Duration::from_secs(5), deadline, now);
+    assert_eq!(until, deadline);
 }

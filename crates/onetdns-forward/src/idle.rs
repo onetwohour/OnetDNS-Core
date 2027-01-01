@@ -2,6 +2,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::memory::Holder;
@@ -15,7 +16,7 @@ pub(crate) fn server_table_bytes() -> usize {
 const IDLE_BYTES: usize = 2 * CONNECTION_BYTES;
 
 pub(crate) trait Idle<K> {
-    fn still_open(&mut self, key: &K) -> bool;
+    fn still_open(&mut self, key: &K, now: Instant) -> bool;
 }
 
 /// Shards by key, so threads asking different servers rarely meet at a lock.
@@ -42,21 +43,21 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> SharedIdle<K, C> {
     }
 
     /// The server may close it after the check; the caller then asks again on a new one.
-    pub(crate) fn take(&self, key: &K) -> Option<C> {
+    pub(crate) fn take(&self, key: &K, now: Instant) -> Option<C> {
         let key = self.shards.hashed(key.clone());
         loop {
             let mut conn = self.shards.lock_for(&key).take(&key)?;
             self.kept.fetch_sub(1, Ordering::Relaxed);
-            if conn.still_open(key.key()) {
+            if conn.still_open(key.key(), now) {
                 return Some(conn);
             }
         }
     }
 
-    pub(crate) fn put(&self, key: K, conn: C) {
+    pub(crate) fn put(&self, key: K, conn: C, now: Instant) {
         let key = self.shards.hashed(key);
         let crowded = self.kept.fetch_add(1, Ordering::Relaxed) >= upstream::left();
-        let closing = self.shards.lock_for(&key).put(key, conn, crowded);
+        let closing = self.shards.lock_for(&key).put(key, conn, crowded, now);
         self.closed(closing);
     }
 
@@ -134,12 +135,12 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> IdlePool<K, C> {
     }
 
     /// One server must not push out the only connection to each of the others.
-    fn put(&mut self, key: Hashed<K>, conn: C, crowded: bool) -> Vec<C> {
+    fn put(&mut self, key: Hashed<K>, conn: C, crowded: bool, now: Instant) -> Vec<C> {
         let hash = key.hash_value();
         if self.no_reuse.get_hashed(hash, key.key()).is_some() {
             return vec![conn];
         }
-        let mut closing = self.sweep();
+        let mut closing = self.sweep(now);
         if closing.is_empty() && (crowded || self.conns.len() >= self.cap) {
             let oldest = match self.servers.contains_key(&key) {
                 true => None,
@@ -158,11 +159,11 @@ impl<K: Hash + Eq + Clone, C: Idle<K>> IdlePool<K, C> {
     }
 
     /// Stops at the first still open, so a call makes one check that finds nothing.
-    fn sweep(&mut self) -> Vec<C> {
+    fn sweep(&mut self, now: Instant) -> Vec<C> {
         let mut closed = Vec::new();
         while let Some((&number, (key, conn))) = self.conns.range_mut(self.checked + 1..).next() {
             self.checked = number;
-            if conn.still_open(key.key()) {
+            if conn.still_open(key.key(), now) {
                 return closed;
             }
             closed.extend(self.remove(number));

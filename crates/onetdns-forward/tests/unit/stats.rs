@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::forwarder::{Forwarder, Strategy};
 use crate::testing::{mock_udp, query};
+use crate::ForwardError;
 
 #[test]
 fn stats_recorded_for_all_strategies() {
@@ -142,8 +143,9 @@ fn a_snapshot_never_counts_more_answers_than_queries() {
 fn stats_record_failures_on_unreachable_upstream() {
     let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = blackhole.local_addr().unwrap();
-    let fwd = Forwarder::new(vec![addr], Duration::from_millis(80)).on_a_lane();
-    assert!(fwd.resolve(&query("dead.test")).is_err());
+    let fwd = Arc::new(Forwarder::new(vec![addr], Duration::from_millis(80)));
+    let unanswered = fwd.resolve(&query("dead.test"));
+    assert_eq!(unanswered.err(), Some(ForwardError::Timeout));
     let snap = fwd.stats();
     assert_eq!(snap[0].queries, 1);
     assert_eq!(snap[0].fail, 1);

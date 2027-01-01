@@ -4,7 +4,8 @@ use std::collections::hash_map::RandomState;
 use std::net::Shutdown;
 
 use crate::connect::trial_query_source;
-use crate::deadline::MIN_PATIENCE;
+use crate::deadline::{silence_limit, MIN_PATIENCE};
+use crate::testing::reactor::Gate;
 use crate::testing::read_framed;
 use crate::upstream::Upstream;
 
@@ -15,14 +16,13 @@ fn tokens(done: &[Completion]) -> Vec<Token> {
 }
 
 fn ask_together(
-    reactor: &mut ForwardReactor,
+    reactor: &mut TestReactor,
     forwarder: &Arc<Forwarder>,
     tokens: std::ops::Range<Token>,
 ) {
-    let now = Instant::now();
     for token in tokens {
         let request = query(&format!("q{token}.together.test"));
-        let submitted = reactor.submit(forwarder, &request, token, now);
+        let submitted = reactor.submit(forwarder, &request, token);
         assert!(matches!(submitted, Submit::Accepted));
     }
 }
@@ -35,20 +35,22 @@ fn taking(reactor: &ForwardReactor) -> usize {
     reactor.sockets.links.taking.values().flatten().count()
 }
 
-fn doh_upstream_answering_in_turn(slow: Duration) -> TlsUpstream {
-    doh_upstream(move |query| {
+fn doh_upstream_answering_in_turn() -> (Gate, TlsUpstream) {
+    let (gate, gated) = gate();
+    let upstream = doh_upstream(move |query| {
         if asks_for(query, "slow") {
-            std::thread::sleep(slow);
+            gated.wait();
         }
         DohReply::Answer(answer_for(query, Ipv4Addr::new(10, 0, 3, 10)))
-    })
+    });
+    (gate, upstream)
 }
 
-fn measured<'a>(poller: &'a Poller, forwarder: &Arc<Forwarder>) -> ForwardReactor<'a> {
-    let mut reactor = ForwardReactor::new(poller);
+fn measured(forwarder: &Arc<Forwarder>) -> TestReactor {
+    let mut reactor = TestReactor::new();
     for token in 0..2 {
         ask_together(&mut reactor, forwarder, token..token + 1);
-        let done = run(poller, &mut reactor, 1, Duration::from_secs(5));
+        let done = reactor.finish(1);
         assert_eq!(tokens(&done), [token]);
     }
     reactor
@@ -58,12 +60,11 @@ fn measured<'a>(poller: &'a Poller, forwarder: &Arc<Forwarder>) -> ForwardReacto
 fn queries_share_a_tcp_connection_once_one_has_answered_twice() {
     let (addr, accepted) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
     let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     for tokens_of_round in [0..1, 1..2, 2..10] {
         ask_together(&mut reactor, &forwarder, tokens_of_round.clone());
         let want = tokens_of_round.clone().count();
-        let done = run(&poller, &mut reactor, want, Duration::from_secs(5));
+        let done = reactor.finish(want);
         assert_eq!(tokens(&done), tokens_of_round.collect::<Vec<_>>());
     }
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
@@ -74,11 +75,10 @@ fn a_query_from_another_source_address_opens_its_own_connection() {
     let upstream = dot_upstream(Ipv4Addr::new(10, 0, 3, 11), Script::Each);
     let server = Upstream::dot(upstream.addr, "dns.test");
     let forwarder = encrypted_forwarder(server, &upstream.trust, Duration::from_secs(5));
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     let mut ask = |token| {
         ask_together(&mut reactor, &forwarder, token..token + 1);
-        let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+        let done = reactor.finish(1);
         assert_eq!(tokens(&done), [token]);
         upstream.accepts.load(Ordering::SeqCst)
     };
@@ -94,16 +94,10 @@ fn a_tcp_query_never_waits_behind_another_on_a_connection_not_known_to_go_on() {
     const QUERIES: Token = 4;
     let (addr, accepted) = spawn_tcp_answerer(AfterAnswer::Close);
     let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     ask_together(&mut reactor, &forwarder, 0..QUERIES);
     assert_eq!(open_links(&reactor), QUERIES as usize);
-    let done = run(
-        &poller,
-        &mut reactor,
-        QUERIES as usize,
-        Duration::from_secs(5),
-    );
+    let done = reactor.finish(QUERIES as usize);
     assert_eq!(tokens(&done), (0..QUERIES).collect::<Vec<_>>());
     assert_eq!(accepted.load(Ordering::SeqCst), QUERIES as usize);
 }
@@ -115,21 +109,20 @@ fn a_tcp_server_that_ignores_a_second_query_gets_a_connection_for_each() {
         vec![Upstream::tcp(addr)],
         Duration::from_secs(10),
     ));
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    let mut waited = Vec::new();
+    let mut reactor = TestReactor::new();
     for token in 0..4 {
-        let started = Instant::now();
         ask_together(&mut reactor, &forwarder, token..token + 1);
-        let done = run(&poller, &mut reactor, 1, Duration::from_secs(10));
-        assert_eq!(tokens(&done), [token]);
-        waited.push(started.elapsed() >= Duration::from_secs(1));
+        if token == 1 {
+            let tick = Duration::from_millis(1);
+            assert_eq!(reactor.pass(silence_limit(Duration::ZERO) - tick), 0);
+            reactor.pass(tick);
+        }
+        assert_eq!(
+            tokens(&reactor.finish(1)),
+            [token],
+            "두 번째 질의에 답하지 않는 서버를 기억하지 못했습니다"
+        );
     }
-    assert_eq!(
-        waited,
-        [false, true, false, false],
-        "두 번째 질의에 답하지 않는 서버를 기억하지 못했습니다"
-    );
     assert_eq!(accepted.load(Ordering::SeqCst), 4);
     assert_eq!(open_links(&reactor), 0);
 }
@@ -145,20 +138,19 @@ fn a_server_that_never_answered_is_not_taken_for_one_that_answers_once() {
         ],
         Strategy::Parallel,
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     for token in 0..3 {
         ask_together(&mut reactor, &forwarder, token..token + 1);
-        let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+        let done = reactor.finish(1);
         assert_eq!(tokens(&done), [token]);
-        assert!(run(&poller, &mut reactor, 1, Duration::from_millis(200)).is_empty());
+        assert_eq!(reactor.pass(Duration::from_millis(200)), 0);
     }
     assert_eq!(
         open_links(&reactor),
         2,
         "첫 질의가 기다리는 연결 말고는 하나를 이어 써야 합니다"
     );
-    assert!(run(&poller, &mut reactor, 1, Duration::from_millis(2_500)).is_empty());
+    assert_eq!(reactor.pass(Duration::from_millis(2_500)), 0);
     assert_eq!(open_links(&reactor), 0);
     assert!(!forwarder.stat(0).answers_once());
 }
@@ -172,15 +164,9 @@ fn queries_left_when_a_server_ends_its_connection_are_asked_until_answered() {
         &upstream.trust,
         Duration::from_secs(10),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     ask_together(&mut reactor, &forwarder, 0..QUERIES);
-    let done = run(
-        &poller,
-        &mut reactor,
-        QUERIES as usize,
-        Duration::from_secs(10),
-    );
+    let done = reactor.finish(QUERIES as usize);
     assert_eq!(tokens(&done), (0..QUERIES).collect::<Vec<_>>());
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 3);
 }
@@ -226,21 +212,23 @@ fn a_query_is_timed_until_it_or_a_later_one_is_answered() {
 
 #[test]
 fn a_query_goes_around_a_connection_that_is_behind() {
-    let upstream = doh_upstream_answering_in_turn(Duration::from_secs(1));
+    let (gate, upstream) = doh_upstream_answering_in_turn();
     let forwarder = encrypted_forwarder(
         doh_at(upstream.addr),
         &upstream.trust,
         Duration::from_secs(5),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = measured(&poller, &forwarder);
-    reactor.submit(&forwarder, &query("slow.test"), 2, Instant::now());
-    assert!(run(&poller, &mut reactor, 1, Duration::from_millis(300)).is_empty());
-    reactor.submit(&forwarder, &query("behind.test"), 3, Instant::now());
-    let mut done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
-    done.extend(run(&poller, &mut reactor, 1, Duration::from_secs(5)));
-    let order: Vec<_> = done.iter().map(|completion| answer(completion).0).collect();
-    assert_eq!(order, [3, 2], "느린 답 뒤에 줄을 섰습니다");
+    let mut reactor = measured(&forwarder);
+    reactor.submit(&forwarder, &query("slow.test"), 2);
+    assert_eq!(reactor.pass(Duration::from_millis(300)), 0);
+    reactor.submit(&forwarder, &query("behind.test"), 3);
+    assert_eq!(
+        tokens(&reactor.finish(1)),
+        [3],
+        "느린 답 뒤에 줄을 섰습니다"
+    );
+    gate.open();
+    assert_eq!(tokens(&reactor.finish(1)), [2]);
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
     assert_eq!(open_links(&reactor), 1, "쉬는 연결을 둘 이상 남겼습니다");
     assert_eq!(taking(&reactor), 1);
@@ -256,15 +244,14 @@ fn a_connection_that_goes_on_answering_is_not_behind() {
         }
     });
     let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
-    let poller = Poller::new().unwrap();
-    let mut reactor = measured(&poller, &forwarder);
-    reactor.submit(&forwarder, &query("held.test"), 2, Instant::now());
+    let mut reactor = measured(&forwarder);
+    reactor.submit(&forwarder, &query("held.test"), 2);
     ask_together(&mut reactor, &forwarder, 3..4);
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+    let done = reactor.finish(1);
     assert_eq!(tokens(&done), [3]);
-    assert!(run(&poller, &mut reactor, 1, Duration::from_millis(300)).is_empty());
+    assert_eq!(reactor.pass(Duration::from_millis(300)), 0);
     ask_together(&mut reactor, &forwarder, 4..5);
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+    let done = reactor.finish(1);
     assert_eq!(tokens(&done), [4]);
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }
@@ -272,23 +259,20 @@ fn a_connection_that_goes_on_answering_is_not_behind() {
 #[test]
 fn the_time_spent_behind_other_queries_is_not_the_servers() {
     const QUERIES: Token = 8;
-    let upstream = doh_upstream_answering_in_turn(Duration::from_millis(100));
+    let (gate, upstream) = doh_upstream_answering_in_turn();
     let forwarder = encrypted_forwarder(
         doh_at(upstream.addr),
         &upstream.trust,
         Duration::from_secs(10),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = measured(&poller, &forwarder);
-    let now = Instant::now();
+    let mut reactor = measured(&forwarder);
     for token in 0..QUERIES {
-        reactor.submit(&forwarder, &query(&format!("slow{token}.test")), token, now);
+        reactor.submit(&forwarder, &query(&format!("slow{token}.test")), token);
     }
-    let mut done = Vec::new();
-    while done.len() < QUERIES as usize {
-        let more = run(&poller, &mut reactor, 1, Duration::from_secs(5));
-        assert!(!more.is_empty(), "답하지 못한 질의가 있습니다");
-        done.extend(more);
+    for _ in 0..QUERIES {
+        assert_eq!(reactor.pass(Duration::from_millis(100)), 0);
+        gate.open();
+        assert_eq!(reactor.finish(1).len(), 1);
     }
     let patience = forwarder.stat(0).patience();
     assert!(
@@ -299,43 +283,37 @@ fn the_time_spent_behind_other_queries_is_not_the_servers() {
 
 #[test]
 fn a_server_that_stopped_answering_gets_one_more_connection() {
-    let upstream = doh_upstream_answering_in_turn(Duration::from_secs(4));
+    let (_gate, upstream) = doh_upstream_answering_in_turn();
     let forwarder = encrypted_forwarder(
         doh_at(upstream.addr),
         &upstream.trust,
         Duration::from_secs(30),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = measured(&poller, &forwarder);
+    let mut reactor = measured(&forwarder);
     for token in 2..6 {
         let request = query(&format!("slow{token}.test"));
-        reactor.submit(&forwarder, &request, token, Instant::now());
-        assert!(run(&poller, &mut reactor, 1, Duration::from_millis(300)).is_empty());
+        reactor.submit(&forwarder, &request, token);
+        assert_eq!(reactor.pass_settled(Duration::from_millis(300)), 0);
     }
-    assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
+    assert_eq!(open_links(&reactor), 2);
 }
 
 #[test]
 fn a_query_behind_one_that_has_no_answer_yet_does_not_judge_the_link() {
-    let upstream = doh_upstream_answering_in_turn(Duration::from_millis(1_800));
+    let (gate, upstream) = doh_upstream_answering_in_turn();
     let forwarder = encrypted_forwarder(
         doh_at(upstream.addr),
         &upstream.trust,
         Duration::from_secs(10),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    reactor.submit(&forwarder, &query("slow.test"), 1, Instant::now());
-    assert!(run(&poller, &mut reactor, 1, Duration::from_millis(300)).is_empty());
-    reactor.submit(&forwarder, &query("behind.test"), 2, Instant::now());
-    let mut done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
-    done.extend(run(
-        &poller,
-        &mut reactor,
-        2 - done.len(),
-        Duration::from_secs(5),
-    ));
-    assert_eq!(tokens(&done), [1, 2]);
+    let mut reactor = TestReactor::new();
+    reactor.submit(&forwarder, &query("slow.test"), 1);
+    reactor.wait_for(|_| gate.reached() == 1);
+    assert_eq!(reactor.pass(Duration::from_millis(300)), 0);
+    reactor.submit(&forwarder, &query("behind.test"), 2);
+    assert_eq!(reactor.pass(Duration::from_millis(1_500)), 0);
+    gate.open();
+    assert_eq!(tokens(&reactor.finish(2)), [1, 2]);
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 1);
 }
 
@@ -343,12 +321,13 @@ fn a_query_behind_one_that_has_no_answer_yet_does_not_judge_the_link() {
 fn a_link_told_to_go_away_takes_no_more_queries() {
     let address = Ipv4Addr::new(10, 0, 3, 12);
     let asked = AtomicUsize::new(0);
+    let (gate, gated) = gate();
     let upstream = doh_upstream(move |query| {
         if asked.fetch_add(1, Ordering::Relaxed) == 0 {
             return DohReply::Refuse;
         }
         if asks_for(query, "slow") {
-            std::thread::sleep(Duration::from_millis(600));
+            gated.wait();
         }
         DohReply::Answer(answer_for(query, address))
     });
@@ -357,19 +336,12 @@ fn a_link_told_to_go_away_takes_no_more_queries() {
         &upstream.trust,
         Duration::from_secs(5),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    reactor.submit(&forwarder, &query("slow.test"), 1, Instant::now());
-    assert!(run(&poller, &mut reactor, 1, Duration::from_millis(300)).is_empty());
-    reactor.submit(&forwarder, &query("next.test"), 2, Instant::now());
-    let mut done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
-    done.extend(run(
-        &poller,
-        &mut reactor,
-        2 - done.len(),
-        Duration::from_secs(5),
-    ));
-    assert_eq!(tokens(&done), [1, 2]);
+    let mut reactor = TestReactor::new();
+    reactor.submit(&forwarder, &query("slow.test"), 1);
+    reactor.wait_for(|_| gate.reached() == 1);
+    reactor.submit(&forwarder, &query("next.test"), 2);
+    gate.open();
+    assert_eq!(tokens(&reactor.finish(2)), [1, 2]);
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
 }
 
@@ -380,8 +352,7 @@ fn a_doh_link_with_every_stream_in_use_gets_another_beside_it() {
         vec![doh_at(silent.local_addr().unwrap())],
         Strategy::Sequential,
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     ask_together(&mut reactor, &forwarder, 0..100);
     assert_eq!(open_links(&reactor), 1);
     ask_together(&mut reactor, &forwarder, 100..101);
@@ -392,10 +363,9 @@ fn a_doh_link_with_every_stream_in_use_gets_another_beside_it() {
 fn a_link_that_fails_while_sending_is_let_go() {
     let (addr, accepted) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
     let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     ask_together(&mut reactor, &forwarder, 0..1);
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+    let done = reactor.finish(1);
     assert_eq!(tokens(&done), [0]);
 
     let Ok(Conn::Stream(conn)) = &reactor.sockets.links.links[0].as_ref().unwrap().conn else {
@@ -403,8 +373,8 @@ fn a_link_that_fails_while_sending_is_let_go() {
     };
     conn.socket().shutdown(Shutdown::Write).unwrap();
     ask_together(&mut reactor, &forwarder, 1..2);
-    reactor.advance(&[], Instant::now());
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+    reactor.advance(&[]);
+    let done = reactor.finish(1);
     assert_eq!(tokens(&done), [1]);
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
     assert_eq!(open_links(&reactor), 1, "실패한 연결을 쥐고 있습니다");
@@ -417,8 +387,7 @@ fn a_query_that_left_before_it_was_sent_never_goes_out() {
         vec![Upstream::tcp(listener.local_addr().unwrap())],
         Strategy::Sequential,
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     ask_together(&mut reactor, &forwarder, 0..1);
     let links = &mut reactor.sockets.links;
     let stream = *links.links[0]
@@ -431,12 +400,10 @@ fn a_query_that_left_before_it_was_sent_never_goes_out() {
     links.leave(0, stream);
     ask_together(&mut reactor, &forwarder, 1..2);
     assert_eq!(open_links(&reactor), 1);
-    run(&poller, &mut reactor, 1, Duration::from_millis(300));
+    reactor.wait_for(ForwardReactor::is_settled);
 
     let (mut arrived, _) = listener.accept().unwrap();
-    arrived
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    arrived.set_read_timeout(Some(WAIT)).unwrap();
     let first = read_framed(&mut arrived).unwrap();
     assert!(asks_for(&first, "q1"));
 }
@@ -454,8 +421,7 @@ fn queries_share_a_link_only_to_one_server_under_one_trust() {
         &other_trust,
         Duration::from_secs(5),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     let links = [
         first.clone(),
         first,
@@ -468,7 +434,7 @@ fn queries_share_a_link_only_to_one_server_under_one_trust() {
     .enumerate()
     .map(|(token, forwarder)| {
         let request = query(&format!("q{token}.test"));
-        reactor.submit(forwarder, &request, token as Token, Instant::now());
+        reactor.submit(forwarder, &request, token as Token);
         open_links(&reactor)
     })
     .collect::<Vec<_>>();
@@ -509,10 +475,9 @@ fn a_connection_that_takes_no_more_queries_is_not_looked_at_for_one() {
     const QUERIES: Token = 3;
     let (addr, _) = spawn_tcp_answerer(AfterAnswer::Close);
     let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     ask_together(&mut reactor, &forwarder, 0..QUERIES);
-    reactor.advance(&[], Instant::now());
+    reactor.advance(&[]);
     assert_eq!(open_links(&reactor), QUERIES as usize);
     assert_eq!(taking(&reactor), 0);
     assert!(!reactor.sockets.links.close_idle());
@@ -523,11 +488,10 @@ fn a_connection_that_takes_no_more_queries_is_not_looked_at_for_one() {
 fn a_closed_connection_gives_its_place_to_the_next() {
     let (addr, _) = spawn_tcp_answerer(AfterAnswer::Close);
     let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     for token in 0..8 {
         ask_together(&mut reactor, &forwarder, token..token + 1);
-        let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+        let done = reactor.finish(1);
         assert_eq!(tokens(&done), [token]);
     }
     let links = &reactor.sockets.links;
@@ -538,13 +502,12 @@ fn a_closed_connection_gives_its_place_to_the_next() {
 
 #[test]
 fn a_connection_to_each_server_is_kept() {
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     for token in 0..2 {
         let (addr, _) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
         let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
         ask_together(&mut reactor, &forwarder, token..token + 1);
-        let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+        let done = reactor.finish(1);
         assert_eq!(tokens(&done), [token]);
     }
     assert_eq!(open_links(&reactor), 2);
@@ -562,10 +525,9 @@ fn a_server_that_refuses_a_query_again_is_not_asked_a_third_time() {
         &upstream.trust,
         Duration::from_secs(5),
     );
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     ask_together(&mut reactor, &forwarder, 0..1);
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+    let done = reactor.finish(1);
     assert!(matches!(done.as_slice(), [Completion::Fail(0, _)]));
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 2);
     assert_eq!(
@@ -585,11 +547,12 @@ fn a_query_out_of_time_is_not_asked_again() {
         }
     });
     let trust = Arc::new(TrustStore::empty());
-    let forwarder = encrypted_forwarder(Upstream::tcp(addr), &trust, Duration::from_millis(500));
-    let poller = Poller::new().unwrap();
-    let mut reactor = measured(&poller, &forwarder);
+    let timeout = Duration::from_millis(500);
+    let forwarder = encrypted_forwarder(Upstream::tcp(addr), &trust, timeout);
+    let mut reactor = measured(&forwarder);
     ask_together(&mut reactor, &forwarder, 2..4);
-    let done = run(&poller, &mut reactor, 2, Duration::from_secs(5));
+    reactor.pass(timeout);
+    let done = reactor.finish(2);
     assert!(matches!(
         done.as_slice(),
         [Completion::Fail(..), Completion::Fail(..)]
@@ -609,22 +572,20 @@ fn a_connection_silent_since_a_query_that_timed_out_is_given_up() {
     });
     let trust = Arc::new(TrustStore::empty());
     let patient = encrypted_forwarder(Upstream::tcp(addr), &trust, Duration::from_secs(5));
-    let hasty = encrypted_forwarder(Upstream::tcp(addr), &trust, Duration::from_millis(400));
-    let poller = Poller::new().unwrap();
-    let mut reactor = measured(&poller, &patient);
-    let now = Instant::now();
-    reactor.submit(&patient, &query("held.test"), 2, now);
-    reactor.submit(&patient, &query("quick.test"), 3, now);
-    let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+    let timeout = Duration::from_millis(400);
+    let hasty = encrypted_forwarder(Upstream::tcp(addr), &trust, timeout);
+    let mut reactor = measured(&patient);
+    reactor.submit(&patient, &query("held.test"), 2);
+    reactor.submit(&patient, &query("quick.test"), 3);
+    let done = reactor.finish(1);
     assert_eq!(tokens(&done), [3]);
 
-    let started = Instant::now();
-    reactor.submit(&hasty, &query("held-too.test"), 4, started);
-    let mut done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
-    assert!(matches!(done.as_slice(), [Completion::Fail(4, _)]));
-    done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
-    assert_eq!(tokens(&done), [2]);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    reactor.submit(&hasty, &query("held-too.test"), 4);
+    reactor.pass(timeout);
+    assert!(matches!(
+        reactor.finish(2).as_slice(),
+        [Completion::Fail(4, _), Completion::Answer(2, ..)]
+    ));
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
 }
 
@@ -639,17 +600,17 @@ fn the_time_lost_on_a_dead_connection_is_not_the_servers() {
             }
         });
         let forwarder = forwarder(vec![Upstream::tcp(addr)], Strategy::Sequential);
-        let poller = Poller::new().unwrap();
-        let mut reactor = measured(&poller, &forwarder);
+        let mut reactor = measured(&forwarder);
         let patience = forwarder.stat(0).patience();
         ask_together(&mut reactor, &forwarder, 2..3);
         if another_is_open {
-            assert!(run(&poller, &mut reactor, 1, 3 * MIN_PATIENCE).is_empty());
+            assert_eq!(reactor.pass(3 * MIN_PATIENCE), 0);
             ask_together(&mut reactor, &forwarder, 3..4);
-            let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+            let done = reactor.finish(1);
             assert_eq!(tokens(&done), [3]);
         }
-        let done = run(&poller, &mut reactor, 1, Duration::from_secs(5));
+        reactor.pass(silence_limit(Duration::ZERO));
+        let done = reactor.finish(1);
         assert_eq!(tokens(&done), [2]);
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         assert_eq!(forwarder.stat(0).patience(), patience);

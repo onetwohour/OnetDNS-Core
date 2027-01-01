@@ -5,7 +5,7 @@ use onetdns_proto::{Message, ResponseCode};
 
 use super::client::{addresses, describe};
 use super::net::{route_source, PUBLIC_V6};
-use super::{PROBE_ADDR, PUBLIC_NAME};
+use super::{PROBE_ADDR, PUBLIC_NAME, UPSTREAM_NAME};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Expect {
@@ -17,14 +17,14 @@ pub enum Expect {
     Rebound,
     /// No upstream passed the revocation check.
     Unverified,
-    /// Recursion may use only IPv6, and this host has no IPv6 route.
-    NoRoute,
+    /// Recursion can reach no root server.
+    NoRoot,
 }
 
 impl Expect {
     pub fn name(self) -> &'static str {
         match self {
-            Expect::Public | Expect::NoRoute => PUBLIC_NAME,
+            Expect::Public | Expect::NoRoot => PUBLIC_NAME,
             Expect::Upstream | Expect::AnyAnswer | Expect::Rebound | Expect::Unverified => {
                 "a.probe.test"
             }
@@ -32,9 +32,14 @@ impl Expect {
     }
 }
 
-/// The upstream's certificate is self-signed, so there is no issuer to ask.
-pub fn tls_upstream_rejected(cfg: &Config, external: bool) -> bool {
-    !external && cfg.tls_revocation != "off" && !cfg.tls_revocation_softfail
+/// The matrix's own upstream has a self-signed certificate, so there is no issuer to ask.
+pub fn own_upstream_rejected(cfg: &Config) -> bool {
+    cfg.tls_revocation != "off" && !cfg.tls_revocation_softfail
+}
+
+fn any_accepted(cfg: &Config, urls: &[String]) -> bool {
+    urls.iter()
+        .any(|url| !url.ends_with(UPSTREAM_NAME) || !own_upstream_rejected(cfg))
 }
 
 fn forwards(cfg: &Config, name: &str) -> bool {
@@ -59,13 +64,28 @@ fn forwards(cfg: &Config, name: &str) -> bool {
     }
 }
 
-pub fn expect_probe(cfg: &Config, external: bool) -> Expect {
-    if external {
-        let ipv6_only = !forwards(cfg, PUBLIC_NAME) && !cfg.do_ip4;
-        return if ipv6_only && route_source(PUBLIC_V6).is_none() {
-            Expect::NoRoute
+fn may_ask_a_root(cfg: &Config) -> bool {
+    let hints = &cfg.root_hints;
+    let may_ask = |root: &IpAddr| {
+        if root.is_ipv4() {
+            cfg.do_ip4
         } else {
-            Expect::Public
+            cfg.do_ip6
+        }
+    };
+    hints.is_empty() || hints.iter().any(may_ask)
+}
+
+pub fn expect_probe(cfg: &Config, external: bool) -> Expect {
+    let falls_back = any_accepted(cfg, &cfg.fallback_upstreams);
+    let accepted = !cfg.upstreams.is_empty() || any_accepted(cfg, &cfg.upstream_urls);
+    let reachable = accepted || falls_back;
+    if external {
+        let routed = || cfg.do_ip4 || route_source(PUBLIC_V6).is_some();
+        return match forwards(cfg, PUBLIC_NAME) {
+            true if !reachable => Expect::Unverified,
+            false if !may_ask_a_root(cfg) || !falls_back && !routed() => Expect::NoRoot,
+            _ => Expect::Public,
         };
     }
     let forwards = forwards(cfg, "a.probe.test");
@@ -73,11 +93,6 @@ pub fn expect_probe(cfg: &Config, external: bool) -> Expect {
         let suffix = pattern.trim_start_matches("*.").trim_end_matches('.');
         "a.probe.test" == suffix || "a.probe.test".ends_with(&format!(".{suffix}"))
     });
-    let reachable = !tls_upstream_rejected(cfg, external)
-        || cfg
-            .upstream_urls
-            .iter()
-            .any(|url| url.starts_with("sdns://"));
     match (forwards, reachable, cfg.rebind_protection && !exempt) {
         (false, _, _) => Expect::AnyAnswer,
         (true, false, _) => Expect::Unverified,
@@ -121,12 +136,12 @@ pub fn check_probe(expect: Expect, answer: &Message) -> Result<(), String> {
                 ))
             }
         }
-        Expect::NoRoute => {
+        Expect::NoRoot => {
             if answer.header.rcode == ResponseCode::ServFail.0 && answer.answers.is_empty() {
                 Ok(())
             } else {
                 Err(format!(
-                    "IPv6 경로가 없는 호스트에서 IPv6 로만 재귀해 SERVFAIL 을 기대했으나 {}",
+                    "물을 수 있는 루트 서버가 없어 SERVFAIL 을 기대했으나 {}",
                     describe(answer)
                 ))
             }

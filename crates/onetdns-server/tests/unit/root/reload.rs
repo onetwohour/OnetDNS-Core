@@ -157,7 +157,7 @@ fn a_replaced_forwarder_answers_what_it_was_asked() {
     let poller = onetdns_core::poll::Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     lane.submit(&q("old.example"));
-    let next = Forwarder::new(vec![answering(2)], Duration::from_secs(2));
+    let next = Forwarder::new(vec![answering(2)], onetdns_core::test_time::WAIT);
     slot.replace(Arc::new(next));
     lane.submit(&q("new.example"));
     lane.finish();

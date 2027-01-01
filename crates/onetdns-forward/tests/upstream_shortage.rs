@@ -146,7 +146,7 @@ fn a_kept_connection_gives_up_its_place() {
     let before = left();
     let (_, address) = upstream();
     let request = Message::query(0, name(0), RecordType::A);
-    let exchange = ConnectionExchange::tcp(address, &request, PATIENCE);
+    let exchange = ConnectionExchange::tcp(address, &request, PATIENCE, Instant::now());
     exchange.unwrap().run(&request).unwrap();
     assert_eq!(left(), before - 1);
     assert_eq!(

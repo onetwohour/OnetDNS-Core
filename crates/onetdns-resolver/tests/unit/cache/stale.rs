@@ -2,7 +2,8 @@ use super::*;
 
 use std::net::Ipv4Addr;
 
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_threads;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::FilterVerdict;
 use onetdns_proto::{ede_code, Edns, Name, RData, Record, RecordType, ResponseCode};
 
@@ -12,7 +13,7 @@ use crate::outcome::{ResolveFailure, ResolveOutcome};
 use crate::testing::ruled;
 use crate::trace::Trace;
 
-const PATIENCES: [Option<Duration>; 3] = [None, Some(Duration::from_secs(5)), Some(Duration::ZERO)];
+const PATIENCES: [Option<Duration>; 3] = [None, Some(WAIT), Some(Duration::ZERO)];
 
 fn said(request: &Message, rcode: ResponseCode) -> Option<Message> {
     Some(reply(request, rcode.0, false, Default::default()))
@@ -322,7 +323,8 @@ fn a_window_that_closes_during_the_wait_leaves_the_query_to_the_new_answer() {
             patience: Some(Duration::from_millis(600)),
             ..RULES
         };
-        let layer = caching(Upstream::slow(say, Duration::from_millis(after)), rules);
+        let upstream = Upstream::held(say);
+        let layer = caching(upstream.clone(), rules);
         let request = query("closing.example");
         let closes = Duration::from_secs(u64::from(TTL) + RULES.window_secs);
         let answer = address(&request, TTL, OLD);
@@ -333,7 +335,13 @@ fn a_window_that_closes_during_the_wait_leaves_the_query_to_the_new_answer() {
             closes - Duration::from_millis(300),
         );
 
-        let response = layer.resolve(&request);
+        let response = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(after));
+                upstream.release();
+            });
+            layer.resolve(&request)
+        });
         let answered = response.as_ref().map(|answer| addresses(answer)[0]);
         assert_eq!(answered, expected, "상위가 {after}ms 뒤에 답할 때");
     }
@@ -341,9 +349,9 @@ fn a_window_that_closes_during_the_wait_leaves_the_query_to_the_new_answer() {
 
 #[test]
 fn queries_during_a_renewal_wait_for_its_answer() {
-    let upstream = Upstream::slow(new_address, Duration::from_millis(300));
+    let upstream = Upstream::held(new_address);
     let rules = StaleRules {
-        patience: Some(Duration::from_secs(5)),
+        patience: Some(2 * WAIT),
         ..RULES
     };
     let layer = caching(upstream.clone(), rules);
@@ -356,11 +364,13 @@ fn queries_during_a_renewal_wait_for_its_answer() {
                 let mut request = request.clone();
                 request.header.id = id;
                 let layer = &layer;
-                let asked = scope.spawn(move || layer.resolve(&request).unwrap());
-                std::thread::sleep(Duration::from_millis(50));
-                asked
+                let mut asked =
+                    test_threads::spawn(scope, move || layer.resolve(&request).unwrap());
+                asked.sleeps();
+                asked.thread
             })
             .collect();
+        upstream.release();
         for (id, asked) in (1..).zip(asked) {
             let answer = asked.join().unwrap();
             assert_eq!(answer.header.id, id);
@@ -400,7 +410,7 @@ fn a_query_out_of_patience_gets_the_stale_answer() {
 #[test]
 fn a_renewal_that_ends_without_a_word_leaves_the_stale_answer() {
     let rules = StaleRules {
-        patience: Some(Duration::from_secs(5)),
+        patience: Some(2 * WAIT),
         ..RULES
     };
     let layer = caching(Upstream::new(new_address), rules);

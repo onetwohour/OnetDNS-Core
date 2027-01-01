@@ -1,8 +1,8 @@
 use super::*;
 use onetdns_core::poll::Waker;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_time::WAIT;
 use std::sync::mpsc;
-use std::time::Duration;
 
 #[test]
 fn a_failed_disk_job_ends_the_transfer_with_an_error() {
@@ -10,7 +10,7 @@ fn a_failed_disk_job_ends_the_transfer_with_an_error() {
     std::fs::write(root.join("boot.bin"), [1u8; 10]).unwrap();
     let disk = Disk::start("tftp-test", Arc::new(Waker::new().unwrap())).unwrap();
     let peer = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
     let unreadable = Done::Read {
         file: File::open(root.join("boot.bin")).unwrap(),
         block: Box::new([0; BLOCK]),
@@ -59,14 +59,14 @@ fn an_unanswered_block_goes_out_again_after_waits_that_double() {
     std::fs::write(&path, [1u8; 10]).unwrap();
     let disk = Disk::start("tftp-test", Arc::new(Waker::new().unwrap())).unwrap();
     let peer = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
     let client = peer.local_addr().unwrap();
     let sock = onetdns_core::upstream::udp_at(client.ip()).unwrap();
     let (outcome, job) = mpsc::sync_channel(1);
     outcome.send(Done::Opened(File::open(&path))).unwrap();
     let mut transfer = Transfer::new(sock, client, "boot.bin".into(), Op::Read, &disk, job);
     let mut now = Instant::now();
-    let give_up = now + Duration::from_secs(5);
+    let give_up = now + WAIT;
     while transfer.due.is_none() {
         assert!(transfer.step(false, &mut [0; 4 + BLOCK], now));
         assert!(Instant::now() < give_up, "첫 블록을 보내지 않았다");

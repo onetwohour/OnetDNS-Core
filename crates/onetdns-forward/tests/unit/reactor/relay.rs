@@ -5,13 +5,13 @@ use std::sync::mpsc::channel;
 use std::sync::Mutex;
 use std::thread;
 
-use onetdns_core::poll::Poller;
 use onetdns_core::test_sockets::free_addr;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::MutexExt;
 use onetdns_http2::AppResponse;
 
-use crate::reactor::{Completion, ForwardReactor, Submit};
-use crate::testing::reactor::run;
+use crate::reactor::{Completion, Submit};
+use crate::testing::reactor::{gate, TestReactor};
 use crate::testing::relay::{relays, reversed, target, Target, LIMIT};
 
 fn answering_once(media: ObliviousMedia) -> Target {
@@ -69,14 +69,13 @@ fn relays_under_way_at_once_share_a_connection() {
     let media = ObliviousMedia::Ohttp;
     let target = target(move |_, message, _| reversed(media, message));
     let to = target.relays(media);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     for token in 0..8 {
         let request = request(&to, target.addr, &[b'a', token as u8], LIMIT);
-        let submitted = reactor.relay(&request, token, Instant::now());
+        let submitted = reactor.relay(&request, token);
         assert!(matches!(submitted, Submit::Accepted));
     }
-    let mut done = relayed(run(&poller, &mut reactor, 8, LIMIT));
+    let mut done = relayed(reactor.finish(8));
     done.sort_unstable_by_key(|(token, _)| *token);
     let expected = (0..8).map(|token| (token, message(&[token as u8, b'a'])));
     assert_eq!(done, Vec::from_iter(expected));
@@ -110,15 +109,14 @@ fn the_retry_after_a_dead_kept_connection_connects_anew() {
     let media = ObliviousMedia::Odoh;
     let target = answering_once(media);
     let to = target.relays(media);
-    let pollers = [(); 2].map(|()| Poller::new().unwrap());
-    let mut reactors = pollers.each_ref().map(ForwardReactor::new);
+    let mut reactors = [(); 2].map(|()| TestReactor::new());
     for reactor in &mut reactors {
         let request = request(&to, target.addr, b"abc", LIMIT);
-        let submitted = reactor.relay(&request, 1, Instant::now());
+        let submitted = reactor.relay(&request, 1);
         assert!(matches!(submitted, Submit::Accepted));
     }
-    for (poller, reactor) in pollers.iter().zip(&mut reactors) {
-        let done = relayed(run(poller, reactor, 1, LIMIT));
+    for reactor in &mut reactors {
+        let done = relayed(reactor.finish(1));
         assert_eq!(done, [(1, message(b"cba"))]);
     }
     assert_eq!(target.counts(), (2, 2));
@@ -147,18 +145,18 @@ fn a_relay_that_ends_past_its_time_is_not_sent_again() {
     let to = target.relays(media);
     assert_eq!(to.ask(target.addr, b"abc", LIMIT), message(b"cba"));
 
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    let now = Instant::now();
-    let submitted = reactor.relay(&request(&to, target.addr, b"abc", LIMIT), 1, now);
+    let mut reactor = TestReactor::new();
+    let submitted = reactor.relay(&request(&to, target.addr, b"abc", LIMIT), 1);
     assert!(matches!(submitted, Submit::Accepted));
-    reactor.advance(&[], now);
-    closing.recv_timeout(LIMIT).unwrap();
+    reactor.advance(&[]);
+    closing.recv_timeout(WAIT).unwrap();
+    let (since, now) = (Instant::now(), reactor.now);
     while !reactor.sockets.links.has_woken() {
-        assert!(now.elapsed() < LIMIT);
+        assert!(since.elapsed() < WAIT);
         reactor.sockets.links.drive(0, now);
     }
-    reactor.advance(&[], now + LIMIT);
+    reactor.now += LIMIT;
+    reactor.advance(&[]);
     let done = relayed(std::mem::take(&mut reactor.done));
     assert_eq!(done, [(1, Err(RelayError::ConnectionTerminated))]);
 }
@@ -169,19 +167,17 @@ fn a_relay_waits_for_a_socket_until_its_target_shares_connections() {
     let target = target(move |_, message, _| reversed(media, message));
     let to = target.relays(media);
     let request = request(&to, target.addr, b"abc", LIMIT);
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
+    let mut reactor = TestReactor::new();
     reactor.set_sockets(1);
-    let accepts = |reactor: &mut ForwardReactor| {
-        matches!(reactor.relay(&request, 1, Instant::now()), Submit::Accepted)
-    };
+    let accepts =
+        |reactor: &mut TestReactor| matches!(reactor.relay(&request, 1), Submit::Accepted);
     for _ in 0..2 {
         assert!(accepts(&mut reactor) && !accepts(&mut reactor));
-        assert_eq!(run(&poller, &mut reactor, 1, LIMIT).len(), 1);
+        assert_eq!(reactor.finish(1).len(), 1);
         assert_eq!(reactor.live(), 0);
     }
     assert!((0..4).all(|_| accepts(&mut reactor)));
-    assert_eq!(run(&poller, &mut reactor, 4, LIMIT).len(), 4);
+    assert_eq!(reactor.finish(4).len(), 4);
     assert_eq!(reactor.live(), 0);
 }
 
@@ -208,19 +204,41 @@ fn a_reply_that_is_no_message_keeps_the_connection() {
 #[test]
 fn a_target_that_answers_too_late_costs_only_its_request() {
     let media = ObliviousMedia::Ohttp;
-    let (answer, waiting) = channel::<()>();
-    let waiting = Mutex::new(waiting);
+    let (gate, gated) = gate();
     let target = target(move |_, message, _| {
         if message == b"held" {
-            let _ = waiting.lock_recover().recv_timeout(LIMIT);
+            gated.wait();
         }
         reversed(media, message)
     });
     let to = target.relays(media);
-    let held = to.ask(target.addr, b"held", Duration::from_millis(300));
-    assert_eq!(held, Err(RelayError::HttpResponseTimeout));
-    drop(answer);
+    let mut reactor = TestReactor::new();
+    reactor.relay(&request(&to, target.addr, b"held", LIMIT), 1);
+    reactor.wait_for(|_| gate.reached() == 1);
+    reactor.pass(LIMIT);
+    let held = relayed(reactor.finish(1));
+    assert_eq!(held, [(1, Err(RelayError::HttpResponseTimeout))]);
+    gate.open();
     assert_eq!(to.ask(target.addr, b"abc", LIMIT), message(b"cba"));
+}
+
+#[test]
+fn a_target_is_timed_from_the_start_of_its_relay() {
+    let media = ObliviousMedia::Ohttp;
+    let (gate, gated) = gate();
+    let target = target(move |_, message, _| {
+        gated.wait();
+        reversed(media, message)
+    });
+    let to = target.relays(media);
+    let mut reactor = TestReactor::new();
+    reactor.relay(&request(&to, target.addr, b"abc", LIMIT), 1);
+    reactor.wait_for(|_| gate.reached() == 1);
+    assert_eq!(reactor.pass(LIMIT / 2), 0);
+    gate.open();
+    assert_eq!(relayed(reactor.finish(1)), [(1, message(b"cba"))]);
+    let stat = to.stat.report(String::new(), String::new());
+    assert_eq!(stat.ewma_ms, (LIMIT / 2).as_secs_f64() * 1e3);
 }
 
 #[test]
@@ -228,24 +246,25 @@ fn a_target_out_of_reach_is_named_by_how_far_it_got() {
     let media = ObliviousMedia::Ohttp;
     let to = relays(media, "/q", TrustStore::system());
     assert_eq!(
-        to.ask(free_addr(), b"sealed", Duration::from_secs(10)),
+        to.ask(free_addr(), b"sealed", LIMIT),
         Err(RelayError::ConnectionRefused)
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let silent = to.ask(addr, b"sealed", Duration::from_millis(100));
-    assert_eq!(silent, Err(RelayError::ConnectionTimeout));
-    let poller = Poller::new().unwrap();
-    let mut reactor = ForwardReactor::new(&poller);
-    for (token, timeout) in [(1, LIMIT), (2, Duration::from_millis(100))] {
-        let submitted = reactor.relay(&request(&to, addr, b"a", timeout), token, Instant::now());
-        assert!(matches!(submitted, Submit::Accepted));
+    let late = LIMIT / 2;
+    for asked in [&[(1, late)][..], &[(2, LIMIT), (1, late)]] {
+        let mut reactor = TestReactor::new();
+        for &(token, timeout) in asked {
+            let submitted = reactor.relay(&request(&to, addr, b"a", timeout), token);
+            assert!(matches!(submitted, Submit::Accepted));
+        }
+        reactor.pass(late);
+        let done = relayed(reactor.finish(1));
+        assert_eq!(done, [(1, Err(RelayError::ConnectionTimeout))]);
     }
-    let first = relayed(run(&poller, &mut reactor, 1, LIMIT));
-    assert_eq!(first, [(2, Err(RelayError::ConnectionTimeout))]);
     let hang_up = thread::spawn(move || [(); 3].map(|()| drop(listener.accept())));
-    let gone = to.ask(addr, b"sealed", Duration::from_secs(10));
+    let gone = to.ask(addr, b"sealed", LIMIT);
     assert_eq!(gone, Err(RelayError::ConnectionTerminated));
     hang_up.join().unwrap();
 

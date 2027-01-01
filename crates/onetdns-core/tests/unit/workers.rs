@@ -1,6 +1,7 @@
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
+use crate::test_time::WAIT;
 
 impl<J> Jobs<J> {
     fn capacity(&self) -> usize {
@@ -14,7 +15,7 @@ impl<J> Jobs<J> {
 const PLACES: usize = 4;
 
 fn eventually(done: impl Fn() -> bool) -> bool {
-    let give_up = Instant::now() + Duration::from_secs(5);
+    let give_up = Instant::now() + WAIT;
     while !done() {
         if Instant::now() >= give_up {
             return false;
@@ -35,7 +36,7 @@ impl Gate {
         let open = self.open.lock().unwrap();
         let _ = self
             .opened
-            .wait_timeout_while(open, Duration::from_secs(5), |open| !*open);
+            .wait_timeout_while(open, 2 * WAIT, |open| !*open);
     }
 
     fn open(&self) {
@@ -230,7 +231,7 @@ fn a_held_job_waits_for_its_owner_to_serve_it() {
         "맡은 작업을 풀지 않았습니다"
     );
     assert!(
-        lent.elapsed() < Duration::from_secs(5),
+        lent.elapsed() < IDLE / 2,
         "빌려준 스레드가 일이 없는데도 남아 있었습니다"
     );
     assert_eq!(pool.lock().threads, 0);
@@ -260,10 +261,7 @@ fn closing_waits_until_its_deadline_and_takes_no_more_jobs() {
     let waited = closing.elapsed();
     let refused = matches!(pool.submit(counting(&done)), Err(Refused::Full(_)));
     gate.open();
-    assert!(
-        waited < Duration::from_secs(5),
-        "기한을 넘겨 기다렸습니다: {waited:?}"
-    );
+    assert!(waited < WAIT, "기한을 넘겨 기다렸습니다: {waited:?}");
     assert!(refused, "닫은 풀이 작업을 받았습니다");
     assert!(
         eventually(|| done.load(Ordering::SeqCst) == 1),

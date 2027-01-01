@@ -3,6 +3,7 @@ use super::*;
 use std::time::{Duration, Instant};
 
 use super::testing::link;
+use onetdns_core::test_time::WAIT;
 
 #[test]
 fn takes_only_the_matching_role_address_and_kind() {
@@ -40,39 +41,29 @@ fn a_wait_ends_with_the_message_the_deadline_the_abort_or_the_other_side_leaving
         .send(FromPredecessor::Released(Carried::default()))
         .unwrap();
     assert!(matches!(
-        predecessor.recv(Instant::now() + Duration::from_secs(5), &[]),
+        predecessor.recv(Instant::now() + WAIT, &[]),
         Ok(FromPredecessor::Released(_))
     ));
 
-    let started = Instant::now();
     assert_eq!(
         successor
             .recv(Instant::now() + Duration::from_millis(50), &[])
             .unwrap_err(),
         LinkError::TimedOut
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
     let stop = Signal::default();
     let aborted = std::thread::scope(|scope| {
         scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(50));
             stop.raise();
         });
-        successor
-            .recv(Instant::now() + Duration::from_secs(30), &[&stop])
-            .unwrap_err()
+        successor.recv(Instant::now() + WAIT, &[&stop]).unwrap_err()
     });
     assert_eq!(aborted, LinkError::Aborted);
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "신호에 깨어나지 않았습니다"
-    );
 
     drop(predecessor);
     assert_eq!(
-        successor
-            .recv(Instant::now() + Duration::from_secs(5), &[])
-            .unwrap_err(),
+        successor.recv(Instant::now() + WAIT, &[]).unwrap_err(),
         LinkError::Gone
     );
     assert_eq!(

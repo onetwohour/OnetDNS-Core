@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use onetdns_http2::server::AppResponse;
 use onetdns_proto::Message;
@@ -266,14 +265,16 @@ pub(crate) fn quic_upstream(
     upstream
 }
 
-pub(crate) fn slow_upstream(alpn: &'static [u8], address: Ipv4Addr) -> QuicUpstream {
-    const SLOW: Duration = Duration::from_millis(1600);
-    let mut first = None;
+pub(crate) fn slow_upstream(
+    alpn: &'static [u8],
+    address: Ipv4Addr,
+    answers: Arc<AtomicBool>,
+) -> QuicUpstream {
     quic_upstream(alpn, "dns.test", move |query, _| {
-        if first.get_or_insert_with(Instant::now).elapsed() < SLOW {
-            Act::Hold
-        } else {
+        if answers.load(Ordering::Relaxed) {
             Act::Answer(super::answer_for(query, address))
+        } else {
+            Act::Hold
         }
     })
 }

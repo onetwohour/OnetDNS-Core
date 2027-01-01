@@ -109,7 +109,7 @@ fn appends_that_wait_together_keep_their_ids_and_their_masks() {
     write_all(&disk, store);
     assert_eq!(saved(&disk.catalog()), [1, 2, 3, 4, 5, 9, 10]);
     assert!(
-        !scratch.join("masked").exists(),
+        !scratch.join("masked").try_exists().unwrap(),
         "가리지 않은 주소가 있는 저장소를 가렸다고 적었습니다"
     );
 }

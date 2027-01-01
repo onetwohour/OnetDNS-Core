@@ -290,6 +290,7 @@ impl Transfers {
         remote_serial: Option<u32>,
         current: Option<Zone>,
         tsig_keys: &TsigKeys,
+        now: Instant,
     ) -> Result<(), Box<(SecondaryRefreshJob, String)>> {
         let current = current.filter(|_| !job.force_axfr);
         let (query, boundary) = match &current {
@@ -316,7 +317,6 @@ impl Transfers {
                 return Err(Box::new((job, error)));
             }
         };
-        let now = Instant::now();
         self.slots[slot] = Some(Transfer {
             job,
             remote_serial,

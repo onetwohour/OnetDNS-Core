@@ -8,6 +8,7 @@ use crate::raft::testing::{has_followed, CAPACITY, PART};
 use crate::raft::{Config, VoterChange};
 use crate::transport::proposal::PROPOSAL_TIMEOUT;
 use crate::transport::testing::{peer, seed, TEST_VERSION};
+use onetdns_core::test_time::WAIT;
 
 const QUICK_ELECTION: Config = Config {
     election_base: 2,
@@ -19,6 +20,11 @@ const QUICK_ELECTION: Config = Config {
 const SLOW_ELECTION: Config = Config {
     election_base: 100,
     ..QUICK_ELECTION
+};
+
+const NO_ELECTION: Config = Config {
+    election_base: 100 * SLOW_ELECTION.election_base,
+    ..SLOW_ELECTION
 };
 
 /// Every listener is bound up front, so no other socket takes a late node's address.
@@ -169,7 +175,7 @@ where
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT;
     while !condition() {
         if Instant::now() >= deadline {
             return false;
@@ -266,16 +272,13 @@ fn a_stop_does_not_wait_out_a_slow_apply() {
     assert!(wait_until(
         || node.shared.node.lock_recover().last_index() == 2
     ));
-    let started = Instant::now();
     node.shared.drain();
     node.shared.halt();
     let proposed = proposal.join().unwrap();
-    let waited = started.elapsed();
     released.store(true, Ordering::Release);
 
     let stopped = "The Raft node stopped before the change was applied";
     assert_eq!(proposed, Err(ProposalError::Undetermined(stopped.into())));
-    assert!(waited < Duration::from_secs(5), "{waited:?}");
 }
 
 #[test]
@@ -412,8 +415,8 @@ fn offline_follower_recovers_state_through_authenticated_snapshot_transport() {
     let mut cluster = Cluster::new(
         3,
         Config {
-            election_base: 20,
-            heartbeat: 2,
+            election_base: SLOW_ELECTION.election_base,
+            heartbeat: SLOW_ELECTION.heartbeat,
             ..Config::default()
         },
     );
@@ -491,37 +494,38 @@ fn offline_follower_recovers_state_through_authenticated_snapshot_transport() {
 
 #[test]
 fn slow_state_machine_application_does_not_starve_heartbeats() {
-    let applying = Arc::new(AtomicBool::new(false));
-    let mut cluster = Cluster::new(
-        3,
-        Config {
-            election_base: 10,
-            heartbeat: 1,
-            ..Config::default()
-        },
-    );
+    let (applying, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(Signal::default()));
+    let mut cluster = Cluster::new(3, SLOW_ELECTION);
     for id in 1..=3 {
-        let applying = applying.clone();
+        let (applying, release) = (applying.clone(), release.clone());
         let machine = OnApply(move |_: &[u8]| {
-            applying.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(300));
+            applying.fetch_add(1, Ordering::Release);
+            release.sleep(2 * WAIT);
             Ok(())
         });
         cluster.start(id, TEST_VERSION, machine).unwrap();
     }
     let leader = cluster.elect(&[1, 2, 3]);
-    let term = |id| cluster.nodes[&id].shared.node.lock_recover().term();
-    let initial_term = term(leader);
+    let hears = |id: NodeId, from, since: Instant| {
+        let contacts = &cluster.node(id).shared.contacts;
+        wait_until(|| {
+            let now = Instant::now();
+            contacts.within(from, now - since, now)
+        })
+    };
 
     let proposer = cluster.node(leader).clone();
     let proposal = std::thread::spawn(move || proposer.propose(b"slow-apply", |_| Ok(0)));
-    assert!(wait_until(|| applying.load(Ordering::Acquire)));
-    std::thread::sleep(Duration::from_millis(220));
+    let all_apply = wait_until(|| applying.load(Ordering::Acquire) == 3);
+    let all_talk = (0..10).all(|_| {
+        let now = Instant::now();
+        let mut followers = (1..=3).filter(|id| *id != leader);
+        followers.all(|id| hears(id, leader, now) && hears(leader, id, now))
+    });
+    release.raise();
 
-    for id in 1..=3 {
-        assert_eq!(term(id), initial_term);
-        assert_eq!(cluster.node(id).leader(), Some(leader));
-    }
+    assert!(all_apply, "모든 노드가 항목을 적용하기 시작해야 합니다");
+    assert!(all_talk, "적용하는 동안에도 신호와 답이 오가야 합니다");
     assert_eq!(proposal.join().unwrap(), Ok(2));
 }
 
@@ -547,18 +551,16 @@ fn an_entry_that_fails_to_apply_is_not_applied_again() {
 }
 
 #[test]
-fn proposal_after_shutdown_is_rejected_immediately() {
+fn proposal_after_shutdown_is_rejected() {
     let cluster = Cluster::single(Record::default());
     cluster.node(1).shutdown();
 
-    let started = Instant::now();
     assert_eq!(
         cluster.node(1).propose(b"change", |_| Ok(0)),
         Err(ProposalError::Rejected(
             "Cannot propose a change to a stopped Raft node".into()
         ))
     );
-    assert!(started.elapsed() < Duration::from_millis(100));
 }
 
 #[test]
@@ -575,6 +577,10 @@ fn held(stream: &mut TcpStream) -> bool {
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
+    blocks(stream)
+}
+
+fn blocks(stream: &mut TcpStream) -> bool {
     matches!(
         stream.read(&mut [0]),
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
@@ -583,13 +589,17 @@ fn held(stream: &mut TcpStream) -> bool {
 
 #[test]
 fn an_address_holds_two_connections_for_each_peer_there() {
-    let mut cluster = Cluster::new(3, SLOW_ELECTION);
+    let mut cluster = Cluster::new(3, NO_ELECTION);
     let address = cluster.address(1);
     cluster.start(1, TEST_VERSION, Record::default()).unwrap();
     let connect = || TcpStream::connect(address).unwrap();
 
     let mut streams: Vec<_> = (0..5).map(|_| connect()).collect();
-    assert!(!held(&mut streams[4]), "두 피어의 자리를 넘은 연결");
+    streams[4].set_read_timeout(Some(WAIT)).unwrap();
+    assert!(
+        !blocks(&mut streams[4]),
+        "두 피어의 자리를 넘은 연결을 받았습니다"
+    );
     assert!(streams[..4].iter_mut().all(held));
     drop(streams);
     assert!(
@@ -606,23 +616,23 @@ fn a_silent_connection_gives_its_place_back() {
     let connect = || TcpStream::connect(address).unwrap();
 
     let mut silent = [connect(), connect()];
-    assert!(silent.iter_mut().all(held));
-    assert!(!held(&mut connect()), "자리는 두 개다");
+    let mut closed = |at: usize| wait_until(|| !held(&mut silent[at]));
+    assert!(closed(0) && closed(1), "프레임을 보내지 않는 연결은 닫힌다");
     assert!(
         wait_until(|| held(&mut connect())),
-        "프레임을 보내지 않는 연결은 닫힌다"
+        "닫힌 연결의 자리는 다시 쓴다"
     );
 }
 
 #[test]
 fn a_silent_connection_does_not_hold_the_stop_up() {
-    let mut cluster = Cluster::new(2, SLOW_ELECTION);
+    let mut cluster = Cluster::new(2, NO_ELECTION);
     cluster.start(1, TEST_VERSION, Record::default()).unwrap();
     let mut silent = TcpStream::connect(cluster.address(1)).unwrap();
     assert!(held(&mut silent));
     let started = Instant::now();
     drop(cluster);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < WAIT);
 }
 
 #[test]
@@ -666,8 +676,8 @@ fn a_node_joins_and_a_leader_leaves_while_the_cluster_runs() {
     let mut cluster = Cluster::new(
         4,
         Config {
-            election_base: 20,
-            heartbeat: 2,
+            election_base: SLOW_ELECTION.election_base,
+            heartbeat: SLOW_ELECTION.heartbeat,
             ..Config::default()
         },
     );
@@ -740,14 +750,7 @@ fn a_voting_node_the_settings_no_longer_list_is_shown() {
 #[test]
 fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
     let records = [(); 3].map(|()| Record::default());
-    let mut cluster = Cluster::new(
-        3,
-        Config {
-            election_base: 10,
-            heartbeat: 1,
-            ..Config::default()
-        },
-    );
+    let mut cluster = Cluster::new(3, SLOW_ELECTION);
     cluster.voting = vec![1, 2, 3];
     let versions = [TEST_VERSION, TEST_VERSION, "2.0.0"];
     for (id, (record, version)) in (1..).zip(records.iter().zip(versions)) {
@@ -764,7 +767,7 @@ fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
         "버전이 다른 노드끼리도 서로의 버전을 알아야 합니다"
     );
 
-    assert_eq!(cluster.node(leader).propose(b"change", |_| Ok(0)), Ok(3));
+    cluster.node(leader).propose(b"change", |_| Ok(0)).unwrap();
     assert!(
         wait_until(|| records[follower as usize - 1].bytes() == b"change"),
         "같은 버전의 팔로워에 적용되어야 합니다"

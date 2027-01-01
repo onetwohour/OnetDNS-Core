@@ -505,7 +505,7 @@ fn a_query_meets_what_was_learned_before_the_recursor() {
         answer.answers = with_rrsigs(answer.answers);
         Some(answer)
     });
-    let recursor = local_recursor(root, Duration::from_secs(2));
+    let recursor = local_recursor(root);
     let base = Base::Recurse(recursion(recursor, None));
     let layer = over(base, BelowNxdomainLayer::new(16, 0, 86_400));
 

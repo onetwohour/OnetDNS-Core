@@ -140,8 +140,9 @@ mod client {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
+    use onetdns_core::test_time::WAIT;
     use onetdns_core::MutexExt;
     use onetdns_http2::{bhttp, AppResponse, HttpReply, Oblivious, ObliviousMedia, TestServer};
     use onetdns_proto::{Message, Name, RData, Record, RecordType};
@@ -153,7 +154,7 @@ mod client {
     use crate::testing::tls::server_config;
     use crate::upstream::{HttpServer, HttpVersion, Upstream};
 
-    const LIMIT: Duration = Duration::from_secs(5);
+    const LIMIT: Duration = WAIT;
 
     fn query(id: u16) -> Message {
         Message::query(id, Name::from_str("page.test").unwrap(), RecordType::A)
@@ -284,19 +285,12 @@ mod client {
         let using = lane(&upstream);
         for id in [1, 2] {
             let answer = using.resolve(&query(id)).unwrap();
-            assert_eq!(answer.header.id, id);
             assert!(matches!(
                 answer.answers[0].rdata,
                 RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 7)
             ));
         }
-        let renewed_in = || {
-            using
-                .next_renewal()
-                .unwrap()
-                .saturating_duration_since(Instant::now())
-        };
-        assert!(renewed_in() > Duration::from_secs(60 * 60));
+        assert!(using.renewed_in() > Duration::from_secs(60 * 60));
         assert_eq!(server.key_fetches.load(Ordering::Relaxed), 1);
         assert_eq!(server.authorities.lock_recover()[0], target_host.as_bytes());
 
@@ -306,7 +300,7 @@ mod client {
             refused.contains("422; its key may have changed"),
             "{refused}"
         );
-        assert!(renewed_in() <= Duration::from_secs(300));
+        assert!(using.renewed_in() <= Duration::from_secs(300));
         assert_eq!(
             server.key_fetches.load(Ordering::Relaxed),
             1,

@@ -63,10 +63,11 @@ impl Stream {
         bind: SocketAddr,
         tunnel: Option<Tunnel>,
         tls: Option<ClientConfig>,
+        now: Instant,
     ) -> Result<Self, ForwardError> {
         let socket = upstream::start_connect(server, bind)?;
         Ok(Stream {
-            state: State::connecting(&socket, tunnel, tls),
+            state: State::connecting(&socket, tunnel, tls, now),
             socket,
             out: Vec::new(),
             rtt: Duration::ZERO,
@@ -78,10 +79,11 @@ impl Stream {
         server: SocketAddr,
         bind: SocketAddr,
         tls: Option<ClientConfig>,
+        now: Instant,
     ) -> Result<(), ForwardError> {
         self.end();
         self.socket.reconnect(server, bind)?;
-        self.state = State::connecting(&self.socket, None, tls);
+        self.state = State::connecting(&self.socket, None, tls, now);
         self.out.clear();
         self.rtt = Duration::ZERO;
         Ok(())
@@ -154,12 +156,12 @@ impl Stream {
     }
 
     /// What TLS answers waits, so the handshake's end leaves in one packet with the query.
-    pub(crate) fn drive(&mut self, take: Take<'_>) -> Result<bool, ForwardError> {
+    pub(crate) fn drive(&mut self, now: Instant, take: Take<'_>) -> Result<bool, ForwardError> {
         if let State::Connecting { since, tunnel, tls } = &mut self.state {
             if tcp::connect_done(&self.socket)? {
                 let (since, tls) = (*since, tls.take());
                 match tunnel.take() {
-                    None => self.connected(since, tls)?,
+                    None => self.connected(now.saturating_duration_since(since), tls)?,
                     Some(tunnel) => {
                         tunnel.begin(&mut self.out);
                         self.state = State::Tunneling { since, tunnel, tls };
@@ -173,15 +175,15 @@ impl Stream {
         if !self.out.is_empty() {
             return Ok(false);
         }
-        self.read(take)
+        self.read(now, take)
     }
 
     fn connected(
         &mut self,
-        since: Instant,
+        rtt: Duration,
         tls: Option<Box<ClientConfig>>,
     ) -> Result<(), ForwardError> {
-        self.rtt = since.elapsed();
+        self.rtt = rtt;
         self.state = State::connected(tls, &mut self.out)?;
         Ok(())
     }
@@ -198,8 +200,8 @@ impl Stream {
         }
     }
 
-    pub(crate) fn still_open(&mut self) -> bool {
-        self.drive(&mut |_| Err(ForwardError::BadResponse))
+    pub(crate) fn still_open(&mut self, now: Instant) -> bool {
+        self.drive(now, &mut |_| Err(ForwardError::BadResponse))
             .and_then(|_| self.flush())
             .is_ok()
     }
@@ -218,7 +220,7 @@ impl Stream {
         Ok(())
     }
 
-    fn read(&mut self, take: Take<'_>) -> Result<bool, ForwardError> {
+    fn read(&mut self, now: Instant, take: Take<'_>) -> Result<bool, ForwardError> {
         thread_local! {
             static BUFFER: RefCell<Box<[u8]>> = RefCell::new(vec![0; MAX_FRAGMENT].into());
         }
@@ -238,7 +240,7 @@ impl Stream {
                     State::Tunneling { since, tunnel, tls } => {
                         if tunnel.receive(&buffer[..n], &mut self.out)? {
                             let (since, tls) = (*since, tls.take());
-                            self.connected(since, tls)?;
+                            self.connected(now.saturating_duration_since(since), tls)?;
                         }
                     }
                     _ => take(&buffer[..n])?,
@@ -254,11 +256,16 @@ impl Stream {
 }
 
 impl State {
-    fn connecting(socket: &TcpStream, tunnel: Option<Tunnel>, tls: Option<ClientConfig>) -> Self {
+    fn connecting(
+        socket: &TcpStream,
+        tunnel: Option<Tunnel>,
+        tls: Option<ClientConfig>,
+        now: Instant,
+    ) -> Self {
         // With Nagle on, a query sent while another is unacknowledged waits for a delayed ACK.
         let _ = socket.set_nodelay(true);
         State::Connecting {
-            since: Instant::now(),
+            since: now,
             tunnel: tunnel.map(Box::new),
             tls: tls.map(Box::new),
         }

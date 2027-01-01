@@ -2,7 +2,7 @@ use super::super::{RootHandle, TempUpload};
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::woken;
-use std::time::Duration;
+use onetdns_core::test_time::WAIT;
 
 impl Disk {
     /// Ends when the sender is used or dropped, so a failing test does not hang.
@@ -24,7 +24,7 @@ fn each_job_wakes_the_server_once_done() {
     let waker = Arc::new(Waker::new().unwrap());
     let disk = Disk::start("tftp-test", waker.clone()).unwrap();
     let ran = disk.run(|| ());
-    let woken = woken(&waker, Duration::from_secs(5));
+    let woken = woken(&waker, WAIT);
     assert!(woken, "일을 마쳤는데 서버를 깨우지 않았다");
     assert!(ran.try_recv().is_ok(), "일을 마치기 전에 서버를 깨웠다");
 }

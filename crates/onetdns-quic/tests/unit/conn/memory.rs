@@ -175,7 +175,7 @@ fn every_part_of_a_connection_is_counted() {
         let held = test_alloc::held() - held;
         let counted = conn.retained_payload_bytes() - counted;
         assert!(
-            held > 0 && held <= counted as isize,
+            held > 0 && held <= counted as i64,
             "{name}: {held} 바이트를 쥐고 {counted} 바이트로 셌습니다"
         );
     }

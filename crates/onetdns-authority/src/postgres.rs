@@ -2,11 +2,12 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
-use hmac::{Mac, SimpleHmac};
+use hmac::{Hmac, Mac};
 use onetdns_core::memory::Share;
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::{DeadlineTcp, SUSPECT_AFTER};
 use onetdns_core::{from_base64, to_base64};
+use onetdns_security::pbkdf2::Pbkdf2;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -16,7 +17,7 @@ use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
 use crate::ZoneStore;
 
-type HmacSha256 = SimpleHmac<Sha256>;
+type HmacSha256 = Hmac<Sha256>;
 
 const URL: UrlForm = UrlForm {
     schemes: ["postgres", "postgresql"],
@@ -349,9 +350,7 @@ impl PgConn {
             Some(kept) => kept.hash,
             None => {
                 let until = Instant::now() + SUSPECT_AFTER;
-                let stopped = || self.stop.as_ref().is_some_and(|stop| stop.is_raised());
-                let give_up = || Instant::now() >= until || stopped();
-                pbkdf2_sha256(password.as_bytes(), &salt, iterations, give_up).ok_or_else(|| {
+                self.derive(password, &salt, iterations, until).ok_or_else(|| {
                     format!("The PostgreSQL server asks for {iterations} SCRAM iterations, more than this machine computes in {} seconds", SUSPECT_AFTER.as_secs())
                 })?
             }
@@ -362,6 +361,27 @@ impl PgConn {
             hash: hash.clone(),
         });
         Ok(hash)
+    }
+
+    fn derive(
+        &self,
+        password: &str,
+        salt: &[u8],
+        iterations: u32,
+        until: Instant,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        let stopped = || self.stop.as_ref().is_some_and(|stop| stop.is_raised());
+        let mut key = Pbkdf2::start(password.as_bytes(), salt);
+        let mut left = iterations - 1;
+        while left > 0 {
+            if Instant::now() >= until || stopped() {
+                return None;
+            }
+            let some = left.min(MIN_SCRAM_ITERATIONS);
+            key.iterate(some);
+            left -= some;
+        }
+        Some(key.finish())
     }
 }
 
@@ -490,36 +510,6 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         .expect("The HMAC key length matches the algorithm requirement");
     m.update(msg);
     m.finalize().into_bytes().into()
-}
-
-/// SCRAM uses one hash length, which is one block. None once `give_up` says so.
-fn pbkdf2_sha256(
-    password: &[u8],
-    salt: &[u8],
-    iters: u32,
-    give_up: impl Fn() -> bool,
-) -> Option<Zeroizing<[u8; 32]>> {
-    let keyed = <HmacSha256 as Mac>::new_from_slice(password)
-        .expect("The HMAC key length matches the algorithm requirement");
-    let hash = |parts: [&[u8]; 2]| -> [u8; 32] {
-        let mut mac = keyed.clone();
-        for part in parts {
-            mac.update(part);
-        }
-        mac.finalize().into_bytes().into()
-    };
-    let mut u = Zeroizing::new(hash([salt, &1u32.to_be_bytes()]));
-    let mut t = u.clone();
-    for done in 1..iters {
-        if done % MIN_SCRAM_ITERATIONS == 0 && give_up() {
-            return None;
-        }
-        *u = hash([&u[..], &[]]);
-        for (sum, byte) in t.iter_mut().zip(u.iter()) {
-            *sum ^= byte;
-        }
-    }
-    Some(t)
 }
 
 #[cfg(test)]

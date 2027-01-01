@@ -99,6 +99,10 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# Unoptimized, each password hash takes seconds.
+[profile.dev.package.onetdns-security]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

@@ -4,13 +4,14 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_core::test_sockets::udp_server;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::workers::{Closures, Pool};
-use onetdns_core::{BlockResponse, IpNet, MutexExt, SnapshotCell};
+use onetdns_core::{BlockResponse, IpNet, SnapshotCell};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::{Forwarder, Upstream};
 use onetdns_proto::{Message, Name, RData, Record, RecordType, ResponseCode};
@@ -46,30 +47,28 @@ impl<R: Resolver> From<Arc<R>> for Base {
         std::thread::spawn(move || {
             for connection in listener.incoming().map_while(Result::ok) {
                 let resolver = resolver.clone();
-                std::thread::spawn(move || answer_with(&resolver, &connection));
+                std::thread::spawn(move || answer_one(&*resolver, &connection));
             }
         });
-        Forwarder::with_upstreams(vec![upstream], Duration::from_secs(30)).into()
+        Forwarder::with_upstreams(vec![upstream], WAIT).into()
     }
 }
 
-fn answer_with<R: Resolver>(resolver: &Arc<R>, mut connection: &TcpStream) {
-    let answers = Arc::new(Mutex::new(connection.try_clone().unwrap()));
+/// Kept connections would let the forwarder ask twice when an answer is slow.
+fn answer_one(resolver: &impl Resolver, mut connection: &TcpStream) {
     let mut length = [0; 2];
-    while connection.read_exact(&mut length).is_ok() {
-        let mut packet = vec![0; u16::from_be_bytes(length).into()];
-        connection.read_exact(&mut packet).unwrap();
-        let (resolver, answers) = (resolver.clone(), answers.clone());
-        std::thread::spawn(move || {
-            let request = Message::parse(&packet).unwrap();
-            let answer = resolver.resolve(&request);
-            let answer = answer.map(|answer| answer.try_encode().unwrap());
-            let unreadable = || [&packet[..2], &[0x80; 10]].concat();
-            let answer = answer.unwrap_or_else(unreadable);
-            let framed = [&(answer.len() as u16).to_be_bytes(), &answer[..]].concat();
-            let _ = answers.lock_recover().write_all(&framed);
-        });
+    if connection.read_exact(&mut length).is_err() {
+        return;
     }
+    let mut packet = vec![0; u16::from_be_bytes(length).into()];
+    connection.read_exact(&mut packet).unwrap();
+    let request = Message::parse(&packet).unwrap();
+    let answer = resolver.resolve(&request);
+    let answer = answer.map(|answer| answer.try_encode().unwrap());
+    let unreadable = || [&packet[..2], &[0x80; 10]].concat();
+    let answer = answer.unwrap_or_else(unreadable);
+    let framed = [&(answer.len() as u16).to_be_bytes(), &answer[..]].concat();
+    let _ = connection.write_all(&framed);
 }
 
 impl<R: Resolver> From<Arc<R>> for Chain {
@@ -341,7 +340,7 @@ placed! {
 }
 
 pub fn forwarding_to(upstream: SocketAddr) -> Base {
-    Forwarder::new(vec![upstream], Duration::from_secs(2)).into()
+    Forwarder::new(vec![upstream], WAIT).into()
 }
 
 pub fn q(name: &str) -> Message {
@@ -416,7 +415,11 @@ pub fn parity_answer(request: &Message) -> Option<Message> {
     Some(response)
 }
 
-pub fn local_recursor(root: SocketAddr, timeout: Duration) -> Recursor {
+pub fn local_recursor(root: SocketAddr) -> Recursor {
+    local_recursor_within(root, WAIT)
+}
+
+pub fn local_recursor_within(root: SocketAddr, timeout: Duration) -> Recursor {
     Recursor::new(vec![root], timeout).with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
 }
 
@@ -441,7 +444,7 @@ pub fn ruled(answer: impl Fn(&Message) -> Message + Send + 'static) -> Base {
     let mut parts = onetdns_filter::EngineParts::default();
     onetdns_filter::parse_rpz_text("32.1.0.0.127.rpz-nsip CNAME rpz-drop.", &mut parts);
     let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
-    let recursor = local_recursor(name_server, Duration::from_secs(2));
+    let recursor = local_recursor(name_server);
     let rules = Arc::new(SnapshotCell::from_pointee(engine));
     Base::Recurse(recursion(recursor, Some(rules)))
 }

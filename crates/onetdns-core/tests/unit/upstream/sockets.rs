@@ -2,11 +2,10 @@ use super::*;
 use std::time::Duration;
 
 use crate::poll::Ready;
+use crate::test_time::WAIT;
 
 /// Where a socket can change its port.
 const KEEPS_SPARES: bool = cfg!(any(target_os = "linux", target_os = "android"));
-
-const SOON: Duration = Duration::from_secs(5);
 
 fn loopback() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
@@ -26,7 +25,7 @@ fn waited(poller: &Poller, timeout: Duration) -> Vec<Ready> {
 fn answered(server: &UdpSocket, udp: &Udp, poller: &Poller, tag: u32) {
     server.send_to(b"a", asks(server, udp)).unwrap();
     let socket = handle(&**udp);
-    assert_eq!(waited(poller, SOON), [Ready { socket, tag }]);
+    assert_eq!(waited(poller, WAIT), [Ready { socket, tag }]);
 }
 
 fn spares(sockets: &UdpSockets<'_>) -> [usize; 2] {

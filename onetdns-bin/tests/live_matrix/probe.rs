@@ -9,7 +9,7 @@ use onetdns_proto::{Message, RecordType};
 use super::client::{forwarder_exchange, http, plain_exchange, proxy_trusted, query, tftp_read};
 use super::expect::{
     check_blocked, check_probe, check_unlisted, expect_probe, expect_refused,
-    tls_upstream_rejected, Expect,
+    own_upstream_rejected, Expect,
 };
 use super::fixtures::{Fixtures, Secrets};
 use super::kdig::kdig_probes;
@@ -54,7 +54,7 @@ impl Probe<'_> {
         asking.blocked();
         asking.tftp();
         if self.external {
-            let answers = asking.expect != Expect::NoRoute;
+            let answers = asking.expect == Expect::Public;
             for (label, result) in kdig_probes(cfg, dir, &trust_source(self, dir, cfg), answers) {
                 asking.record(label, result);
             }
@@ -124,7 +124,7 @@ impl Asking<'_> {
 
     fn relayed(&self, addr: &SocketAddr, result: Result<Message, String>) -> Result<(), String> {
         match self.unlisted(addr) {
-            None if tls_upstream_rejected(self.cfg, self.probe.external) => {
+            None if own_upstream_rejected(self.cfg) => {
                 expect_refused(result, "폐기 여부를 확인할 수 없는 상류로 중계했습니다")
             }
             _ => self.judge(addr, false, result, Expect::Upstream),

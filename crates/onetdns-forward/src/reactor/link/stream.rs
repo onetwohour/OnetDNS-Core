@@ -1,5 +1,5 @@
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{AsSocket, Interest, Pipe};
 use onetdns_http2::{H2Connection, H2Error, Payload};
@@ -43,6 +43,7 @@ impl StreamConn {
         server: LinkServer<'_>,
         source: SocketAddr,
         tls: Option<(ClientConfig, Clearance)>,
+        now: Instant,
     ) -> Result<Self, ForwardError> {
         let (cfg, clearance) = match tls {
             Some((cfg, clearance)) => (Some(cfg), clearance),
@@ -55,7 +56,7 @@ impl StreamConn {
         };
         Ok(StreamConn {
             app: App::of(server.protocol),
-            stream: Stream::connect(addr, source, tunnel, cfg)?,
+            stream: Stream::connect(addr, source, tunnel, cfg, now)?,
             clearance,
             plain: Vec::new(),
         })
@@ -197,6 +198,7 @@ impl StreamConn {
     /// No one listens during the check, so its end counts as hearing the server.
     pub(super) fn drive(
         &mut self,
+        now: Instant,
         mut arrived: impl FnMut(u64, Reply),
     ) -> Result<bool, ForwardError> {
         let checked = self.checking().is_some();
@@ -206,7 +208,7 @@ impl StreamConn {
         let (app, plain) = (&mut self.app, &mut self.plain);
         let read = self
             .stream
-            .drive(&mut |data| app.take(plain, data, &mut arrived));
+            .drive(now, &mut |data| app.take(plain, data, &mut arrived));
         if read.is_ok() && !self.is_up() {
             self.cleared()?;
         }

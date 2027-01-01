@@ -2,6 +2,8 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
+use onetdns_core::test_time::WAIT;
+
 #[test]
 fn advertisements_begin_with_the_announcement_and_go_out_every_interval() {
     let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("소켓");
@@ -25,7 +27,7 @@ fn advertisements_begin_with_the_announcement_and_go_out_every_interval() {
         let early = sent.load(Ordering::Relaxed);
         announce.raise();
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(10);
+        let deadline = started + WAIT;
         while sent.load(Ordering::Relaxed) < early + 3 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -36,7 +38,7 @@ fn advertisements_begin_with_the_announcement_and_go_out_every_interval() {
     assert_eq!(early, 0, "확정 전에 광고했습니다");
     assert!(late >= 3, "확정 뒤에 {late}번만 광고했습니다");
     assert!(
-        took < Duration::from_millis(3500),
-        "간격 두 번에 {took:?} 걸렸습니다"
+        took >= Duration::from_secs(2 * cfg.interval),
+        "간격 두 번을 {took:?} 만에 채웠습니다"
     );
 }

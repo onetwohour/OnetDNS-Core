@@ -85,11 +85,11 @@ impl OpportunisticEncryption {
         }
     }
 
-    pub fn route(self, server: IpAddr) -> Option<EncryptedRoute> {
+    pub fn route(self, server: IpAddr, now: Instant) -> Option<EncryptedRoute> {
         let endpoints = self.endpoints(server, true);
         memory()
             .lock_hashed(endpoints.hash)
-            .route(&endpoints, Instant::now())
+            .route(&endpoints, now)
             .map(|(endpoint, encryption)| EncryptedRoute {
                 endpoint,
                 encryption,
@@ -97,11 +97,11 @@ impl OpportunisticEncryption {
     }
 
     /// Drops a success, but is no failure.
-    pub fn outlasted(self, route: EncryptedRoute) {
+    pub fn outlasted(self, route: EncryptedRoute, now: Instant) {
         memory_of(route.endpoint.ip()).record(
             (route.endpoint, route.encryption),
             Outcome::CutShort,
-            Instant::now(),
+            now,
         );
     }
 }
@@ -256,7 +256,7 @@ fn memory_of(server: IpAddr) -> MutexGuard<'static, Memory> {
 }
 
 /// A timeout shorter than a probe's says nothing, and neither does having no socket.
-pub(crate) fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) {
+pub(crate) fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>, now: Instant) {
     let outcome = match error {
         Some(ForwardError::Busy) => return,
         None => Outcome::Answered,
@@ -271,7 +271,7 @@ pub(crate) fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) 
             "Could not ask the authoritative server over encryption; it is asked in plaintext"
         );
     }
-    memory_of(key.0.ip()).record(key, outcome, Instant::now());
+    memory_of(key.0.ip()).record(key, outcome, now);
 }
 
 #[cfg(test)]

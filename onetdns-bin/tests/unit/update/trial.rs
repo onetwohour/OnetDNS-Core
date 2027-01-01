@@ -173,7 +173,7 @@ fn unfinished_trial_is_reverted_at_the_next_start() {
     let install = swapped(&scratch, State::Trial);
     assert!(matches!(start(install), Startup::Reverted));
     assert_eq!(std::fs::read(install.path()).expect("설치 경로"), OLD);
-    assert!(!install.previous().exists());
+    assert!(!install.previous().try_exists().unwrap());
     let record = stored(install).expect("되돌린 기록");
     assert_eq!(record.state, State::Reverted);
     assert_eq!(
@@ -184,7 +184,7 @@ fn unfinished_trial_is_reverted_at_the_next_start() {
     assert!(matches!(start(install), Startup::Normal));
     assert_eq!(stored(install), Some(record), "되돌린 기록은 남긴다");
     assert!(
-        !install.failed().exists(),
+        !install.failed().try_exists().unwrap(),
         "Windows 가 옮겨 둔 실패한 실행 파일은 지워야 합니다"
     );
 }
@@ -229,11 +229,14 @@ fn stale_records_and_leftovers_are_removed() {
     std::fs::write(install.record_path(), "garbage").expect("깨진 기록");
     std::fs::write(install.staged(), b"half written").expect(".new");
     assert!(matches!(start(install), Startup::Normal));
-    assert!(!install.record_path().exists(), "깨진 기록");
-    assert!(!install.staged().exists(), "남은 .new");
+    assert!(!install.record_path().try_exists().unwrap(), "깨진 기록");
+    assert!(!install.staged().try_exists().unwrap(), "남은 .new");
 
     let install = swapped(&scratch, State::Committed);
     std::fs::write(install.path(), b"replaced by hand").expect("손으로 바꾼 실행 파일");
     assert!(matches!(start(install), Startup::Normal));
-    assert!(!install.record_path().exists(), "맞지 않는 확정 기록");
+    assert!(
+        !install.record_path().try_exists().unwrap(),
+        "맞지 않는 확정 기록"
+    );
 }

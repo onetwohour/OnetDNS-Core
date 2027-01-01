@@ -289,7 +289,12 @@ fn a_list_that_left_the_config_loses_its_copy() {
     let cfg = SnapshotCell::from_pointee(config(
         "blocklist_urls = [\"https://kept/\"]\ndisabled_blocklist_urls = [\"https://kept/\"]\n",
     ));
-    let present = |source: &Source| dir.join("lists").join(source.file_name()).exists();
+    let present = |source: &Source| {
+        dir.join("lists")
+            .join(source.file_name())
+            .try_exists()
+            .unwrap()
+    };
 
     store.drop_unconfigured(&FilterBuilds::default(), &cfg);
     assert!(!present(&removed), "지운 목록의 사본이 남았습니다");

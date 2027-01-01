@@ -39,7 +39,7 @@ pub fn fewest(server: &NativeServer, packets: &[Vec<u8>]) -> u64 {
         .map(|packet| {
             let ctx = udp_ctx(packet);
             let mut sent = Sent(0);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + onetdns_core::test_time::WAIT;
             let before = test_alloc::allocations();
             lane.begin_round();
             let now = Now::read();

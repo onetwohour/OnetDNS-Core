@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::poll::Poller;
+use onetdns_core::test_time::WAIT;
 use onetdns_proto::{Message, Name, RData, Record, RecordType, Writer};
 
 use crate::stream::{answer_with, EachQuery, PlainUdp, StreamConfig, StreamListener, Streams};
@@ -14,7 +15,7 @@ mod letters;
 mod script;
 
 pub(crate) use commands::Commands;
-pub(crate) use letters::{Correspondent, Letters, CLOSING, KEPT};
+pub(crate) use letters::{Correspondent, Letters, KEPT};
 pub(crate) use script::{seen, Finish, Script};
 
 pub(crate) const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
@@ -85,9 +86,7 @@ pub(crate) fn datagram_loops(handler: Arc<dyn Handler>, loops: usize) -> Streams
 
 pub(crate) fn loopback_client() -> UdpSocket {
     let client = onetdns_core::udp::bind(LOOPBACK).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
     client
 }
 
@@ -230,8 +229,10 @@ impl Handler for Slow {
     ) -> bool {
         self.entered.fetch_add(1, Ordering::SeqCst);
         let open = self.open.lock().unwrap();
-        let wait = Duration::from_secs(5);
-        drop(self.opened.wait_timeout_while(open, wait, |open| !*open));
+        drop(
+            self.opened
+                .wait_timeout_while(open, 2 * WAIT, |open| !*open),
+        );
         echo(packet, out);
         emit(&out.buf)
     }

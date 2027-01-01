@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
 use onetdns_core::test_sockets::upstream_answering;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::{BlockResponse, ClientInfo, IpNet, RateDecision, RateLimiter};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;
@@ -17,7 +18,9 @@ use onetdns_resolver::answer::base_response;
 use onetdns_resolver::backend::Base;
 use onetdns_resolver::chain::Chain;
 use onetdns_resolver::net::LaneNet;
-use onetdns_resolver::testing::{local_recursor, over, zone_layer, ClientRoute, Over, Resolver};
+use onetdns_resolver::testing::{
+    local_recursor_within, over, zone_layer, ClientRoute, Over, Resolver,
+};
 use onetdns_runtime::{
     Asker, LaneDisposition, LaneSink, Now, Relay, RequestCtx, Tag, Transport as RtTransport,
 };
@@ -352,12 +355,22 @@ impl<'a> TestLane<'a> {
         disposition
     }
 
+    pub fn pass_to(&mut self, instant: Instant) {
+        let now = Now {
+            instant,
+            ..Now::read()
+        };
+        while self.lane.next_wake().is_some_and(|due| due <= instant) {
+            self.lane.advance(&[], now, &mut self.writer, &mut self.out);
+        }
+    }
+
     pub fn finish(&mut self) {
         self.run_until(|lane| lane.out.waiting == 0);
     }
 
     pub fn run_until(&mut self, done: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         let mut ready = Vec::new();
         loop {
             let now = Now::read();
@@ -367,7 +380,7 @@ impl<'a> TestLane<'a> {
                 return;
             }
             let now = now.instant;
-            assert!(now < deadline, "레인이 5초 안에 질의를 끝내지 않았습니다");
+            assert!(now < deadline, "레인이 질의를 끝내지 않았습니다");
             let wake = self.lane.next_wake().unwrap_or(deadline).min(deadline);
             let timeout = wake.saturating_duration_since(now);
             self.poller.wait(&mut ready, Some(timeout)).unwrap();
@@ -475,11 +488,14 @@ pub enum Parity {
     Forward,
 }
 
-pub fn parity_server_with(authority: SocketAddr, parity: Parity) -> NativeServer {
-    let timeout = Duration::from_millis(800);
+pub fn parity_server_with(
+    authority: SocketAddr,
+    parity: Parity,
+    timeout: Duration,
+) -> NativeServer {
     let base = match parity {
         Parity::Recurse => {
-            let recursor = local_recursor(authority, timeout);
+            let recursor = local_recursor_within(authority, timeout);
             Base::Recurse(recursion(recursor, None))
         }
         Parity::Forward => Forwarder::new(vec![authority], timeout).into(),
@@ -499,9 +515,10 @@ pub fn parity_server_with(authority: SocketAddr, parity: Parity) -> NativeServer
 pub fn parity_server_recording(
     authority: SocketAddr,
     parity: Parity,
+    timeout: Duration,
 ) -> (NativeServer, onetdns_control::Stats) {
     let (recorder, stats) = querylog_recorder();
-    let server = parity_server_with(authority, parity);
+    let server = parity_server_with(authority, parity, timeout);
     (server.with_recorder(Some(recorder)), stats)
 }
 
@@ -568,7 +585,7 @@ pub fn querylog_recorder() -> (onetdns_control::Recorder, onetdns_control::Stats
 }
 
 pub fn wait_for_event(stats: &onetdns_control::Stats, name: &str) -> onetdns_control::QueryEvent {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + WAIT;
     loop {
         let found = stats
             .recent(8)

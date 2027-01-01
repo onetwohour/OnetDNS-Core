@@ -1,9 +1,7 @@
-use hmac::{Hmac, Mac};
 use onetdns_core::{from_hex, to_hex, MutexExt};
-use sha2::Sha256;
+use onetdns_security::pbkdf2::Pbkdf2;
 use std::sync::{LazyLock, Mutex};
-
-type HmacSha256 = Hmac<Sha256>;
+use zeroize::Zeroizing;
 
 const DEFAULT_ITERS: u32 = 600_000;
 /// Raising it would lock out passwords that older versions stored.
@@ -36,29 +34,10 @@ impl Drop for KdfSlot {
     }
 }
 
-/// The password keys the HMAC once, so its length costs one pass.
-fn pbkdf2(password: &[u8], salt: &[u8], iters: u32, out: &mut [u8]) {
-    let iters = iters.max(1);
-    let blocks = out.len().div_ceil(HLEN);
-    let template = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
-    for block in 1..=blocks {
-        let mut mac = template.clone();
-        mac.update(salt);
-        mac.update(&(block as u32).to_be_bytes());
-        let mut u = mac.finalize().into_bytes();
-        let mut t = u;
-        for _ in 1..iters {
-            let mut mac = template.clone();
-            mac.update(&u);
-            u = mac.finalize().into_bytes();
-            for (ti, ui) in t.iter_mut().zip(u.iter()) {
-                *ti ^= *ui;
-            }
-        }
-        let start = (block - 1) * HLEN;
-        let end = (start + HLEN).min(out.len());
-        out[start..end].copy_from_slice(&t[..end - start]);
-    }
+fn derive(password: &str, salt: &[u8], iterations: u32) -> Zeroizing<[u8; HLEN]> {
+    let mut key = Pbkdf2::start(password.as_bytes(), salt);
+    key.iterate(iterations - 1);
+    key.finish()
 }
 
 /// NIST SP 800-63B-4's minimum where the password is the only factor.
@@ -105,22 +84,19 @@ pub fn check_new_password(pw: &str) -> Result<(), PasswordError> {
 
 fn derive_password_hash(pw: &str) -> String {
     let salt = onetdns_core::rng::random_array::<SALT_LEN>();
-    let mut dk = [0u8; HLEN];
-    pbkdf2(pw.as_bytes(), &salt, DEFAULT_ITERS, &mut dk);
+    let key = derive(pw, &salt, DEFAULT_ITERS);
     format!(
         "pbkdf2-sha256${}${}${}",
         DEFAULT_ITERS,
         to_hex(&salt),
-        to_hex(&dk)
+        to_hex(&key[..])
     )
 }
 
 /// Without a stored hash it still derives one, so an unknown name takes as long.
 pub(crate) fn verify_password(_slot: &KdfSlot, pw: &str, stored: Option<&str>) -> bool {
     let Some(stored) = stored else {
-        let mut dk = [0u8; HLEN];
-        pbkdf2(pw.as_bytes(), &[0; SALT_LEN], DEFAULT_ITERS, &mut dk);
-        std::hint::black_box(dk);
+        std::hint::black_box(derive(pw, &[0; SALT_LEN], DEFAULT_ITERS));
         return false;
     };
     let mut parts = stored.split('$');
@@ -145,9 +121,7 @@ pub(crate) fn verify_password(_slot: &KdfSlot, pw: &str, stored: Option<&str>) -
     let (Some(salt), Some(expect)) = (from_hex(salt_hex), from_hex(expect_hex)) else {
         return false;
     };
-    let mut dk = [0u8; HLEN];
-    pbkdf2(pw.as_bytes(), &salt, iters, &mut dk);
-    onetdns_core::ct_eq(&dk, &expect)
+    onetdns_core::ct_eq(&derive(pw, &salt, iters)[..], &expect)
 }
 
 pub(crate) fn new_session_token() -> String {

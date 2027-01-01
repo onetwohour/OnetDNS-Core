@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onetdns_core::test_sockets::udp_server;
-use onetdns_core::test_time::{wait_until, WAIT};
+use onetdns_core::test_time::{ago, wait_until, WAIT};
 use onetdns_proto::{RData, RecordType};
 
 use crate::upstream::ensure_resolution_sources_not_self;
@@ -17,11 +17,7 @@ fn the_host_cache_drops_what_expired_when_it_stores() {
     remember(
         &mut cache,
         "old".into(),
-        (
-            onetdns_core::test_time::ago(minute),
-            minute / 2,
-            Ok(Vec::new()),
-        ),
+        (ago(minute), minute / 2, Ok(Vec::new())),
     );
     remember(&mut cache, "fresh".into(), (now, minute, Ok(Vec::new())));
     assert_eq!(
@@ -33,26 +29,28 @@ fn the_host_cache_drops_what_expired_when_it_stores() {
 
 #[test]
 fn a_host_that_keeps_failing_is_asked_less_often() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = calls.clone();
-    let resolver = cached_host_resolver(86_400, move |_, _| {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Err("down".into())
-    });
-    let ask = || resolver("down.example", Duration::from_secs(1)).unwrap_err();
-    let first = crate::cache::failure_ttl(None);
+    let (cache, asked) = (HostCache::new(86_400), AtomicUsize::new(0));
+    let ask = || {
+        let answer = cache.addresses("down.example", WAIT, |_, _| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err("down".into())
+        });
+        assert_eq!(answer.unwrap_err(), "down");
+    };
+    let (mut failures, mut kept) = (0, Duration::ZERO);
+    while kept < WAIT {
+        if let Some(failure) = cache.known.lock_recover().get_mut("down.example") {
+            failure.0 = ago(kept);
+        }
+        ask();
+        failures += 1;
+        assert_eq!(asked.load(Ordering::SeqCst), failures);
+        let (_, ttl, _) = cache.known.lock_recover()["down.example"];
+        assert!(ttl > kept, "{failures}번째 실패도 {ttl:?}만 기억했습니다");
+        kept = ttl;
+    }
     ask();
-    ask();
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    std::thread::sleep(first + first / 20);
-    ask();
-    std::thread::sleep(first + first / 20);
-    ask();
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "되풀이되는 실패를 처음과 같은 시간만 기억했습니다"
-    );
+    assert_eq!(asked.load(Ordering::SeqCst), failures);
 }
 
 #[test]
@@ -152,16 +150,14 @@ impl crate::testing::Resolver for ShortAlias {
 #[test]
 fn a_host_behind_an_alias_is_kept_no_longer_than_the_alias() {
     let lookup = over(ShortAlias);
-    let (addresses, ttl) = lookup
-        .addresses("alias.example", "test", Duration::from_secs(5))
-        .unwrap();
+    let (addresses, ttl) = lookup.addresses("alias.example", "test", WAIT).unwrap();
     assert_eq!(addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))]);
     assert_eq!(ttl, 5, "별칭이 바뀐 뒤에도 옛 주소를 쓰게 됩니다");
 }
 
 struct SlowAaaa;
 
-const AAAA_DELAY: Duration = Duration::from_secs(3);
+const AAAA_DELAY: Duration = WAIT;
 
 impl crate::testing::Resolver for SlowAaaa {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
@@ -198,7 +194,7 @@ fn addresses_at_hand_do_not_wait_for_the_other_family() {
 #[test]
 fn the_wait_for_the_other_family_ends_with_the_time_there_was() {
     let lookup = over(SlowAaaa);
-    onetdns_core::test_time::wait_until(
+    wait_until(
         "주어진 시간을 넘겨 다른 주소를 기다립니다",
         || {
             let started = std::time::Instant::now();
@@ -275,10 +271,11 @@ fn blocklist_host_lookups_stop_at_the_callers_timeout() {
     let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let mut config = Config::default();
     config.upstream_urls = vec![format!("udp://{}", upstream.local_addr().unwrap())];
+    config.query_timeout_secs = 2 * WAIT.as_secs();
     let resolve = blocklist_host_resolver(&config);
     let started = std::time::Instant::now();
     let result = resolve("lists.example", Duration::from_millis(300));
-    assert!(started.elapsed() < Duration::from_secs(2), "{result:?}");
+    assert!(started.elapsed() < WAIT, "{result:?}");
     assert!(result.unwrap_err().contains("did not answer in time"));
     drop(upstream);
 }

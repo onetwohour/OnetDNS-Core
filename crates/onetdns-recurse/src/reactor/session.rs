@@ -50,16 +50,17 @@ impl Connected {
         over: Over,
         server: SocketAddr,
         timeout: Duration,
+        now: Instant,
     ) -> Result<Self, ForwardError> {
         let request = asked.message();
         let exchange = match over {
-            Over::Plain | Over::Tcp => ConnectionExchange::tcp(server, &request, timeout),
+            Over::Plain | Over::Tcp => ConnectionExchange::tcp(server, &request, timeout, now),
             Over::Encrypted(encryption) => {
                 let route = EncryptedRoute {
                     endpoint: server,
                     encryption,
                 };
-                ConnectionExchange::encrypted(route, &request, timeout)
+                ConnectionExchange::encrypted(route, &request, timeout, now)
             }
         };
         Ok(Self {
@@ -102,7 +103,7 @@ impl Attempt {
             }
             Via::Connection(connected) => {
                 let Connected { request, exchange } = &mut **connected;
-                let result = exchange.advance(request, place.udp.poller, place.tag);
+                let result = exchange.advance(request, place.udp.poller, place.tag, now);
                 if result.is_some() {
                     return result;
                 }
@@ -343,7 +344,7 @@ impl Session {
             let resend = Resend::new(answers_within(rung.srtt), now);
             (Via::Udp(resend), resend.at().min(deadline))
         } else {
-            let connected = Connected::open(&asked, rung.over, server, timeout)?;
+            let connected = Connected::open(&asked, rung.over, server, timeout, now)?;
             (Via::Connection(Box::new(connected)), now)
         };
         self.ask_next_at = Some(now + rung.patience());
@@ -515,7 +516,7 @@ impl Session {
             let mut rtt = None;
             if let Via::Connection(connected) = via {
                 rtt = connected.exchange.rtt();
-                connected.exchange.close(place.udp.poller, &result);
+                connected.exchange.close(place.udp.poller, &result, now);
             }
             let end = match result {
                 Ok(reply) => {
@@ -591,10 +592,11 @@ impl Session {
             match (over, r.opportunistic) {
                 (Over::Encrypted(encryption), Some(routes)) => {
                     if waited >= attempt.rung.patience() {
-                        routes.outlasted(EncryptedRoute {
+                        let route = EncryptedRoute {
                             endpoint,
                             encryption,
-                        });
+                        };
+                        routes.outlasted(route, now);
                     }
                 }
                 _ => {

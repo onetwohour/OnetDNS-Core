@@ -67,9 +67,8 @@ pub(crate) fn silence_limit(rtt: Duration) -> Duration {
     rtt.saturating_add(rtt.saturating_mul(3).max(INITIAL_RTO))
 }
 
-pub(crate) fn kept_try_until(rtt: Duration, deadline: Instant) -> Instant {
-    Instant::now()
-        .checked_add(silence_limit(rtt))
+pub(crate) fn kept_try_until(rtt: Duration, deadline: Instant, now: Instant) -> Instant {
+    now.checked_add(silence_limit(rtt))
         .map_or(deadline, |at| at.min(deadline))
 }
 

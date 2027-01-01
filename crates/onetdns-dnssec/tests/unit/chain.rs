@@ -49,21 +49,17 @@ fn colliding_key_tags_cannot_force_unbounded_verifications() {
         })
         .collect();
 
-    let started = std::time::Instant::now();
-    let verdict = validate_rrset_in_zone(
+    let mut budget = VerificationBudget::new();
+    let verdict = validate_rrset_in_zone_with_budget(
         &rrset,
         &sigs,
         &keys,
         &Name::from_str("victim.test.").unwrap(),
         1_000,
+        &mut budget,
     );
-    let elapsed = started.elapsed();
-    assert!(verdict.is_err(), "위조 서명이 통과하면 안 된다");
-
-    assert!(
-        elapsed < std::time::Duration::from_millis(200),
-        "검증 예산이 걸리지 않았다: {elapsed:?}"
-    );
+    assert_eq!(verdict, Err(DnssecError::BadSignature));
+    assert_eq!((budget.verified, budget.failed), (0, 2));
 }
 
 #[test]

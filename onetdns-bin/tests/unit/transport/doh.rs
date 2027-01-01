@@ -3,6 +3,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use onetdns_core::admission::CONNECTION_BYTES;
+use onetdns_core::tcp::DRAIN_LIMIT;
+use onetdns_core::test_time::WAIT;
 use onetdns_runtime::stream::{StreamListener, TestSession, MESSAGE_DEADLINE};
 use onetdns_runtime::Handler;
 use onetdns_tls::ServerConfig;
@@ -50,7 +52,7 @@ fn native_handler_with(acl: IpAcl) -> Arc<NativeServer> {
             Arc::new(SnapshotCell::from_pointee(engine)),
             Base::from(Forwarder::new(
                 vec![upstream_answering([9, 9, 9, 9].into())],
-                Duration::from_secs(2),
+                WAIT,
             )),
             60,
         )
@@ -98,7 +100,7 @@ fn ask_h2(
     body: &[u8],
 ) -> (onetdns_http2::Fields, Vec<u8>) {
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
@@ -195,7 +197,7 @@ fn doh_h2_over_self_tls_resolves() {
     }
     let started = Instant::now();
     drop(l);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < DRAIN_LIMIT);
 }
 
 #[test]
@@ -273,7 +275,7 @@ fn odoh_target() -> ObliviousDoh {
 
 fn https_h1(addr: SocketAddr, trust: Arc<TrustStore>, req: &[u8]) -> (String, Vec<u8>) {
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
@@ -330,7 +332,7 @@ fn a_doh_connection_ends_with_close_notify() {
     req.extend_from_slice(&query);
 
     let mut tcp = TcpStream::connect_timeout(&l.addr(), Duration::from_secs(5)).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         roots: Some(trust.clone()),
@@ -591,8 +593,7 @@ fn odoh_proxy_relays_only_to_listed_targets() {
         "dns.test",
         target.addr(),
     );
-    let forwarder =
-        Forwarder::with_upstreams(vec![upstream], Duration::from_secs(5)).with_trust(trust.clone());
+    let forwarder = Forwarder::with_upstreams(vec![upstream], WAIT).with_trust(trust.clone());
     let resolved = Arc::new(forwarder).resolve(&query).unwrap();
     assert_eq!(resolved.header.id, 0x7171);
     assert!(matches!(
@@ -683,8 +684,7 @@ fn ohttp_relay_passes_requests_to_its_gateway() {
         "dns.test",
         gateway.addr(),
     );
-    let forwarder =
-        Forwarder::with_upstreams(vec![upstream], Duration::from_secs(5)).with_trust(trust.clone());
+    let forwarder = Forwarder::with_upstreams(vec![upstream], WAIT).with_trust(trust.clone());
     let resolved = Arc::new(forwarder).resolve(&query).unwrap();
     assert_eq!(resolved.header.id, 0x7171);
     assert!(matches!(
@@ -751,7 +751,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
     };
     let connect = || {
         let tcp = TcpStream::connect_timeout(&l.addr(), Duration::from_secs(5)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_read_timeout(Some(WAIT)).unwrap();
         tcp
     };
 
@@ -799,7 +799,7 @@ fn doh_drops_listed_clients_without_an_http_status() {
         "버리게 된 주소의 요청에 HTTP 상태를 보냈습니다: {frames:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < WAIT / 2,
         "버리게 된 주소의 연결을 닫지 않고 붙들고 있었습니다"
     );
 }
@@ -1275,7 +1275,7 @@ fn a_stopped_listener_sends_its_h2_clients_away_before_it_closes() {
     let (tls, trust) = self_signed();
     let mut l = serve(tls, native_handler(), ObliviousDoh::default());
     let mut tcp = TcpStream::connect(l.addr()).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
     let config = ClientConfig {
         server_name: "dns.test".into(),
         roots: Some(trust),

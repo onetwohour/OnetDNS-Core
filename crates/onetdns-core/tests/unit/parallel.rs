@@ -1,6 +1,9 @@
 use super::*;
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+
+use crate::test_time::WAIT;
 
 #[test]
 fn results_keep_the_order_of_the_items() {
@@ -17,21 +20,26 @@ fn results_keep_the_order_of_the_items() {
 
 #[test]
 fn a_thread_starts_only_with_enough_to_do() {
-    let threads_for = |count| {
-        let seen = Mutex::new(HashSet::new());
+    let threads_for = |count, wanted| {
+        let (seen, joined) = (Mutex::new(HashSet::new()), Condvar::new());
+        let limit = Instant::now() + WAIT;
         map(count, 8, |_| {
-            seen.lock().unwrap().insert(thread::current().id());
-            thread::sleep(std::time::Duration::from_millis(1));
+            let mut seen = seen.lock().unwrap();
+            if seen.insert(thread::current().id()) {
+                joined.notify_all();
+            }
+            let left = limit.saturating_duration_since(Instant::now());
+            drop(joined.wait_timeout_while(seen, left, |seen| seen.len() < wanted));
         });
         seen.into_inner().unwrap().len()
     };
-    assert_eq!(threads_for(15), 1);
-    assert!(threads_for(16) <= 2);
-    let threads = threads_for(400);
-    assert!(threads <= cores());
+    assert_eq!(threads_for(15, 1), 1);
+    assert!(threads_for(16, 1) <= 2);
+    let wanted = cores().min(3);
+    let threads = threads_for(400, wanted);
     assert!(
-        threads >= cores().min(3),
-        "코어가 {}개인데 스레드 {threads}개만 일했습니다",
+        (wanted..=cores()).contains(&threads),
+        "코어가 {}개인데 스레드 {threads}개가 일했습니다",
         cores()
     );
 }

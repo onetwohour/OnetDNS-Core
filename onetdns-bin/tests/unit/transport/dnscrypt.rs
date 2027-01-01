@@ -48,7 +48,7 @@ fn the_provider_key_survives_a_restart() {
     let cfg = Config::default();
 
     let first = load_or_create_provider(&cfg, config_path, 86_400).unwrap();
-    assert!(dir.join("dnscrypt-provider.key").exists());
+    assert!(dir.join("dnscrypt-provider.key").try_exists().unwrap());
     let restored = load_or_create_provider(&cfg, config_path, 86_400).unwrap();
     assert_eq!(restored.provider_public_key(), first.provider_public_key());
 }

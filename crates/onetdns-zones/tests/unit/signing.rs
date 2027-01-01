@@ -215,7 +215,7 @@ fn a_lost_active_zsk_is_refused_unless_a_promotion_stopped_between_its_moves() {
             "활성 ZSK 를 잃은 영역을 그대로 시작했습니다: .next {next}, 단계 {phase:?}"
         );
         assert!(
-            !zsk.exists(),
+            !zsk.try_exists().unwrap(),
             "끝난 승격의 이전 키를 활성 ZSK 로 되돌렸습니다: .next {next}, 단계 {phase:?}"
         );
         assert_eq!(
@@ -226,6 +226,16 @@ fn a_lost_active_zsk_is_refused_unless_a_promotion_stopped_between_its_moves() {
 }
 
 #[test]
+fn a_zone_whose_ksk_cannot_be_looked_for_is_not_signed_without_one() {
+    let dir = ScratchDir::new();
+    let (mut config, zsk) = rolled_zone(&dir);
+    config.dnssec_key = Some(zsk);
+    config.file = Some("\0".into());
+    let error = ZoneSigners::load(&[config]).err().unwrap();
+    assert!(error.contains("Could not read KSK"), "{error}");
+}
+
+#[test]
 fn a_missing_active_zsk_beside_a_rollover_key_is_not_replaced() {
     let dir = ScratchDir::new();
     let (config, zsk) = rolled_zone(&dir);
@@ -233,7 +243,7 @@ fn a_missing_active_zsk_beside_a_rollover_key_is_not_replaced() {
     std::fs::write(rollover::next_path(&zsk), key_pem(2, algorithm)).unwrap();
     assert!(ZoneSigners::load(&[config]).is_err());
     assert!(
-        !zsk.exists(),
+        !zsk.try_exists().unwrap(),
         "교체 중인 영역에 활성 ZSK 를 새로 만들었습니다"
     );
 }

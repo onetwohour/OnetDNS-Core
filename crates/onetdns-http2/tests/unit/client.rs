@@ -6,6 +6,7 @@ use crate::hpack;
 use crate::testing::{read_frame, send_frame};
 use crate::TestServer;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+use onetdns_core::test_time::WAIT;
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
@@ -116,9 +117,7 @@ fn scripted_response(
         .collect();
     let server = thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut preface = [0u8; 24];
         stream.read_exact(&mut preface).unwrap();
         assert_eq!(preface, crate::frame::PREFACE);
@@ -134,8 +133,7 @@ fn scripted_response(
     });
 
     let tcp = deadline_connect(addr);
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
     let mut client = H2Client::connect(tcp).unwrap();
     let result = client.query("dns.test", "/dns-query", b"query");
     drop(client);
@@ -430,8 +428,7 @@ fn receive_window_is_replenished_across_large_responses() {
     });
 
     let tcp = deadline_connect(addr);
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
     let mut client = H2Client::connect(tcp).unwrap();
     assert_eq!(
         client
@@ -664,9 +661,7 @@ fn a_probe_is_answered_before_the_query_it_goes_with() {
     let server = thread::spawn(move || {
         let mut s = deadline_accept(&listener);
         TestServer::new("/dns-query", |q, _cid| {
-            heard
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .map_err(|_| "503")?;
+            heard.recv_timeout(WAIT).map_err(|_| "503")?;
             answer(q.to_vec())
         })
         .h2(&mut s)

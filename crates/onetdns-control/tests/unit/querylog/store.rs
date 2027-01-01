@@ -711,7 +711,7 @@ fn the_mask_marker_tracks_appended_records() {
     );
     append_masked(&mut store, 1, None, T0);
     assert_eq!(store.masked, None);
-    assert!(!dir.0.join(MASKED_FILE).exists());
+    assert!(!dir.0.join(MASKED_FILE).try_exists().unwrap());
     store.mask_clients(wide).unwrap();
     assert!(
         find(&store, &host).is_empty(),
@@ -749,7 +749,10 @@ fn a_segment_that_cannot_be_read_is_left_as_it_is() {
         "읽지 못한 파일을 건드렸다"
     );
     store.clear(0, T0).unwrap();
-    assert!(!older.exists(), "읽지 못한 세그먼트를 지우지 않았다");
+    assert!(
+        !older.try_exists().unwrap(),
+        "읽지 못한 세그먼트를 지우지 않았다"
+    );
     drop(store);
     let store = open(&dir, unlimited());
     assert_eq!(store.next_id(), 103);
@@ -769,7 +772,10 @@ fn ids_go_on_past_a_segment_that_cannot_be_read() {
     fs::write(&newest, [0x5Au8; 3]).unwrap();
     let (store, problems) = Store::open(&dir.0, unlimited()).unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(!newest.exists(), "기록이 없는 최신 세그먼트가 남았다");
+    assert!(
+        !newest.try_exists().unwrap(),
+        "기록이 없는 최신 세그먼트가 남았다"
+    );
     assert_eq!(
         store.next_id(),
         0x300,
@@ -810,7 +816,7 @@ fn a_segment_that_cannot_be_read_goes_by_the_limits_and_the_mask() {
     });
     store.tick(T0).unwrap();
     assert!(
-        !older.exists(),
+        !older.try_exists().unwrap(),
         "크기 한도를 넘겼는데 읽지 못한 세그먼트가 남았다"
     );
     assert_eq!(find(&store, &LogQuery::default()), newest_first(100..103));
@@ -824,20 +830,29 @@ fn a_segment_that_cannot_be_read_goes_by_the_limits_and_the_mask() {
     };
     let (mut store, older) = beside_unreadable(&dir, limits, later, None);
     store.tick(T0 + DAY_US / 2).unwrap();
-    assert!(older.exists(), "보존 기간 안의 세그먼트를 지웠다");
+    assert!(
+        older.try_exists().unwrap(),
+        "보존 기간 안의 세그먼트를 지웠다"
+    );
     store.tick(later).unwrap();
-    assert!(!older.exists(), "보존 기간이 지난 세그먼트가 남았다");
+    assert!(
+        !older.try_exists().unwrap(),
+        "보존 기간이 지난 세그먼트가 남았다"
+    );
     assert_eq!(find(&store, &LogQuery::default()), newest_first(100..103));
     drop(store);
 
     let dir = Dir::new();
     let (mut store, older) = beside_unreadable(&dir, unlimited(), T0, Some(WIDE));
     store.mask_clients(NARROW).unwrap();
-    assert!(older.exists(), "이미 마스킹된 세그먼트를 지웠다");
+    assert!(
+        older.try_exists().unwrap(),
+        "이미 마스킹된 세그먼트를 지웠다"
+    );
     let wider = AnonymizePrefixes { v4: 8, v6: 32 };
     store.mask_clients(wider).unwrap();
     assert!(
-        !older.exists(),
+        !older.try_exists().unwrap(),
         "다시 쓸 수 없는 세그먼트를 마스킹하지 않은 채 두었다"
     );
     assert_eq!(store.masked, Some(wider));
@@ -864,7 +879,10 @@ fn the_oldest_goes_first_whether_it_can_be_read_or_not() {
         retention_us: 0,
     });
     store.tick(T0).unwrap();
-    assert!(unreadable.exists(), "더 오래된 세그먼트보다 먼저 지웠다");
+    assert!(
+        unreadable.try_exists().unwrap(),
+        "더 오래된 세그먼트보다 먼저 지웠다"
+    );
     assert_eq!(find(&store, &LogQuery::default()), newest_first(100..103));
 }
 
@@ -883,7 +901,7 @@ fn a_mask_reaches_a_segment_that_cannot_be_read_alone() {
     assert_eq!(problems.len(), 1, "{problems:?}");
     store.mask_clients(WIDE).unwrap();
     assert!(
-        !older.exists(),
+        !older.try_exists().unwrap(),
         "읽지 못한 세그먼트만 남은 저장소가 마스킹하지 않고 마커만 올렸다"
     );
 }
@@ -920,12 +938,14 @@ fn leftovers_of_interrupted_work_are_removed() {
     let zeroed = dir.0.join("0000000000000200.qlog");
     fs::write(&zeroed, [0u8; FILE_HEADER as usize]).unwrap();
     let store = open(&dir, unlimited());
-    assert!(!tmp.exists() && !orphan.exists() && !empty.exists());
     assert!(
-        !zeroed.exists(),
+        !tmp.try_exists().unwrap() && !orphan.try_exists().unwrap() && !empty.try_exists().unwrap()
+    );
+    assert!(
+        !zeroed.try_exists().unwrap(),
         "기록이 없는 최신 세그먼트 때문에 열지 못했다"
     );
-    assert!(unrelated.exists(), "모르는 파일을 지웠다");
+    assert!(unrelated.try_exists().unwrap(), "모르는 파일을 지웠다");
     assert_eq!(find(&store, &LogQuery::default()), newest_first(0..10));
 }
 
@@ -936,7 +956,10 @@ fn a_segment_that_cannot_be_created_leaves_no_file_behind() {
     let (data, index) = segment_paths(&dir.0, 0, "");
     fs::write(&index, b"x").unwrap();
     assert!(store.append(0, &batch(0, 1, T0), None, T0).is_err());
-    assert!(!data.exists(), "만들다 만 데이터 파일이 남았다");
+    assert!(
+        !data.try_exists().unwrap(),
+        "만들다 만 데이터 파일이 남았다"
+    );
     assert_eq!(fs::read(&index).unwrap(), b"x", "있던 파일을 건드렸다");
     append(&mut store, 3);
     assert_eq!(find(&store, &LogQuery::default()), newest_first(1..4));
@@ -989,7 +1012,10 @@ fn an_empty_segment_does_not_keep_expired_ones() {
     drop(SegmentFiles::create(data.clone(), index, 5, T0, None).unwrap());
     drop(store);
     let store = open(&dir, limits);
-    assert!(!data.exists(), "다시 열 때 빈 세그먼트를 남겼다");
+    assert!(
+        !data.try_exists().unwrap(),
+        "다시 열 때 빈 세그먼트를 남겼다"
+    );
     assert_eq!(find(&store, &LogQuery::default()), newest_first(110..210));
 }
 

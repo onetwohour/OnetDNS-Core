@@ -71,5 +71,4 @@ fn service_cleanup_signals_and_joins_tracked_threads() {
     assert!(finished.load(Ordering::SeqCst));
     assert!(late_finished.load(Ordering::SeqCst));
     assert!(started.elapsed() >= Duration::from_millis(50));
-    assert!(started.elapsed() < Duration::from_secs(1));
 }

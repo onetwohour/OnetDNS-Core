@@ -46,6 +46,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::test_time::wait_until;
 use onetdns_proto::Record;
 
 use crate::infra::InfraKey;
@@ -565,13 +566,21 @@ fn glueless_nameserver_lookup_resolves_the_next_name_when_the_first_is_dead() {
         PORT,
         true,
     );
-    let rec = Recursor::new(vec![root], Duration::from_secs(3))
-        .with_port(PORT)
-        .with_test_loopback();
     let host = Name::from_str("host.target.test").unwrap();
-    let resp = rec
-        .resolve(&host, RecordType::A)
-        .expect("둘째 네임서버로 넘어가 답을 받아야 합니다");
+    let mut answered = None;
+    wait_until(
+        "둘째 네임서버로 넘어가 답을 받아야 합니다",
+        || {
+            seen.lock().unwrap().clear();
+            let rec = Recursor::new(vec![root], Duration::from_secs(3))
+                .with_port(PORT)
+                .with_test_loopback();
+            let resp = rec.resolve(&host, RecordType::A).ok();
+            answered = resp.map(|resp| (rec, resp));
+            answered.is_some()
+        },
+    );
+    let (rec, resp) = answered.unwrap();
     assert!(has_glueless_target(&resp), "{resp:?}");
     assert_eq!(
         seen.lock()

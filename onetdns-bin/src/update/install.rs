@@ -165,7 +165,7 @@ impl Install {
             self.retired(),
         ]
         .iter()
-        .any(|path| path.exists())
+        .any(|path| !matches!(path.try_exists(), Ok(false)))
     }
 
     /// Failing to create the file means this process cannot write the install directory.
@@ -390,7 +390,7 @@ impl Install {
     /// The swap may have got as far as removing .previous.
     pub(crate) fn unstage_previous(&self, lock: &UpdateLock) {
         let previous = self.previous();
-        if previous.exists() {
+        if matches!(previous.try_exists(), Ok(true)) {
             self.discard_staged(lock);
         } else if let Err(error) = rename(&self.staged(), &previous) {
             onetdns_core::error!(event = "update.rollback_restore_failed", path = %previous.display(), %error, "Could not move the previous executable back after a failed rollback; it is left as the staged executable");

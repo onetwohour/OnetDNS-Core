@@ -38,7 +38,7 @@ fn a_newer_catalog_is_saved_as_it_was_received() {
         take(&received, Some(&folder))
     };
     assert_eq!(take(current), Ok(false));
-    assert!(!folder.exists());
+    assert!(!folder.try_exists().unwrap());
     assert!(take(&newer[1..]).is_err());
 
     assert_eq!(take(&newer), Ok(true));

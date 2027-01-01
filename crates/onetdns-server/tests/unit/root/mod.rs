@@ -25,7 +25,6 @@ use onetdns_filter::BlockEngine;
 use onetdns_forward::Forwarder;
 use onetdns_proto::{DnsClass, Edns, RData, Record, RecordType, ResponseCode};
 use onetdns_resolver::answer::base_response;
-use onetdns_resolver::backend::Base;
 use onetdns_resolver::chain::Chain;
 use onetdns_resolver::testing::{routed, ClientRoute, Resolver};
 use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
@@ -68,7 +67,7 @@ fn server_with_upstream(upstream: SocketAddr) -> NativeServer {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Base::from(Forwarder::new(vec![upstream], Duration::from_secs(2))),
+        forwarding_to(upstream),
         60,
     )
 }

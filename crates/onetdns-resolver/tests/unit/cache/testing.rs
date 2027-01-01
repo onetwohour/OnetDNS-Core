@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use onetdns_core::signal::Signal;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::Uptime;
 use onetdns_proto::{Message, Name, RData, Record, RecordType, ResponseCode, Soa};
 
@@ -88,21 +90,27 @@ pub type Say = fn(&Message) -> Option<Message>;
 
 pub struct Upstream {
     say: Say,
-    after: Duration,
+    released: Signal,
     calls: AtomicU32,
 }
 
 impl Upstream {
     pub fn new(say: Say) -> Arc<Self> {
-        Self::slow(say, Duration::ZERO)
+        let upstream = Self::held(say);
+        upstream.release();
+        upstream
     }
 
-    pub fn slow(say: Say, after: Duration) -> Arc<Self> {
+    pub fn held(say: Say) -> Arc<Self> {
         Arc::new(Self {
             say,
-            after,
+            released: Signal::default(),
             calls: AtomicU32::new(0),
         })
+    }
+
+    pub fn release(&self) {
+        self.released.raise();
     }
 
     pub fn calls(&self) -> u32 {
@@ -113,7 +121,7 @@ impl Upstream {
 impl Resolver for Upstream {
     fn resolve(&self, request: &Message) -> Option<Message> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(self.after);
+        self.released.sleep(2 * WAIT);
         (self.say)(request)
     }
 }

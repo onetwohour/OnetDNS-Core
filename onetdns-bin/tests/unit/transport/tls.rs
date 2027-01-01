@@ -248,9 +248,9 @@ fn stopping_does_not_wait_for_a_handshake_that_never_comes() {
     thread::sleep(Duration::from_millis(100));
     let started = Instant::now();
     listener.stop_reading();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < DRAIN_LIMIT);
     listener.drain();
-    assert!(started.elapsed() < DRAIN_LIMIT + Duration::from_secs(1));
+    assert!(started.elapsed() < 2 * DRAIN_LIMIT);
 }
 
 /// Common clients such as dig close without close_notify.

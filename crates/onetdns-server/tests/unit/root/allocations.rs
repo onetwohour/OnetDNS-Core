@@ -2,6 +2,7 @@ use super::*;
 
 use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::udp_server;
+use onetdns_core::test_time::WAIT;
 use onetdns_forward::{ForwardError, Upstream};
 use onetdns_proto::Writer;
 use onetdns_resolver::backend::Base;
@@ -27,7 +28,7 @@ fn a_signed_answer_of_a_zone_allocates_nothing() {
 #[test]
 fn a_miss_allocates_as_often_as_pinned() {
     let lane = |parity| {
-        let (server, _stats) = parity_server_recording(spawn_parity_authority(), parity);
+        let (server, _stats) = parity_server_recording(spawn_parity_authority(), parity, WAIT);
         fewest(&server, &fresh("l"))
     };
     assert_eq!(
@@ -44,11 +45,9 @@ fn a_miss_allocates_as_often_as_pinned() {
 fn a_busy_lane_reuses_what_held_its_queries() {
     const WAITING: usize = 64;
     let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    upstream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    upstream.set_read_timeout(Some(WAIT)).unwrap();
     let address = upstream.local_addr().unwrap();
-    let (server, _stats) = parity_server_recording(address, Parity::Forward);
+    let (server, _stats) = parity_server_recording(address, Parity::Forward, WAIT);
     let poller = onetdns_core::poll::Poller::new().unwrap();
     let mut lane = server.lane(&poller);
     let mut writer = Writer::with_limit(SERVER_UDP_MAX);
@@ -74,7 +73,7 @@ fn a_busy_lane_reuses_what_held_its_queries() {
             let answer = answer.try_encode().unwrap();
             upstream.send_to(&answer, from).unwrap();
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         while sent.0 < WAITING && Instant::now() < deadline {
             poller
                 .wait(&mut ready, Some(Duration::from_secs(1)))
@@ -123,8 +122,14 @@ fn a_query_that_waits_takes_no_more_than_its_room() {
     let upstream = silent.local_addr().unwrap();
     let sealed = server_over("", Base::Forward(sealing_to_the_silent()));
     for (what, server) in [
-        ("recurse", parity_server_with(upstream, Parity::Recurse)),
-        ("forward", parity_server_with(upstream, Parity::Forward)),
+        (
+            "recurse",
+            parity_server_with(upstream, Parity::Recurse, WAIT),
+        ),
+        (
+            "forward",
+            parity_server_with(upstream, Parity::Forward, WAIT),
+        ),
         ("dnscrypt", sealed),
     ] {
         let (recorder, _stats) = querylog_recorder();

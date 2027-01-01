@@ -5,6 +5,7 @@ use super::*;
 
 use std::sync::Mutex;
 
+use onetdns_core::test_time::WAIT;
 use onetdns_core::MutexExt;
 use onetdns_proto::{RData, Soa};
 
@@ -72,7 +73,7 @@ fn strict_policy() -> ForwardValidationPolicy {
         insecure_domains: Default::default(),
         root_key_sentinel: false,
         nsec3_max_iterations: 0,
-        time_limit: Duration::from_secs(onetdns_config::Config::default().query_timeout_secs),
+        time_limit: WAIT,
         max_ttl: onetdns_config::Config::default().max_ttl,
     }
 }

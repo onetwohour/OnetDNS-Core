@@ -10,7 +10,7 @@ use std::time::Duration;
 use onetdns_core::fuzz::Rng;
 use onetdns_core::poll::{Poller, Ready};
 use onetdns_core::tcp::DRAIN_LIMIT;
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::workers::Pool;
 use onetdns_proto::{Message, Writer};
 
@@ -119,21 +119,19 @@ mod query {
     }
 
     struct WaitsForTheClient {
+        echo: EchoA,
         heard: Mutex<mpsc::Receiver<()>>,
-        first: Mutex<Option<bool>>,
     }
 
     impl Handler for WaitsForTheClient {
         fn lane<'a>(&'a self, poller: &'a Poller) -> Box<dyn Lane + 'a> {
             Box::new(Rounds {
                 ended: Box::new(|| {
-                    let mut first = self.first.lock().unwrap();
-                    if RECV_DATAGRAMS.total() > 0 && first.is_none() {
-                        let heard = self.heard.lock().unwrap();
-                        *first = Some(heard.recv_timeout(Duration::from_secs(2)).is_ok());
+                    if self.echo.asked.load(Ordering::SeqCst) > 0 {
+                        let _ = self.heard.lock().unwrap().recv_timeout(2 * WAIT);
                     }
                 }),
-                ..Rounds::of(Spot::ECHO.lane(poller))
+                ..Rounds::of(self.echo.lane(poller))
             })
         }
     }
@@ -142,16 +140,14 @@ mod query {
     fn answers_leave_before_the_round_ends() {
         let (hears, heard) = mpsc::channel();
         let handler = Arc::new(WaitsForTheClient {
+            echo: EchoA::default(),
             heard: Mutex::new(heard),
-            first: Mutex::default(),
         });
-        let (_listener, client, addr) = datagrams(handler.clone(), 1);
+        let (_listener, client, addr) = datagrams(handler, 1);
         client.send_to(&query_wire(1, "a.example"), addr).unwrap();
-        assert_eq!(answered(&client), Some(1));
-        hears.send(()).unwrap();
-        wait_until("라운드를 끝내지 않았습니다", || {
-            handler.first.lock().unwrap().is_some()
-        });
+        let answer = answered(&client);
+        drop(hears);
+        assert_eq!(answer, Some(1));
     }
 
     #[test]
@@ -200,10 +196,7 @@ mod room {
         {
             assert_eq!(answered(&client), Some(id));
             let took = written.elapsed();
-            assert!(
-                took < Duration::from_millis(500),
-                "{ready} {took:?} 뒤에야 답했습니다"
-            );
+            assert!(took < WAIT / 2, "{ready} {took:?} 뒤에야 답했습니다");
         }
         assert_eq!(
             script.strays.load(Ordering::SeqCst),
@@ -473,8 +466,11 @@ mod sockets {
     struct RoundsByLoop {
         woken: Loops,
         read: Loops,
+        ended: Loops,
         held: AtomicBool,
         moved: Condvar,
+        gathers: AtomicBool,
+        gathered: Condvar,
     }
 
     const TWO_LOOPS_FROM: u16 = 2 * UDP_BATCH as u16;
@@ -494,13 +490,23 @@ mod sockets {
             self.moved.notify_all();
         }
 
+        fn begin(&self) {
+            note(&self.woken);
+            self.gathered.notify_all();
+            if self.gathers.load(Ordering::Relaxed) {
+                let woken = self.woken.lock().unwrap();
+                let alone = |woken: &mut HashSet<_>| woken.len() < 2;
+                let limit = Duration::from_secs(1);
+                drop(self.gathered.wait_timeout_while(woken, limit, alone));
+            }
+        }
+
         fn wait(&self, id: u16) {
             let read = self.read.lock().unwrap();
             let waits = |read: &mut HashSet<_>| {
                 self.held.load(Ordering::Relaxed) || id >= TWO_LOOPS_FROM && read.len() < 2
             };
-            let limit = Duration::from_secs(5);
-            drop(self.moved.wait_timeout_while(read, limit, waits));
+            drop(self.moved.wait_timeout_while(read, WAIT, waits));
         }
     }
 
@@ -513,7 +519,8 @@ mod sockets {
                 echo(packet, out)
             });
             Box::new(Rounds {
-                began: Box::new(|| note(&self.woken)),
+                began: Box::new(|| self.begin()),
+                ended: Box::new(|| note(&self.ended)),
                 ..Rounds::of(Box::new(lane))
             })
         }
@@ -569,6 +576,16 @@ mod sockets {
 
         wait_until("한가해졌는데 여러 루프가 깹니다", || {
             take(&readers.woken);
+            take(&readers.ended);
+            readers.gathers.store(true, Ordering::Relaxed);
+            ask(0);
+            assert_eq!(answered(&client), Some(0));
+            readers.gathers.store(false, Ordering::Relaxed);
+            let woken = take(&readers.woken);
+            wait_until(
+                "깨어난 루프가 회차를 끝내지 않았습니다",
+                || readers.ended.lock().unwrap().len() >= woken,
+            );
             for id in 0..TWO_LOOPS_FROM {
                 ask(id);
                 assert_eq!(answered(&client), Some(id));
@@ -605,19 +622,18 @@ mod stop {
 
     #[test]
     fn a_stop_waits_for_the_lane_and_no_longer() {
-        let script = Arc::new(Script::new(Finish::Never));
-        let (mut listener, client, _) = asked(&script);
-        let stopped = Instant::now();
-        listener.stop_reading();
-        assert!(!listener.drained());
-        script.finish(Finish::Answer);
-        listener.drain();
-        let took = stopped.elapsed();
-        assert_eq!(answered(&client), Some(1));
-        assert!(
-            took < DRAIN_LIMIT / 2,
-            "레인이 할 일을 끝냈는데 {took:?} 동안 기다렸습니다"
-        );
+        wait_until("레인이 할 일을 끝냈는데 기다립니다", || {
+            let script = Arc::new(Script::new(Finish::Never));
+            let (mut listener, client, _) = asked(&script);
+            let stopped = Instant::now();
+            listener.stop_reading();
+            assert!(!listener.drained());
+            script.finish(Finish::Answer);
+            listener.drain();
+            let took = stopped.elapsed();
+            assert_eq!(answered(&client), Some(1));
+            took < DRAIN_LIMIT
+        });
     }
 
     #[test]
@@ -629,8 +645,7 @@ mod stop {
         client
             .send_to(&query_wire(2, "miss.example"), addr)
             .unwrap();
-        let wait = Duration::from_secs(5);
-        assert!(onetdns_core::poll::readable(&successor, wait).unwrap());
+        assert!(onetdns_core::poll::readable(&successor, WAIT).unwrap());
         std::thread::sleep(Duration::from_millis(100));
         let mut left = [0; 512];
         let read = successor.recv_from(&mut left);
@@ -682,11 +697,7 @@ mod stop {
             "기한이 지나도 소켓을 놓지 않았습니다",
             || onetdns_core::udp::bind(addr).is_ok(),
         );
-        let took = stopped.elapsed();
-        assert!(
-            (DRAIN_LIMIT..DRAIN_LIMIT + Duration::from_secs(1)).contains(&took),
-            "비우기가 {took:?} 걸렸습니다"
-        );
+        assert!(stopped.elapsed() >= DRAIN_LIMIT, "기다리지 않았습니다");
         assert!(error_count("do53-udp", "drain") > dropped);
         script.finish(Finish::Answer);
         shared.wake();

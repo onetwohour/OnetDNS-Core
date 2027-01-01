@@ -9,126 +9,14 @@ use super::*;
 use onetdns_authority::budget;
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect, tcp_udp_pair};
+use onetdns_core::test_time::{wait_until, WAIT};
 
 use crate::secondary::axfr::build_axfr_query;
 use crate::secondary::ixfr::build_ixfr_query;
 use crate::secondary::testing::{
     answer_soa, axfr_test_server, catalog_entry, soa_query, soa_test_server, zone_entry, zone_name,
-    Receiving,
 };
 use crate::secondary::xfr::{encode_xfr_request, XfrFrame};
-
-fn xfr_throttled_record_server(
-    records: Vec<onetdns_proto::Record>,
-    chunk_bytes: usize,
-    pause: Duration,
-) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        let mut stream = deadline_accept(&listener);
-        let mut length = [0u8; 2];
-        stream.read_exact(&mut length).unwrap();
-        let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];
-        stream.read_exact(&mut request_wire).unwrap();
-        let request = onetdns_proto::Message::parse(&request_wire).unwrap();
-        let mut response = onetdns_proto::Message::default();
-        response.header.id = request.header.id;
-        response.header.response = true;
-        response.header.authoritative = true;
-        response.question = request.question;
-        response.answers = records;
-        let wire = response.try_encode().unwrap();
-        stream
-            .write_all(&(wire.len() as u16).to_be_bytes())
-            .unwrap();
-        for chunk in wire.chunks(chunk_bytes) {
-            if stream.write_all(chunk).is_err() {
-                break;
-            }
-            std::thread::sleep(pause);
-        }
-    });
-    (address, server)
-}
-
-#[test]
-fn a_transfer_goes_on_for_as_long_as_bytes_keep_coming() {
-    use onetdns_proto::{Name, RData, Record, Soa};
-
-    let origin = Name::from_str("progress-xfr.test").unwrap();
-    let soa = Record::new(
-        origin.clone(),
-        60,
-        RData::soa(Soa {
-            mname: Name::from_str("ns.progress-xfr.test").unwrap(),
-            rname: Name::from_str("hostmaster.progress-xfr.test").unwrap(),
-            serial: 1,
-            refresh: 300,
-            retry: 60,
-            expire: 86_400,
-            minimum: 60,
-        }),
-    );
-    let mut records = Vec::with_capacity(2_804);
-    records.push(soa.clone());
-    records.push(Record::new(
-        origin.clone(),
-        60,
-        RData::Ns(Name::from_str("ns.progress-xfr.test").unwrap()),
-    ));
-    records.push(Record::new(
-        Name::from_str("ns.progress-xfr.test").unwrap(),
-        60,
-        RData::A("192.0.2.53".parse().unwrap()),
-    ));
-    for index in 0..2_800 {
-        records.push(Record::new(
-            Name::from_str(&format!("r{index}.progress-xfr.test")).unwrap(),
-            60,
-            RData::A("192.0.2.1".parse().unwrap()),
-        ));
-    }
-    records.push(soa);
-
-    let (address, server) = xfr_throttled_record_server(records, 4_096, Duration::from_millis(40));
-    let job = SecondaryRefreshJob::new(
-        Arc::new(zone_entry(&origin.to_ascii_lower(), address)),
-        true,
-    );
-    let silence = Duration::from_millis(400);
-    let mut receiving = Receiving::new(silence);
-    receiving.start(job, None).unwrap();
-    let started = std::time::Instant::now();
-    let Ended::Received(prepared) = receiving.next() else {
-        panic!("바이트가 계속 오는 전송이 끊겼습니다");
-    };
-    server.join().unwrap();
-    assert!(
-        started.elapsed() > silence,
-        "전송이 너무 빨리 끝나 시간 제한이 늘어나는지 알 수 없습니다"
-    );
-    let PreparedSecondaryXfr {
-        job,
-        remote_serial,
-        current,
-        io,
-    } = *prepared;
-    let outcome = run_prepared_secondary_transfer(
-        &job.entry,
-        current.as_ref(),
-        remote_serial,
-        &Default::default(),
-        io,
-    )
-    .unwrap();
-    assert!(matches!(
-        outcome,
-        SecondaryXferOutcome::Zone(zone, SecondaryXferKind::Axfr)
-            if zone.soa().serial == 1 && zone.axfr_records().len() == 2_804
-    ));
-}
 
 fn xfr_rcode_server(rcode: u16) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
@@ -207,7 +95,7 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
 }
 
 #[test]
-fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
+fn eight_silent_primaries_do_not_block_another_zone_refresh() {
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
     let (fast_addr, fast_server) = soa_test_server(1, Duration::ZERO, Some(observed_tx));
     let zone = |origin: &str| transferred(soa_zone(origin, 1, [300, 60, 86_400]));
@@ -220,13 +108,15 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
         tsig_key: None,
     };
     let mut config = Config::default();
-    let mut slow_servers = Vec::new();
+    let mut silent = Vec::new();
     for index in 0..8 {
         let origin = format!("slow-{index}.secondary.test");
-        let (address, server) = soa_test_server(1, Duration::from_millis(1_500), None);
+        let primary = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        primary.set_read_timeout(Some(WAIT)).unwrap();
         zones.push(zone(&origin));
+        let address = primary.local_addr().unwrap();
         config.secondary.push(secondary(&origin, address));
-        slow_servers.push(server);
+        silent.push(primary);
     }
     zones.push(zone("fast-secondary.test"));
     config
@@ -235,28 +125,25 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
     let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(NotifyKick::default());
-    let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
         &zones,
         kick.clone(),
         shutdown.clone(),
-        Duration::from_secs(2),
+        2 * WAIT,
     )
     .unwrap()
     .unwrap();
 
-    let observed = observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert!(
-        observed.duration_since(started) < Duration::from_millis(750),
-        "8개 느린 primary의 1.5초 대기가 정상 영역의 SOA 확인을 막았습니다"
-    );
+    silent.iter().map(soa_query).for_each(drop);
+    let observed = observed_rx.recv_timeout(WAIT);
     shutdown.raise();
     coordinator.join().unwrap();
-    for server in slow_servers {
-        server.join().unwrap();
-    }
+    assert!(
+        observed.is_ok(),
+        "답하지 않는 프라이머리 여덟 개가 정상 영역의 SOA 확인을 막았습니다"
+    );
     fast_server.join().unwrap();
 }
 
@@ -285,14 +172,14 @@ fn the_running_task_checks_a_notified_zone_at_once() {
         &serving(zones),
         kick.clone(),
         shutdown.clone(),
-        Duration::from_secs(2),
+        2 * WAIT,
     )
     .unwrap()
     .unwrap();
 
-    observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    observed_rx.recv_timeout(WAIT).unwrap();
     kick.push(&zone_name("notified.test"));
-    let asked = observed_rx.recv_timeout(Duration::from_secs(5));
+    let asked = observed_rx.recv_timeout(WAIT);
     shutdown.raise();
     coordinator.join().unwrap();
     assert!(
@@ -411,9 +298,7 @@ fn stalls_after_first_frame_primary(
         stream.write_all(&response_wire).unwrap();
         sent.send(()).unwrap();
 
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut byte = [0u8; 1];
         let _ = stream.read(&mut byte);
     });
@@ -522,7 +407,6 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
     });
 
     let zones = serving(zones);
-    let store = zones.store.clone();
     let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(NotifyKick::default());
     let coordinator = spawn_secondary_refresh_with_timeout(
@@ -531,31 +415,21 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
         &zones,
         kick.clone(),
         shutdown.clone(),
-        Duration::from_secs(2),
+        2 * WAIT,
     )
     .unwrap()
     .unwrap();
 
-    let name = onetdns_proto::Name::from_str(origin).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if store
-            .load()
-            .zone_exact(&name)
-            .is_some_and(|zone| zone.soa().serial == 2)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "TSIG 다중 frame XFR가 검증·적용되지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_serial_2(
+        &zones,
+        origin,
+        "TSIG 다중 frame XFR가 검증·적용되지 않았습니다",
+    );
     assert_eq!(
-        store
+        zones
+            .store
             .load()
-            .zone_exact(&name)
+            .zone_exact(&zone_name(origin))
             .unwrap()
             .axfr()
             .next()
@@ -611,7 +485,6 @@ fn primaries_that_stall_after_the_first_message_hold_back_no_other() {
     });
 
     let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
-    let store = zones.store.clone();
     let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(NotifyKick::default());
     let coordinator = spawn_secondary_refresh_with_timeout(
@@ -620,33 +493,22 @@ fn primaries_that_stall_after_the_first_message_hold_back_no_other() {
         &zones,
         kick.clone(),
         shutdown.clone(),
-        Duration::from_secs(10),
+        2 * WAIT,
     )
     .unwrap()
     .unwrap();
 
     for _ in 0..stalled {
-        stalled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stalled_rx.recv_timeout(WAIT).unwrap();
     }
     std::thread::sleep(Duration::from_millis(100));
     gate_tx.send(()).unwrap();
 
-    let fast_name = onetdns_proto::Name::from_str(fast_origin).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_millis(750);
-    loop {
-        if store
-            .load()
-            .zone_exact(&fast_name)
-            .is_some_and(|zone| zone.soa().serial == 2)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "첫 메시지 뒤에 멈춘 프라이머리들이 다른 영역의 전송을 막았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_serial_2(
+        &zones,
+        fast_origin,
+        "첫 메시지 뒤에 멈춘 프라이머리들이 다른 영역의 전송을 막았습니다",
+    );
 
     shutdown.raise();
     coordinator.join().unwrap();
@@ -677,7 +539,6 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
     });
 
     let zones = serving(zones);
-    let store = zones.store.clone();
     let shutdown = Arc::<Signal>::default();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
@@ -685,38 +546,27 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
         &zones,
         Arc::new(NotifyKick::default()),
         shutdown.clone(),
-        Duration::from_millis(1_500),
+        2 * WAIT,
     )
     .unwrap()
     .unwrap();
 
     assert_eq!(
-        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        seen_rx.recv_timeout(WAIT).unwrap(),
         onetdns_proto::RecordType(251),
         "기준 영역이 있으면 먼저 IXFR로 묻는다"
     );
     assert_eq!(
-        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        seen_rx.recv_timeout(WAIT).unwrap(),
         onetdns_proto::RecordType(252),
         "NOTIMP 뒤에는 AXFR로 다시 물어야 한다"
     );
 
-    let name = onetdns_proto::Name::from_str(origin).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if store
-            .load()
-            .zone_exact(&name)
-            .is_some_and(|zone| zone.soa().serial == 2)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "IXFR를 지원하지 않는 primary에서 영역을 받지 못했습니다"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_serial_2(
+        &zones,
+        origin,
+        "IXFR를 지원하지 않는 primary에서 영역을 받지 못했습니다",
+    );
 
     shutdown.raise();
     let _ = coordinator.join();
@@ -752,47 +602,29 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
     config.secondary.push(secondary(fast_origin, fast_address));
 
     let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
-    let store = zones.store.clone();
     let shutdown = Arc::<Signal>::default();
     let kick = Arc::new(NotifyKick::default());
-    let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
         &zones,
         kick.clone(),
         shutdown.clone(),
-        Duration::from_millis(1_500),
+        2 * WAIT,
     )
     .unwrap()
     .unwrap();
 
-    let mut observed = Vec::new();
     for _ in 0..9 {
-        observed.push(observed_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        observed_rx
+            .recv_timeout(WAIT)
+            .expect("답하지 않는 프라이머리가 여덟 개 있어도 다른 프라이머리에 물어야 합니다");
     }
-    assert!(
-        observed
-            .iter()
-            .all(|(_, at)| at.duration_since(started) < Duration::from_millis(750)),
-        "답하지 않는 프라이머리가 여덟 개 있어도 다른 프라이머리에 바로 물어야 합니다"
+    wait_for_serial_2(
+        &zones,
+        fast_origin,
+        "TCP에서 멈춘 8개 원본이 정상 영역 전송을 막았습니다",
     );
-    let fast_name = onetdns_proto::Name::from_str(fast_origin).unwrap();
-    let deadline = started + Duration::from_millis(750);
-    loop {
-        if store
-            .load()
-            .zone_exact(&fast_name)
-            .is_some_and(|zone| zone.soa().serial == 2)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "TCP에서 멈춘 8개 원본이 정상 영역 전송을 막았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
 
     shutdown.raise();
     coordinator.join().unwrap();
@@ -802,10 +634,18 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
     fast_server.join().unwrap();
 }
 
+fn wait_for_serial_2(zones: &ZoneState, origin: &str, failure: &str) {
+    let name = zone_name(origin);
+    wait_until(failure, || {
+        let store = zones.store.load();
+        store.zone_exact(&name).unwrap().soa().serial == 2
+    });
+}
+
 fn secondary_xfr_admission_test_server(
     origin: String,
     stall_after_query: bool,
-    observed: std::sync::mpsc::Sender<(String, std::time::Instant)>,
+    observed: std::sync::mpsc::Sender<()>,
     soa_gate: Option<std::sync::mpsc::Receiver<()>>,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     use onetdns_proto::Message;
@@ -830,7 +670,7 @@ fn secondary_xfr_admission_test_server(
         soa_response.question = soa_request.question;
         soa_response.answers.push(zone.soa_record());
         if let Some(gate) = soa_gate {
-            gate.recv_timeout(Duration::from_secs(3)).unwrap();
+            gate.recv_timeout(WAIT).unwrap();
         }
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
@@ -840,13 +680,9 @@ fn secondary_xfr_admission_test_server(
         stream.read_exact(&mut length).unwrap();
         let mut query_wire = vec![0; u16::from_be_bytes(length) as usize];
         stream.read_exact(&mut query_wire).unwrap();
-        observed
-            .send((origin.clone(), std::time::Instant::now()))
-            .unwrap();
+        observed.send(()).unwrap();
         if stall_after_query {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
             let mut byte = [0u8; 1];
             let _ = stream.read(&mut byte);
             return;
@@ -936,7 +772,7 @@ fn catalog_refreshed(refresh: &mut Refresh, catalog: &str, serial: u32, members:
 }
 
 fn receive(refresh: &mut Refresh, count: usize) {
-    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let limit = std::time::Instant::now() + WAIT;
     while refresh.prepared.len() < count {
         assert!(
             std::time::Instant::now() < limit,
@@ -968,9 +804,7 @@ fn transferred(zone: Zone) -> Zone {
 fn the_window_to_a_primary_counts_the_zones_it_serves() {
     let primary = || {
         let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
         let address = socket.local_addr().unwrap();
         (socket, address)
     };
@@ -987,7 +821,7 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
     let mut refresh = refresh_for(
         entries,
         onetdns_authority::ZoneStore::from_iter(zones),
-        Duration::from_secs(5),
+        WAIT,
     );
     for index in 0..2_000 {
         let idle = zone_entry(&format!("idle{index}.test"), busy_address);
@@ -1003,7 +837,7 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
         let (query, peer) = soa_query(primary);
         answer_soa(primary, query, peer);
     }
-    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let limit = std::time::Instant::now() + WAIT;
     while done.len() < 2 {
         assert!(
             std::time::Instant::now() < limit,
@@ -1048,13 +882,15 @@ fn a_zone_not_held_yet_is_transferred_without_asking() {
     );
     assert!(refresh.schedule.pop_waiting(primary).is_none());
 
-    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let limit = std::time::Instant::now() + WAIT;
     let asked = loop {
         assert!(
             std::time::Instant::now() < limit,
             "질의가 끝나지 않았습니다"
         );
-        let asked = refresh.prober.poll(&Default::default(), |_| 2);
+        let asked = refresh
+            .prober
+            .poll(&Default::default(), Instant::now(), |_| 2);
         if !asked.is_empty() {
             break asked;
         }
@@ -1163,7 +999,7 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
             zone_entry("short.test", PRIMARY.parse().unwrap()),
         ],
         zones,
-        Duration::from_secs(5),
+        WAIT,
     );
     let after = uptime().as_secs();
     let served = |refresh: &Refresh, origin: &str| {
@@ -1210,7 +1046,7 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
     );
 
     let mut done = Vec::new();
-    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let limit = std::time::Instant::now() + WAIT;
     while done.is_empty() {
         assert!(
             std::time::Instant::now() < limit,

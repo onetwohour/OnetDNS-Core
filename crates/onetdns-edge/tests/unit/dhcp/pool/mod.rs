@@ -1082,10 +1082,12 @@ fn reconfigure_reads_the_new_reservation_file() {
 
     let broken = dir.join("static-broken.txt");
     std::fs::write(&broken, format!("{RESERVATION_HEADER}not-an-entry\n")).unwrap();
-    let mut bad = cfg();
-    bad.static_file = Some(broken.clone());
-    assert!(pool.reconfigure(&bad).is_err());
-    assert!(pool.reservation_ip(&identity).is_some());
+    for unreadable in [broken, "\0".into()] {
+        let mut bad = cfg();
+        bad.static_file = Some(unreadable.clone());
+        assert!(pool.reconfigure(&bad).is_err(), "{unreadable:?}");
+        assert!(pool.reservation_ip(&identity).is_some());
+    }
 }
 
 #[test]

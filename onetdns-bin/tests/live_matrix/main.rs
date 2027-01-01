@@ -103,7 +103,10 @@ fn run_matrix(mode: Mode) {
     drop(upstream);
     // The supervisor's worker may hold its files a moment after the supervisor is gone.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while root.exists() && std::fs::remove_dir_all(&root).is_err() && Instant::now() < deadline {
+    while !matches!(root.try_exists(), Ok(false))
+        && std::fs::remove_dir_all(&root).is_err()
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(200));
     }
 }

@@ -29,8 +29,10 @@ fn ksk_path_for(zc: &ZoneConfig) -> PathBuf {
     })
 }
 
-pub(crate) fn zone_is_split_key(zc: &ZoneConfig) -> bool {
-    zc.dnssec_ksk.is_some() || ksk_path_for(zc).exists()
+fn separate_ksk(zc: &ZoneConfig) -> Result<Option<PathBuf>, String> {
+    let ksk = ksk_path_for(zc);
+    let is_separate = zc.dnssec_ksk.is_some() || key_exists("KSK", &ksk)?;
+    Ok(is_separate.then_some(ksk))
 }
 
 /// An existing key file carries its own.
@@ -148,11 +150,11 @@ struct KeyFiles {
 }
 
 impl KeyFiles {
-    fn of(zone: &ZoneConfig) -> Self {
-        Self {
+    fn of(zone: &ZoneConfig) -> Result<Self, String> {
+        Ok(Self {
             zsk: zsk_path_for(zone),
-            ksk: zone_is_split_key(zone).then(|| ksk_path_for(zone)),
-        }
+            ksk: separate_ksk(zone)?,
+        })
     }
 
     fn with_roles(self) -> impl Iterator<Item = (PathBuf, &'static str)> {
@@ -163,11 +165,10 @@ impl KeyFiles {
 fn create_missing_keys(zones: &[&ZoneConfig]) -> Result<(), String> {
     let mut missing = BTreeMap::new();
     for zone in zones {
-        let (algorithm, files) = (key_algorithm(zone)?, KeyFiles::of(zone));
+        let (algorithm, files) = (key_algorithm(zone)?, KeyFiles::of(zone)?);
         recover_active_zsk(&files.zsk)?;
         for (path, role) in files.with_roles() {
-            let exists = path.try_exists();
-            if !exists.map_err(|error| unread_key(role, &path, &error))? {
+            if !key_exists(role, &path)? {
                 missing.insert(path, (role, algorithm));
             }
         }
@@ -206,6 +207,11 @@ fn unread_key(role: &str, path: &Path, error: &std::io::Error) -> String {
     )
 }
 
+fn key_exists(role: &str, path: &Path) -> Result<bool, String> {
+    path.try_exists()
+        .map_err(|error| unread_key(role, path, &error))
+}
+
 fn read_key(role: &str, path: &Path) -> Result<Zeroizing<String>, String> {
     let pem = read_regular_text(path).map(Zeroizing::new);
     pem.map_err(|error| unread_key(role, path, &error))
@@ -221,8 +227,10 @@ fn recover_active_zsk(path: &Path) -> Result<(), String> {
     })? {
         onetdns_core::warn!(event = "dnssec.zsk_promotion_recovered", path = %path.display(), "Put back the active ZSK that a stopped rollover had moved aside; the rollover resumes from the published key");
     }
-    let rolling = [rollover::next_path(path), rollover::prev_path(path)];
-    if !path.exists() && rolling.iter().any(|slot| slot.exists()) {
+    if !key_exists("ZSK", path)?
+        && (key_exists("ZSK", &rollover::next_path(path))?
+            || key_exists("ZSK", &rollover::prev_path(path))?)
+    {
         return Err(format!(
             "The active ZSK '{}' is missing while its rollover keys exist; restore the active key rather than start with a new one",
             path.display()
@@ -245,7 +253,7 @@ fn load_zone_signer(zc: &ZoneConfig) -> Result<ZoneSigningCtx, String> {
     let origin =
         Name::from_str(&zc.origin).map_err(|_| format!("Invalid DNS zone name: {}", zc.origin))?;
     let algorithm = key_algorithm(zc)?;
-    let KeyFiles { zsk, ksk } = KeyFiles::of(zc);
+    let KeyFiles { zsk, ksk } = KeyFiles::of(zc)?;
     let zsk_pem = read_key("ZSK", &zsk)?;
     let signer = if let Some(ksk) = ksk {
         let ksk_pem = read_key("KSK", &ksk)?;

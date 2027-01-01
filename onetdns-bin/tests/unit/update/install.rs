@@ -92,7 +92,7 @@ fn rename_waits_while_another_handle_refuses_sharing() {
     });
     rename(&from, &to).expect("핸들이 닫힌 뒤의 이름 바꾸기");
     release.join().expect("핸들을 닫는 스레드");
-    assert!(!from.exists() && to.exists());
+    assert!(!from.try_exists().unwrap() && to.try_exists().unwrap());
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn a_staged_executable_must_match_the_manifest() {
     for received in [b"nEw".as_slice(), b"ne", b"new!"] {
         assert!(install.stage(&lock, received, &expected).is_err());
         assert!(
-            !install.staged().exists(),
+            !install.staged().try_exists().unwrap(),
             "확인하지 못한 파일을 남겼습니다"
         );
     }
@@ -220,7 +220,7 @@ fn running_executable_swaps_and_reverts() {
     install.swap(&lock).expect("맞바꾸기");
     assert_eq!(std::fs::read(install.path()).expect("설치 경로"), new_bytes);
     assert_eq!(sha256_file(&install.previous()).expect(".previous"), old);
-    assert!(!install.staged().exists());
+    assert!(!install.staged().try_exists().unwrap());
 
     assert!(
         install.restore_previous(&lock, &[0u8; 32]).is_err(),
@@ -230,7 +230,7 @@ fn running_executable_swaps_and_reverts() {
 
     install.restore_previous(&lock, &old).expect("되돌리기");
     assert_eq!(sha256_file(install.path()).expect("되돌린 설치 경로"), old);
-    assert!(!install.previous().exists());
+    assert!(!install.previous().try_exists().unwrap());
     running.assert_alive();
 }
 
@@ -252,7 +252,7 @@ fn a_running_previous_does_not_stop_the_next_swap() {
     );
     running.assert_alive();
     if cfg!(unix) {
-        assert!(!install.retired().exists());
+        assert!(!install.retired().try_exists().unwrap());
         return;
     }
     assert_eq!(sha256_file(&install.retired()).expect(".retired"), image);
@@ -260,12 +260,12 @@ fn a_running_previous_does_not_stop_the_next_swap() {
 
     install.remove_leftovers(&lock);
     assert!(
-        install.retired().exists(),
+        install.retired().try_exists().unwrap(),
         "실행 중인 파일은 지울 수 없습니다"
     );
     drop(running);
     install.remove_leftovers(&lock);
-    assert!(!install.retired().exists());
+    assert!(!install.retired().try_exists().unwrap());
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn the_previous_version_stays_in_place_while_a_rollback_is_staged() {
         std::fs::read(install.previous()).expect(".previous"),
         b"previous"
     );
-    assert!(!install.staged().exists());
+    assert!(!install.staged().try_exists().unwrap());
 }
 
 #[cfg(unix)]

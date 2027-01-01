@@ -7,6 +7,7 @@ use onetdns_core::places::Pool as Rooms;
 use onetdns_core::poll::Poller;
 use onetdns_core::quota::EXCHANGE_BYTES;
 use onetdns_core::test_sockets::udp_server;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_forward::{Forwarder, Strategy};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 use onetdns_resolver::backend::Base;
@@ -27,7 +28,7 @@ static NONE_LEFT: Rooms = Rooms::new(|| 0);
 
 fn bases() -> [Base; 2] {
     let authority = spawn_parity_authority();
-    let recursor = local_recursor(authority, Duration::from_secs(2));
+    let recursor = local_recursor(authority);
     [
         Base::Recurse(recursion(recursor, None)),
         forwarding_to(authority),
@@ -107,7 +108,7 @@ fn what_fails_at_once_is_known_in_the_same_round() {
 #[test]
 fn a_fallback_takes_room_for_all_it_asks() {
     let upstreams = vec![spawn_parity_authority(), spawn_parity_authority()];
-    let fallback = Forwarder::new(upstreams, Duration::from_secs(1));
+    let fallback = Forwarder::new(upstreams, WAIT);
     let server = unreachable_with(fallback.with_strategy(Strategy::Parallel));
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
@@ -297,7 +298,7 @@ fn gated() -> (NativeServer, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (opened, open) = mpsc::sync_channel(4);
     let upstream = udp_server(([127, 0, 0, 1], 0), move |request| {
         asked.send(()).unwrap();
-        open.recv_timeout(Duration::from_secs(5)).ok()?;
+        open.recv_timeout(WAIT).ok()?;
         FixedAnswer.resolve(request)
     });
     let layer = CacheLayer::new(64, 1, 0, 86_400, 0, 86_400);
@@ -311,7 +312,7 @@ fn a_lane_sleeps_until_the_flight_of_another_thread_lands() {
     let poller = Poller::new().unwrap();
     std::thread::scope(|scope| {
         let caller = scope.spawn(|| server.handle(&q("ok.example"), &ctx()));
-        was_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        was_asked.recv_timeout(WAIT).unwrap();
         let mut lane = TestLane::new(&server, &poller);
         let mut request = q("OK.example");
         request.header.id = 7;
@@ -342,10 +343,10 @@ fn a_blocking_caller_gets_the_answer_a_lane_waits_for() {
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     assert_eq!(lane.submit(&q("ok.example")), LaneDisposition::Submitted);
-    was_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    was_asked.recv_timeout(WAIT).unwrap();
     std::thread::scope(|scope| {
         let caller = scope.spawn(|| server.handle(&q("ok.example"), &ctx()));
-        onetdns_core::test_time::wait_until("부르는 쪽의 합류", || {
+        wait_until("부르는 쪽의 합류", || {
             server.features.load().chains.default_chain().followed()
         });
         opened.send(()).unwrap();

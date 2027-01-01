@@ -242,9 +242,9 @@ fn an_edit_waits_out_a_config_apply() {
         drop(applying);
         assert!(matches!(edit.join().unwrap(), Ok(true)));
     });
-    assert!(new.join("new.test.zone").exists());
+    assert!(new.join("new.test.zone").try_exists().unwrap());
     assert!(
-        !old.join("new.test.zone").exists(),
+        !old.join("new.test.zone").try_exists().unwrap(),
         "설정 적용 중에 들어온 편집을 옛 디렉터리에 저장했습니다"
     );
 }
@@ -441,7 +441,7 @@ fn a_create_replaces_no_zone_and_takes_no_name_the_config_uses() {
             "설정이 쓰는 이름 {taken} 으로 영역을 만들었습니다"
         );
     }
-    assert!(!dir.join("sec.test.zone").exists());
+    assert!(!dir.join("sec.test.zone").try_exists().unwrap());
 }
 
 #[test]

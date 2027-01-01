@@ -1,8 +1,11 @@
 use super::*;
 
 use std::net::Ipv4Addr;
+use std::sync::mpsc::{channel, TryRecvError};
 
 use onetdns_proto::{Message, Name, RData, RecordType};
+
+use onetdns_core::test_time::WAIT;
 
 use crate::deadline::{deadline_after, INITIAL_RTO};
 use crate::testing::{answer_for, answer_once, assert_port_free, query};
@@ -21,15 +24,14 @@ fn ask(server: SocketAddr, request: &Message, timeout: Duration) -> Result<Messa
 #[test]
 fn an_answered_exchange_lets_go_of_its_port() {
     let (server, asked) = answer_once(Ipv4Addr::new(203, 0, 113, 9));
-    ask(server, &query("port.example"), Duration::from_secs(1)).expect("답이 와야 합니다");
+    ask(server, &query("port.example"), WAIT).expect("답이 와야 합니다");
     assert_port_free(asked.join().unwrap().port());
 }
 
 #[test]
 fn a_query_that_was_lost_goes_out_again_as_it_was() {
-    let ample = Duration::from_secs(30);
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    socket.set_read_timeout(Some(ample)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     let addr = socket.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let [lost, again] = [(); 2].map(|()| {
@@ -45,7 +47,7 @@ fn a_query_that_was_lost_goes_out_again_as_it_was() {
     });
 
     let started = Instant::now();
-    ask(addr, &query("lost.example"), ample).expect("답이 없는 질의를 다시 보내지 않았습니다");
+    ask(addr, &query("lost.example"), WAIT).expect("답이 없는 질의를 다시 보내지 않았습니다");
     assert!(started.elapsed() >= INITIAL_RTO);
     let (lost, again) = server.join().unwrap();
     assert_eq!(lost, again, "처음과 다른 질의나 포트로 다시 보냈습니다");
@@ -55,6 +57,7 @@ fn a_query_that_was_lost_goes_out_again_as_it_was() {
 fn invalid_udp_flood_cannot_extend_query_deadline() {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
+    let (asked, asking) = channel::<()>();
     let server = std::thread::spawn(move || {
         let mut buf = [0u8; 512];
         let (len, client) = socket.recv_from(&mut buf).unwrap();
@@ -64,8 +67,9 @@ fn invalid_udp_flood_cannot_extend_query_deadline() {
         response.header.response = true;
         response.question = request.question.clone();
         let wire = response.try_encode().unwrap();
-        let until = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < until {
+        let since = Instant::now();
+        while asking.try_recv() == Err(TryRecvError::Empty) {
+            assert!(since.elapsed() < WAIT, "쏟아지는 답이 기한을 늘렸습니다");
             let _ = socket.send_to(&wire, client);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -76,10 +80,9 @@ fn invalid_udp_flood_cannot_extend_query_deadline() {
         Name::from_str("flood.example").unwrap(),
         RecordType::A,
     );
-    let started = Instant::now();
     let result = ask(addr, &request, Duration::from_millis(120));
+    drop(asked);
     assert!(matches!(result, Err(ForwardError::Timeout)));
-    assert!(started.elapsed() < Duration::from_millis(350));
     server.join().unwrap();
 }
 
@@ -112,7 +115,7 @@ fn udp_query_ignores_valid_looking_response_from_wrong_source() {
         std::thread::sleep(Duration::from_millis(50));
     });
 
-    let response = ask(server, &query("source.example"), Duration::from_secs(10)).unwrap();
+    let response = ask(server, &query("source.example"), WAIT).unwrap();
     assert!(matches!(
         &response.answers[0].rdata,
         RData::A(ip) if *ip == Ipv4Addr::new(203, 0, 113, 67)

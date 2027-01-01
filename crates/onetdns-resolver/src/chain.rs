@@ -147,7 +147,7 @@ impl Chain {
         if let Some(refusal) = front
             .name_rate
             .as_ref()
-            .and_then(|limit| limit.refusal(req))
+            .and_then(|limit| limit.refusal(req, cx.net.now().uptime))
         {
             return ResolveOutcome::Response(refusal);
         }
@@ -162,7 +162,7 @@ impl Chain {
         if let (Some(limit), ResolveOutcome::Failure(ResolveFailure::Full)) =
             (&front.name_rate, &outcome)
         {
-            limit.refund(req);
+            limit.refund(req, cx.net.now().uptime);
         }
         watched(outcome)
     }

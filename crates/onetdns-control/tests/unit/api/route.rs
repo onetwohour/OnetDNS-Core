@@ -8,9 +8,10 @@ use crate::api::answer::status_code;
 use crate::api::auth::{Auth, Role, UserCred};
 use crate::api::public::PAGE_FILES;
 use crate::api::testing::{
-    call, exchange, exchange_bytes, hash_eventually, login_eventually, production_source,
+    call, exchange, exchange_bytes, hash_alone, login_alone, production_source,
     raw_control_request, state_over, test_state, Sample,
 };
+use crate::testing::alone_with_kdf;
 
 #[test]
 fn every_routed_path_is_a_dashboard_path() {
@@ -415,32 +416,17 @@ fn a_wrong_current_password_counts_as_a_wrong_password() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
         name: "alice".into(),
-        hash: hash_eventually("correct horse battery").into(),
+        hash: hash_alone("correct horse battery").into(),
         role: Role::Admin,
     }]));
-    let Ok((session, _, _)) = login_eventually(&st.auth, "alice", "correct horse battery") else {
+    let Ok((session, _, _)) = login_alone(&st.auth, "alice", "correct horse battery") else {
         panic!("login ok");
     };
     let body =
         "{\"current_password\":\"a wrong password\",\"new_password\":\"a brand new passphrase\"}";
-    let status = loop {
-        let status = route(
-            "POST",
-            "/v1/password",
-            "",
-            &session,
-            body,
-            &Caller::direct(None),
-            &st,
-        )
-        .status;
-        // KDF slots are process-wide, so another test may hold them.
-        if status_code(status) != 503 {
-            break status_code(status);
-        }
-        std::thread::yield_now();
-    };
-    assert_eq!(status, 403);
+    let caller = Caller::direct(None);
+    let change = || route("POST", "/v1/password", "", &session, body, &caller, &st).status;
+    assert_eq!(status_code(alone_with_kdf(change)), 403);
     assert_eq!(
         st.auth.wrong_passwords("alice"),
         1,

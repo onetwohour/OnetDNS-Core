@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,7 @@ pub(super) fn handler_with(acl: IpAcl, upstream: SocketAddr) -> Arc<NativeServer
     Arc::new(
         NativeServer::over(
             Arc::new(SnapshotCell::from_pointee(engine)),
-            Base::from(Forwarder::new(vec![upstream], Duration::from_secs(2))),
+            Base::from(Forwarder::new(vec![upstream], WAIT)),
             60,
         )
         .behind(acl),
@@ -145,7 +145,7 @@ pub(super) fn session_with<P: Protocol>(
 
 struct Weighed {
     lane: Taking,
-    held: Arc<AtomicIsize>,
+    held: Arc<AtomicI64>,
 }
 
 impl Handler for Weighed {
@@ -154,7 +154,7 @@ impl Handler for Weighed {
     }
 }
 
-struct WeighedLane<'a>(TakingLane<'a>, &'a AtomicIsize);
+struct WeighedLane<'a>(TakingLane<'a>, &'a AtomicI64);
 
 impl Lane for WeighedLane<'_> {
     fn end_round(&mut self) {
@@ -178,7 +178,7 @@ pub(super) fn memory_per_connection<C>(
     service: impl Service,
     rest: impl Fn(TcpStream) -> C,
 ) -> usize {
-    let held = Arc::new(AtomicIsize::default());
+    let held = Arc::new(AtomicI64::default());
     let lane = Taking {
         room: usize::MAX.into(),
         later: false,
@@ -192,11 +192,11 @@ pub(super) fn memory_per_connection<C>(
     let asked = streams.listen(socket(), PlainDns::new(None)).unwrap();
     let weighed = streams.listen(socket(), service).unwrap();
 
-    let mut asking = connect(asked.addr());
     let query = framed(1, "a.test", RecordType::A);
-    let mut weigh = || {
-        held.store(isize::MIN, Ordering::Relaxed);
-        while held.load(Ordering::Relaxed) == isize::MIN {
+    let weigh = || {
+        let mut asking = connect(asked.addr());
+        held.store(i64::MIN, Ordering::Relaxed);
+        while held.load(Ordering::Relaxed) == i64::MIN {
             asking.write_all(&query).unwrap();
             asking.read_exact(&mut vec![0; query.len()]).unwrap();
         }

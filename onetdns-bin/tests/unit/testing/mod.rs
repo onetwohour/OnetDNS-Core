@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::{query, upstream_answering};
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::MutexExt;
 use onetdns_runtime::observe;
 
@@ -45,7 +45,7 @@ pub(crate) fn handler_over(upstream: SocketAddr) -> onetdns_server::NativeServer
         Arc::new(onetdns_core::SnapshotCell::from_pointee(engine)),
         onetdns_resolver::backend::Base::from(onetdns_forward::Forwarder::new(
             vec![upstream],
-            Duration::from_secs(2),
+            WAIT,
         )),
         60,
     )
@@ -234,7 +234,7 @@ pub(crate) fn ask_udp_from(
 ) -> Result<Ipv4Addr, String> {
     let client = onetdns_core::udp::bind((source, 0)).map_err(failed_at("바인드"))?;
     client
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(WAIT))
         .map_err(failed_at("제한 시간 설정"))?;
     client
         .send_to(&query(id, name), server)
@@ -250,7 +250,7 @@ pub(crate) fn ask_tcp(server: SocketAddr, id: u16, name: &str) -> Result<Ipv4Add
         TcpStream::connect_timeout(&server, Duration::from_secs(5)).map_err(failed_at("연결"))?;
     onetdns_core::tcp::reset_on_close(&stream).map_err(failed_at("RST 종료 설정"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(WAIT))
         .map_err(failed_at("제한 시간 설정"))?;
     let wire = query(id, name);
     let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
@@ -275,9 +275,7 @@ pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Ve
     }
     question.extend_from_slice(&[0, 0, 16, 0, 1]);
     let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
     client.send_to(&question, addr).unwrap();
     let mut reply = [0u8; 4096];
     let (n, _) = client.recv_from(&mut reply).expect("no certificate");

@@ -3,29 +3,33 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::test_sockets::woken;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::MutexExt;
+
+/// Never given up within a test, so only an answer ends the notification.
+const RESENDS: NotifyRetryPolicy = NotifyRetryPolicy {
+    initial: Duration::from_millis(300),
+    retransmissions: u8::MAX,
+};
+
+/// The worker closes its socket once nothing is outstanding.
+fn wait_until_ended(source: std::net::SocketAddr) {
+    let any = std::net::Ipv4Addr::UNSPECIFIED;
+    wait_until("답을 받은 알림을 끝내지 않았습니다", || {
+        onetdns_core::udp::bind((any, source.port())).is_ok()
+    });
+}
 
 #[test]
 fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    // Longer than the resend interval, or the read would end before a resend arrives.
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    receiver.set_read_timeout(Some(WAIT)).unwrap();
     let target = NotifyRuntimeTarget {
         address: receiver.local_addr().unwrap(),
         tsig_key: None,
     };
     let shutdown = Arc::<Signal>::default();
-    let (sender, worker) = spawn_notify_worker(
-        vec![target],
-        NotifyRetryPolicy {
-            initial: Duration::from_millis(300),
-            retransmissions: 3,
-        },
-        shutdown.clone(),
-    )
-    .unwrap();
+    let (sender, worker) = spawn_notify_worker(vec![target], RESENDS, shutdown.clone()).unwrap();
     let origin = onetdns_proto::Name::from_str("notify.test").unwrap();
     sender.enqueue(&origin, 7);
 
@@ -34,14 +38,10 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     let first = onetdns_proto::Message::parse(&wire[..first_len]).unwrap();
     assert_eq!(first.header.opcode, 4);
     assert!(!first.header.response);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sender.queue.lock_recover().waker.is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "작업은 다음 일을 기다릴 때 자기를 깨울 Waker 를 남겨야 합니다"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(
+        "작업은 다음 일을 기다릴 때 자기를 깨울 Waker 를 남겨야 합니다",
+        || sender.queue.lock_recover().waker.is_some(),
+    );
 
     let mut wrong = onetdns_proto::Message::default();
     wrong.header.id = first.header.id.wrapping_add(1);
@@ -66,14 +66,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
         .send_to(&ack.try_encode().unwrap(), retry_source)
         .unwrap();
 
-    // The next resend comes 600 ms after the first, so the silence must last longer.
-    receiver
-        .set_read_timeout(Some(Duration::from_millis(900)))
-        .unwrap();
-    assert!(
-        receiver.recv_from(&mut wire).is_err(),
-        "일치하는 ACK 뒤에는 재전송을 중단해야 함"
-    );
+    wait_until_ended(source);
     stop_worker(&shutdown, worker);
 }
 
@@ -82,10 +75,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
     use onetdns_dnssec::tsig::{self, WireVerification};
 
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    // Longer than the resend interval, or the read would end before a resend arrives.
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    receiver.set_read_timeout(Some(WAIT)).unwrap();
     let key = tsig::TsigKey::new(
         onetdns_proto::Name::from_str("notify-key.test").unwrap(),
         b"0123456789abcdef0123456789abcdef".to_vec(),
@@ -97,10 +87,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
             address: receiver.local_addr().unwrap(),
             tsig_key: Some(Arc::new(key.clone())),
         }],
-        NotifyRetryPolicy {
-            initial: Duration::from_millis(300),
-            retransmissions: 2,
-        },
+        RESENDS,
         shutdown.clone(),
     )
     .unwrap();
@@ -148,11 +135,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
         .send_to(&signed_ack.try_encode().unwrap(), retry_source)
         .unwrap();
 
-    // Longer than the next resend.
-    receiver
-        .set_read_timeout(Some(Duration::from_millis(900)))
-        .unwrap();
-    assert!(receiver.recv_from(&mut wire).is_err());
+    wait_until_ended(source);
     stop_worker(&shutdown, worker);
     assert_eq!(verified.mac().len(), 32);
 }
@@ -162,9 +145,7 @@ fn a_signed_badtime_refusal_ends_the_notification() {
     use onetdns_dnssec::tsig::{self, WireVerification};
 
     let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    receiver.set_read_timeout(Some(WAIT)).unwrap();
     let key = tsig::TsigKey::new(
         onetdns_proto::Name::from_str("clock-notify.test").unwrap(),
         vec![5; 32],
@@ -176,10 +157,7 @@ fn a_signed_badtime_refusal_ends_the_notification() {
             address: receiver.local_addr().unwrap(),
             tsig_key: Some(Arc::new(key.clone())),
         }],
-        NotifyRetryPolicy {
-            initial: Duration::from_millis(300),
-            retransmissions: 2,
-        },
+        RESENDS,
         shutdown.clone(),
     )
     .unwrap();
@@ -210,14 +188,7 @@ fn a_signed_badtime_refusal_ends_the_notification() {
         .send_to(&refusal.try_encode().unwrap(), source)
         .unwrap();
 
-    // Longer than the next resend.
-    receiver
-        .set_read_timeout(Some(Duration::from_millis(900)))
-        .unwrap();
-    assert!(
-        receiver.recv_from(&mut wire).is_err(),
-        "시각을 거절한 대상에게는 다시 보내지 않습니다"
-    );
+    wait_until_ended(source);
     stop_worker(&shutdown, worker);
 }
 
@@ -322,14 +293,9 @@ fn notify_round_collects_arrived_acks_before_retransmitting() {
         .send_to(&ack.try_encode().unwrap(), socket.local_addr().unwrap())
         .unwrap();
     let mut wire = [0u8; 2048];
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while socket.peek_from(&mut wire).is_err() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "답이 알림 소켓에 닿지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until("답이 알림 소켓에 닿지 않았습니다", || {
+        socket.peek_from(&mut wire).is_ok()
+    });
 
     let key = NotifyJobKey {
         origin: origin.canonical_key(),
@@ -412,10 +378,7 @@ fn a_queued_job_wakes_the_waiting_worker_once_and_no_target_wakes_nobody() {
         tsig_key: None,
     }]));
     sender.enqueue(&origin, 2);
-    assert!(
-        woken(&waker, Duration::from_secs(5)),
-        "기다리는 작업을 깨우지 않았습니다"
-    );
+    assert!(woken(&waker, WAIT), "기다리는 작업을 깨우지 않았습니다");
     sender.enqueue(&origin, 3);
     assert!(
         !woken(&waker, Duration::from_millis(100)),
@@ -574,9 +537,7 @@ fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
     let Ok(receiver) = onetdns_core::udp::bind((std::net::Ipv6Addr::LOCALHOST, 0)) else {
         return;
     };
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    receiver.set_read_timeout(Some(WAIT)).unwrap();
     let shutdown = Arc::<Signal>::default();
     let (sender, worker) = spawn_notify_worker(
         vec![NotifyRuntimeTarget {
@@ -609,7 +570,7 @@ fn a_stop_wakes_an_idle_worker() {
 
 fn stop_worker(shutdown: &Signal, worker: std::thread::JoinHandle<()>) {
     shutdown.raise();
-    onetdns_core::test_time::wait_until(
+    wait_until(
         "작업자가 멈추라는 신호에 깨지 않았습니다",
         || worker.is_finished(),
     );
@@ -901,9 +862,7 @@ fn a_burst_is_paced_over_its_targets_resend_timeout() {
 }
 
 fn received(receiver: &std::net::UdpSocket, count: usize) -> Vec<String> {
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    receiver.set_read_timeout(Some(WAIT)).unwrap();
     let mut wire = [0u8; 512];
     let mut zones: Vec<String> = (0..count)
         .map(|_| {

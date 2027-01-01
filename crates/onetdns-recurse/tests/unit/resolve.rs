@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_core::test_time::wait_until;
 use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::{RData, ResponseCode};
 
@@ -22,17 +23,17 @@ fn a_question_asked_again_goes_on_from_the_delegations_found() {
         asked.fetch_add(1, Ordering::SeqCst);
         referral(req, "found.test", "ns.found.test", child)
     });
-    let rec = Recursor::new(vec![root], Duration::from_millis(500))
+    let mut rec = Recursor::new(vec![root], Duration::from_millis(500))
         .with_port(PORT)
         .with_test_loopback();
     let qname = Name::from_str("host.found.test").unwrap();
     let zone = Name::from_str("found.test").unwrap();
-    let found = (0..20).any(|_| {
+    wait_until("루트가 준 위임을 담지 않았습니다", || {
         let outcome = rec.resolve(&qname, RecordType::A);
         assert_eq!(outcome.err(), Some(RecurseError::NoResponse));
         rec.deleg_cached(&zone).is_some()
     });
-    assert!(found, "루트가 준 위임을 담지 않았습니다");
+    rec.timeout = AMPLE;
     let asked = root_asked.load(Ordering::SeqCst);
     spawn_server(&child.to_string(), PORT, move |req| a_answer(req, child));
     rec.resolve(&qname, RecordType::A)

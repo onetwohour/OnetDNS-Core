@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::poll::Poller;
 use onetdns_core::test_sockets::{alone, every_upstream_place};
+use onetdns_core::test_time::WAIT;
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType};
 use onetdns_recurse::reactor::{Reactor, SubmitOutcome};
 use onetdns_recurse::{RecurseError, Recursor};
@@ -84,7 +85,7 @@ fn answer(query: &[u8], over_udp: bool) -> Option<Vec<u8>> {
 }
 
 fn recursor(root: SocketAddr) -> Recursor {
-    Recursor::new(vec![root], Duration::from_secs(2))
+    Recursor::new(vec![root], WAIT)
         .with_port(root.port())
         .with_server_acl(
             vec![],
@@ -108,7 +109,7 @@ fn without_a_free_socket_a_resolution_fails_at_once_and_blames_no_server() {
             "소켓이 없어 묻지 못한 해석을 다른 실패로 알렸습니다"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < WAIT / 2,
             "소켓이 없는데 시간 제한까지 기다렸습니다"
         );
     }
@@ -179,7 +180,7 @@ fn the_sockets_of_a_burst_go_with_it() {
     const BURST: usize = 24;
     let _alone = alone();
     let root = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    root.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    root.set_read_timeout(Some(WAIT)).unwrap();
     let recursor = recursor(root.local_addr().unwrap());
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);

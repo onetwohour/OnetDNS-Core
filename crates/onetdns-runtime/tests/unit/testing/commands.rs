@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_time::WAIT;
+
 use crate::stream::{Next, Promise, Queries, Received, Service, Session};
 
 #[derive(Clone)]
@@ -15,7 +17,7 @@ pub(crate) struct Commands {
 impl Default for Commands {
     fn default() -> Self {
         Self {
-            idle: Duration::from_secs(30),
+            idle: 2 * WAIT,
             cuts: Arc::default(),
             promises: Arc::default(),
         }

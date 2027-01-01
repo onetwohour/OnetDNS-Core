@@ -204,7 +204,7 @@ fn wire_answers_are_timed_from_the_datagram_arrival() {
             WireDisposition::Respond
         );
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + onetdns_core::test_time::WAIT;
         let latest = loop {
             let recent = stats.recent(8);
             if recent.len() >= 2 || Instant::now() >= deadline {
@@ -966,7 +966,7 @@ fn refuses_alike_on_both_paths(server: &NativeServer, stats: &onetdns_control::S
             );
 
             logged += 2;
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + onetdns_core::test_time::WAIT;
             let recent = loop {
                 if stats.recent(64).len() >= logged || Instant::now() >= deadline {
                     break stats.recent(2);

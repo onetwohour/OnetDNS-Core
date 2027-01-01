@@ -1,6 +1,8 @@
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use onetdns_core::test_time::WAIT;
+
 use super::*;
 use crate::stream::Listener;
 use crate::testing::{error_count, loopback_client, LOOPBACK};
@@ -40,7 +42,7 @@ fn what_has_come_is_taken_without_waiting() {
         client.send_to(datagram, to).unwrap();
     }
     for sent in sent.chunks(BATCH) {
-        assert!(onetdns_core::poll::readable(&*outlet.socket, Duration::from_secs(5)).unwrap());
+        assert!(onetdns_core::poll::readable(&*outlet.socket, WAIT).unwrap());
         incoming
             .receive(&outlet.socket, &mut buffer, LONGEST)
             .unwrap();
@@ -66,7 +68,7 @@ fn a_client_is_known_by_its_whole_address_in_every_batch() {
         #[cfg(windows)]
         socket.set_nonblocking(true).unwrap();
         client.send_to(b"a", socket.local_addr().unwrap()).unwrap();
-        assert!(onetdns_core::poll::readable(&socket, Duration::from_secs(5)).unwrap());
+        assert!(onetdns_core::poll::readable(&socket, WAIT).unwrap());
         incoming.receive(&socket, &mut buffer, LONGEST).unwrap();
         assert_eq!(incoming.taken, [(0..1, client.local_addr().unwrap())]);
     }
@@ -80,7 +82,7 @@ fn a_batch_goes_into_the_buffer_it_is_given() {
     let mut incoming = Incoming::default();
     for (number, buffer) in (1..).zip(&mut buffers) {
         client.send_to(&[number], to).unwrap();
-        assert!(onetdns_core::poll::readable(&*outlet.socket, Duration::from_secs(5)).unwrap());
+        assert!(onetdns_core::poll::readable(&*outlet.socket, WAIT).unwrap());
         incoming.receive(&outlet.socket, buffer, LONGEST).unwrap();
         assert_eq!((incoming.taken.len(), buffer[0]), (1, number));
     }
@@ -106,7 +108,7 @@ fn an_error_of_the_socket_is_not_taken_for_nothing_to_read() {
     assert_eq!(set, 0);
     let nobody = loopback_client().local_addr().unwrap();
     outlet.socket.send_to(b"", nobody).unwrap();
-    assert!(onetdns_core::poll::readable(&*outlet.socket, Duration::from_secs(5)).unwrap());
+    assert!(onetdns_core::poll::readable(&*outlet.socket, WAIT).unwrap());
     let mut buffer = vec![0; BATCH * LONGEST];
     let read = Incoming::default().receive(&outlet.socket, &mut buffer, LONGEST);
     assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionRefused);

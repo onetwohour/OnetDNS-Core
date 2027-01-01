@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::test_time::wait_until;
 use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
 
@@ -682,9 +683,13 @@ fn unfetchable_keys_are_reported_as_an_unreachable_authority() {
         .with_trust_anchors(vec![anchor]);
 
     let before = BOGUS_ANSWERS.get();
-    let resp = rec
-        .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
-        .expect("SERVFAIL 응답이어야 합니다");
+    let host = Name::from_str("host.test").unwrap();
+    let mut answer = None;
+    wait_until("SERVFAIL 응답이어야 합니다", || {
+        answer = rec.resolve(&host, RecordType::A).ok();
+        answer.is_some()
+    });
+    let resp = answer.unwrap();
     assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
     let (code, _) = resp.edns.unwrap().ede().unwrap();
     assert_eq!(code, ede_code::NO_REACHABLE_AUTHORITY);

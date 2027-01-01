@@ -52,6 +52,7 @@ fn tls_upstream(
             let Ok(mut stream) = stream else {
                 continue;
             };
+            stream.set_nodelay(true).unwrap();
             accepted.fetch_add(1, Ordering::Relaxed);
             let (config, serve, done) = (config.clone(), serve.clone(), done.clone());
             let resumptions = resumptions.clone();

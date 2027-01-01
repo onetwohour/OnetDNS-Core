@@ -1,11 +1,12 @@
 use super::*;
 
 use onetdns_core::test_sockets::{answer_for, udp_server};
+use onetdns_core::test_time::WAIT;
 use onetdns_proto::Name;
 use onetdns_resolver::answer::error_resp;
 use onetdns_resolver::backend::Base;
 use onetdns_resolver::outcome::{ResolveFailure, ResolveOutcome};
-use onetdns_resolver::testing::local_recursor;
+use onetdns_resolver::testing::local_recursor_within;
 
 use crate::observe::failure_diagnosis;
 
@@ -210,10 +211,7 @@ fn ede_passthrough_from_upstream() {
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
-        Base::from(Forwarder::new(
-            vec![mock_upstream_ede()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(mock_upstream_ede()),
         60,
     );
 
@@ -231,9 +229,9 @@ fn ede_passthrough_from_upstream() {
 fn resolver_failure_carries_diagnostic_ede() {
     use onetdns_proto::ede_code;
 
-    let recursing = |answer: fn(&Message) -> Option<Message>| {
+    let recursing = |limit, answer: fn(&Message) -> Option<Message>| {
         let root = udp_server(([127, 0, 0, 1], 0), answer);
-        let recursor = local_recursor(root, Duration::from_millis(500));
+        let recursor = local_recursor_within(root, limit);
         Base::Recurse(recursion(recursor, None))
     };
     let endless = |request: &Message| {
@@ -248,9 +246,15 @@ fn resolver_failure_carries_diagnostic_ede() {
     let unowned = |request: &Message| Some(error_resp(request, ResponseCode::NXDomain));
     let no_upstream = Forwarder::new(vec![], Duration::from_secs(1));
     for (backend, code) in [
-        (recursing(unowned), Some(ede_code::NO_REACHABLE_AUTHORITY)),
-        (recursing(|_| None), Some(ede_code::NETWORK_ERROR)),
-        (recursing(endless), Some(ede_code::OTHER)),
+        (
+            recursing(WAIT, unowned),
+            Some(ede_code::NO_REACHABLE_AUTHORITY),
+        ),
+        (
+            recursing(Duration::from_millis(500), |_| None),
+            Some(ede_code::NETWORK_ERROR),
+        ),
+        (recursing(WAIT, endless), Some(ede_code::OTHER)),
         (
             Base::from(Arc::new(FailBackend)),
             Some(ede_code::NETWORK_ERROR),
@@ -454,10 +458,7 @@ fn dns64_synthesizes_aaaa() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Base::from(Forwarder::new(
-            vec![dns64_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(dns64_upstream()),
         60,
     );
 
@@ -498,10 +499,7 @@ fn dns64_adds_to_a_real_address_only_when_told_and_with_one_ttl() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Base::from(Forwarder::new(
-            vec![dual_stack_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(dual_stack_upstream()),
         60,
     );
     let mut prefix = [0u8; 16];
@@ -533,10 +531,7 @@ fn dns64_does_not_mask_servfail() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Base::from(Forwarder::new(
-            vec![dns64_servfail_aaaa_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(dns64_servfail_aaaa_upstream()),
         60,
     );
 

@@ -48,7 +48,8 @@ pub(crate) fn install(config: Option<PathBuf>) -> BoxResult<String> {
 pub(crate) fn uninstall() -> BoxResult<String> {
     require_root("Removing")?;
     let path = Path::new(DEFINITION_PATH);
-    if !path.exists() {
+    let installed = path.try_exists();
+    if !installed.map_err(|error| format!("Could not look for {}: {error}", path.display()))? {
         return Err("The service is not installed".into());
     }
     unregister()?;

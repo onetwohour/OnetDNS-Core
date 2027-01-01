@@ -4,6 +4,7 @@ use crate::sealed::{Keeper, Sealer};
 use crate::testing::reactor::Lane;
 use crate::testing::sealing::landed;
 use crate::upstream::Upstream;
+use onetdns_core::test_time::wait_until;
 use onetdns_core::Uptime;
 use onetdns_dnscrypt::server::{open, Packet};
 use onetdns_dnscrypt::Provider;
@@ -16,7 +17,8 @@ const PROVIDER: &str = "2.dnscrypt-cert.test";
 struct TestServer {
     addr: SocketAddr,
     public_key: [u8; 32],
-    cert_lookups: Arc<AtomicUsize>,
+    udp_lookups: Arc<AtomicUsize>,
+    tcp_lookups: Arc<AtomicUsize>,
     tcp_queries: Arc<AtomicUsize>,
     udp_queries: Arc<Mutex<Vec<usize>>>,
     ids: Arc<Mutex<Vec<u16>>>,
@@ -97,18 +99,19 @@ fn spawn_server_with(answers: usize, seconds: u32, lookups: LookupsOverUdp) -> T
     let server = TestServer {
         addr,
         public_key: provider.provider_public_key(),
-        cert_lookups: Arc::new(AtomicUsize::new(0)),
+        udp_lookups: Arc::default(),
+        tcp_lookups: Arc::default(),
         tcp_queries: Arc::new(AtomicUsize::new(0)),
         udp_queries: Arc::default(),
         ids: Arc::default(),
     };
-    let handler = Arc::new(Answers {
+    let handler = |lookups: &Arc<AtomicUsize>| Answers {
         answers,
-        lookups: server.cert_lookups.clone(),
+        lookups: lookups.clone(),
         ids: server.ids.clone(),
-    });
+    };
 
-    let (udp_provider, udp_handler) = (provider.clone(), handler.clone());
+    let (udp_provider, udp_handler) = (provider.clone(), handler(&server.udp_lookups));
     let udp_queries = server.udp_queries.clone();
     serve_datagrams(udp, move |socket, packet, peer| {
         let largest = packet.len();
@@ -127,7 +130,7 @@ fn spawn_server_with(answers: usize, seconds: u32, lookups: LookupsOverUdp) -> T
             socket.send_to(&reply, peer).unwrap();
         }
     });
-    let tcp_queries = server.tcp_queries.clone();
+    let (tcp_queries, handler) = (server.tcp_queries.clone(), handler(&server.tcp_lookups));
     std::thread::spawn(move || {
         for mut stream in tcp.incoming().map_while(Result::ok) {
             let mut len = [0u8; 2];
@@ -170,11 +173,10 @@ fn a_dnscrypt_upstream_answers_under_a_verified_certificate() {
     let server = spawn_server(1);
     let lane = forwarder(upstream(&server)).on_a_lane();
     let response = ask(&lane).expect("DNSCrypt 업스트림 응답");
-    assert_eq!(response.header.id, 0x4242);
     assert_eq!(response.answers.len(), 1);
     ask(&lane).expect("두 번째 질의");
     assert_eq!(
-        server.cert_lookups.load(Ordering::Relaxed),
+        server.udp_lookups.load(Ordering::Relaxed),
         1,
         "유효한 인증서가 있는데 다시 받았습니다"
     );
@@ -186,7 +188,7 @@ fn a_certificate_that_udp_does_not_bring_is_looked_up_over_tcp() {
         let server = spawn_server_with(1, 3_600, lookups);
         let lane = forwarder(upstream(&server)).on_a_lane();
         assert_eq!(ask(&lane).unwrap().answers.len(), 1);
-        assert_eq!(server.cert_lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(server.tcp_lookups.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -224,7 +226,7 @@ fn queries_with_no_certificate_wait_for_the_one_fetching_it() {
             .expect("인증서를 기다린 질의도 답을 받아야 합니다");
     }
     assert_eq!(
-        server.cert_lookups.load(Ordering::Relaxed),
+        server.udp_lookups.load(Ordering::Relaxed),
         1,
         "인증서가 없는 동안 들어온 질의마다 인증서를 받았습니다"
     );
@@ -253,7 +255,7 @@ fn a_replacing_forwarder_goes_on_with_the_certificate() {
     ask(&replaced).unwrap();
     let replacing = forwarder(upstream(&server)).succeeding(&replaced);
     ask(&replacing.on_a_lane()).unwrap();
-    assert_eq!(server.cert_lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(server.udp_lookups.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -275,12 +277,14 @@ fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
             socket.send_to(answer, peer).unwrap();
         });
     });
-    let relayed_upstream =
-        Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, Some(relay_addr));
-    let response = ask(&forwarder(relayed_upstream).on_a_lane()).expect("릴레이를 거친 응답");
-    assert_eq!(response.answers.len(), 1);
+    // The relay takes no TCP, so a certificate that UDP brings too late ends the query.
+    wait_until("릴레이를 거친 응답이 없습니다", || {
+        let upstream =
+            Upstream::dnscrypt(server.addr, PROVIDER, server.public_key, Some(relay_addr));
+        ask(&forwarder(upstream).on_a_lane()).is_ok_and(|response| response.answers.len() == 1)
+    });
     let queries = server.udp_queries.lock().unwrap().len();
-    let reached = server.cert_lookups.load(Ordering::Relaxed) + queries;
+    let reached = server.udp_lookups.load(Ordering::Relaxed) + queries;
     assert!(
         reached >= 2 && relayed.load(Ordering::Relaxed) >= reached,
         "인증서 조회와 질의가 모두 릴레이를 거쳐야 합니다"

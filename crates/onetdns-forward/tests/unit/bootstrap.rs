@@ -1,6 +1,7 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+use onetdns_core::test_time::wait_until;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 #[test]
@@ -94,9 +95,10 @@ fn bootstrap_rejects_conflicting_alias_data() {
     );
 }
 
-fn alias_server(per: usize, end: usize) -> SocketAddr {
+fn alias_server(per: usize, end: usize, delay: Duration) -> SocketAddr {
     let link = |index: usize| Name::from_str(&format!("n{index}.example")).unwrap();
     onetdns_core::test_sockets::udp_server(([127, 0, 0, 1], 0), move |request| {
+        std::thread::sleep(delay);
         let question = request.asked();
         let name = question.name.to_ascii_lower();
         let start: usize = name[1..name.find('.').unwrap()].parse().unwrap();
@@ -122,7 +124,7 @@ fn the_alias_limit_covers_the_chain_across_responses() {
     let resolve = |end| {
         resolve_via(
             "n0.example",
-            &[alias_server(3, end)],
+            &[alias_server(3, end, Duration::ZERO)],
             Duration::from_secs(5),
         )
     };
@@ -163,15 +165,30 @@ fn an_answer_with_another_id_is_not_taken() {
 }
 
 #[test]
-fn bootstrap_timeout_is_an_overall_deadline() {
-    let started = Instant::now();
-    assert!(resolve_via_bootstrap(
-        "resolver.example",
-        &["192.0.2.1".parse().unwrap()],
-        Duration::ZERO,
-    )
-    .is_none());
-    assert!(started.elapsed() < Duration::from_millis(100));
+fn a_lookup_with_no_time_asks_no_server() {
+    let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let servers = [server.local_addr().unwrap()];
+    assert_eq!(
+        resolve_via("resolver.example", &servers, Duration::ZERO),
+        None
+    );
+    server.set_nonblocking(true).unwrap();
+    assert!(
+        server.recv(&mut [0; 512]).is_err(),
+        "시간이 없는데 물었습니다"
+    );
+}
+
+#[test]
+fn one_time_limit_covers_a_whole_alias_chain() {
+    let mut limit = Duration::from_millis(50);
+    wait_until("별칭마다 시간을 새로 줬습니다", || {
+        limit *= 2;
+        let server = alias_server(1, MAX_ALIASES, limit / 4);
+        let started = Instant::now();
+        let found = resolve_via("n0.example", &[server], limit);
+        found.is_none() && started.elapsed() < 2 * limit
+    });
 }
 
 #[test]

@@ -1,8 +1,9 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{Poller, Ready};
 use onetdns_core::test_sockets::deadline_accept;
+use onetdns_core::test_time::WAIT;
 
 use crate::secondary::axfr::axfr_fetch_prepared;
 use crate::secondary::receive::{Ended, Transfers};
@@ -52,6 +53,7 @@ pub(super) struct Receiving {
     pub(super) transfers: Transfers,
     poller: Poller,
     pub(super) ready: Vec<Ready>,
+    pub(super) now: Instant,
 }
 
 impl Receiving {
@@ -60,6 +62,7 @@ impl Receiving {
             transfers: Transfers::new(silence),
             poller: Poller::new().unwrap(),
             ready: Vec::new(),
+            now: Instant::now(),
         }
     }
 
@@ -69,7 +72,14 @@ impl Receiving {
         current: Option<onetdns_authority::Zone>,
     ) -> Result<(), String> {
         self.transfers
-            .start(&self.poller, job, Some(1), current, &Default::default())
+            .start(
+                &self.poller,
+                job,
+                Some(1),
+                current,
+                &Default::default(),
+                self.now,
+            )
             .map_err(|failed| failed.1)
     }
 
@@ -77,20 +87,16 @@ impl Receiving {
         self.poller
             .wait(&mut self.ready, Some(Duration::from_millis(2)))
             .unwrap();
-        self.transfers
-            .poll(&self.poller, &self.ready, std::time::Instant::now())
+        self.transfers.poll(&self.poller, &self.ready, self.now)
     }
 
     pub(super) fn next(&mut self) -> Ended {
-        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + WAIT;
         loop {
             if let Some(ended) = self.poll().pop() {
                 return ended;
             }
-            assert!(
-                std::time::Instant::now() < limit,
-                "전송이 끝나지 않았습니다"
-            );
+            assert!(Instant::now() < limit, "전송이 끝나지 않았습니다");
         }
     }
 }
@@ -229,7 +235,7 @@ pub(super) fn answer_soa(
 pub(super) fn soa_test_server(
     count: usize,
     delay: Duration,
-    observed: Option<std::sync::mpsc::Sender<std::time::Instant>>,
+    observed: Option<std::sync::mpsc::Sender<()>>,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
@@ -237,7 +243,7 @@ pub(super) fn soa_test_server(
         for _ in 0..count {
             let (query, peer) = soa_query(&socket);
             if let Some(observed) = &observed {
-                observed.send(std::time::Instant::now()).unwrap();
+                observed.send(()).unwrap();
             }
             if !delay.is_zero() {
                 std::thread::sleep(delay);

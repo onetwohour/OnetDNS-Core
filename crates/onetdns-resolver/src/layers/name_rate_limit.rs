@@ -2,6 +2,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use onetdns_core::Uptime;
 use onetdns_proto::{Message, Name, ResponseCode};
 use onetdns_security::bucket::limiter_bytes;
 
@@ -38,9 +39,9 @@ impl NameRateLimitLayer {
         }
     }
 
-    pub(crate) fn refusal(&self, req: &Message) -> Option<Message> {
+    pub(crate) fn refusal(&self, req: &Message, now: Uptime) -> Option<Message> {
         let q = req.question.as_ref()?;
-        if self.allow_in(&q.name, this_second()) {
+        if self.allow_in(&q.name, second_of(now)) {
             return None;
         }
         let mut refusal = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
@@ -48,9 +49,9 @@ impl NameRateLimitLayer {
         Some(refusal)
     }
 
-    pub(crate) fn refund(&self, req: &Message) {
+    pub(crate) fn refund(&self, req: &Message, now: Uptime) {
         if let Some(q) = req.question.as_ref() {
-            let second = this_second();
+            let second = second_of(now);
             for counter in self.counters_of(&q.name) {
                 let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     (count >> 32 == second && count as u32 > 0).then(|| count - 1)
@@ -104,8 +105,8 @@ impl NameRateLimitLayer {
     }
 }
 
-fn this_second() -> u64 {
-    onetdns_core::unix_now() & u64::from(u32::MAX)
+fn second_of(now: Uptime) -> u64 {
+    now.since_boot().as_secs() & u64::from(u32::MAX)
 }
 
 #[cfg(test)]

@@ -104,10 +104,14 @@ impl NativeCache {
     }
 
     fn lose(&self, request: &Message) {
+        self.lose_at(request, Uptime::now());
+    }
+
+    fn lose_at(&self, request: &Message, now: Uptime) {
         let key = RequestKey::from_request(request).unwrap();
+        let key = self.hashed(key.as_slice());
         let lost = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
-        let asked = Asked::now(self.hashed(key.as_slice()), request);
-        self.fail(self.epoch(), asked, &lost);
+        self.fail(self.epoch(), Asked { key, request, now }, &lost);
     }
 
     fn end_failure(&self, request: &Message) {
@@ -393,11 +397,16 @@ fn failures_are_remembered_for_as_many_questions_as_answers() {
             Message::query(1, name, RecordType::A)
         })
         .collect();
+    let now = Uptime::now();
     for request in &requests {
-        cache.lose(request);
+        cache.lose_at(request, now);
     }
-    let answered = |request: &&Message| cache.get(request).is_some();
-    let remembered = requests.iter().filter(answered).count();
+    let remembered = requests.iter().filter(|request| {
+        let key = RequestKey::from_request(request).unwrap();
+        let key = cache.hashed(key.as_slice());
+        cache.look(Asked { key, request, now }).is_some()
+    });
+    let remembered = remembered.count();
     assert_eq!(
         remembered,
         requests.len(),

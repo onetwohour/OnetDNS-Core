@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::MutexExt;
 
 use crate::cache::redis::{RedisClient, SHARED_KEY_PREFIX};
@@ -223,6 +223,7 @@ fn read_command<S: Read>(stream: &mut S) -> Option<Vec<Vec<u8>>> {
 
 impl RedisClient {
     pub fn wait_until_connected(&self) {
+        self.set_patience(WAIT);
         wait_until("공유 캐시에 연결하지 못했습니다", || {
             !self.shared.state.lock_recover().idle.is_empty()
         });
@@ -238,8 +239,11 @@ impl RedisClient {
         self.shared.patience()
     }
 
-    pub fn forget_resolving_time(&self) {
-        self.shared.mean_resolve_nanos.store(0, Ordering::Relaxed);
+    pub fn set_patience(&self, patience: Duration) {
+        let nanos = patience.as_nanos() as u64;
+        self.shared
+            .mean_resolve_nanos
+            .store(nanos, Ordering::Relaxed);
     }
 
     pub fn failing(&self) -> bool {

@@ -1,17 +1,14 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_time::wait_until;
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn finished(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while OPEN.lock_recover().iter().any(|(open, _)| open == path) {
-        assert!(
-            Instant::now() < deadline,
-            "dnstap 기록 스레드가 끝나지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    wait_until(
+        "dnstap 기록 스레드가 끝나지 않았습니다",
+        || !OPEN.lock_recover().iter().any(|(open, _)| open == path),
+    );
 }
 
 fn encode_message(
@@ -62,18 +59,16 @@ fn a_stalled_reader_does_not_hold_up_queries() {
         }
         let _ = done_tx.send(());
     });
-    let stalled = done_rx.recv_timeout(Duration::from_secs(5));
+    let stalled = done_rx.recv_timeout(onetdns_core::test_time::WAIT);
     let drained = std::thread::spawn(move || io::copy(&mut reader, &mut io::sink()));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while budget.used() > 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let used = budget.used();
+    wait_until(
+        "파일에 쓴 프레임이 몫을 돌려주지 않았습니다",
+        || budget.used() == 0,
+    );
     drop(kept);
     finished(&path);
     drained.join().unwrap().unwrap();
     stalled.expect("읽지 않는 수집기가 질의를 붙잡았습니다");
-    assert_eq!(used, 0, "파일에 쓴 프레임이 몫을 돌려주지 않았습니다");
 }
 
 #[test]
@@ -359,24 +354,18 @@ fn a_frame_wakes_the_sleeping_writer() {
     let path = dir.join("dnstap_wake.fstrm");
     let writer = DnstapWriter::create(&path, "a").unwrap();
     let started = std::fs::metadata(&path).unwrap().len();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !writer.stream.queue.idle.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "기록 스레드가 잠들지 않았습니다");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("기록 스레드가 잠들지 않았습니다", || {
+        writer.stream.queue.idle.load(Ordering::SeqCst)
+    });
     writer.log_client_response(
         "192.0.2.1:1234".parse().unwrap(),
         DnstapProtocol::Udp,
         SystemTime::UNIX_EPOCH,
         b"\x00\x01response",
     );
-    while std::fs::metadata(&path).unwrap().len() == started {
-        assert!(
-            Instant::now() < deadline,
-            "잠든 기록 스레드가 깨지 않았습니다"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until("잠든 기록 스레드가 깨지 않았습니다", || {
+        std::fs::metadata(&path).unwrap().len() > started
+    });
     drop(writer);
     finished(&path);
 }

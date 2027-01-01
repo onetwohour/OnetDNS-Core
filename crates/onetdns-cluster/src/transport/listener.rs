@@ -108,7 +108,8 @@ impl Slot {
             if !replay.lock_recover().accept(frame.from, frame.nonce) {
                 return log_replay(frame.from);
             }
-            if shared.contacts.record(frame.from, frame.version) {
+            let now = Instant::now();
+            if shared.contacts.record(frame.from, frame.version, now) {
                 log_version(frame.from, frame.version, shared.version);
             }
             if frame.version != shared.version {

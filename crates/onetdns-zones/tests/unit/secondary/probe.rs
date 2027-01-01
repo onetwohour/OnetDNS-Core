@@ -2,6 +2,8 @@ use super::*;
 
 use std::sync::Arc;
 
+use onetdns_core::test_time::WAIT;
+
 use crate::secondary::testing::{answer_soa, soa_query, soa_test_server, zone_entry};
 
 impl SecondarySoaProber {
@@ -34,28 +36,25 @@ fn probe_soa_serial(
         ..zone_entry(origin, address)
     };
     let keys: crate::tsig::TsigKeys = key.into_iter().collect();
-    let mut prober =
-        SecondarySoaProber::new(std::slice::from_ref(&entry), Duration::from_secs(1)).unwrap();
+    let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry), WAIT).unwrap();
     prober.start(SecondaryRefreshJob::new(Arc::new(entry), true));
-    next_result(&mut prober, &keys, 1).result
+    next_result(&mut prober, &keys, 1, Instant::now()).result
 }
 
 fn next_result(
     prober: &mut SecondarySoaProber,
     keys: &crate::tsig::TsigKeys,
     zones: usize,
+    now: Instant,
 ) -> SecondarySoaProbeResult {
-    let limit = std::time::Instant::now() + Duration::from_secs(3);
+    let limit = Instant::now() + WAIT;
     loop {
-        let mut finished = prober.poll(keys, |_| zones);
+        let mut finished = prober.poll(keys, now, |_| zones);
         if !finished.is_empty() {
             assert_eq!(finished.len(), 1, "질의가 한 번에 하나씩 끝나야 합니다");
             return finished.remove(0);
         }
-        assert!(
-            std::time::Instant::now() < limit,
-            "시리얼 확인이 끝나지 않았습니다"
-        );
+        assert!(Instant::now() < limit, "시리얼 확인이 끝나지 않았습니다");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -71,22 +70,17 @@ fn job(origin: &str, primary: std::net::SocketAddr, notified: bool) -> Secondary
 #[test]
 fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    silent
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    silent.set_read_timeout(Some(WAIT)).unwrap();
     let quiet = silent.local_addr().unwrap();
     let (answering, server) = soa_test_server(1, Duration::ZERO, None);
-    let mut prober = SecondarySoaProber::new(
-        &[zone_entry("first.test", quiet)],
-        Duration::from_millis(300),
-    )
-    .unwrap();
+    let (now, timeout) = (Instant::now(), INITIAL_TIMEOUT / 2);
+    let mut prober = SecondarySoaProber::new(&[zone_entry("first.test", quiet)], timeout).unwrap();
     prober.start(job("first.test", quiet, false));
     prober.start(job("second.test", quiet, false));
     prober.start(job("notified.test", quiet, true));
     prober.start(job("elsewhere.test", answering, false));
 
-    let answered = next_result(&mut prober, &Default::default(), 4);
+    let answered = next_result(&mut prober, &Default::default(), 4, now);
     assert_eq!(
         (answered.job.entry.name.to_ascii_lower(), answered.result),
         ("elsewhere.test".to_string(), Ok(Some(1))),
@@ -104,7 +98,7 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
         "첫 답이 오기 전에는 프라이머리마다 하나씩만 보냅니다"
     );
 
-    let timed_out = next_result(&mut prober, &Default::default(), 4);
+    let timed_out = next_result(&mut prober, &Default::default(), 4, now + timeout);
     assert_eq!(timed_out.job.entry.name.to_ascii_lower(), "notified.test");
     assert!(timed_out.result.is_err());
     assert_eq!(
@@ -119,21 +113,10 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
     );
 }
 
-fn poll_when_due(prober: &mut SecondarySoaProber, until: Instant) -> Vec<SecondarySoaProbeResult> {
-    let due = prober
-        .wake_at()
-        .expect("질의가 나가 있어야 합니다")
-        .min(until);
-    std::thread::sleep(due.saturating_duration_since(Instant::now()));
-    prober.poll(&Default::default(), |_| 2)
-}
-
 #[test]
 fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    silent
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    silent.set_read_timeout(Some(WAIT)).unwrap();
     let quiet = silent.local_addr().unwrap();
     let mut prober =
         SecondarySoaProber::new(&[zone_entry("lost.test", quiet)], Duration::from_secs(60))
@@ -141,16 +124,24 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
     prober.start(job("lost.test", quiet, false));
     prober.start(job("next.test", quiet, false));
     let sent = Instant::now();
-    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    let poll = |prober: &mut SecondarySoaProber, now| {
+        let asked = prober.poll(&Default::default(), now, |_| 2);
+        assert!(asked.is_empty());
+    };
+    poll(&mut prober, sent);
     let mut wire = [0u8; 512];
     let (length, _) = silent.recv_from(&mut wire).unwrap();
     let first = wire[..length].to_vec();
 
-    assert!(poll_when_due(&mut prober, sent + Duration::from_secs(3)).is_empty());
-    assert!(
-        sent.elapsed() >= INITIAL_TIMEOUT,
+    let due = sent + INITIAL_TIMEOUT;
+    poll(&mut prober, due - Duration::from_nanos(1));
+    let window = &prober.queries.primaries[&quiet].window;
+    assert_eq!(
+        window.limit(),
+        None,
         "처음 재전송 시간이 지나기 전에 다시 보냈습니다"
     );
+    poll(&mut prober, due);
     let resent = prober
         .queries
         .pending
@@ -161,7 +152,7 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
             prober.queries.primaries[&quiet]
                 .window
                 .timeout(INITIAL_TIMEOUT),
-            resent.is_some_and(|probe| probe.resent && probe.sent >= sent + INITIAL_TIMEOUT),
+            resent.is_some_and(|probe| probe.resent && probe.sent == due),
         ),
         (INITIAL_TIMEOUT * 2, true),
         "재전송 시간을 답 없이 다 기다린 질의는 그 시간을 두 배로 늘리고, 다시 보낸 때부터 다시 기다려야 합니다"
@@ -186,7 +177,8 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
 
     let lost = onetdns_proto::Message::parse(&first).unwrap();
     answer_soa(&silent, lost, peer);
-    let answered = next_result(&mut prober, &Default::default(), 2);
+    let round_trip = Duration::from_millis(10);
+    let answered = next_result(&mut prober, &Default::default(), 2, due + round_trip);
     let window = &prober.queries.primaries[&quiet].window;
     assert_eq!(
         (
@@ -199,14 +191,12 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
     );
     answer_soa(&silent, next, peer);
     assert_eq!(
-        next_result(&mut prober, &Default::default(), 2).result,
+        next_result(&mut prober, &Default::default(), 2, due + round_trip).result,
         Ok(Some(1))
     );
-    assert!(
-        prober.queries.primaries[&quiet]
-            .window
-            .round_trip()
-            .is_some(),
+    assert_eq!(
+        prober.queries.primaries[&quiet].window.round_trip(),
+        Some(round_trip),
         "한 번 보낸 질의의 답은 응답 시간을 재야 합니다"
     );
 }
@@ -215,15 +205,12 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
 fn a_query_failing_before_its_first_resend_still_shrinks_the_window() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let quiet = silent.local_addr().unwrap();
-    let mut prober =
-        SecondarySoaProber::new(&[zone_entry("gone.test", quiet)], INITIAL_TIMEOUT / 5).unwrap();
+    let (now, timeout) = (Instant::now(), INITIAL_TIMEOUT / 5);
+    let mut prober = SecondarySoaProber::new(&[zone_entry("gone.test", quiet)], timeout).unwrap();
     prober.start(job("gone.test", quiet, false));
-    let until = Instant::now() + INITIAL_TIMEOUT;
-    let mut finished = prober.poll(&Default::default(), |_| 1);
-    while finished.is_empty() && Instant::now() < until {
-        finished = poll_when_due(&mut prober, until);
-    }
-    assert_eq!(finished.len(), 1, "마감 시각에 실패로 끝나야 합니다");
+    let finished =
+        [now, now + timeout].map(|now| prober.poll(&Default::default(), now, |_| 1).len());
+    assert_eq!(finished, [0, 1], "마감 시각에 실패로 끝나야 합니다");
     assert_eq!(
         prober.queries.primaries[&quiet].window.limit(),
         Some(1),
@@ -231,27 +218,23 @@ fn a_query_failing_before_its_first_resend_still_shrinks_the_window() {
     );
 }
 
-/// At 0, 1 and 3 s within a 4 s deadline.
 #[test]
 fn an_unanswered_query_is_resent_on_a_doubling_timeout_until_its_deadline() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    silent
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    silent.set_read_timeout(Some(WAIT)).unwrap();
     let quiet = silent.local_addr().unwrap();
     let deadline = INITIAL_TIMEOUT * 4;
     let mut prober = SecondarySoaProber::new(&[zone_entry("gone.test", quiet)], deadline).unwrap();
     prober.start(job("gone.test", quiet, false));
     let sent = Instant::now();
-    let mut finished = prober.poll(&Default::default(), |_| 1);
-    let limit = sent + Duration::from_secs(6);
-    while finished.is_empty() && Instant::now() < limit {
-        finished = poll_when_due(&mut prober, limit);
+    let mut polled = vec![Duration::ZERO];
+    let mut finished = prober.poll(&Default::default(), sent, |_| 1);
+    while finished.is_empty() && polled.len() < 10 {
+        let due = prober.wake_at(sent).unwrap();
+        polled.push(due - sent);
+        finished = prober.poll(&Default::default(), due, |_| 1);
     }
-    assert!(
-        sent.elapsed() >= deadline,
-        "마감 시각 전에 실패로 끝났습니다"
-    );
+    assert_eq!(polled, [0, 1, 3, 4].map(|times| INITIAL_TIMEOUT * times));
     assert_eq!(
         finished
             .into_iter()
@@ -272,9 +255,7 @@ fn an_unanswered_query_is_resent_on_a_doubling_timeout_until_its_deadline() {
 #[test]
 fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    silent
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    silent.set_read_timeout(Some(WAIT)).unwrap();
     let quiet = silent.local_addr().unwrap();
     let unsigned = XferEntry {
         tsig_key: Some("missing.key".into()),
@@ -291,7 +272,7 @@ fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
     ));
 
     let mut failed: Vec<_> = prober
-        .poll(&Default::default(), |_| 2)
+        .poll(&Default::default(), Instant::now(), |_| 2)
         .into_iter()
         .map(|probe| (probe.job.entry.name.to_ascii_lower(), probe.result.is_err()))
         .collect();
@@ -317,12 +298,14 @@ fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
 #[test]
 fn each_answer_opens_the_window_by_one() {
     let (primary, server) = soa_test_server(5, Duration::ZERO, None);
-    let mut prober =
-        SecondarySoaProber::new(&[zone_entry("z0.test", primary)], Duration::from_secs(3)).unwrap();
+    let mut prober = SecondarySoaProber::new(&[zone_entry("z0.test", primary)], WAIT).unwrap();
     for index in 0..5 {
         prober.start(job(&format!("z{index}.test"), primary, false));
     }
-    let first = next_result(&mut prober, &Default::default(), usize::MAX);
+    let sent = Instant::now();
+    assert!(prober.poll(&Default::default(), sent, |_| 5).is_empty());
+    let answered = sent + Duration::from_millis(1);
+    let first = next_result(&mut prober, &Default::default(), usize::MAX, answered);
     assert_eq!(first.result, Ok(Some(1)));
     assert_eq!(
         prober.queries.pending.len(),
@@ -330,18 +313,15 @@ fn each_answer_opens_the_window_by_one() {
         "창이 모든 영역을 담을 만큼 커도, 첫 답 뒤에는 그 자리와 하나를 더해 둘만 보냅니다"
     );
     let mut rest = Vec::new();
-    let limit = std::time::Instant::now() + Duration::from_secs(3);
+    let limit = Instant::now() + WAIT;
     while rest.len() < 4 {
-        assert!(
-            std::time::Instant::now() < limit,
-            "시리얼 확인이 끝나지 않았습니다"
-        );
-        rest.extend(prober.poll(&Default::default(), |_| usize::MAX));
+        assert!(Instant::now() < limit, "시리얼 확인이 끝나지 않았습니다");
+        rest.extend(prober.poll(&Default::default(), answered, |_| usize::MAX));
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(rest.iter().all(|probe| probe.result == Ok(Some(1))));
     assert_eq!(
-        prober.wake_at(),
+        prober.wake_at(answered),
         None,
         "답을 받은 질의는 마감 시각 목록에서도 빠져야 합니다"
     );
@@ -349,18 +329,30 @@ fn each_answer_opens_the_window_by_one() {
 }
 
 #[test]
+fn the_rest_wait_while_the_only_query_a_primary_has_room_for_is_unanswered() {
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let mut prober = SecondarySoaProber::new(&[zone_entry("a.test", quiet)], WAIT).unwrap();
+    let now = Instant::now();
+    for zone in ["a.test", "b.test"] {
+        prober.start(job(zone, quiet, false));
+        assert!(prober.poll(&Default::default(), now, |_| 2).is_empty());
+        assert_eq!(prober.queries.pending.len(), 1);
+    }
+}
+
+#[test]
 fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    silent
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    silent.set_read_timeout(Some(WAIT)).unwrap();
     let quiet = silent.local_addr().unwrap();
     let mut prober =
         SecondarySoaProber::new(&[zone_entry("asked.test", quiet)], Duration::from_secs(60))
             .unwrap();
     prober.start(job("asked.test", quiet, false));
     prober.start(job("waiting.test", quiet, false));
-    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    let now = Instant::now();
+    assert!(prober.poll(&Default::default(), now, |_| 2).is_empty());
     assert_eq!(asked(&silent), "asked.test");
 
     prober.retain(|_| false);
@@ -370,7 +362,7 @@ fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
         "빠진 영역은 질의와 대기열에서 모두 빠집니다"
     );
     prober.start(job("next.test", quiet, false));
-    assert!(prober.poll(&Default::default(), |_| 1).is_empty());
+    assert!(prober.poll(&Default::default(), now, |_| 1).is_empty());
     assert_eq!(
         asked(&silent),
         "next.test",
@@ -381,9 +373,7 @@ fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
 #[test]
 fn the_prober_asks_to_be_woken_only_for_work_it_has() {
     let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    silent
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    silent.set_read_timeout(Some(WAIT)).unwrap();
     let quiet = silent.local_addr().unwrap();
     let mut prober =
         SecondarySoaProber::new(&[zone_entry("a.test", quiet)], Duration::from_secs(60)).unwrap();
@@ -397,46 +387,46 @@ fn the_prober_asks_to_be_woken_only_for_work_it_has() {
         poller.wait(&mut ready, Some(wait)).unwrap();
         ready.iter().map(|ready| ready.tag).collect::<Vec<_>>()
     };
-    let soon = Duration::from_millis(50);
+    let (now, soon) = (Instant::now(), Duration::from_millis(50));
     assert_eq!(
-        (woken(&mut prober, soon), prober.wake_at()),
+        (woken(&mut prober, soon), prober.wake_at(now)),
         (vec![], None),
         "할 일이 없으면 지켜볼 소켓도 깨울 시각도 없어야 합니다"
     );
 
     prober.start(job("a.test", quiet, false));
     prober.start(job("b.test", quiet, false));
-    assert!(
-        prober.wake_at().is_some_and(|at| at <= Instant::now()),
+    assert_eq!(
+        prober.wake_at(now),
+        Some(now),
         "줄 선 영역이 있으면 바로 깨어나야 합니다"
     );
-    let sent = Instant::now();
-    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    assert!(prober.poll(&Default::default(), now, |_| 2).is_empty());
     assert_eq!(
-        woken(&mut prober, Duration::from_secs(5)),
+        woken(&mut prober, WAIT),
         [1],
         "질의가 나가 있으면 답이 올 소켓을 지켜봐야 합니다"
     );
-    assert!(
-        prober
-            .wake_at()
-            .is_some_and(|at| at >= sent + INITIAL_TIMEOUT && at < sent + Duration::from_secs(60)),
+    assert_eq!(
+        prober.wake_at(now),
+        Some(now + INITIAL_TIMEOUT),
         "보낸 뒤에는 답을 기다리다 다시 보낼 때 깨어나야 합니다"
     );
 
     prober.retain(|job| job.entry.name.to_ascii_lower() == "b.test");
-    assert!(
-        prober.wake_at().is_some_and(|at| at <= Instant::now()),
+    assert_eq!(
+        prober.wake_at(now),
+        Some(now),
         "빠진 질의가 비운 자리는 바로 깨어나서 써야 합니다"
     );
-    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    assert!(prober.poll(&Default::default(), now, |_| 2).is_empty());
     assert_eq!(asked(&silent), "a.test");
     assert_eq!(asked(&silent), "b.test");
 
     prober.retain(|_| false);
-    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    assert!(prober.poll(&Default::default(), now, |_| 2).is_empty());
     assert_eq!(
-        (woken(&mut prober, soon), prober.wake_at()),
+        (woken(&mut prober, soon), prober.wake_at(now)),
         (vec![], None),
         "질의가 모두 빠지면 다시 아무것도 기다리지 않아야 합니다"
     );
@@ -649,11 +639,10 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
         std::thread::sleep(Duration::from_millis(50));
     });
     let entry = zone_entry("probe.secondary.test", address);
-    let mut prober =
-        SecondarySoaProber::new(std::slice::from_ref(&entry), Duration::from_secs(1)).unwrap();
+    let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry), WAIT).unwrap();
     prober.start(SecondaryRefreshJob::new(Arc::new(entry), true));
     assert_eq!(
-        next_result(&mut prober, &Default::default(), 1).result,
+        next_result(&mut prober, &Default::default(), 1, Instant::now()).result,
         Ok(Some(42))
     );
     assert_eq!(prober.len(), 0);

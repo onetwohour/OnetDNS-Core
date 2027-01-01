@@ -8,16 +8,17 @@ use std::time::Duration;
 use onetdns_core::places::Pool;
 use onetdns_core::poll::Poller;
 use onetdns_core::test_sockets::{answer_for, udp_server};
+use onetdns_core::test_time::WAIT;
 use onetdns_core::workers::{Closures, Pool as WorkerPool};
 use onetdns_core::{BlockResponse, RateDecision, RateLimiter, SnapshotCell};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::wire::HEADER_LEN;
 use onetdns_proto::{DnsClass, Edns, Name, RData, Record, RecordType, ResponseCode};
-use onetdns_resolver::backend::Base;
+use onetdns_resolver::backend::{Base, Recursion};
 use onetdns_resolver::cache::testing::{address, keep, new_address, Upstream, OLD};
 use onetdns_resolver::cache::{CacheHandle, CacheLayer, StaleRules};
 use onetdns_resolver::chain::Chain;
-use onetdns_resolver::testing::{local_recursor, over, wait};
+use onetdns_resolver::testing::{local_recursor, local_recursor_within, over, wait};
 use onetdns_runtime::{Transport, SERVER_UDP_MAX};
 use onetdns_security::{CookieKeeper, IpAcl};
 
@@ -38,11 +39,13 @@ fn recursing_from(
     authority: SocketAddr,
     filter: Arc<SnapshotCell<BlockEngine>>,
 ) -> (Chain, CacheHandle) {
-    let recursor = local_recursor(authority, Duration::from_millis(500));
-    let base = Base::Recurse(recursion(recursor, Some(filter)));
+    cached(recursion(local_recursor(authority), Some(filter)))
+}
+
+fn cached(recursion: Arc<Recursion>) -> (Chain, CacheHandle) {
     let layer = CacheLayer::new(64, 1, 0, 86_400, 0, 86_400);
     let cache = layer.handle().clone();
-    (over(base, layer).into(), cache)
+    (over(Base::Recurse(recursion), layer).into(), cache)
 }
 
 fn no_rules() -> BlockEngine {
@@ -315,7 +318,7 @@ fn a_client_that_validates_for_itself_is_answered_unvalidated() {
         (true, false, true),
         (true, true, false),
     ] {
-        let recursor = local_recursor(authority, Duration::from_secs(2))
+        let recursor = local_recursor(authority)
             .with_trust_anchors(vec![anchor.clone()])
             .with_ignore_cd(ignore_cd);
         let server = server_over("", Base::Recurse(recursion(recursor, None)));
@@ -521,8 +524,15 @@ fn a_lane_gives_back_the_room_its_queries_took() {
     assert!(left(), "끝난 질의의 메모리를 돌려주지 않습니다");
 }
 
-fn parity_server(authority: SocketAddr, parity: Parity) -> NativeServer {
-    let server = parity_server_with(authority, parity);
+fn patience(name: &str) -> Duration {
+    match name {
+        "dead." => Duration::from_millis(500),
+        _ => WAIT,
+    }
+}
+
+fn parity_server(authority: SocketAddr, parity: Parity, timeout: Duration) -> NativeServer {
+    let server = parity_server_with(authority, parity, timeout);
     update_features(&server, |features| {
         features.cookies = CookiePolicy {
             keeper: Some(Arc::new(CookieKeeper::from_secret(&[5; 16]))),
@@ -580,9 +590,10 @@ fn a_lane_answers_what_a_blocking_caller_gets() {
             "refused.",
         ] {
             let request = with_options(q(name), &[(OPT_COOKIE, &[1; 8]), (OPT_NSID, &[])]);
-            let server = parity_server(authority, parity);
+            let [server, other] =
+                [(); 2].map(|()| parity_server(authority, parity, patience(name)));
             let blocking = blocking_answer(&server, &request);
-            let lane = lane_answer(&parity_server(authority, parity), &request);
+            let lane = lane_answer(&other, &request);
             if parity == Parity::Recurse && name == "alias2." {
                 assert_eq!(lane.answers.len(), 3, "2홉 추적의 답 누적이 어긋났다");
             }
@@ -617,7 +628,7 @@ fn a_lane_rewrites_names_like_a_blocking_caller() {
         let servers = [0, 1].map(|_| {
             let rules = "192.0.2.77 hosted.example\n||aliased.example^$dnsrewrite=alias2.";
             let filter = onetdns_filter::build_from_str(rules, "", BlockResponse::NxDomain);
-            let server = parity_server(authority, Parity::Forward);
+            let server = parity_server(authority, Parity::Forward, WAIT);
             server.safe_search.store(true, Ordering::Relaxed);
             server.filter.store(Arc::new(filter));
             update_features(&server, |features| {
@@ -644,7 +655,7 @@ fn a_lane_rewrites_names_like_a_blocking_caller() {
 }
 
 fn drain_recent(stats: &onetdns_control::Stats) -> Vec<onetdns_control::QueryEvent> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + WAIT;
     loop {
         let recent = stats.recent(8);
         if !recent.is_empty() || Instant::now() >= deadline {
@@ -662,12 +673,13 @@ fn a_lane_records_what_a_blocking_caller_does() {
         .flat_map(|parity| ["ok.", "alias.", "dead.", "servfail."].map(|qname| (parity, qname)))
     {
         let request = q(qname);
+        let recording = || parity_server_recording(authority, parity, patience(qname));
 
-        let (server, blocking_stats) = parity_server_recording(authority, parity);
+        let (server, blocking_stats) = recording();
         assert!(server.handle(&request, &ctx()).is_some());
         let blocking_events = drain_recent(&blocking_stats);
 
-        let (server, lane_stats) = parity_server_recording(authority, parity);
+        let (server, lane_stats) = recording();
         let poller = Poller::new().unwrap();
         let mut lane = TestLane::new(&server, &poller);
         assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
@@ -930,7 +942,10 @@ fn a_lane_counts_the_rule_of_each_query_it_answers_once() {
 
 #[test]
 fn a_resolution_out_of_time_is_remembered() {
-    let (server, cache) = lane_server(SILENT, no_rules());
+    let filter = shared_filter(SnapshotCell::from_pointee(no_rules()));
+    let recursor = local_recursor_within(SILENT, Duration::from_millis(500));
+    let (chain, cache) = cached(recursion(recursor, None));
+    let server = NativeServer::over(filter, chain, 60);
     let request = q("slow.");
     let answer = lane_answer(&server, &request);
     assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
@@ -964,7 +979,7 @@ fn a_lane_hit_puts_the_answer_back_on_the_wire_path_after_a_filter_reload() {
 fn a_replaced_chain_answers_its_queries_and_goes() {
     let (open, opened) = std::sync::mpsc::channel::<()>();
     let late = udp_server(([127, 0, 0, 1], 0), move |request| {
-        let _ = opened.recv_timeout(Duration::from_secs(5));
+        let _ = opened.recv_timeout(WAIT);
         parity_answer(request)
     });
     let (server, old_cache) = lane_server(late, no_rules());
@@ -1262,7 +1277,7 @@ fn a_lane_answers_nothing_when_the_alias_has_noresponse() {
 #[test]
 fn what_held_a_burst_of_queries_is_given_back_after_it() {
     const BURST: usize = 64;
-    let server = parity_server(SILENT, Parity::Forward);
+    let server = parity_server(SILENT, Parity::Forward, WAIT);
     let poller = Poller::new().unwrap();
     let mut lane = ServerLane {
         server: &server,

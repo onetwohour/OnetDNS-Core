@@ -1,4 +1,5 @@
-pub type BoxResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type BoxResult<T> = std::result::Result<T, BoxError>;
 
 pub trait Context<T> {
     fn with_context<C: std::fmt::Display, F: FnOnce() -> C>(self, f: F) -> BoxResult<T>;
@@ -13,10 +14,10 @@ impl<T, E: std::error::Error + Send + Sync + 'static> Context<T> for std::result
 #[macro_export]
 macro_rules! anyhow {
     ($fmt:literal $(, $arg:expr)* $(,)?) => {
-        ::std::boxed::Box::<dyn ::std::error::Error + Send + Sync>::from(format!($fmt $(, $arg)*))
+        $crate::error::BoxError::from(::std::format!($fmt $(, $arg)*))
     };
     ($e:expr) => {
-        ::std::boxed::Box::<dyn ::std::error::Error + Send + Sync>::from(format!("{}", $e))
+        $crate::error::BoxError::from(::std::format!("{}", $e))
     };
 }
 
@@ -26,3 +27,7 @@ macro_rules! bail {
         return ::std::result::Result::Err($crate::anyhow!($($t)*))
     };
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/error.rs"]
+mod tests;

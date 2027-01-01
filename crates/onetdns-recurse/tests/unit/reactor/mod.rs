@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::quota::EXCHANGE_HEAP;
+use onetdns_core::test_time::wait_until;
 use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::alias::{answers_question, MAX_ALIASES};
 use onetdns_proto::{RData, ResponseCode};
@@ -92,7 +93,7 @@ fn drive_until(
     r: &Recursor,
     over: impl Fn(&Reactor) -> bool,
 ) -> Vec<Completion> {
-    let give_up = Instant::now() + Duration::from_secs(10);
+    let give_up = Instant::now() + AMPLE;
     let mut ready = Vec::new();
     loop {
         let now = Instant::now();
@@ -106,7 +107,7 @@ fn drive_until(
         if over(reactor) {
             return std::mem::take(&mut reactor.done);
         }
-        assert!(now < give_up, "해석이 10초 안에 끝나지 않았습니다");
+        assert!(now < give_up, "해석이 끝나지 않았습니다");
         let wake = reactor.next_wake().map_or(give_up, |at| at.min(give_up));
         let left = wake.saturating_duration_since(now);
         reactor.udp.poller.wait(&mut ready, Some(left)).unwrap();
@@ -115,6 +116,24 @@ fn drive_until(
 
 fn drive(reactor: &mut Reactor, r: &Recursor) -> Vec<Completion> {
     drive_until(reactor, r, |reactor| !reactor.done.is_empty())
+}
+
+fn pass_to(reactor: &mut Reactor, r: &Recursor, at: Instant) {
+    while let Some(wake) = reactor.next_wake().filter(|&wake| wake <= at) {
+        reactor.advance(r, &[], wake);
+    }
+}
+
+fn answers_at(reactor: &mut Reactor, r: &Recursor, now: Instant, within: Duration) -> bool {
+    let mut ready = Vec::new();
+    while reactor.done.is_empty() {
+        reactor.udp.poller.wait(&mut ready, Some(within)).unwrap();
+        if ready.is_empty() {
+            return false;
+        }
+        reactor.advance(r, &ready, now);
+    }
+    true
 }
 
 fn live(reactor: &Reactor) -> usize {
@@ -263,28 +282,34 @@ fn the_next_server_is_asked_beside_a_slow_one_only_with_a_socket_left() {
     let _silent = onetdns_core::udp::bind(slow).unwrap();
     let good = spawn_authority("127.0.0.230", PORT, |req| a_answer(req, TARGET));
     let servers = vec![slow, good];
-    let timeout = Duration::from_secs(1);
-    let per_server = timeout / servers.len() as u32;
     for (tcp, sockets, beside) in [(true, 1, false), (true, 2, true), (false, 1, true)] {
+        let timeout = Duration::from_secs(1);
+        let per_server = timeout / servers.len() as u32;
         let recursor =
             recursor(servers.clone(), timeout).with_authority_tcp(Arc::new(AtomicBool::new(tcp)));
         recursor.record_rtt(slow.ip(), Duration::from_millis(1));
         let poller = Poller::new().unwrap();
         let mut reactor = Reactor::new(&poller);
         reactor.set_sockets(sockets);
-        let started = Instant::now();
+        let not_yet = Instant::now() + per_server - Duration::from_nanos(1);
         start(&mut reactor, &recursor, "example");
-        let done = drive(&mut reactor, &recursor);
-        let took = started.elapsed();
+        let given_up = Instant::now() + per_server;
+        pass_to(&mut reactor, &recursor, not_yet);
+        let within = if beside {
+            AMPLE
+        } else {
+            Duration::from_millis(50)
+        };
+        let answered = answers_at(&mut reactor, &recursor, not_yet, within);
+        assert_eq!(answered, beside, "TCP {tcp}, 소켓 몫 {sockets}");
+        if !answered {
+            pass_to(&mut reactor, &recursor, given_up);
+            assert!(answers_at(&mut reactor, &recursor, given_up, AMPLE));
+        }
         assert!(matches!(
-            done.as_slice(),
+            &reactor.done[..],
             [Completion { result: Ok(found), .. }] if answers_target(&found.message)
         ));
-        assert_eq!(
-            took < per_server,
-            beside,
-            "TCP {tcp}, 소켓 몫 {sockets}: {took:?}"
-        );
     }
 }
 
@@ -318,8 +343,7 @@ fn spawn_signed(root: &str, test: &str, port: u16) -> (SocketAddr, onetdns_dnsse
 fn a_validated_answer_is_found_within_any_share_of_sockets() {
     let (root, anchor) = spawn_signed("127.0.0.220", "127.0.0.221", 5457);
     for share in 1..=4 {
-        let recursor =
-            recursor(vec![root], Duration::from_secs(5)).with_trust_anchors(vec![anchor.clone()]);
+        let recursor = recursor(vec![root], AMPLE).with_trust_anchors(vec![anchor.clone()]);
         let poller = Poller::new().unwrap();
         let mut reactor = Reactor::new(&poller);
         reactor.set_sockets(share);
@@ -400,7 +424,7 @@ fn lookups_that_multiply_share_the_queries_of_one_resolution() {
         let servers: Vec<_> = (0..8).map(|at| format!("ns{at}.tld{serial}")).collect();
         glueless(req, &asked(req), &servers)
     });
-    let recursor = recursor(vec![root], Duration::from_secs(5));
+    let recursor = recursor(vec![root], AMPLE);
     assert_eq!(
         recursor
             .resolve(&name("victim.attack"), RecordType::A)
@@ -433,13 +457,17 @@ fn nested_lookups_end_with_the_query() {
     const TIMEOUT: Duration = Duration::from_millis(900);
     let server = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let root = server.local_addr().unwrap();
+    let (reached, deep) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = [0; 1500];
         let mut serial = 0;
         while let Ok((n, from)) = server.recv_from(&mut buf) {
             let req = Message::parse(&buf[..n]).unwrap();
             let next = match asked(&req) {
-                qname if qname.ends_with("deep") => continue,
+                qname if qname.ends_with("deep") => {
+                    let _ = reached.send(());
+                    continue;
+                }
                 qname if qname.ends_with("chain") => "deep",
                 _ => "chain",
             };
@@ -452,14 +480,25 @@ fn nested_lookups_end_with_the_query() {
         }
     });
     let recursor = recursor(vec![root], TIMEOUT);
-    let started = Instant::now();
-    let result = recursor.resolve(&name("victim.slow"), RecordType::A);
-    assert!(result.is_err());
-    let took = started.elapsed();
-    assert!(
-        took < TIMEOUT * 2,
-        "주소 찾기에 질의의 시한을 넘겨 {took:?} 걸렸습니다"
-    );
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    let now = Instant::now();
+    reactor.submit(&recursor, name("victim.slow"), RecordType::A, false, 1, now);
+    let mut ready = Vec::new();
+    wait_until("주소를 거듭 찾지 않았습니다", || {
+        reactor.advance(&recursor, &ready, now);
+        poller
+            .wait(&mut ready, Some(Duration::from_millis(1)))
+            .unwrap();
+        deep.try_recv().is_ok()
+    });
+    assert!(reactor.done.is_empty());
+    reactor.advance(&recursor, &[], now + TIMEOUT);
+    assert!(matches!(
+        reactor.done.as_slice(),
+        [Completion { result: Err(_), .. }]
+    ));
+    assert_idle(&reactor);
 }
 
 #[test]
@@ -583,7 +622,7 @@ fn a_shortage_met_while_fetching_keys_is_what_the_query_ends_with() {
     let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let (server, _keys_asked) = serve_holding_keys(any, |req| Some(a_answer(req, TARGET)));
     let root = server.local_addr().unwrap();
-    let recursor = recursor(vec![root], Duration::from_secs(5)).with_trust_anchors(vec![anchor]);
+    let recursor = recursor(vec![root], AMPLE).with_trust_anchors(vec![anchor]);
     let poller = Poller::new().unwrap();
     for shortage in [RecurseError::Busy, RecurseError::TooManyQueries] {
         let mut reactor = Reactor::new(&poller);
@@ -628,7 +667,7 @@ fn the_keys_of_the_zones_entered_are_fetched_one_zone_at_a_time() {
     let zones = |reactor: &Reactor| reactor.slots[0].as_ref().unwrap().session.walk.chain.len();
     drive_until(&mut reactor, &recursor, |reactor| zones(reactor) == 4);
     for zone in ["", "a", "b.a", "c.b.a"] {
-        let (req, from) = keys_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (req, from) = keys_asked.recv_timeout(AMPLE).unwrap();
         assert_eq!(asked(&req), zone);
         let fetched = reactor.key_fetches.keys().collect::<Vec<_>>();
         assert_eq!(fetched, [&name(zone).canonical_key()]);
@@ -691,7 +730,7 @@ fn a_key_fetch_serves_the_queries_that_still_have_time() {
     assert_eq!(found.message.header.rcode, ResponseCode::ServFail.0);
     reactor.done.clear();
 
-    let (req, from) = keys_asked.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (req, from) = keys_asked.recv_timeout(AMPLE).unwrap();
     let keys = zones.test_answer(&req).try_encode().unwrap();
     server.send_to(&keys, from).unwrap();
     poller

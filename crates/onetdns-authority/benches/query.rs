@@ -20,15 +20,15 @@ fn per_run(started: Instant, runs: usize) -> f64 {
 }
 
 /// `before` is what was held before the input was made.
-fn built<T>(label: &str, before: isize, build: impl FnOnce() -> T) -> T {
+fn built<T>(label: &str, before: i64, build: impl FnOnce() -> T) -> T {
     let (input, mut result, mut took) = (held() - before, None, Duration::ZERO);
     let peak = input
         + peak(|| {
             let started = Instant::now();
             result = Some(build());
             took = started.elapsed();
-        }) as isize;
-    let mib = |bytes: isize| bytes as f64 / 1_048_576.0;
+        }) as i64;
+    let mib = |bytes: i64| bytes as f64 / 1_048_576.0;
     println!(
         "{label}: retained={:.1} MiB peak={:.1} MiB {took:?}",
         mib(held() - before),

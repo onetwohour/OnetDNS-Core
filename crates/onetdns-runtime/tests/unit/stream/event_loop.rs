@@ -5,7 +5,7 @@ use std::net::{TcpStream, UdpSocket};
 use std::sync::mpsc::{self, TryRecvError};
 
 use onetdns_core::memory::{Holder, Share};
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 
 use crate::stream::inbox::ListenSocket;
 use crate::stream::{PlainDns, PlainUdp, Queries, Received, Session, StreamConfig};
@@ -91,7 +91,7 @@ fn listen_on(
     socket: ListenSocket,
     reading: Sender<()>,
 ) -> (Arc<Listener>, io::Result<()>) {
-    let idle = Duration::from_secs(5);
+    let idle = 2 * WAIT;
     let listener = Arc::new(Listener::new("letters", idle, mpsc::channel().0));
     let outcome = serving.listen(Listen {
         socket,
@@ -116,11 +116,12 @@ fn query_socket(crew: Option<Arc<Crew>>) -> (UdpSocket, ListenSocket) {
     (taken, queries)
 }
 
-fn a_datagram_wakes(serving: &Loop<'_>, socket: &UdpSocket) -> bool {
+const MOMENT: Duration = Duration::from_millis(50);
+
+fn a_datagram_wakes(serving: &Loop<'_>, socket: &UdpSocket, within: Duration) -> bool {
     Correspondent::of(socket.local_addr().unwrap(), 1).send(b'?', b"");
     let mut ready = Vec::new();
-    let moment = Some(Duration::from_millis(50));
-    serving.cx.poller.wait(&mut ready, moment).unwrap();
+    serving.cx.poller.wait(&mut ready, Some(within)).unwrap();
     !ready.is_empty()
 }
 
@@ -132,7 +133,9 @@ fn a_loop_that_finds_nothing_leaves_the_socket_to_the_others() {
             let (_, outcome) = listen_on(serving, socket, mpsc::channel().0);
             outcome.unwrap();
             serving.share(0, 0);
-            assert_eq!(a_datagram_wakes(serving, &taken), loops == 1);
+            let alone = loops == 1;
+            let within = if alone { WAIT } else { MOMENT };
+            assert_eq!(a_datagram_wakes(serving, &taken, within), alone);
         });
     }
 }
@@ -148,7 +151,7 @@ fn a_stopped_socket_is_left_alone_and_the_stop_is_over_once_it_is_closed() {
         listener.stopped.set(Instant::now()).unwrap();
         serving.stop(&listener);
         serving.accept_again();
-        assert!(!a_datagram_wakes(serving, &taken));
+        assert!(!a_datagram_wakes(serving, &taken, MOMENT));
 
         drop(taken);
         assert_eq!(read.try_recv(), Err(TryRecvError::Empty));
@@ -195,7 +198,7 @@ impl Service for Hoards {
     }
 
     fn idle_timeout(&self) -> Duration {
-        Duration::from_secs(5)
+        2 * WAIT
     }
 
     fn open(&self, _: SocketAddr) -> Option<Box<dyn Session>> {
@@ -258,8 +261,7 @@ fn hoarding(test: impl for<'a> FnOnce(&mut Loop<'a>, &mut Engine<'a>, &dyn Fn() 
         outcome.unwrap();
         test(serving, engine, &|| {
             let client = TcpStream::connect(addr).unwrap();
-            let limit = Some(Duration::from_secs(5));
-            client.set_read_timeout(limit).unwrap();
+            client.set_read_timeout(Some(WAIT)).unwrap();
             client
         });
     });
@@ -521,8 +523,7 @@ fn a_socket_another_listener_took_over_does_not_wake_the_loop() {
         assert!(serving.sources[0].is_none());
         Correspondent::of(taken.local_addr().unwrap(), 1).send(b'?', b"");
         let mut ready = Vec::new();
-        let moment = Some(Duration::from_millis(50));
-        serving.cx.poller.wait(&mut ready, moment).unwrap();
+        serving.cx.poller.wait(&mut ready, Some(MOMENT)).unwrap();
         assert!(ready.is_empty());
     });
 }

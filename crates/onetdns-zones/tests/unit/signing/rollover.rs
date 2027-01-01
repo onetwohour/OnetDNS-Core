@@ -110,6 +110,32 @@ fn a_roll_publishes_the_next_key_signs_with_it_and_drops_the_old_one() {
 }
 
 #[test]
+fn only_a_signed_zone_with_a_ksk_of_its_own_rolls() {
+    let dir = ScratchDir::new();
+    let zone = |origin: &str, dnssec_sign| ZoneConfig {
+        origin: origin.to_string(),
+        file: Some(dir.join(origin)),
+        dnssec_sign,
+        ..Default::default()
+    };
+    let named = ZoneConfig {
+        dnssec_ksk: Some(dir.join("named")),
+        ..zone("named.test", true)
+    };
+    std::fs::write(dir.join("beside.test.ksk"), "").unwrap();
+    std::fs::write(dir.join("unsigned.test.ksk"), "").unwrap();
+    let zones = [
+        zone("alone.test", true),
+        named,
+        zone("unsigned.test", false),
+        zone("beside.test", true),
+    ];
+    let rolling = rolling_zones(&zones).unwrap();
+    let origins = rolling.iter().map(|zone| zone.origin.to_string());
+    assert_eq!(origins.collect::<Vec<_>>(), ["named.test.", "beside.test."]);
+}
+
+#[test]
 fn a_wait_counts_from_when_the_step_was_served() {
     let roll = Roll::at(Phase::Stable);
     let mut served = 0;
@@ -317,7 +343,7 @@ fn a_rollover_told_to_stop_while_waiting_for_the_config_lock_ends_without_a_step
         let (restart, cfg) = (restart.clone(), cfg.clone());
         std::thread::spawn(move || restart(&cfg).map(|start| start()))
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + onetdns_core::test_time::WAIT;
     while !applying.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use onetdns_core::isolation::catch_request;
 use onetdns_core::places::{Place, Places};
-use onetdns_core::poll::{Interest, Poller, Waker, Watch, WAITER};
+use onetdns_core::poll::{Interest, Poller, Ready, Waker, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::{upstream, MutexExt};
 use onetdns_proto::Message;
@@ -104,27 +104,27 @@ impl Probe {
         }
     }
 
-    fn ask(mut self) -> Option<Asking> {
+    fn ask(mut self, now: Instant) -> Option<Asking> {
         loop {
             let (endpoint, encryption) = self.key;
             let route = EncryptedRoute {
                 endpoint,
                 encryption,
             };
-            let started = ConnectionExchange::encrypted(route, &self.request, PROBE_TIMEOUT);
+            let started = ConnectionExchange::encrypted(route, &self.request, PROBE_TIMEOUT, now);
             if let Ok(exchange) = started {
                 return Some(Asking {
                     probe: self,
                     exchange,
                 });
             }
-            self = self.next()?;
+            self = self.next(now)?;
         }
     }
 
-    fn next(mut self) -> Option<Self> {
+    fn next(mut self, now: Instant) -> Option<Self> {
         let mut memory = memory().lock_hashed(self.server.hash);
-        let next = memory.claim_probe(&self.server, Instant::now());
+        let next = memory.claim_probe(&self.server, now);
         drop(memory);
         self.key = next?;
         Some(self)
@@ -137,10 +137,10 @@ struct Asking {
 }
 
 impl Asking {
-    fn advance(mut self, poller: &Poller, tag: u32) -> Option<Self> {
-        while let Some(result) = self.exchange.advance(&self.probe.request, poller, tag) {
-            self.exchange.close(poller, &result);
-            self = self.probe.next()?.ask()?;
+    fn advance(mut self, poller: &Poller, tag: u32, now: Instant) -> Option<Self> {
+        while let Some(result) = self.exchange.advance(&self.probe.request, poller, tag, now) {
+            self.exchange.close(poller, &result, now);
+            self = self.probe.next(now)?.ask(now)?;
         }
         Some(self)
     }
@@ -152,7 +152,7 @@ fn start_thread() -> io::Result<Arc<Waker>> {
     std::thread::Builder::new()
         .name("adot-probe".into())
         .spawn(move || {
-            if let Err(error) = Prober::run(&woken) {
+            if let Err(error) = Prober::run(woken) {
                 let mut queue = QUEUE.lock_recover();
                 queue.waker = None;
                 let waiting = std::mem::take(&mut queue.waiting);
@@ -179,6 +179,8 @@ fn handed_over(idle: bool) -> Option<Vec<Probe>> {
 }
 
 struct Prober {
+    waker: Arc<Waker>,
+    _woken: Watch,
     poller: Poller,
     asking: Vec<Option<Asking>>,
     free: Vec<usize>,
@@ -186,24 +188,28 @@ struct Prober {
 }
 
 impl Prober {
-    fn new() -> io::Result<Self> {
+    fn new(waker: Arc<Waker>) -> io::Result<Self> {
+        let poller = Poller::new()?;
+        let mut woken = Watch::default();
+        woken.follow(&poller, waker.socket(), Interest::Read, WAITER)?;
         Ok(Self {
-            poller: Poller::new()?,
+            waker,
+            _woken: woken,
+            poller,
             asking: Vec::new(),
             free: Vec::new(),
             timers: Timers::default(),
         })
     }
 
-    fn run(waker: &Waker) -> io::Result<()> {
-        let mut prober = Self::new()?;
-        let mut watch = Watch::default();
-        watch.follow(&prober.poller, waker.socket(), Interest::Read, WAITER)?;
+    fn run(waker: Arc<Waker>) -> io::Result<()> {
+        let mut prober = Self::new(waker)?;
         let mut ready = Vec::new();
         while let Some(probes) = handed_over(prober.is_idle()) {
+            let now = Instant::now();
             for probe in probes {
                 let slot = prober.slot();
-                prober.go_on(slot, || probe.ask());
+                prober.go_on(slot, now, || probe.ask(now));
             }
             if prober.is_idle() {
                 continue;
@@ -211,17 +217,22 @@ impl Prober {
             let wake_by = prober.timers.next_due();
             let left = wake_by.map(|at| at.saturating_duration_since(Instant::now()));
             prober.poller.wait(&mut ready, left)?;
-            for event in &ready {
-                match event.tag {
-                    WAITER => waker.clear(),
-                    slot => prober.advance(slot as usize),
-                }
-            }
-            while let Some(slot) = prober.timers.due(Instant::now()) {
-                prober.advance(slot);
-            }
+            prober.turn(&ready, Instant::now());
         }
         Ok(())
+    }
+
+    fn turn(&mut self, ready: &[Ready], now: Instant) {
+        for event in ready {
+            if event.tag == WAITER {
+                self.waker.clear();
+            } else {
+                self.advance(event.tag as usize, now);
+            }
+        }
+        while let Some(slot) = self.timers.due(now) {
+            self.advance(slot, now);
+        }
     }
 
     fn is_idle(&self) -> bool {
@@ -236,15 +247,15 @@ impl Prober {
     }
 
     /// The call may be stale; then it costs one empty read.
-    fn advance(&mut self, slot: usize) {
+    fn advance(&mut self, slot: usize, now: Instant) {
         if let Some(asking) = self.asking[slot].take() {
-            self.go_on(slot, || Some(asking));
+            self.go_on(slot, now, || Some(asking));
         }
     }
 
-    fn go_on(&mut self, slot: usize, asks: impl FnOnce() -> Option<Asking>) {
+    fn go_on(&mut self, slot: usize, now: Instant, asks: impl FnOnce() -> Option<Asking>) {
         let poller = &self.poller;
-        let left = catch_request(|| asks()?.advance(poller, slot as u32));
+        let left = catch_request(|| asks()?.advance(poller, slot as u32, now));
         match left.ok().flatten() {
             Some(asking) => {
                 self.timers.arm(slot, asking.exchange.wake_by());

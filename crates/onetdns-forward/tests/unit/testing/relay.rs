@@ -2,17 +2,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use onetdns_core::poll::Poller;
 use onetdns_http2::{AppResponse, HttpReply, Oblivious, ObliviousMedia, TestServer};
 use onetdns_tls::{server_handshake, ServerResumption, TlsStream, TrustStore};
 
-use super::reactor::run;
+use super::reactor::TestReactor;
 use super::tls::server_config;
-use crate::reactor::{
-    Completion, ForwardReactor, RelayError, RelayRequest, RelayServer, Relayed, Submit,
-};
+use crate::reactor::{Completion, RelayError, RelayRequest, RelayServer, Relayed, Submit};
 
 pub(crate) const LIMIT: Duration = Duration::from_secs(5);
 
@@ -114,17 +111,16 @@ impl RelayServer {
         message: &[u8],
         timeout: Duration,
     ) -> Result<Relayed, RelayError> {
-        let poller = Poller::new().unwrap();
-        let mut reactor = ForwardReactor::new(&poller);
+        let mut reactor = TestReactor::new();
         let request = Arc::new(RelayRequest {
             to: self.clone(),
             addr,
             message: message.to_vec(),
             timeout,
         });
-        let submitted = reactor.relay(&request, 1, Instant::now());
+        let submitted = reactor.relay(&request, 1);
         assert!(matches!(submitted, Submit::Accepted));
-        match run(&poller, &mut reactor, 1, timeout + LIMIT).pop() {
+        match reactor.finish(1).pop() {
             Some(Completion::Relayed(1, result)) => result,
             _ => panic!("릴레이가 끝나지 않았습니다"),
         }

@@ -75,5 +75,5 @@ fn a_failed_replacement_keeps_what_a_rollback_needs() {
         std::fs::read(install.path()).expect("설치 경로"),
         b"current"
     );
-    assert!(!install.retired().exists());
+    assert!(!install.retired().try_exists().unwrap());
 }

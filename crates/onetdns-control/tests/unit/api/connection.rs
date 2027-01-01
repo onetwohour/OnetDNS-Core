@@ -50,10 +50,13 @@ fn a_request_that_stalls_is_told_so() {
 #[test]
 fn what_follows_a_request_is_not_part_of_it() {
     let st = test_state("adm", "ro");
-    let login = b"POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n";
+    let login = b"POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\r\n";
     let mut connection = open(&st);
     assert_eq!(connection.receive(login), Next::Input);
-    assert_eq!(connection.receive(b"{}GET / HTTP/1.1\r\n"), Next::End);
+    assert_eq!(
+        connection.receive(b"{\"x\":1}GET / HTTP/1.1\r\n"),
+        Next::End
+    );
     assert_eq!(
         told(&mut connection),
         "",

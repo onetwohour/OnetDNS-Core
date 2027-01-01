@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use crate::api::audit::bearer_actor;
 use crate::api::caller::{Caller, Route};
 use crate::api::controls::FilterApply;
-use crate::api::testing::{hash_eventually, login_eventually};
+use crate::api::testing::{hash_alone, login_alone};
 
 impl Auth {
     pub(crate) fn wrong_passwords(&self, name: &str) -> u8 {
@@ -311,7 +311,7 @@ fn proxied_ipv6_clients_are_one_network_per_64() {
 fn alice() -> Vec<UserCred> {
     vec![UserCred {
         name: "alice".into(),
-        hash: hash_eventually("correct horse battery").into(),
+        hash: hash_alone("correct horse battery").into(),
         role: Role::Admin,
     }]
 }
@@ -324,7 +324,7 @@ fn wrong_passwords_stay_counted_across_a_config_apply() {
         .with_users(users.clone())
         .with_password_guesses(guesses.clone());
     assert_eq!(
-        login_eventually(&first, "alice", "a wrong password").err(),
+        login_alone(&first, "alice", "a wrong password").err(),
         Some(Refusal::Wrong)
     );
     let next = Auth::default()
@@ -341,11 +341,11 @@ fn wrong_passwords_stay_counted_across_a_config_apply() {
 fn a_new_password_starts_the_count_over() {
     let auth = Auth::default().with_users(alice());
     assert_eq!(
-        login_eventually(&auth, "alice", "a wrong password").err(),
+        login_alone(&auth, "alice", "a wrong password").err(),
         Some(Refusal::Wrong)
     );
     assert_eq!(auth.wrong_passwords("alice"), 1);
-    assert!(auth.update_user_hash("alice", hash_eventually("a brand new passphrase")));
+    assert!(auth.update_user_hash("alice", hash_alone("a brand new passphrase")));
     assert_eq!(
         auth.wrong_passwords("alice"),
         0,

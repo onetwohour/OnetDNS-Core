@@ -17,7 +17,7 @@ fn a_push_wakes_the_task_that_took_the_zones_once() {
 
     kick.push(&zone("First.TEST"));
     assert!(
-        woken(&waker, Duration::from_secs(5)),
+        woken(&waker, onetdns_core::test_time::WAIT),
         "가져간 뒤의 첫 push 는 작업을 깨워야 합니다"
     );
     kick.push(&zone("second.test"));

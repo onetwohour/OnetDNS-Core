@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -401,7 +401,7 @@ impl Swapped {
             "설치 경로에 돌아온 실행 파일"
         );
         assert!(
-            !self.previous.exists(),
+            !self.previous.try_exists().unwrap(),
             ".previous 가 설치 경로로 옮겨지지 않았습니다"
         );
         let record = self.record_text();

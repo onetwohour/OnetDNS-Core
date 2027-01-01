@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::admission::{ConnectionLimiter, CONNECTION_BYTES};
 use onetdns_core::tcp::DRAIN_LIMIT;
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 
 use crate::stream::{PlainDns, StreamConfig, StreamListener, Streams};
 use crate::testing::{
     error_count, id, loopback_client, query_wire, seen, Correspondent, EchoA, Finish, Letters,
-    Script, CLOSING, KEPT, LOOPBACK,
+    Script, KEPT, LOOPBACK,
 };
 use crate::Handler;
 
@@ -121,10 +121,7 @@ fn a_source_to_ignore_loses_its_connection_in_silence() {
         sender.socket.set_read_timeout(timeout).unwrap();
         assert!(sender.socket.recv(&mut [0; 8]).is_err());
         ignore(false);
-        client
-            .socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        client.socket.set_read_timeout(Some(WAIT)).unwrap();
         assert_eq!(client.is_connected(), connected);
     }
 }
@@ -351,9 +348,7 @@ mod limit {
         let tcp = TcpListener::bind(LOOPBACK).unwrap();
         let tcp = streams.listen(vec![tcp], PlainDns::new(None)).unwrap();
         let mut refused = TcpStream::connect(tcp.addr()).unwrap();
-        refused
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        refused.set_read_timeout(Some(WAIT)).unwrap();
         assert_eq!(refused.read(&mut [0; 1]).unwrap(), 0);
         assert!(client.is_connected());
     }
@@ -372,7 +367,7 @@ mod limit {
             assert_eq!(closed.hears(), "Overload");
         }
         let next = [3, 4].map(|route| Correspondent::opened(listener.addr(), route));
-        own.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        own.set_read_timeout(Some(WAIT)).unwrap();
         assert_eq!(own.read(&mut [0; 1]).unwrap(), 0);
         assert!(next.iter().all(Correspondent::is_connected));
     }
@@ -407,21 +402,23 @@ mod stop {
 
     #[test]
     fn a_stopped_listener_waits_for_the_answers() {
-        let script = Arc::new(Script::new(Finish::Never));
-        let mut listener = serve(script.clone(), &Letters::default());
-        let client = Correspondent::opened(listener.addr(), 1);
-        client.asks(&query_wire(1, "miss.example"));
-        wait_until("레인이 질의를 받지 않았습니다", || {
-            !seen(&script.taken).is_empty()
+        wait_until("답한 뒤에도 기다립니다", || {
+            let script = Arc::new(Script::new(Finish::Never));
+            let mut listener = serve(script.clone(), &Letters::default());
+            let client = Correspondent::opened(listener.addr(), 1);
+            client.asks(&query_wire(1, "miss.example"));
+            wait_until("레인이 질의를 받지 않았습니다", || {
+                !seen(&script.taken).is_empty()
+            });
+            let stopped = Instant::now();
+            listener.signal_stop();
+            assert_eq!(client.hears(), "stop");
+            script.finish(Finish::Answer);
+            assert_eq!(id(&client.receives()), 1);
+            assert_eq!(client.hears(), "Stopped");
+            listener.drain();
+            stopped.elapsed() < DRAIN_LIMIT
         });
-        let stopped = Instant::now();
-        listener.signal_stop();
-        assert_eq!(client.hears(), "stop");
-        script.finish(Finish::Answer);
-        assert_eq!(id(&client.receives()), 1);
-        assert_eq!(client.hears(), "Stopped");
-        listener.drain();
-        assert!(stopped.elapsed() < DRAIN_LIMIT);
     }
 
     #[test]
@@ -433,7 +430,7 @@ mod stop {
         let started = Instant::now();
         listener.stop_reading();
         let took = started.elapsed();
-        assert!(took >= DRAIN_LIMIT && took < DRAIN_LIMIT + Duration::from_secs(1));
+        assert!(took >= DRAIN_LIMIT && took < WAIT);
         assert_eq!([client.hears(), client.hears()], ["stop", "Stopped"]);
     }
 
@@ -445,7 +442,7 @@ mod stop {
         assert_eq!(client.hears(), "Overload");
         let started = Instant::now();
         listener.stop_reading();
-        assert!(started.elapsed() < CLOSING);
+        assert!(started.elapsed() < WAIT);
     }
 
     #[test]

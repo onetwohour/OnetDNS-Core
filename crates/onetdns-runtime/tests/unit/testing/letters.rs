@@ -7,6 +7,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use onetdns_core::memory::Holder;
+use onetdns_core::test_time::WAIT;
 
 use super::loopback_client;
 use crate::stream::{
@@ -16,7 +17,7 @@ use crate::{RequestCtx, Transport};
 
 pub(crate) const KEPT: usize = 1_000;
 
-pub(crate) const CLOSING: Duration = Duration::from_millis(300);
+const CLOSING: Duration = Duration::from_secs(2 * WAIT.as_secs());
 
 #[derive(Clone, Default)]
 pub(crate) struct Letters(pub(crate) Arc<Post>);

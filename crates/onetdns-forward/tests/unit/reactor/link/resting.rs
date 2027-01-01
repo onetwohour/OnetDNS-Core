@@ -2,6 +2,7 @@ use super::*;
 
 use std::net::Shutdown;
 
+use onetdns_core::test_time::wait_until;
 use onetdns_core::MutexExt;
 use onetdns_http2::ObliviousMedia;
 
@@ -29,16 +30,15 @@ fn a_connection_its_server_closed_is_not_taken_from_the_pool() {
         protocol: Protocol::Http2(Some(media)),
         scope: tls_cache_scope(&target.trust),
     };
-    let mut link = pool().take(&peer).expect("쉬는 연결이 풀에 없습니다");
-    assert!(link.still_open(&peer));
+    let now = Instant::now();
+    let mut link = pool().take(&peer, now).expect("쉬는 연결이 풀에 없습니다");
+    assert!(link.still_open(&peer, now));
     let socket = sockets.recv_timeout(LIMIT).unwrap();
     socket.shutdown(Shutdown::Both).unwrap();
-    let until = Instant::now() + LIMIT;
-    while link.still_open(&peer) {
-        assert!(Instant::now() < until, "닫힌 연결을 알아채지 못했습니다");
-        std::thread::yield_now();
-    }
-    pool().put(peer, link);
+    wait_until("닫힌 연결을 알아채지 못했습니다", || {
+        !link.still_open(&peer, now)
+    });
+    pool().put(peer, link, now);
     assert_eq!(ask(), Ok(Relayed::Message(b"cba".to_vec())));
     assert_eq!(target.counts(), (2, 2));
 }

@@ -67,16 +67,8 @@ fn finds_target_at_once(recursor: &Recursor, qname: &str) -> bool {
     let mut reactor = Reactor::new(&poller);
     start(&mut reactor, recursor, qname);
     let now = Instant::now();
-    let mut ready = Vec::new();
-    while reactor.done.is_empty() {
-        poller.wait(&mut ready, Some(AMPLE)).unwrap();
-        if ready.is_empty() {
-            return false;
-        }
-        reactor.advance(recursor, &ready, now);
-    }
-    let found = reactor.done[0].result.as_ref();
-    found.is_ok_and(|found| answers_target(&found.message))
+    answers_at(&mut reactor, recursor, now, AMPLE)
+        && matches!(&reactor.done[0].result, Ok(found) if answers_target(&found.message))
 }
 
 #[test]
@@ -365,7 +357,7 @@ fn a_name_server_lookup_that_cannot_start_moves_on_to_the_next_name() {
         recursor.deleg_store(&name(zone), &[server], 3600);
     }
     take_down(&recursor, root, &Name::root());
-    assert!(finds_target(&recursor, "www.deep.known.test"));
+    assert!(finds_target_at_once(&recursor, "www.deep.known.test"));
 }
 
 #[test]

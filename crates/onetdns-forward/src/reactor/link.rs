@@ -200,7 +200,7 @@ impl Link {
                 Conn::Quic(QuicConn::open(peer.source, addr, protocol, tls, now)?)
             }
             (Endpoint::Direct(_), _, tls) | (_, Protocol::Dot | Protocol::Http2(None), tls) => {
-                Conn::Stream(StreamConn::open(server, peer.source, tls)?)
+                Conn::Stream(StreamConn::open(server, peer.source, tls, now)?)
             }
             // Sending these directly would go around the proxy the operator chose.
             (Endpoint::Socks5 { .. }, ..) => {
@@ -368,7 +368,7 @@ impl Link {
         };
         let driven = match conn {
             Conn::Quic(quic) => quic.drive(now, arrived).map(|()| true),
-            Conn::Stream(stream) => stream.drive(arrived),
+            Conn::Stream(stream) => stream.drive(now, arrived),
         };
         if !self.shared {
             if let Some(session) = conn.take_session() {
@@ -429,8 +429,8 @@ impl Link {
 }
 
 impl Idle<Peer> for Link {
-    fn still_open(&mut self, _: &Peer) -> bool {
-        self.drive(Instant::now(), &mut Vec::new());
+    fn still_open(&mut self, _: &Peer, now: Instant) -> bool {
+        self.drive(now, &mut Vec::new());
         self.takes_more()
     }
 }
@@ -512,7 +512,7 @@ impl<'a> Links<'a> {
             scope,
         };
         // After one dies, the others may be as dead.
-        let rested = (to.shared && avoid.is_none()).then(|| pool().take(&peer));
+        let rested = (to.shared && avoid.is_none()).then(|| pool().take(&peer, now));
         let opened = match rested.flatten() {
             Some(mut link) => {
                 link.stat = stat.clone();
@@ -643,7 +643,7 @@ impl<'a> Links<'a> {
                 continue;
             }
             if link.shared && link.rests() {
-                self.share(index);
+                self.share(index, now);
                 continue;
             }
             if let Some(at) = link.wake_by() {
@@ -671,10 +671,10 @@ impl<'a> Links<'a> {
         }
     }
 
-    fn share(&mut self, index: usize) {
+    fn share(&mut self, index: usize, now: Instant) {
         if let Some(mut link) = self.close(index) {
             if link.unfollow(self.poller) {
-                pool().put(link.peer.clone(), link);
+                pool().put(link.peer.clone(), link, now);
             }
         }
     }

@@ -971,6 +971,7 @@ dependencies = [
  "onetdns-dnssec",
  "onetdns-http",
  "onetdns-proto",
+ "onetdns-security",
  "onetdns-tls",
  "rcgen",
  "sha1",
@@ -1011,6 +1012,7 @@ dependencies = [
  "onetdns-security",
  "sha1",
  "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]
@@ -1193,7 +1195,9 @@ dependencies = [
 name = "onetdns-security"
 version = "0.2.0"
 dependencies = [
+ "hmac 0.12.1",
  "onetdns-core",
+ "sha2 0.10.9",
  "zeroize",
 ]
 

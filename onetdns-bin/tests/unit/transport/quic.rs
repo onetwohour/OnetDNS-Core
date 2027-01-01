@@ -883,7 +883,7 @@ fn a_query_without_room_is_held_until_the_connection_closes() {
     link.session().close(Ending::Overload, now);
     let with = test_alloc::held();
     link.session = None;
-    assert!(with - test_alloc::held() < MAX_DNS_WIRE_LEN as isize);
+    assert!(with - test_alloc::held() < MAX_DNS_WIRE_LEN as i64);
 }
 
 #[test]

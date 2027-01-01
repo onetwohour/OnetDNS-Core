@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::{unix_now, unix_now_us, Transport};
 use onetdns_proto::{Name, RecordType};
 
@@ -412,7 +412,7 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
         let _ = dropped.send(());
     });
     assert!(
-        done.recv_timeout(Duration::from_secs(1)).is_ok(),
+        done.recv_timeout(WAIT).is_ok(),
         "마지막 기록기를 놓았는데 수집기가 멈추지 않았습니다"
     );
     assert!(runtime.upgrade().is_none());
@@ -559,7 +559,10 @@ fn a_flush_saves_what_the_shards_hold_and_nothing_twice() {
     let stats = Stats::open(persist, 8, 0, &RecorderOpts::default(), events);
     let mut collector = Collector::new(stats.clone());
     flush(&mut collector);
-    assert!(!path.exists(), "센 것이 없는데 통계 파일을 썼습니다");
+    assert!(
+        !path.try_exists().unwrap(),
+        "센 것이 없는데 통계 파일을 썼습니다"
+    );
 
     log(&stats, "waiting.example", unix_now_us());
     flush(&mut collector);
@@ -616,7 +619,7 @@ fn give_up_stats_file(
     std::thread::scope(|scope| {
         let giving_up = scope.spawn(|| stats.reconfigure_persist(PersistOpts::default()));
         let request = requests
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(WAIT)
             .expect("통계 파일을 옮기는 요청이 수집기로 가지 않았습니다");
         assert!(matches!(request, CollectorEvent::MoveFile(None, _)));
         let _ = collector.answer(request);
@@ -722,7 +725,7 @@ fn clearing_takes_what_the_shards_still_hold() {
     let before = std::thread::scope(|scope| {
         let clearing = scope.spawn(|| stats.clear_queries());
         let request = requests
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(WAIT)
             .expect("삭제 요청이 수집기로 가지 않았습니다");
         assert!(matches!(request, CollectorEvent::Clear(_)));
         let _ = collector.answer(request);

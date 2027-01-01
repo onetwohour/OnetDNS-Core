@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::net::UdpSocket;
 use std::time::Instant;
 
-const SOON: Duration = Duration::from_secs(5);
+use crate::test_time::WAIT;
 
 fn socket() -> UdpSocket {
     crate::udp::bind(([127, 0, 0, 1], 0)).unwrap()
@@ -30,7 +30,7 @@ fn ready_sockets_past_one_wait_get_their_turn_in_the_next() {
         wake(socket);
     }
     let seen: HashSet<u32> = (0..3)
-        .flat_map(|_| waited(&poller, SOON))
+        .flat_map(|_| waited(&poller, WAIT))
         .map(|ready| ready.tag)
         .collect();
     assert_eq!(
@@ -44,9 +44,9 @@ fn ready_sockets_past_one_wait_get_their_turn_in_the_next() {
 fn a_signal_ends_a_wait_without_an_error() {
     let waiter = std::thread::spawn(|| {
         let started = Instant::now();
-        assert_eq!(waited(&Poller::new().unwrap(), SOON), []);
+        assert_eq!(waited(&Poller::new().unwrap(), WAIT), []);
         started.elapsed()
     });
-    crate::test_sockets::interrupt(&waiter, SOON);
-    assert!(waiter.join().unwrap() < SOON);
+    crate::test_sockets::interrupt(&waiter, WAIT);
+    assert!(waiter.join().unwrap() < WAIT);
 }

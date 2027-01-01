@@ -2,9 +2,9 @@ use super::*;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use onetdns_core::poll::any_ready;
+use onetdns_core::test_time::WAIT;
 use onetdns_tls::TrustStore;
 
 use crate::connect::outgoing_bind;
@@ -14,8 +14,6 @@ use crate::testing::{query, tls_first_read_recorder};
 use crate::trust::{clear_revocation_hook, set_revocation_hook, tls_cache_scope};
 use crate::upstream::Upstream;
 
-const LIMIT: Duration = Duration::from_secs(10);
-
 fn dot(addr: SocketAddr) -> Upstream {
     Upstream::dot(addr, "dns.test")
 }
@@ -24,7 +22,13 @@ fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> StreamConn {
     let (scope, name) = (tls_cache_scope(trust), Arc::from("dns.test"));
     let cfg = scope.client_config(&name, b"dot", trust, None);
     let tls = Some((cfg, scope.clearance(&name)));
-    StreamConn::open((&dot(addr)).into(), outgoing_bind(addr), tls).unwrap()
+    StreamConn::open(
+        (&dot(addr)).into(),
+        outgoing_bind(addr),
+        tls,
+        Instant::now(),
+    )
+    .unwrap()
 }
 
 fn turn(conn: &mut StreamConn) -> (bool, Vec<u64>) {
@@ -32,9 +36,11 @@ fn turn(conn: &mut StreamConn) -> (bool, Vec<u64>) {
         Some(check) => (check as &dyn AsSocket, Interest::Read),
         None => conn.polled(),
     };
-    assert!(any_ready([polled], LIMIT).unwrap());
+    assert!(any_ready([polled], WAIT).unwrap());
     let mut answered = Vec::new();
-    let heard = conn.drive(|stream, _| answered.push(stream)).unwrap();
+    let heard = conn
+        .drive(Instant::now(), |stream, _| answered.push(stream))
+        .unwrap();
     (heard, answered)
 }
 
@@ -100,7 +106,8 @@ fn a_dnscrypt_connection_takes_one_packet() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = Upstream::dnscrypt(addr, "2.dnscrypt-cert.test", [0; 32], None);
-    let mut conn = StreamConn::open((&server).into(), outgoing_bind(addr), None).unwrap();
+    let mut conn =
+        StreamConn::open((&server).into(), outgoing_bind(addr), None, Instant::now()).unwrap();
     assert!(conn.takes_queries() && conn.has_room(1, 0));
     let sent = conn.send(&[7], (&server).into(), |_| false).unwrap();
     assert!(!conn.takes_queries() && !conn.has_room(1, 1));

@@ -61,7 +61,7 @@ fn ranges_count_what_they_hold_and_give_it_back() {
         ranges.insert(number << 2);
     }
     let held = test_alloc::held() - before;
-    assert!(held > 0 && held <= ranges.retained_bytes() as isize);
+    assert!(held > 0 && held <= ranges.retained_bytes() as i64);
 
     for number in 0..200 {
         ranges.insert(number << 2);

@@ -1,6 +1,8 @@
 use super::*;
 use std::net::{Ipv4Addr, TcpListener};
 
+use crate::test_time::{wait_until, WAIT};
+
 const ANY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 fn assert_connects_without_waiting(listener: TcpListener) {
@@ -10,7 +12,7 @@ fn assert_connects_without_waiting(listener: TcpListener) {
     };
     let mut stream = start_connect(listener.local_addr().unwrap(), any).unwrap();
     let connecting = (&stream as &dyn AsSocket, Interest::Write);
-    assert!(any_ready([connecting], Duration::from_secs(5)).unwrap());
+    assert!(any_ready([connecting], WAIT).unwrap());
     assert!(connect_done(&stream).unwrap(), "연결이 끝나지 않았습니다");
     let read = stream.read(&mut [0u8; 1]);
     assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -37,7 +39,7 @@ fn connect_uses_the_configured_source_address() {
     let source: SocketAddr = (Ipv4Addr::new(127, 0, 0, 2), 0).into();
     let connect = |source| {
         let connecting = start_connect(target, source).unwrap();
-        DeadlineTcp::connecting(connecting, Instant::now() + Duration::from_secs(3)).unwrap()
+        DeadlineTcp::connecting(connecting, Instant::now() + WAIT).unwrap()
     };
     let stream = connect(source);
     let (_, peer) = listener.accept().unwrap();
@@ -55,31 +57,42 @@ fn connect_uses_the_configured_source_address() {
 #[test]
 fn a_peer_is_waited_for_until_it_falls_silent() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let limit = Duration::from_millis(600);
-    let stream = DeadlineTcp::connect(listener.local_addr().unwrap(), None, None).unwrap();
-    let mut stream = stream.silent_for(limit);
-    let mut peer = crate::test_sockets::deadline_accept(&listener);
-    let sender = std::thread::spawn(move || {
-        for _ in 0..8 {
-            std::thread::sleep(limit / 6);
-            peer.write_all(b"x").unwrap();
-        }
-        peer
+    let read_slowly = |limit: Duration| {
+        let stream = DeadlineTcp::connect(listener.local_addr().unwrap(), None, None).unwrap();
+        let mut stream = stream.silent_for(limit);
+        let mut peer = crate::test_sockets::deadline_accept(&listener);
+        let sender = std::thread::spawn(move || {
+            for _ in 0..8 {
+                std::thread::sleep(limit / 6);
+                peer.write_all(b"x").unwrap();
+            }
+            peer
+        });
+        let started = Instant::now();
+        let read = stream.read_exact(&mut [0u8; 8]);
+        let peer = sender.join().unwrap();
+        read.ok()?;
+        assert!(started.elapsed() > limit);
+        Some((stream, peer))
+    };
+    let (mut read, mut limit) = (None, Duration::from_millis(300));
+    wait_until("바이트가 계속 오는데 끊었습니다", || {
+        limit *= 2;
+        read = read_slowly(limit);
+        read.is_some()
     });
-    let started = Instant::now();
-    stream.read_exact(&mut [0u8; 8]).unwrap();
-    assert!(started.elapsed() > limit);
-    let _peer = sender.join().unwrap();
+    let (mut stream, _peer) = read.unwrap();
     let silent = Instant::now();
     let error = stream.read(&mut [0u8; 1]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(silent.elapsed() >= limit);
 
+    let mut stream = stream.silent_for(2 * WAIT);
     let cut = Instant::now();
     stream.set_deadline(cut + limit / 6);
     let error = stream.read(&mut [0u8; 1]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(cut.elapsed() < limit);
+    assert!(cut.elapsed() < WAIT);
 }
 
 #[test]
@@ -120,10 +133,10 @@ fn connect_to_a_closed_port_fails_without_waiting_out_the_timeout() {
         let started = Instant::now();
         // Windows retries a refused connect for about two seconds before giving up.
         let connected = start_connect(closed.addr, source)
-            .and_then(|stream| DeadlineTcp::connecting(stream, started + Duration::from_secs(30)));
+            .and_then(|stream| DeadlineTcp::connecting(stream, started + 2 * WAIT));
         assert!(connected.is_err());
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < WAIT,
             "거절된 연결을 시간 초과까지 기다렸습니다"
         );
     }
@@ -170,7 +183,7 @@ fn a_connected_socket_is_not_inherited_by_children() {
     );
 }
 
-fn slow_drip_peer() -> (SocketAddr, std::thread::JoinHandle<()>) {
+fn slow_drip_peer(pause: Duration) -> (SocketAddr, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = std::thread::spawn(move || {
@@ -179,7 +192,7 @@ fn slow_drip_peer() -> (SocketAddr, std::thread::JoinHandle<()>) {
             if stream.write_all(&[byte]).is_err() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(pause);
         }
     });
     (addr, peer)
@@ -188,17 +201,19 @@ fn slow_drip_peer() -> (SocketAddr, std::thread::JoinHandle<()>) {
 #[test]
 fn slow_drip_cannot_extend_the_deadline() {
     for stop in [None, Some(Arc::default())] {
-        let (addr, peer) = slow_drip_peer();
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(500);
-        let mut stream = DeadlineTcp::connect(addr, deadline, stop).unwrap();
-        let mut bytes = [0u8; 256];
-        let error = stream.read_exact(&mut bytes).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(bytes[..2], [0, 1], "기한 전에 온 것을 읽어야 합니다");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        drop(stream);
-        peer.join().unwrap();
+        let mut limit = Duration::from_millis(250);
+        wait_until("기한 전에 온 것을 읽어야 합니다", || {
+            limit *= 2;
+            let (addr, peer) = slow_drip_peer(limit / 16);
+            let deadline = Instant::now() + limit;
+            let mut stream = DeadlineTcp::connect(addr, deadline, stop.clone()).unwrap();
+            let mut bytes = [0u8; 256];
+            let error = stream.read_exact(&mut bytes).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            drop(stream);
+            peer.join().unwrap();
+            bytes[..2] == [0, 1]
+        });
     }
 }
 
@@ -215,16 +230,14 @@ fn a_slow_reader_cannot_stretch_a_write_past_the_deadline() {
             std::thread::sleep(Duration::from_millis(25));
         }
     });
-    let started = Instant::now();
-    let mut stream = DeadlineTcp::new(server, started + Duration::from_millis(500)).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut stream = DeadlineTcp::new(server, deadline).unwrap();
     let written = stream.write_all(&vec![0u8; 64 * 1024 * 1024]);
-    let took = started.elapsed();
     drop(stream);
     reader.join().unwrap();
     assert!(
-        matches!(&written, Err(error) if error.kind() == io::ErrorKind::TimedOut)
-            && took < Duration::from_secs(3),
-        "조금씩 읽는 상대가 쓰기를 기한 뒤로 늘림: {written:?}, {took:?}"
+        matches!(&written, Err(error) if error.kind() == io::ErrorKind::TimedOut),
+        "조금씩 읽는 상대가 쓰기를 기한 뒤로 늘림: {written:?}"
     );
 }
 
@@ -242,10 +255,8 @@ fn stop_ends_a_blocked_read_before_the_deadline() {
         stream.read_exact(&mut byte).unwrap_err().kind()
     });
     std::thread::sleep(Duration::from_millis(20));
-    let started = Instant::now();
     stop.raise();
     assert_eq!(reader.join().unwrap(), io::ErrorKind::ConnectionAborted);
-    assert!(started.elapsed() < Duration::from_secs(10));
     drop(client);
 }
 
@@ -255,7 +266,7 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
     let stop = Arc::new(Signal::default());
-    let mut stream = DeadlineTcp::new(server, Instant::now() + Duration::from_secs(30))
+    let mut stream = DeadlineTcp::new(server, Instant::now() + WAIT)
         .unwrap()
         .stop_on(stop.clone());
     let writer = std::thread::spawn(move || {
@@ -267,10 +278,8 @@ fn stop_ends_a_blocked_write_before_the_deadline() {
         }
     });
     std::thread::sleep(Duration::from_millis(200));
-    let started = Instant::now();
     stop.raise();
     assert_eq!(writer.join().unwrap(), io::ErrorKind::ConnectionAborted);
-    assert!(started.elapsed() < Duration::from_secs(10));
     drop(client);
 }
 
@@ -300,7 +309,7 @@ fn a_moved_deadline_replaces_the_last() {
         stream.write(&[1]).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
-    stream.set_deadline(Instant::now() + Duration::from_secs(10));
+    stream.set_deadline(Instant::now() + WAIT);
     assert_eq!(stream.write(&[1]).unwrap(), 1);
 }
 

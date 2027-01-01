@@ -3,7 +3,9 @@ use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use crate::test_time::WAIT;
 
 fn ipv6_available() -> bool {
     TcpListener::bind("[::1]:0").is_ok()
@@ -116,7 +118,6 @@ fn unspecified_ipv6_tcp_listener_accepts_ipv4() {
 
 #[test]
 fn a_prepared_listener_hands_out_connections_that_neither_block_nor_delay() {
-    let limit = Duration::from_secs(10);
     for addr in ["127.0.0.1:0", "[::1]:0"] {
         let Ok(listener) = tcp(addr.parse().unwrap()) else {
             continue;
@@ -125,7 +126,7 @@ fn a_prepared_listener_hands_out_connections_that_neither_block_nor_delay() {
         let addr = listener.local_addr().unwrap();
         let (returned, waiting) = mpsc::channel::<()>();
         let late = thread::spawn(move || {
-            let waits = waiting.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
+            let waits = waiting.recv_timeout(WAIT) == Err(RecvTimeoutError::Timeout);
             waits.then(|| TcpStream::connect(addr))
         });
         let none = accept(&listener);
@@ -134,15 +135,15 @@ fn a_prepared_listener_hands_out_connections_that_neither_block_nor_delay() {
         assert_eq!(none.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 
         let client = TcpStream::connect(addr).unwrap();
-        assert!(crate::poll::readable(&listener, limit).unwrap());
+        assert!(crate::poll::readable(&listener, WAIT).unwrap());
         let (mut accepted, peer) = accept(&listener).unwrap();
         assert_eq!(peer, client.local_addr().unwrap());
         assert!(accepted.nodelay().unwrap(), "작은 쓰기를 붙잡아 둡니다");
-        accepted.set_read_timeout(Some(limit)).unwrap();
+        accepted.set_read_timeout(Some(WAIT)).unwrap();
         let started = Instant::now();
         let error = accepted.read(&mut [0; 1]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(started.elapsed() < limit, "읽기가 기다렸습니다");
+        assert!(started.elapsed() < WAIT, "읽기가 기다렸습니다");
     }
 }
 
@@ -165,9 +166,7 @@ fn unspecified_ipv6_udp_listener_receives_ipv4() {
         return;
     }
     let server = udp("[::]:0".parse().unwrap()).unwrap();
-    server
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    server.set_read_timeout(Some(WAIT)).unwrap();
     let port = server.local_addr().unwrap().port();
     let client = crate::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     client.send_to(b"q", (Ipv4Addr::LOCALHOST, port)).unwrap();
@@ -175,9 +174,7 @@ fn unspecified_ipv6_udp_listener_receives_ipv4() {
     let (n, from) = server.recv_from(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"q");
     server.send_to(b"a", from).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
     let n = client.recv(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"a");
 }

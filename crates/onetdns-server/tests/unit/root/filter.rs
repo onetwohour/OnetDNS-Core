@@ -67,10 +67,7 @@ fn rpz_ip_blocks_resolved_answer_unless_a_higher_trigger_matched() {
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let srv = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Base::from(Forwarder::new(
-            vec![mock_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(mock_upstream()),
         60,
     );
     let resp = srv.handle(&q("anything.example."), &ctx()).unwrap();
@@ -142,7 +139,7 @@ fn ns_ruled_server(action: &str) -> (NativeServer, Arc<AtomicUsize>) {
     let filter = shared_filter(SnapshotCell::from_pointee(engine));
     let asked = Arc::new(AtomicUsize::new(0));
     let root = ruled_name_server(asked.clone());
-    let recursor = local_recursor(root, Duration::from_secs(2));
+    let recursor = local_recursor(root);
     let layer = over(
         Base::Recurse(recursion(recursor, Some(filter.clone()))),
         onetdns_resolver::cache::CacheLayer::new(64, 1, 0, 86_400, 0, 86_400),
@@ -215,7 +212,7 @@ fn an_answer_under_a_nameserver_rule_lives_no_longer_than_what_the_rule_makes_of
         onetdns_filter::parse_rpz_text(&zone, &mut parts);
         let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
         let backend = Base::Recurse(Arc::new(Recursion {
-            recursor: local_recursor(authority, Duration::from_secs(2)),
+            recursor: local_recursor(authority),
             ns_rpz: Some(shared_filter(SnapshotCell::from_pointee(engine))),
             block_ttl: Arc::new(AtomicU32::new(7)),
             local_ttl: Arc::new(AtomicU32::new(5)),
@@ -299,10 +296,7 @@ fn an_rpz_wildcard_target_puts_the_query_name_before_the_garden() {
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Base::from(Forwarder::new(
-            vec![mock_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(mock_upstream()),
         60,
     );
     let garden = Name::from_str("www.bad.test.garden.example").unwrap();
@@ -461,10 +455,7 @@ fn rewrite_uses_local_ttl_instead_of_block_ttl() {
     let local_ttl = Arc::new(AtomicU32::new(17));
     let s = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(engine)),
-        Base::from(Forwarder::new(
-            vec![mock_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(mock_upstream()),
         60,
     )
     .with_ttl_sources(block_ttl.clone(), local_ttl.clone());

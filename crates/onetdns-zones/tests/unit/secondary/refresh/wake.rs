@@ -45,7 +45,7 @@ fn no_transfer_starts_while_received_ones_wait_for_a_parser() {
         (2, 0, 1),
         "받은 전송이 파서를 기다리는 동안 새 전송을 시작했습니다"
     );
-    let deadline = Instant::now() + onetdns_core::test_time::WAIT;
+    let deadline = Instant::now() + WAIT;
     while !refresh.prepared.is_empty() {
         assert!(Instant::now() < deadline, "파서가 끝나지 않았습니다");
         refresh.round(&NotifyKick::default());
@@ -88,8 +88,7 @@ fn the_last_parser_is_left_to_the_priority_lane() {
     assert_eq!((refresh.prepared.len(), refresh.parsing), (0, 2));
 }
 
-/// Well under the longest wait, so a wait this short was ended by a wake.
-const PROMPT: Duration = Duration::from_millis(250);
+const PROMPT: Duration = Duration::from_secs(RESUME_LAG.as_secs() / 2);
 
 fn waited(refresh: &mut Refresh) -> Duration {
     let started = std::time::Instant::now();
@@ -109,25 +108,28 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
     let job = take(&mut refresh, "idle.test");
     let kick = Arc::new(NotifyKick::default());
     assert!(kick.take(&refresh.waker).is_empty());
+    let nap = Duration::from_millis(250);
+    let started = Instant::now();
     let pusher = {
         let kick = kick.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(PROMPT);
+            std::thread::sleep(nap);
             kick.push(&zone_name("idle.test"));
         })
     };
-    let slept = waited(&mut refresh);
+    refresh.wait(&Signal::default());
+    let slept = started.elapsed();
     assert!(
-        slept >= PROMPT / 2 && slept < PROMPT * 2,
+        slept >= nap && slept < PROMPT,
         "할 일이 없으면 NOTIFY 가 깨울 때까지 잠들어야 합니다: {slept:?}"
     );
     pusher.join().unwrap();
 
+    let started = Instant::now();
     refresh.prober.start(job);
     let mut done = Vec::new();
     refresh.collect_probes(&mut done);
     // A wait may end a little early, on a timer tick or a stray datagram.
-    let started = std::time::Instant::now();
     for _ in 0..3 {
         refresh.wait(&Signal::default());
         refresh.collect_probes(&mut done);
@@ -174,7 +176,7 @@ fn a_transfer_left_unanswered_ends_on_time() {
         refresh.wait(&Signal::default());
         refresh.collect_transfers(&mut done);
         let slept = started.elapsed();
-        assert!(slept < Duration::from_secs(5), "{slept:?}");
+        assert!(slept < PROMPT, "{slept:?}");
     }
 }
 
@@ -189,7 +191,7 @@ fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
             zone_entry("moved.test", primary),
         ],
         onetdns_authority::ZoneStore::from_iter([held]),
-        Duration::from_secs(5),
+        WAIT,
     );
     let mut asked = take(&mut refresh, "asked.test");
     let moved = take(&mut refresh, "moved.test");
@@ -259,7 +261,7 @@ fn a_stop_wakes_the_running_task_at_once() {
         &serving(zones),
         Arc::new(NotifyKick::default()),
         shutdown.clone(),
-        Duration::from_secs(2),
+        WAIT,
     )
     .unwrap()
     .unwrap();
@@ -268,7 +270,7 @@ fn a_stop_wakes_the_running_task_at_once() {
 
     let stopping = std::time::Instant::now();
     shutdown.raise();
-    onetdns_core::test_time::wait_until(
+    wait_until(
         "작업이 멈추라는 신호에 깨지 않았습니다",
         || task.is_finished(),
     );

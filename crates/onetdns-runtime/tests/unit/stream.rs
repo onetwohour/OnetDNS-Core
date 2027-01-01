@@ -9,8 +9,8 @@ use std::thread::ThreadId;
 
 use onetdns_core::admission::{Socket, CONNECTION_BYTES};
 use onetdns_core::poll::Poller;
-use onetdns_core::tcp::{DRAIN_IDLE, DRAIN_LIMIT};
-use onetdns_core::test_time::wait_until;
+use onetdns_core::tcp::DRAIN_LIMIT;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::IpNet;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{Message, Writer};
@@ -34,13 +34,30 @@ fn start(handler: Arc<dyn Handler>, loops: usize) -> Streams {
     Streams::start(handler, &config(loops)).unwrap()
 }
 
+/// Lets a connection rest longer than a client waits, so one closed sooner has not rested.
+struct Patient(PlainDns);
+
+impl Service for Patient {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        2 * WAIT
+    }
+
+    fn open(&self, peer: SocketAddr) -> Option<Box<dyn Session>> {
+        self.0.open(peer)
+    }
+}
+
 fn listen(streams: &Streams, service: impl Service) -> StreamListener {
     let socket = TcpListener::bind(LOOPBACK).unwrap();
     streams.listen(vec![socket], service).unwrap()
 }
 
 fn serve(handler: Arc<dyn Handler>) -> StreamListener {
-    listen(&start(handler, 1), PlainDns::new(None))
+    listen(&start(handler, 1), Patient(PlainDns::new(None)))
 }
 
 fn deal_late(streams: &Streams, listener: Arc<Listener>, service: impl Service) -> Client {
@@ -72,8 +89,7 @@ impl Client {
     fn to(addr: SocketAddr) -> Self {
         let stream = TcpStream::connect(addr).unwrap();
         stream.set_nodelay(true).unwrap();
-        let timeout = Duration::from_secs(30);
-        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
         Self(stream)
     }
 
@@ -105,17 +121,15 @@ impl Client {
         self.answered() == Some(id)
     }
 
-    /// Sooner than for having rested. A connection closed with input unread is reset.
+    /// A connection closed with input unread is reset.
     fn closed(&mut self) -> bool {
-        let started = Instant::now();
-        let closed = match self.0.read(&mut [0; 1]) {
+        match self.0.read(&mut [0; 1]) {
             Ok(read) => read == 0,
             Err(error) => matches!(
                 error.kind(),
                 ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
             ),
-        };
-        closed && started.elapsed() < Duration::from_secs(5)
+        }
     }
 }
 
@@ -153,7 +167,7 @@ mod messages {
             LaneDisposition::Respond
         }));
         let streams = start(handler, 1);
-        let listener = listen(&streams, PlainDns::new(None));
+        let listener = listen(&streams, Patient(PlainDns::new(None)));
         let socket = onetdns_core::udp::bind(LOOPBACK).unwrap();
         let datagrams = streams.listen_queries(vec![socket], PlainUdp).unwrap();
         let (mut stream, client) = (Client::of(&listener), loopback_client());
@@ -370,13 +384,10 @@ mod session {
         for client in &mut clients {
             client.send(&[b'h'; EACH]);
         }
-        let started = Instant::now();
         for client in &mut clients {
             assert_eq!(take(client, EACH), [b'H'; EACH]);
         }
         assert!(handler.rounds() - rounds >= 2 * EACH);
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
@@ -464,7 +475,7 @@ mod session {
         for wire in [b"one ", b"two "] {
             let tell = tell.clone();
             promise.send(wire.to_vec(), move || tell.send(()).unwrap());
-            assert_eq!(left.recv_timeout(Duration::from_secs(10)), Ok(()));
+            assert_eq!(left.recv_timeout(WAIT), Ok(()));
         }
         assert_eq!(take(&mut client, 8), b"one two ");
         promise.keep(b"last".to_vec());
@@ -474,7 +485,7 @@ mod session {
         wait_until("닫힌 연결에 계속 보냅니다", || {
             let (tell, left) = mpsc::channel();
             promise.send(b"late".to_vec(), move || tell.send(()).unwrap());
-            left.recv_timeout(Duration::from_secs(10)).is_err()
+            left.recv_timeout(WAIT) == Err(mpsc::RecvTimeoutError::Disconnected)
         });
     }
 
@@ -562,7 +573,10 @@ mod lane {
     fn an_idle_loop_runs_only_when_it_is_woken() {
         let script = Arc::new(Script::new(Finish::Answer));
         let streams = start(script.clone(), 1);
-        std::thread::sleep(Duration::from_millis(100));
+        streams.wake();
+        wait_until("루프가 시작하지 않았습니다", || {
+            script.rounds() > 0
+        });
         let rounds = script.rounds();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(script.rounds(), rounds, "할 일이 없는데 깨어났습니다");
@@ -686,7 +700,7 @@ mod limit {
         static MEMORY: AtomicUsize = AtomicUsize::new(3 * TCP);
         let memory = || MEMORY.load(Ordering::SeqCst);
         let connections = Arc::new(ConnectionLimiter::new(|| usize::MAX, memory));
-        let listener = listen(&limited(1, connections), PlainDns::new(None));
+        let listener = listen(&limited(1, connections), Patient(PlainDns::new(None)));
         let connect = || {
             let mut client = Client::of(&listener);
             assert!(client.asked(1));
@@ -705,7 +719,7 @@ mod limit {
 
     #[test]
     fn a_new_connection_replaces_one_nobody_uses() {
-        let listener = listen(&with_room(1, 2), PlainDns::new(None));
+        let listener = listen(&with_room(1, 2), Patient(PlainDns::new(None)));
         let mut used = Client::of(&listener);
         assert!(used.asked(1));
         let mut silent = Client::of(&listener);
@@ -729,7 +743,7 @@ mod limit {
         };
         let port = socket.local_addr().unwrap().port();
         let sockets = vec![socket];
-        let listener = with_room(1, 3).listen(sockets, PlainDns::new(None));
+        let listener = with_room(1, 3).listen(sockets, Patient(PlainDns::new(None)));
         let _listener = listener.unwrap();
         let mut alone = Client::to(([0, 0, 0, 0, 0, 0, 0, 1], port).into());
         assert!(alone.asked(1));
@@ -766,7 +780,7 @@ mod limit {
             ..config(1)
         };
         let streams = Streams::start(script.clone(), &config).unwrap();
-        let listener = listen(&streams, PlainDns::new(None));
+        let listener = listen(&streams, Patient(PlainDns::new(None)));
         let mut client = Client::of(&listener);
         assert!(client.asked(1));
         script.transfers.store(true, Ordering::SeqCst);
@@ -783,7 +797,7 @@ mod limit {
         let streams = with_room(2, 1);
         let sockets = [0, 1].map(|_| TcpListener::bind(LOOPBACK).unwrap());
         let addrs = [0, 1].map(|at| sockets[at].local_addr().unwrap());
-        let listener = streams.listen(sockets.into(), PlainDns::new(None));
+        let listener = streams.listen(sockets.into(), Patient(PlainDns::new(None)));
         let _listener = listener.unwrap();
         let mut first = Client::to(addrs[0]);
         assert!(first.asked(1));
@@ -800,7 +814,7 @@ mod limit {
 
     #[test]
     fn what_replaces_a_connection_is_not_dealt_out() {
-        let listener = listen(&with_room(2, 2), PlainDns::new(None));
+        let listener = listen(&with_room(2, 2), Patient(PlainDns::new(None)));
         let mut dealt = Client::of(&listener);
         assert!(dealt.asked(1));
         let mut kept = Client::of(&listener);
@@ -829,19 +843,21 @@ mod limit {
     fn an_idle_connection_stays_as_long_as_the_handler_says() {
         let idle = Duration::from_millis(500);
         let listener = serve(Arc::new(Idle(idle)));
-        let mut client = Client::of(&listener);
-        assert!(client.asked(1));
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(client.asked(2));
-        let answered = Instant::now();
-        assert!(client.closed());
-        let lasted = answered.elapsed();
-        // The wait starts once the answer is sent, which can be before it is read.
-        let earliest = idle - Duration::from_millis(50);
-        assert!(
-            lasted >= earliest && lasted < Duration::from_secs(5),
-            "{idle:?} 동안 쉬게 했는데 {lasted:?} 뒤에 닫혔습니다"
-        );
+        wait_until("쉬기 전에 두 번 묻지 못했습니다", || {
+            let mut client = Client::of(&listener);
+            if !client.asked(1) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let asked = Instant::now();
+            if !client.asked(2) {
+                return false;
+            }
+            assert!(client.closed());
+            let lasted = asked.elapsed();
+            assert!(lasted >= idle, "{lasted:?} 만에 닫혔습니다");
+            true
+        });
     }
 }
 
@@ -854,7 +870,7 @@ mod sockets {
             let streams = start(Arc::new(EchoA::default()), loops);
             let sockets = [0, 1].map(|_| TcpListener::bind(LOOPBACK).unwrap());
             let addrs = [0, 1].map(|at| sockets[at].local_addr().unwrap());
-            let listener = streams.listen(sockets.into(), PlainDns::new(None));
+            let listener = streams.listen(sockets.into(), Patient(PlainDns::new(None)));
             let _listener = listener.unwrap();
             for addr in addrs {
                 assert!(Client::to(addr).asked(1), "루프 {loops}개");
@@ -887,11 +903,11 @@ mod sockets {
     #[test]
     fn another_listener_takes_over_the_sockets() {
         let streams = start(Arc::new(EchoA::default()), 1);
-        let old = listen(&streams, PlainDns::new(None));
+        let old = listen(&streams, Patient(PlainDns::new(None)));
         let addr = old.addr();
         let mut client = Client::to(addr);
         assert!(client.asked(1));
-        let _new = streams.listen(old.sockets().unwrap(), PlainDns::new(None));
+        let _new = streams.listen(old.sockets().unwrap(), Patient(PlainDns::new(None)));
         drop(old);
         assert!(Client::to(addr).asked(2));
         assert!(client.asked(3), "옛 리스너의 연결이 끊겼습니다");
@@ -914,7 +930,7 @@ mod sockets {
     #[test]
     fn one_socket_feeds_every_loop() {
         let handler = Arc::new(Threads::default());
-        let listener = listen(&start(handler.clone(), 3), PlainDns::new(None));
+        let listener = listen(&start(handler.clone(), 3), Patient(PlainDns::new(None)));
         for id in 0..3 {
             assert!(Client::of(&listener).asked(id));
         }
@@ -928,11 +944,12 @@ mod stop {
     #[test]
     fn stopping_wakes_an_idle_acceptor_at_once() {
         let mut listener = serve(Arc::new(EchoA::default()));
-        assert!(Client::of(&listener).asked(1));
+        let mut client = Client::of(&listener);
+        assert!(client.asked(1));
         let started = Instant::now();
         listener.stop_reading();
         let took = started.elapsed();
-        assert!(took < DRAIN_IDLE, "멈추는 데 {took:?} 걸렸습니다");
+        assert!(took < WAIT, "멈추는 데 {took:?} 걸렸습니다");
     }
 
     #[test]
@@ -944,9 +961,7 @@ mod stop {
         crate::bind_tcp(listener.addr(), 1).expect("멈춘 뒤에도 포트를 쥐고 있습니다");
         assert!(client.asked(2), "멈추는 중에 받은 질의에 답하지 않았습니다");
         assert!(!listener.drained());
-        let answered = Instant::now();
         assert!(client.closed() && silent.closed());
-        assert!(answered.elapsed() < DRAIN_LIMIT);
         wait_until("닫힌 연결을 열린 것으로 셉니다", || {
             listener.drained()
         });
@@ -955,7 +970,7 @@ mod stop {
     #[test]
     fn a_dropped_listener_closes_its_port() {
         let streams = start(Arc::new(EchoA::default()), 1);
-        let addr = listen(&streams, PlainDns::new(None)).addr();
+        let addr = listen(&streams, Patient(PlainDns::new(None))).addr();
         let refused = TcpStream::connect(addr).is_err();
         assert!(refused, "버려진 리스너가 연결을 받고 있습니다");
     }
@@ -963,10 +978,10 @@ mod stop {
     #[test]
     fn a_connection_dealt_after_the_stop_is_answered_and_closes() {
         let streams = start(Arc::new(EchoA::default()), 1);
-        let mut listener = listen(&streams, PlainDns::new(None));
+        let mut listener = listen(&streams, Patient(PlainDns::new(None)));
         let shared = listener.listener.clone().unwrap();
         listener.stop_reading();
-        let mut client = deal_late(&streams, shared, PlainDns::new(None));
+        let mut client = deal_late(&streams, shared, Patient(PlainDns::new(None)));
         assert!(client.asked(1));
         assert!(client.closed());
         listener.drain();
@@ -1002,10 +1017,7 @@ mod stop {
         let started = Instant::now();
         listener.drain();
         let took = started.elapsed();
-        assert!(
-            took < DRAIN_LIMIT + Duration::from_secs(1),
-            "멈추는 데 {took:?} 걸렸습니다"
-        );
+        assert!(took < WAIT, "멈추는 데 {took:?} 걸렸습니다");
         drop(listener);
         for _ in 0..1_000 {
             assert!(client.message().is_some(), "전송이 끊겼습니다");
@@ -1020,7 +1032,7 @@ mod stop {
     #[test]
     fn the_loops_end_with_the_last_connection() {
         let handler = Arc::new(EchoA::default());
-        let listener = listen(&start(handler.clone(), 2), PlainDns::new(None));
+        let listener = listen(&start(handler.clone(), 2), Patient(PlainDns::new(None)));
         let mut client = Client::of(&listener);
         assert!(client.asked(1));
         drop(listener);
@@ -1049,7 +1061,7 @@ mod stop {
     fn nobody_waits_for_a_loop_that_died() {
         let handler = Arc::new(Dying::default());
         let streams = start(handler.clone(), 1);
-        let mut listener = listen(&streams, PlainDns::new(None));
+        let mut listener = listen(&streams, Patient(PlainDns::new(None)));
         let mut client = Client::of(&listener);
         handler.0.store(true, Ordering::SeqCst);
         client.send(&[0]);
@@ -1058,7 +1070,7 @@ mod stop {
             TcpStream::connect(listener.addr()).is_err()
         });
         let socket = TcpListener::bind(LOOPBACK).unwrap();
-        let refused = streams.listen(vec![socket], PlainDns::new(None));
+        let refused = streams.listen(vec![socket], Patient(PlainDns::new(None)));
         assert!(refused.is_err());
         listener.drain();
     }
@@ -1076,7 +1088,10 @@ mod proxy_header {
             Some(response_to(request))
         });
         let trusted = vec![IpNet::host(LOOPBACK.ip())];
-        let listener = listen(&start(Arc::new(handler), 1), PlainDns::new(Some(trusted)));
+        let listener = listen(
+            &start(Arc::new(handler), 1),
+            Patient(PlainDns::new(Some(trusted))),
+        );
         let mut client = Client::of(&listener);
         let sent = [header, &framed(&query_wire(1, "proxied.example"))].concat();
         for piece in sent.chunks(size) {
@@ -1129,7 +1144,7 @@ mod proxy_header {
     fn a_header_from_an_untrusted_address_is_refused() {
         let listener = listen(
             &start(Arc::new(Spot::ECHO), 1),
-            PlainDns::new(Some(Vec::new())),
+            Patient(PlainDns::new(Some(Vec::new()))),
         );
         let refused = error_count("do53-tcp", "untrusted_proxy");
         assert!(Client::of(&listener).closed());

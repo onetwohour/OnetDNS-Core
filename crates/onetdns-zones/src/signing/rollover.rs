@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use onetdns_config::restart::{StagedRestart, Start};
 use onetdns_config::write_lock::config_write_lock;
-use onetdns_config::Config;
+use onetdns_config::{Config, ZoneConfig};
 use onetdns_core::fs::{atomic_write_private, read_regular_text, replace_file};
 use onetdns_core::jobs::{JobGroup, ReadyThread};
 use onetdns_core::signal::Signal;
@@ -15,7 +15,7 @@ use onetdns_dnssec::sign::{SignAlgorithm, ZoneSigner};
 use onetdns_proto::Name;
 use zeroize::Zeroizing;
 
-use super::{key_algorithm, new_key_pem, zone_is_split_key, zsk_path_for, ZoneStoreHandle};
+use super::{key_algorithm, key_exists, new_key_pem, separate_ksk, zsk_path_for, ZoneStoreHandle};
 use crate::StoreReload;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,7 +198,7 @@ impl RollingZone {
         recover_promotion(&self.zsk)
             .map_err(|e| format!("Could not put back the active ZSK: {e}"))?;
         // An earlier check moved both.
-        if !next.exists() && prev.exists() {
+        if !key_exists("ZSK", &next)? && key_exists("ZSK", &prev)? {
             return Ok(Phase::Activate);
         }
         // Lost since it was published. Another key needs the whole wait.
@@ -352,25 +352,30 @@ fn roll_zsks(
     }
 }
 
+/// The parent names a key that signs alone, so only a ZSK beside a KSK rolls.
+fn rolling_zones(zones: &[ZoneConfig]) -> Result<Vec<RollingZone>, String> {
+    let mut rolling = Vec::new();
+    for zone in zones.iter().filter(|zone| zone.dnssec_sign) {
+        if separate_ksk(zone)?.is_none() {
+            continue;
+        }
+        rolling.push(RollingZone {
+            origin: Name::from_str(&zone.origin)
+                .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?,
+            zsk: zsk_path_for(zone),
+            algorithm: key_algorithm(zone)?,
+        });
+    }
+    Ok(rolling)
+}
+
 pub fn rollover_restart(
     jobs: Arc<JobGroup>,
     store: ZoneStoreHandle,
     reload: StoreReload,
 ) -> StagedRestart {
     Arc::new(move |next: &Config| -> Result<Start, String> {
-        let zones = next
-            .zones
-            .iter()
-            .filter(|zone| zone.dnssec_sign && zone_is_split_key(zone))
-            .map(|zone| {
-                Ok(RollingZone {
-                    origin: Name::from_str(&zone.origin)
-                        .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?,
-                    zsk: zsk_path_for(zone),
-                    algorithm: key_algorithm(zone)?,
-                })
-            })
-            .collect::<Result<Vec<RollingZone>, String>>()?;
+        let zones = rolling_zones(&next.zones)?;
         let interval = next.dnssec_roll_interval_secs;
         let thread = (interval > 0 && !zones.is_empty())
             .then(|| ReadyThread::spawn("zsk-rollover"))

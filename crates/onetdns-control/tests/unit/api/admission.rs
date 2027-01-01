@@ -4,7 +4,7 @@ use crate::api::auth::{Role, UserCred};
 use crate::api::http::{answer, Outcome};
 use crate::api::public::{clear_acme_http01, set_acme_http01};
 use crate::api::testing::{
-    control_error_count, hash_eventually, login_eventually, test_state, written, TEST_REQUEST_BYTES,
+    control_error_count, hash_alone, login_alone, test_state, written, TEST_REQUEST_BYTES,
 };
 
 const SIGN_IN: &str = "Authorization: Bearer adm\r\n";
@@ -384,10 +384,10 @@ fn a_change_a_browser_signs_with_its_cookie_needs_the_csrf_header() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
         name: "alice".to_string(),
-        hash: hash_eventually("s3cret-passphrase").into(),
+        hash: hash_alone("s3cret-passphrase").into(),
         role: Role::Admin,
     }]));
-    let Ok((session, _, _)) = login_eventually(&st.auth, "alice", "s3cret-passphrase") else {
+    let Ok((session, _, _)) = login_alone(&st.auth, "alice", "s3cret-passphrase") else {
         panic!("login");
     };
     let refused = Some(("403 Forbidden", "CSRF check failed"));
@@ -440,10 +440,10 @@ fn only_an_acme_challenge_may_come_under_any_host() {
 fn valid_session_cookie_is_preferred_over_stale_duplicate() {
     let auth = Auth::new(vec![], vec![]).with_users(vec![UserCred {
         name: "alice".to_string(),
-        hash: hash_eventually("s3cret-passphrase").into(),
+        hash: hash_alone("s3cret-passphrase").into(),
         role: Role::Admin,
     }]);
-    let Ok((active, _, _)) = login_eventually(&auth, "alice", "s3cret-passphrase") else {
+    let Ok((active, _, _)) = login_alone(&auth, "alice", "s3cret-passphrase") else {
         panic!("login");
     };
     let candidates = ["stale", active.as_str()];

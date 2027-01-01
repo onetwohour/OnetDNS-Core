@@ -13,7 +13,7 @@ ed25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["test-scratch"] }
+onetdns-core = { workspace = true, features = ["test-scratch", "test-time"] }
 
 [lints]
 workspace = true

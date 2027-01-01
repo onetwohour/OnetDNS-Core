@@ -3,8 +3,10 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use onetdns_core::poll::Poller;
 use onetdns_proto::{Edns, RData, Record};
 
+use crate::reactor::{Completion, Reactor};
 use crate::testing::{
     a_answer, asking_order, base, referral, spawn_server, spawn_tcp_server, AMPLE,
 };
@@ -38,13 +40,21 @@ fn a_server_refused_by_policy_is_never_asked() {
 fn a_silent_server_is_not_waited_on_past_the_time_of_the_query() {
     let silent = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let root = silent.local_addr().unwrap();
-    let recursor = Recursor::new(vec![root], MIN_SERVER_TIMEOUT / 4).with_test_loopback();
-    let started = Instant::now();
-    assert_eq!(
-        ask(&recursor, "example").err(),
-        Some(RecurseError::NoResponse)
-    );
-    assert!(started.elapsed() < MIN_SERVER_TIMEOUT);
+    let time = MIN_SERVER_TIMEOUT / 4;
+    let recursor = Recursor::new(vec![root], time).with_test_loopback();
+    let poller = Poller::new().unwrap();
+    let mut reactor = Reactor::new(&poller);
+    let now = Instant::now();
+    let name = Name::from_str("example").unwrap();
+    reactor.submit(&recursor, name, RecordType::A, false, 1, now);
+    reactor.advance(&recursor, &[], now + time);
+    assert!(matches!(
+        reactor.done.as_slice(),
+        [Completion {
+            result: Err(RecurseError::NoResponse),
+            ..
+        }]
+    ));
 }
 
 fn sent(name: &Name, case: Option<Case>) -> Name {
@@ -298,6 +308,7 @@ mod opportunistic_encryption {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use onetdns_core::test_sockets::free_addr;
+    use onetdns_core::test_time::wait_until;
     use onetdns_forward::OpportunisticEncryption;
     use onetdns_proto::ResponseCode;
     use onetdns_tls::{server_handshake, Identity, ServerConfig};
@@ -407,20 +418,6 @@ mod opportunistic_encryption {
         }
     }
 
-    /// A closed UDP port reports nothing on Windows, so DoT is tried only after DoQ times out.
-    const PROBED: Duration = Duration::from_secs(10);
-
-    fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-        let until = Instant::now() + limit;
-        while Instant::now() < until {
-            if done() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        done()
-    }
-
     fn recursor(servers: Vec<SocketAddr>, encryption: OpportunisticEncryption) -> Recursor {
         Recursor::new(servers, AMPLE)
             .with_test_loopback()
@@ -429,9 +426,9 @@ mod opportunistic_encryption {
 
     fn learn_route(rec: &Recursor, encryption: OpportunisticEncryption, server: SocketAddr) {
         ask(rec, "host").unwrap();
-        assert!(wait_until(PROBED, || encryption
-            .route(server.ip())
-            .is_some()));
+        wait_until("암호화 경로를 배우지 못했습니다", || {
+            encryption.route(server.ip(), Instant::now()).is_some()
+        });
     }
 
     #[test]
@@ -521,13 +518,15 @@ mod opportunistic_encryption {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(plain_asked.load(Ordering::SeqCst), 5);
-        assert!(wait_until(PROBED, || accepts.load(Ordering::SeqCst) == 1));
+        wait_until("DoT 를 확인하지 않았습니다", || {
+            accepts.load(Ordering::SeqCst) == 1
+        });
         for _ in 0..3 {
             ask(&rec, "host").unwrap();
         }
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(accepts.load(Ordering::SeqCst), 1, "DoT is probed once");
-        assert_eq!(encryption.route(server.ip()), None);
+        assert_eq!(encryption.route(server.ip(), Instant::now()), None);
     }
 
     #[test]
@@ -571,9 +570,11 @@ mod opportunistic_encryption {
         assert_eq!(address(&response), ANSWER);
         assert!(elapsed >= patience, "{elapsed:?} < {patience:?}");
         assert_eq!(plain_asked.load(Ordering::SeqCst), plain_before + 1);
-        assert!(wait_until(AMPLE, || dot.asked() > dot_before));
+        wait_until("DoT 로 묻지 않았습니다", || {
+            dot.asked() > dot_before
+        });
         assert_eq!(
-            encryption.route(server.ip()),
+            encryption.route(server.ip(), Instant::now()),
             None,
             "인내 시간을 넘긴 암호화 경로를 다음 질의도 씁니다"
         );
@@ -591,7 +592,7 @@ mod opportunistic_encryption {
         let encryption = OpportunisticEncryption::with_ports(dot.port, doq_port);
         let rec = recursor(vec![answering, silent.local_addr().unwrap()], encryption);
         ask(&rec, "host").unwrap();
-        assert!(wait_until(PROBED, || dot.asked() > 0));
+        wait_until("DoT 를 확인하지 않았습니다", || dot.asked() > 0);
         assert!(
             doq.recv_from(&mut [0; 2048]).is_err(),
             "답한 적 없는 서버에 DoQ 패킷을 보냈습니다"
@@ -612,7 +613,7 @@ mod opportunistic_encryption {
         };
 
         learn_route(&rec, encryption, encrypting);
-        assert_eq!(encryption.route(plain_only.ip()), None);
+        assert_eq!(encryption.route(plain_only.ip(), Instant::now()), None);
         let plain_before = plain_asked();
 
         let response = ask(&rec, "host").unwrap();

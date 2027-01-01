@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_time::{wait_until, WAIT};
 
 use crate::generation::testing::Running;
 use crate::link::testing::link;
@@ -140,9 +140,7 @@ impl AskingConnection {
     fn open(dns: SocketAddr) -> Self {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(dns).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut ask = move |id: u16| -> std::io::Result<()> {
             let wire = onetdns_core::test_sockets::query(id, "asking.handover.test");
             let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
@@ -413,9 +411,7 @@ fn http(control: SocketAddr, request: &str) -> String {
     use std::io::{Read, Write};
     let mut stream =
         std::net::TcpStream::connect_timeout(&control, Duration::from_secs(5)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
@@ -521,9 +517,7 @@ fn ask_dot(
     session: Option<onetdns_tls::TlsSession>,
 ) -> (bool, Option<onetdns_tls::TlsSession>) {
     let mut socket = std::net::TcpStream::connect_timeout(&dot, Duration::from_secs(5)).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     let client = onetdns_tls::ClientConfig {
         server_name: "localhost".to_string(),
         roots: None,

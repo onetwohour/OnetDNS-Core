@@ -2,6 +2,8 @@ use super::*;
 
 use std::time::Duration;
 
+use onetdns_core::test_time::WAIT;
+
 use crate::secondary::testing::{admitted_xfr, xfr_record_server};
 
 fn ixfr_fetch(
@@ -168,7 +170,7 @@ fn ixfr_client_applies_ordered_deltas_and_rejects_impossible_delete() {
         final_record.clone(),
         soa(12),
     ]);
-    let updated = match ixfr_fetch(address, &current, Duration::from_secs(1)).unwrap() {
+    let updated = match ixfr_fetch(address, &current, WAIT).unwrap() {
         IxfrFetchResult::Incremental(zone) => zone,
         _ => panic!("incremental IXFR 기대"),
     };
@@ -195,10 +197,7 @@ fn ixfr_client_applies_ordered_deltas_and_rejects_impossible_delete() {
     );
     let (address, server) = xfr_record_server(vec![soa(11), soa(10), missing, soa(11), soa(11)]);
     assert!(
-        matches!(
-            ixfr_fetch(address, &current, Duration::from_secs(1)),
-            Err(XfrError::Diverged)
-        ),
+        matches!(ixfr_fetch(address, &current, WAIT), Err(XfrError::Diverged)),
         "보유한 사본에 없는 레코드를 지우라는 변경은 사본이 어긋났다는 뜻입니다"
     );
     server.join().unwrap();
@@ -219,7 +218,7 @@ fn ixfr_client_handles_unchanged_and_full_fallback() {
     let current_soa = current.soa_record();
     let (address, server) = xfr_record_server(vec![current_soa]);
     assert!(matches!(
-        ixfr_fetch(address, &current, Duration::from_secs(1)).unwrap(),
+        ixfr_fetch(address, &current, WAIT).unwrap(),
         IxfrFetchResult::Unchanged
     ));
     server.join().unwrap();
@@ -230,7 +229,7 @@ fn ixfr_client_handles_unchanged_and_full_fallback() {
     )
     .unwrap();
     let (address, server) = xfr_record_server(replacement.axfr_records());
-    let fetched = ixfr_fetch(address, &current, Duration::from_secs(1)).unwrap();
+    let fetched = ixfr_fetch(address, &current, WAIT).unwrap();
     server.join().unwrap();
     assert!(matches!(fetched, IxfrFetchResult::Full(zone) if zone.soa().serial == 21));
 }

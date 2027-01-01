@@ -247,7 +247,7 @@ fn dnstap_logs_the_response_as_it_went_out() {
         let mut sent = [&cut, &answered, &hit, &blocked].into_iter();
         sent.all(|wire| holds(file, wire))
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + onetdns_core::test_time::WAIT;
     let logged = loop {
         let file = std::fs::read(&path).unwrap_or_default();
         if holds_all(&file) || Instant::now() > deadline {

@@ -207,7 +207,8 @@ fn write_backup_atomic(path: &Path, adapter: &str, data: &[u8]) -> Result<(), St
 #[cfg(any(windows, target_os = "linux"))]
 /// Never overwritten, so the original values stay.
 fn ensure_backup(path: &Path, adapter: &str, data: &[u8]) -> Result<(), String> {
-    if path.exists() {
+    let kept = path.try_exists();
+    if kept.map_err(|e| format!("Could not look for the DNS backup: {e}"))? {
         return Ok(());
     }
     write_backup_atomic(path, adapter, data)

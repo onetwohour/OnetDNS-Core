@@ -1,4 +1,4 @@
-use std::time::Duration;
+use onetdns_core::test_time::WAIT;
 
 use crate::secondary::testing::{axfr_fetch, axfr_test_server};
 
@@ -6,7 +6,7 @@ use crate::secondary::testing::{axfr_fetch, axfr_test_server};
 fn axfr_rejects_transfer_without_closing_soa() {
     let (address, server) = axfr_test_server(false);
     let origin = onetdns_proto::Name::from_str("example.test").unwrap();
-    let error = axfr_fetch(address, &origin, Duration::from_secs(1)).unwrap_err();
+    let error = axfr_fetch(address, &origin, WAIT).unwrap_err();
     assert!(
         error.contains("closing") && error.contains("SOA"),
         "{error}"
@@ -60,7 +60,7 @@ fn an_axfr_ends_at_a_closing_soa_equal_to_the_opening_one_with_nothing_after_it(
 fn axfr_accepts_matching_opening_and_closing_soa() {
     let (address, server) = axfr_test_server(true);
     let origin = onetdns_proto::Name::from_str("example.test").unwrap();
-    let records = axfr_fetch(address, &origin, Duration::from_secs(1)).unwrap();
+    let records = axfr_fetch(address, &origin, WAIT).unwrap();
     assert_eq!(records.len(), 3);
     assert_eq!(records.first(), records.last());
     server.join().unwrap();

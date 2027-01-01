@@ -90,8 +90,9 @@ fn ask(server: SocketAddr, query: &Message, timeout: Duration) -> Result<Message
     if !answer.header.truncated {
         return Ok(answer);
     }
-    let left = deadline.saturating_duration_since(Instant::now());
-    ConnectionExchange::tcp(server, query, left)?.run(query)
+    let now = Instant::now();
+    let left = deadline.saturating_duration_since(now);
+    ConnectionExchange::tcp(server, query, left, now)?.run(query)
 }
 
 fn bootstrap_answer(

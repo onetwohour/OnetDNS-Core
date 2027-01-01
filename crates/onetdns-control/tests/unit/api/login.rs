@@ -11,8 +11,8 @@ use crate::api::caller::{ProxyPolicy, Route};
 use crate::api::controls::FilterApply;
 use crate::api::route::route;
 use crate::api::testing::{
-    call, exchange, exchange_eventually, hash_eventually, login_eventually, proxied_policy,
-    test_state, Sample, TEST_REQUEST_BYTES,
+    call, exchange, exchange_alone, hash_alone, login_alone, proxied_policy, test_state, Sample,
+    TEST_REQUEST_BYTES,
 };
 use crate::recording::{channel, PersistOpts, RecorderOpts};
 
@@ -58,7 +58,7 @@ fn first_run_setup_creates_one_admin_and_then_closes() {
 
     let body =
         "{\"user\":\"owner\",\"password\":\"correct-horse-battery\",\"code\":\"test-setup-code\"}";
-    let first = exchange_eventually(&st, &setup_request(body));
+    let first = exchange_alone(&st, &setup_request(body));
     assert!(
         first.starts_with("HTTP/1.1 200 OK"),
         "첫 계정 만들기가 실패함: {}",
@@ -119,11 +119,11 @@ fn call_session(st: &AppState, m: &str, p: &str, session: &str, body: &str) -> (
 fn user_login_session_grants_role_and_logout_revokes() {
     let auth = Auth::new(vec!["adm".into()], vec![]).with_users(vec![UserCred {
         name: "alice".into(),
-        hash: hash_eventually("s3cret-passphrase").into(),
+        hash: hash_alone("s3cret-passphrase").into(),
         role: Role::Admin,
     }]);
 
-    let Ok((token, role, name)) = login_eventually(&auth, "alice", "s3cret-passphrase") else {
+    let Ok((token, role, name)) = login_alone(&auth, "alice", "s3cret-passphrase") else {
         panic!("login ok");
     };
     assert_eq!(role, Role::Admin);
@@ -142,8 +142,7 @@ fn user_login_session_grants_role_and_logout_revokes() {
         proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
         requests: Arc::new(Budget::new(TEST_REQUEST_BYTES)),
     };
-    let Ok((session, _, _)) = login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
-    else {
+    let Ok((session, _, _)) = login_alone(st.auth.as_ref(), "alice", "s3cret-passphrase") else {
         panic!("login ok");
     };
     assert_eq!(call_session(&st, "GET", "/v1/stats", &session, "").0, 200);
@@ -153,11 +152,11 @@ fn user_login_session_grants_role_and_logout_revokes() {
 
     // Last, since a wrong password makes this network wait before the next attempt.
     assert_eq!(
-        login_eventually(st.auth.as_ref(), "alice", "nope").err(),
+        login_alone(st.auth.as_ref(), "alice", "nope").err(),
         Some(Refusal::Wrong)
     );
     assert_eq!(
-        login_eventually(st.auth.as_ref(), "bob", "s3cret-passphrase").err(),
+        login_alone(st.auth.as_ref(), "bob", "s3cret-passphrase").err(),
         Some(Refusal::Wrong)
     );
 }
@@ -219,7 +218,7 @@ fn a_proxied_sign_in_gets_a_secure_host_cookie() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
         name: "alice".into(),
-        hash: hash_eventually("s3cret-passphrase").into(),
+        hash: hash_alone("s3cret-passphrase").into(),
         role: Role::Admin,
     }]));
     st.proxy = Arc::new(SnapshotCell::from_pointee(proxied_policy()));
@@ -229,7 +228,7 @@ fn a_proxied_sign_in_gets_a_secure_host_cookie() {
          X-Forwarded-For: 198.51.100.7\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let response = exchange_eventually(&st, &login);
+    let response = exchange_alone(&st, &login);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let cookie = response
         .lines()
@@ -292,7 +291,7 @@ fn first_account_setup_through_the_proxy_needs_the_code() {
     );
     assert!(!st.auth.has_users());
 
-    let response = exchange_eventually(&st, &setup(TEST_SETUP_CODE));
+    let response = exchange_alone(&st, &setup(TEST_SETUP_CODE));
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(st.auth.has_users());
     assert!(
@@ -327,7 +326,7 @@ fn first_account_setup_requires_the_one_time_code() {
         "설정 화면에 코드 파일 경로를 알려 주지 않음: {status}"
     );
 
-    let response = exchange_eventually(&st, &setup_request(&body(TEST_SETUP_CODE)));
+    let response = exchange_alone(&st, &setup_request(&body(TEST_SETUP_CODE)));
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert_eq!(*created.lock_recover(), 1);
     assert!(

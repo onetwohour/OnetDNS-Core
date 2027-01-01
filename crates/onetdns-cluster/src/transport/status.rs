@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use onetdns_core::json::{array, escape, nullable};
 use onetdns_core::MutexExt;
 
@@ -78,6 +80,7 @@ fn json_bool(value: Option<bool>) -> &'static str {
 
 impl Shared {
     pub(super) fn hears(&self, peer: NodeId) -> bool {
-        self.contacts.within(peer, self.contact_window)
+        self.contacts
+            .within(peer, self.contact_window, Instant::now())
     }
 }

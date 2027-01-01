@@ -3,4 +3,5 @@ large-error-threshold = 129
 disallowed-methods = [
     { path = "std::net::UdpSocket::bind", reason = "use onetdns_core::udp::bind: on Windows a socket from std's bind fails its next receive after an ICMP error, and port 0 hands out ports in sequence" },
     { path = "std::env::temp_dir", reason = "tests use onetdns_core::test_scratch::ScratchDir, which removes the directory however the test ends" },
+    { path = "std::path::Path::exists", reason = "a path that cannot be looked at reads as absent: use try_exists" },
 ]

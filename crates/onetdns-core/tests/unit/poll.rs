@@ -4,6 +4,8 @@ use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+use crate::test_time::WAIT;
+
 const QUIET: Duration = Duration::from_millis(100);
 
 /// Windows ends a wait on a tick of its clock, which may come before the time is up.
@@ -20,7 +22,7 @@ fn waits_for_a_datagram_and_times_out_without_one() {
 
     let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     sender.send_to(b"x", socket.local_addr().unwrap()).unwrap();
-    assert!(readable(&socket, Duration::from_secs(5)).unwrap());
+    assert!(readable(&socket, WAIT).unwrap());
 }
 
 #[test]
@@ -41,7 +43,7 @@ fn any_ready_wakes_for_any_watched_socket() {
 
     let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     sender.send_to(b"x", busy.local_addr().unwrap()).unwrap();
-    assert!(reading(&[&quiet, &busy], Duration::from_secs(5)).unwrap());
+    assert!(reading(&[&quiet, &busy], WAIT).unwrap());
 
     assert!(
         reading(&[&quiet; MAX_WATCHED + 1], Duration::ZERO).is_err(),
@@ -54,7 +56,7 @@ fn a_write_interest_wakes_for_room_to_write_and_a_read_one_does_not() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let _accepted = listener.accept().unwrap();
-    assert!(any_ready([(&stream as &dyn AsSocket, Interest::Write)], SOON).unwrap());
+    assert!(any_ready([(&stream as &dyn AsSocket, Interest::Write)], WAIT).unwrap());
     let started = Instant::now();
     assert!(!any_ready([(&stream as &dyn AsSocket, Interest::Read)], QUIET).unwrap());
     assert_waited(started);
@@ -80,8 +82,7 @@ fn a_poll_set_tells_which_socket_woke_it() {
     sender
         .send_to(b"x", sockets[last].local_addr().unwrap())
         .unwrap();
-    set.wait(sockets.iter().map(reading), Duration::from_secs(5))
-        .unwrap();
+    set.wait(sockets.iter().map(reading), WAIT).unwrap();
     assert!(set.ready(last), "데이터가 온 소켓을 알려 주지 않았습니다");
     assert!(
         (0..last).all(|i| !set.ready(i)),
@@ -102,7 +103,7 @@ fn a_poll_set_watches_each_socket_for_its_own_interest() {
             (&stream as &dyn AsSocket, Interest::Read),
             (&stream as &dyn AsSocket, Interest::Write),
         ],
-        Duration::from_secs(5),
+        WAIT,
     )
     .unwrap();
     assert!(set.ready(2), "쓸 자리가 생긴 연결을 알려 주지 않았습니다");
@@ -111,8 +112,6 @@ fn a_poll_set_watches_each_socket_for_its_own_interest() {
         "읽을 것이 없는 소켓을 깨어난 것으로 보았습니다"
     );
 }
-
-const SOON: Duration = Duration::from_secs(5);
 
 fn waited(poller: &Poller, timeout: Duration) -> Vec<Ready> {
     let mut ready = Vec::new();
@@ -131,7 +130,7 @@ fn assert_settles_on(poller: &Poller, mut expected: Vec<u32>) {
         if tags == expected {
             return;
         }
-        assert!(started.elapsed() < SOON, "{tags:?} != {expected:?}");
+        assert!(started.elapsed() < WAIT, "{tags:?} != {expected:?}");
     }
 }
 
@@ -158,7 +157,7 @@ fn a_poller_reports_the_ready_sockets_until_they_are_read() {
         tag: 1,
     };
     for _ in 0..2 {
-        assert_eq!(waited(&poller, SOON), [ready]);
+        assert_eq!(waited(&poller, WAIT), [ready]);
     }
     sockets[1].recv(&mut [0]).unwrap();
     assert_eq!(waited(&poller, Duration::ZERO), []);
@@ -180,19 +179,19 @@ fn a_watch_follows_its_socket_and_what_that_waits_for() {
         watch
             .follow(&poller, &stream, Interest::Write, 7)
             .expect("이미 지켜보는 소켓을 다시 등록했습니다");
-        assert_eq!(tags(waited(&poller, SOON)), [7]);
+        assert_eq!(tags(waited(&poller, WAIT)), [7]);
     }
     watch.follow(&poller, &stream, Interest::Read, 7).unwrap();
     assert_eq!(tags(waited(&poller, Duration::ZERO)), []);
     peer.write_all(b"x").unwrap();
-    assert_eq!(tags(waited(&poller, SOON)), [7]);
+    assert_eq!(tags(waited(&poller, WAIT)), [7]);
     watch.follow(&poller, &stream, Interest::Read, 9).unwrap();
-    assert_eq!(tags(waited(&poller, SOON)), [9]);
+    assert_eq!(tags(waited(&poller, WAIT)), [9]);
 
     watch.end(&poller, &stream).unwrap();
     assert_eq!(tags(waited(&poller, Duration::ZERO)), []);
     watch.follow(&poller, &stream, Interest::Read, 8).unwrap();
-    assert_eq!(tags(waited(&poller, SOON)), [8]);
+    assert_eq!(tags(waited(&poller, WAIT)), [8]);
     stream.read_exact(&mut [0]).unwrap();
 
     let replacement = connect();
@@ -201,7 +200,7 @@ fn a_watch_follows_its_socket_and_what_that_waits_for() {
     watch.follow(&poller, &stream, Interest::Read, 8).unwrap();
     peer.write_all(b"x").unwrap();
     assert_eq!(
-        waited(&poller, SOON),
+        waited(&poller, WAIT),
         [Ready {
             socket: handle(&stream),
             tag: 8
@@ -224,7 +223,7 @@ fn a_closed_socket_ends_no_wait() {
         (socket, watch)
     };
     let closed = readable(3);
-    assert_eq!(waited(&poller, SOON).len(), 1);
+    assert_eq!(waited(&poller, WAIT).len(), 1);
     let (open, watch) = readable(4);
     drop(closed);
     assert_settles_on(&poller, vec![4]);
@@ -253,7 +252,7 @@ fn a_watch_that_outlives_its_socket_lets_go_of_no_other() {
             socket
         };
         socket.send_to(b"x", socket.local_addr().unwrap()).unwrap();
-        let tags = waited(&poller, SOON).into_iter().map(|ready| ready.tag);
+        let tags = waited(&poller, WAIT).into_iter().map(|ready| ready.tag);
         assert_eq!(tags.collect::<Vec<_>>(), [tag]);
     }
     assert!(
@@ -271,7 +270,7 @@ fn watches_dropped_in_any_order_leave_the_others_as_they_are() {
         let mut watch = Watch::default();
         watch.follow(&poller, &socket, Interest::Read, tag).unwrap();
         socket.send_to(b"x", socket.local_addr().unwrap()).unwrap();
-        assert!(readable(&socket, SOON).unwrap());
+        assert!(readable(&socket, WAIT).unwrap());
         kept.push((tag, socket, watch));
         let at = tag as usize * 7 % kept.len();
         if tag % 2 == 1 {
@@ -294,7 +293,7 @@ fn a_connection_the_peer_ended_ends_a_wait() {
     let mut watch = Watch::default();
     watch.follow(&poller, &stream, Interest::Read, 5).unwrap();
     drop(peer);
-    assert_eq!(waited(&poller, SOON).len(), 1);
+    assert_eq!(waited(&poller, WAIT).len(), 1);
 }
 
 #[test]
@@ -308,14 +307,14 @@ fn a_waker_ends_waits_until_it_is_cleared() {
     assert_eq!(waited(&poller, Duration::ZERO), []);
     std::thread::scope(|scope| {
         scope.spawn(|| waker.wake());
-        assert_eq!(waited(&poller, SOON).len(), 1);
+        assert_eq!(waited(&poller, WAIT).len(), 1);
     });
     // More than the stream holds on Unix. Windows may deliver some after the clear.
     let wakes = if cfg!(unix) { 1000 } else { 1 };
     for _ in 0..wakes {
         waker.wake();
     }
-    assert_eq!(waited(&poller, SOON).len(), 1);
+    assert_eq!(waited(&poller, WAIT).len(), 1);
     waker.clear();
     assert_eq!(waited(&poller, Duration::ZERO), []);
 }
@@ -342,7 +341,7 @@ fn a_waker_ends_a_wait_without_a_limit() {
         std::thread::spawn(move || done.send(wait(&waiting)));
         std::thread::sleep(Duration::from_millis(50));
         waker.wake();
-        assert_eq!(ended.recv_timeout(SOON), Ok(true));
+        assert_eq!(ended.recv_timeout(WAIT), Ok(true));
     }
 }
 
@@ -358,8 +357,7 @@ fn a_paced_wait_starts_no_sooner_than_its_pace_after_the_last() {
     let mut poll = PacedPoll::default();
     let started = Instant::now();
     for _ in 0..2 {
-        poll.wait(sockets.iter().map(reading), Duration::from_secs(5))
-            .unwrap();
+        poll.wait(sockets.iter().map(reading), WAIT).unwrap();
         assert!(poll.ready(0) && !poll.ready(1));
     }
     assert!(
@@ -379,10 +377,10 @@ fn signals_during_a_wait_do_not_start_its_timeout_over() {
         assert!(!readable(&socket, timeout).unwrap());
         started.elapsed()
     });
-    crate::test_sockets::interrupt(&waiter, timeout * 20);
+    crate::test_sockets::interrupt(&waiter, WAIT);
     let waited = waiter.join().unwrap();
     assert!(
-        waited < timeout * 10,
+        waited < WAIT,
         "신호가 올 때마다 대기를 처음부터 다시 시작했습니다: {waited:?}"
     );
 }

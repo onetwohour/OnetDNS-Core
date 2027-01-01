@@ -51,7 +51,6 @@ pub enum Submit {
 }
 
 pub struct ForwardReactor<'a> {
-    poller: &'a Poller,
     left: fn() -> usize,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
@@ -68,8 +67,29 @@ impl Forwarder {
     /// On connections of its own, for the caller that asks one question and can wait.
     pub fn resolve(self: &Arc<Self>, request: &Message) -> Result<Message, ForwardError> {
         let poller = Poller::new()?;
-        let answered = ForwardReactor::new(&poller).ask(self, request);
-        answered.map(|(answer, _)| answer)
+        let mut reactor = ForwardReactor::new(&poller);
+        match reactor.submit(self, request, 0, Instant::now()) {
+            Submit::Accepted | Submit::Merged => {}
+            Submit::Full => return Err(ForwardError::Busy),
+            Submit::Rejected => return Err(ForwardError::NoUpstream),
+        }
+        let mut ready = Vec::new();
+        loop {
+            reactor.advance(&ready, Instant::now());
+            match reactor.done.pop() {
+                Some(Completion::Answer(_, mut answer, _)) => {
+                    answer.header.id = request.header.id;
+                    return Ok(answer);
+                }
+                Some(Completion::Fail(_, error)) => return Err(error),
+                Some(Completion::Relayed(..)) | None => {}
+            }
+            let now = Instant::now();
+            let wait = reactor
+                .next_wake()
+                .map(|at| at.saturating_duration_since(now));
+            poller.wait(&mut ready, wait)?;
+        }
     }
 }
 
@@ -194,7 +214,6 @@ enum Route {
 impl<'a> ForwardReactor<'a> {
     pub fn new(poller: &'a Poller) -> Self {
         Self {
-            poller,
             left: upstream::left,
             slots: Vec::new(),
             free: Vec::new(),
@@ -330,33 +349,6 @@ impl<'a> ForwardReactor<'a> {
             }
         }
         Submit::Accepted
-    }
-
-    pub(crate) fn ask(
-        &mut self,
-        forwarder: &Arc<Forwarder>,
-        request: &Message,
-    ) -> Result<(Message, usize), ForwardError> {
-        match self.submit(forwarder, request, 0, Instant::now()) {
-            Submit::Accepted | Submit::Merged => {}
-            Submit::Full => return Err(ForwardError::Busy),
-            Submit::Rejected => return Err(ForwardError::NoUpstream),
-        }
-        let mut ready = Vec::new();
-        loop {
-            self.advance(&ready, Instant::now());
-            match self.done.pop() {
-                Some(Completion::Answer(_, mut answer, upstream)) => {
-                    answer.header.id = request.header.id;
-                    return Ok((answer, upstream));
-                }
-                Some(Completion::Fail(_, error)) => return Err(error),
-                Some(Completion::Relayed(..)) | None => {}
-            }
-            let now = Instant::now();
-            let wait = self.next_wake().map(|at| at.saturating_duration_since(now));
-            self.poller.wait(&mut ready, wait)?;
-        }
     }
 
     /// An event may be stale; reads never block, so that costs one empty read.

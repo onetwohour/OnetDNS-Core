@@ -136,10 +136,16 @@ impl ReservationSave {
 pub fn read_reservations(
     path: &std::path::Path,
 ) -> Result<HashMap<ClientIdentity, (u32, Option<String>)>, String> {
-    match read_reservation_bytes(path)? {
-        Some(bytes) => parse_reservations(bytes, path),
-        None => Ok(HashMap::new()),
-    }
+    Ok(read_saved_reservations(path)?.unwrap_or_default())
+}
+
+pub(super) fn read_saved_reservations(
+    path: &std::path::Path,
+) -> Result<Option<HashMap<ClientIdentity, (u32, Option<String>)>>, String> {
+    let saved = read_reservation_bytes(path)?;
+    saved
+        .map(|saved| parse_reservations(saved, path))
+        .transpose()
 }
 
 /// A missing file is no edit.

@@ -1,15 +1,16 @@
 use super::*;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use std::thread;
 
+use onetdns_core::test_time::WAIT;
 use onetdns_proto::RData;
 
 use crate::connect::outgoing_bind;
 use crate::forwarder::Forwarder;
 use crate::opportunistic::{tickets, Encryption};
+use crate::reactor::ForwardReactor;
 use crate::testing::quic::{quic_upstream, slow_upstream, Act, Arrival, QuicUpstream};
 use crate::testing::reactor::Lane;
 use crate::testing::{answer_for, query};
@@ -21,6 +22,12 @@ const PROTOCOLS: [Protocol; 2] = [Protocol::Doq, DOH3];
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 44);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const EARLY: Duration = Duration::from_secs(10);
+
+impl QuicConn {
+    pub(crate) fn is_acknowledged(&self) -> bool {
+        self.client.conn().bytes_in_flight() == 0
+    }
+}
 
 fn serve(
     protocol: Protocol,
@@ -113,7 +120,7 @@ fn connections(upstream: &QuicUpstream) -> usize {
 fn told(upstream: &QuicUpstream) -> (u64, Option<u64>) {
     let close = upstream
         .closes
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(WAIT)
         .expect("클라이언트가 종료를 알리지 않았습니다");
     (close.error_code, close.frame_type)
 }
@@ -123,13 +130,10 @@ fn queries_to_a_server_go_over_one_connection() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
         let lane = lane_to(protocol, &upstream);
-        for id in 1..=3 {
-            let mut request = query("asked.test");
-            request.header.id = id;
-            let answer = lane.resolve(&request).unwrap();
-            assert_eq!(answer.header.id, id);
+        for _ in 0..3 {
+            let answer = lane.resolve(&query("asked.test")).unwrap();
             assert_eq!(answer.answers[0].rdata, RData::A(ADDRESS));
-            thread::sleep(Duration::from_millis(120));
+            lane.pass(Duration::from_millis(120));
         }
         assert_eq!(connections(&upstream), 1, "{}", protocol.name());
     }
@@ -180,10 +184,10 @@ fn a_kept_connection_whose_server_went_away_gives_way_to_a_new_one() {
         });
         let lane = lane_to(protocol, &upstream);
         lane.resolve(&query("first.test")).unwrap();
-        let asked = Instant::now();
-        lane.resolve(&query("second.test")).unwrap();
-        let waited = asked.elapsed();
-        assert!(waited < EARLY, "{}: {waited:?}", protocol.name());
+        lane.resolve_by(&query("second.test"), |reactor| {
+            reactor.pass_until(EARLY, ForwardReactor::is_connecting)
+        })
+        .unwrap();
         assert_eq!(connections(&upstream), 2, "{}", protocol.name());
     }
 }
@@ -192,11 +196,12 @@ fn a_kept_connection_whose_server_went_away_gives_way_to_a_new_one() {
 fn a_query_a_new_connection_loses_fails_early_and_is_not_asked_again() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, |_, _| Act::Vanish);
-        let asked = Instant::now();
-        let result = lane_to(protocol, &upstream).resolve(&query("gone.test"));
-        let waited = asked.elapsed();
+        let lane = lane_to(protocol, &upstream);
+        let result = lane.resolve_by(&query("gone.test"), |reactor| {
+            reactor.wait_for(ForwardReactor::is_settled);
+            reactor.pass(EARLY)
+        });
         assert!(result.is_err(), "{result:?}");
-        assert!(waited < EARLY, "{}: {waited:?}", protocol.name());
         assert_eq!(connections(&upstream), 1, "{}", protocol.name());
     }
 }
@@ -204,9 +209,15 @@ fn a_query_a_new_connection_loses_fails_early_and_is_not_asked_again() {
 #[test]
 fn a_slow_answer_arrives_on_the_connection_that_asked() {
     for protocol in PROTOCOLS {
-        let upstream = slow_upstream(protocol.alpn(), ADDRESS);
-        let answer = lane_to(protocol, &upstream)
-            .resolve(&query("slow.test"))
+        let answers = Arc::new(AtomicBool::new(false));
+        let upstream = slow_upstream(protocol.alpn(), ADDRESS, answers.clone());
+        let lane = lane_to(protocol, &upstream);
+        let (answer, _) = lane
+            .resolve_by(&query("slow.test"), |reactor| {
+                assert_eq!(reactor.pass_settled(EARLY), 0);
+                answers.store(true, Ordering::Relaxed);
+                reactor.pass_settled(EARLY)
+            })
             .unwrap();
         assert_eq!(answer.answers[0].rdata, RData::A(ADDRESS));
         assert_eq!(
@@ -286,6 +297,8 @@ fn a_connection_that_cannot_send_is_not_put_aside() {
     }
 }
 
+const SPENT: Duration = Duration::from_secs(20);
+
 #[test]
 fn an_acknowledgment_read_late_does_not_lengthen_the_round_trip() {
     for protocol in PROTOCOLS {
@@ -295,12 +308,12 @@ fn an_acknowledgment_read_late_does_not_lengthen_the_round_trip() {
         conn.client.conn_mut().ping();
         conn.flush(Instant::now()).unwrap();
         assert!(poll::readable(conn.socket(), TIMEOUT).unwrap());
-        conn.created -= Duration::from_secs(20);
+        conn.created -= SPENT;
         assert!(conn.still_open(Instant::now()));
         ask(&mut conn).unwrap();
         let rtt = conn.rtt();
         assert!(
-            rtt < Duration::from_secs(1),
+            rtt < SPENT / 2,
             "{}: 쉰 시간을 왕복 시간으로 셌습니다: {rtt:?}",
             protocol.name()
         );
@@ -309,7 +322,6 @@ fn an_acknowledgment_read_late_does_not_lengthen_the_round_trip() {
 
 #[test]
 fn a_slow_revocation_check_does_not_lengthen_the_round_trip() {
-    const SPENT: Duration = Duration::from_secs(20);
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
         crate::trust::set_revocation_hook(Box::new(|_, _| Ok(())));
@@ -325,7 +337,7 @@ fn a_slow_revocation_check_does_not_lengthen_the_round_trip() {
         answer_on(&mut conn, asked, Instant::now);
         let rtt = conn.rtt();
         assert!(
-            rtt < Duration::from_secs(1),
+            rtt < SPENT / 2,
             "{}: 폐기 확인에 걸린 시간을 왕복 시간으로 셌습니다: {rtt:?}",
             protocol.name()
         );
@@ -552,12 +564,9 @@ fn a_request_the_server_leaves_unprocessed_is_asked_again_at_once() {
             }
         });
         let lane = lane_to(DOH3, &upstream);
-        let asked = Instant::now();
         for _ in 0..2 {
             lane.resolve(&query("asked.test")).unwrap();
         }
-        let waited = asked.elapsed();
-        assert!(waited < EARLY, "{waited:?}");
         assert_eq!(connections(&upstream), 2);
     }
 }

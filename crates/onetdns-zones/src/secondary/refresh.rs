@@ -572,7 +572,9 @@ impl Refresh {
     fn collect_probes(&mut self, done: &mut Vec<Done>) {
         let answers = self
             .prober
-            .poll(&self.tsig_keys, |primary| self.schedule.zones_at(primary));
+            .poll(&self.tsig_keys, Instant::now(), |primary| {
+                self.schedule.zones_at(primary)
+            });
         for SecondarySoaProbeResult { job, result } in answers {
             match result {
                 Ok(remote_serial) if secondary_needs_transfer(&job, remote_serial) => {
@@ -644,6 +646,7 @@ impl Refresh {
                     remote_serial,
                     current,
                     &self.tsig_keys,
+                    Instant::now(),
                 );
                 if let Err(failed) = started {
                     let (job, error) = *failed;
@@ -689,7 +692,7 @@ impl Refresh {
     fn wait(&mut self, shutdown: &Signal) {
         let now = Instant::now();
         let since_boot = uptime();
-        let timers = [self.prober.wake_at(), self.transfers.wake_at()]
+        let timers = [self.prober.wake_at(now), self.transfers.wake_at()]
             .into_iter()
             .flatten()
             .map(|at| at.saturating_duration_since(now));

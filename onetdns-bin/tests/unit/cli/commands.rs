@@ -1,4 +1,5 @@
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_time::WAIT;
 
 use super::*;
 
@@ -6,9 +7,7 @@ use super::*;
 fn query_asks_the_upstreams_in_the_config_file() {
     let dir = ScratchDir::new();
     let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    upstream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    upstream.set_read_timeout(Some(WAIT)).unwrap();
     let path = dir.join("query.toml");
     let addr = upstream.local_addr().unwrap();
     std::fs::write(&path, format!("upstream_urls = [\"udp://{addr}\"]\n")).unwrap();

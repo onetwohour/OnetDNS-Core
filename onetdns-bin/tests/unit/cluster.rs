@@ -561,7 +561,10 @@ fn a_request_the_last_run_left_pending_is_reverted() {
     let record = RequestRecord::path(&file_path);
 
     drop(RequestRecord::record(&file_path, "blocked_response_ttl = 10\n").unwrap());
-    assert!(!record.exists(), "끝난 요청의 기록이 남았습니다");
+    assert!(
+        !record.try_exists().unwrap(),
+        "끝난 요청의 기록이 남았습니다"
+    );
     RequestRecord::record(&file_path, "blocked_response_ttl = 10\n")
         .unwrap()
         .keep();
@@ -572,7 +575,7 @@ fn a_request_the_last_run_left_pending_is_reverted() {
         (10, 256),
         "지난 실행이 끝내지 못한 요청이 파일에 남았습니다"
     );
-    assert!(!record.exists());
+    assert!(!record.try_exists().unwrap());
     context.revert_pending().unwrap();
 }
 
@@ -1087,7 +1090,7 @@ fn a_starting_process_reverts_the_request_it_was_stopped_in() {
     let default = Config::default().blocked_response_ttl;
     assert_eq!(reverted.blocked_response_ttl, default);
     assert!(reload.is_raised(), "되돌린 설정으로 다시 시작해야 합니다");
-    assert!(!RequestRecord::path(&process.file).exists());
+    assert!(!RequestRecord::path(&process.file).try_exists().unwrap());
 }
 
 #[test]

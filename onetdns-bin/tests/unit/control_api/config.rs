@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::SecretString;
 
 use crate::apply::{config_status_json, file_runs, saved_config_etag, write_saved_config};
@@ -62,7 +63,7 @@ fn requests_reading_the_config_take_turns() {
             "{name}: 다른 요청이 설정을 쥔 동안 설정을 읽었습니다"
         );
         assert!(
-            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+            finished.recv_timeout(WAIT).is_ok(),
             "{name}: 앞의 요청이 설정을 놓은 뒤에도 읽지 못했습니다"
         );
         reader.join().unwrap();

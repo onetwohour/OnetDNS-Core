@@ -854,7 +854,10 @@ fn a_stats_file_given_up_is_not_saved_again() {
     ask(&recorder, "after.example", Action::Resolved, true);
     recorder.save_now().unwrap();
     drop((recorder, stats));
-    assert!(!path.exists(), "내놓은 통계 파일에 다시 저장했습니다");
+    assert!(
+        !path.try_exists().unwrap(),
+        "내놓은 통계 파일에 다시 저장했습니다"
+    );
 }
 
 fn unreadable_stats_file(dir: &ScratchDir) -> PersistOpts {

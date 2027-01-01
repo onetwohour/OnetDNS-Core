@@ -10,8 +10,8 @@ use crate::api::auth::{Auth, Role, UserCred};
 use crate::api::caller::Caller;
 use crate::api::halt::Halt;
 use crate::api::testing::{
-    control_error_count, exchange, hash_eventually, login_eventually, raw_control_request,
-    state_over, test_state, Sample, TEST_REQUEST_BYTES,
+    control_error_count, exchange, hash_alone, login_alone, raw_control_request, state_over,
+    test_state, Sample, TEST_REQUEST_BYTES,
 };
 
 #[test]
@@ -94,11 +94,10 @@ fn a_wrong_bearer_is_not_replaced_by_the_session_cookie() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
         name: "alice".into(),
-        hash: hash_eventually("s3cret-passphrase").into(),
+        hash: hash_alone("s3cret-passphrase").into(),
         role: Role::Admin,
     }]));
-    let Ok((session, _, _)) = login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
-    else {
+    let Ok((session, _, _)) = login_alone(st.auth.as_ref(), "alice", "s3cret-passphrase") else {
         panic!("login ok");
     };
     assert_eq!(
@@ -131,12 +130,12 @@ fn signing_out_ends_every_session_cookie() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
         name: "alice".into(),
-        hash: hash_eventually("s3cret-passphrase").into(),
+        hash: hash_alone("s3cret-passphrase").into(),
         role: Role::Admin,
     }]));
     let sessions: Vec<String> = (0..2)
         .map(
-            |_| match login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase") {
+            |_| match login_alone(st.auth.as_ref(), "alice", "s3cret-passphrase") {
                 Ok((session, _, _)) => session,
                 Err(_) => panic!("login ok"),
             },
@@ -163,11 +162,10 @@ fn only_requests_a_person_makes_restart_the_idle_time() {
     let mut st = test_state("adm", "ro");
     st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
         name: "alice".into(),
-        hash: hash_eventually("s3cret-passphrase").into(),
+        hash: hash_alone("s3cret-passphrase").into(),
         role: Role::Admin,
     }]));
-    let Ok((session, _, _)) = login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
-    else {
+    let Ok((session, _, _)) = login_alone(st.auth.as_ref(), "alice", "s3cret-passphrase") else {
         panic!("login ok");
     };
     let get = |path: &str, extra: &str| {

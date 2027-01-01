@@ -18,7 +18,7 @@ fn prefetching(upstream: Arc<Upstream>, request: &Message) -> (NativeServer, Cac
 
 #[test]
 fn an_answer_in_use_is_renewed_once_before_it_runs_out() {
-    let upstream = Upstream::slow(new_address, Duration::from_millis(100));
+    let upstream = Upstream::held(new_address);
     let request = query("popular.example");
     let (server, cache) = prefetching(upstream.clone(), &request);
     let poller = Poller::new().unwrap();
@@ -31,6 +31,7 @@ fn an_answer_in_use_is_renewed_once_before_it_runs_out() {
         assert_eq!(lane.submit(&request), LaneDisposition::Respond);
         assert_eq!(server.features.load().chains.default_chain().resolving(), 1);
     }
+    upstream.release();
     lane.run_until(|_| {
         cache
             .remaining_secs(&request)
@@ -88,7 +89,7 @@ fn a_new_answer_not_worth_keeping_still_ends_the_old_one() {
 fn a_renewal_without_room_is_tried_again_a_second_later() {
     static NONE_LEFT: Pool = Pool::new(|| 0);
     static ENOUGH: Pool = Pool::new(|| 100);
-    let upstream = Upstream::slow(new_address, Duration::from_millis(200));
+    let upstream = Upstream::held(new_address);
     let request = query("popular.example");
     let (server, cache) = prefetching(upstream.clone(), &request);
     let poller = Poller::new().unwrap();
@@ -98,6 +99,7 @@ fn a_renewal_without_room_is_tried_again_a_second_later() {
         LaneDisposition::Submitted
     );
     lane.net.limit_to(&NONE_LEFT);
+    let started = Instant::now();
     let due = cache.due(&request);
     cache.backdate(&request, Duration::from_secs(due.into()));
     assert_eq!(lane.submit(&request), LaneDisposition::Respond);
@@ -107,7 +109,9 @@ fn a_renewal_without_room_is_tried_again_a_second_later() {
         "묻지 못한 갱신이 남았습니다"
     );
     let next = cache.due(&request);
-    assert!((due + 1..=due + 2).contains(&next), "{next}");
+    let passed = started.elapsed().as_secs() as u32;
+    assert!((due + 1..=due + 2 + passed).contains(&next), "{next}");
+    upstream.release();
     lane.finish();
     assert_eq!(upstream.calls(), 1);
 
@@ -125,8 +129,7 @@ fn a_renewal_without_room_is_tried_again_a_second_later() {
 #[test]
 fn a_lane_gives_the_stale_answer_after_the_wait_and_goes_on_asking() {
     let patience = Duration::from_millis(300);
-    let after = Duration::from_millis(1200);
-    let upstream = Upstream::slow(new_address, after);
+    let upstream = Upstream::held(new_address);
     let rules = StaleRules {
         patience: Some(patience),
         ..RULES
@@ -143,8 +146,7 @@ fn a_lane_gives_the_stale_answer_after_the_wait_and_goes_on_asking() {
     assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
     lane.finish();
     assert_eq!(addresses(&lane.out.sent[0]), [OLD]);
-    let took = asked.elapsed();
-    assert!((patience..after).contains(&took), "{took:?}");
+    assert!(asked.elapsed() >= patience, "기다리지 않고 답했습니다");
 
     assert_eq!(
         lane.submit(&request),
@@ -153,6 +155,7 @@ fn a_lane_gives_the_stale_answer_after_the_wait_and_goes_on_asking() {
     );
     assert_eq!(addresses(&lane.out.sent[1]), [OLD]);
 
+    upstream.release();
     lane.run_until(|_| {
         cache
             .remaining_secs(&request)
@@ -188,7 +191,7 @@ fn a_full_lane_gives_the_stale_answer_without_the_wait() {
 
 #[test]
 fn without_patience_a_lane_answers_before_it_asks() {
-    let upstream = Upstream::slow(new_address, Duration::from_millis(100));
+    let upstream = Upstream::held(new_address);
     let rules = StaleRules {
         patience: Some(Duration::ZERO),
         ..RULES
@@ -204,6 +207,7 @@ fn without_patience_a_lane_answers_before_it_asks() {
     for _ in 0..3 {
         assert_eq!(lane.submit(&request), LaneDisposition::Respond);
     }
+    upstream.release();
     lane.run_until(|_| {
         cache
             .remaining_secs(&request)

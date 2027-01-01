@@ -277,9 +277,10 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
             endpoint,
             encryption,
         };
-        let response = ConnectionExchange::encrypted(route, &query, Duration::from_secs(5))
-            .and_then(|exchange| exchange.run(&query))
-            .unwrap_or_else(|error| panic!("{encryption:?}: {error:?}"));
+        let response =
+            ConnectionExchange::encrypted(route, &query, Duration::from_secs(5), Instant::now())
+                .and_then(|exchange| exchange.run(&query))
+                .unwrap_or_else(|error| panic!("{encryption:?}: {error:?}"));
         assert!(response.header.authoritative, "{encryption:?}");
         assert_eq!(
             response.answers.first().map(|record| &record.rdata),
@@ -688,9 +689,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     }
 
     let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
     let mut query = vec![0x4f, 0x4e, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in ["old", "test"] {
         query.push(label.len() as u8);
@@ -988,9 +987,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
     // Family 1 (IPv4), source prefix 24, scope prefix 0, address 192.0.2.
     let subnet = vec![0, 1, 24, 0, 192, 0, 2];
     let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
     let echoed = |id: u16| {
         let mut query = onetdns_proto::Message::query(
             id,

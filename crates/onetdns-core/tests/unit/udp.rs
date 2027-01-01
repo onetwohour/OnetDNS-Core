@@ -2,6 +2,8 @@ use super::*;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use crate::test_time::WAIT;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn large_datagrams_may_be_fragmented() {
@@ -114,7 +116,7 @@ fn a_port_that_stands_in_for_taken_ones_is_used_no_more_than_others() {
 #[test]
 fn an_outgoing_socket_leaves_from_an_unpredictable_port_and_hears_the_reply() {
     let peer = bind(([127, 0, 0, 1], 0)).unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
     let target = peer.local_addr().unwrap();
     let mut ports = Vec::new();
     let mut buf = [0u8; 8];
@@ -122,9 +124,7 @@ fn an_outgoing_socket_leaves_from_an_unpredictable_port_and_hears_the_reply() {
         .map(|_| outgoing((std::net::Ipv4Addr::UNSPECIFIED, 0).into()).expect("open"))
         .collect();
     for socket in &sockets {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
         socket.send_to(b"q", target).unwrap();
         let (_, from) = peer.recv_from(&mut buf).unwrap();
         peer.send_to(b"a", from).unwrap();
@@ -145,9 +145,7 @@ fn a_fixed_port_is_kept() {
 #[test]
 fn datagram_after_icmp_unreachable_is_received() {
     let server = bind(([127, 0, 0, 1], 0)).expect("bind");
-    server
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    server.set_read_timeout(Some(WAIT)).unwrap();
     let closed = bind(([127, 0, 0, 1], 0)).unwrap();
     let closed_addr = closed.local_addr().unwrap();
     drop(closed);
@@ -174,9 +172,7 @@ fn a_connected_socket_hears_only_its_target() {
     let socket_addr = socket.local_addr().unwrap();
     stranger.send_to(b"stranger", socket_addr).unwrap();
     target.send_to(b"target", socket_addr).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     let mut buf = [0u8; 16];
     let n = socket
         .recv(&mut buf)

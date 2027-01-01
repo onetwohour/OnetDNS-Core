@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::test_sockets::deadline_connect;
+use onetdns_core::test_time::WAIT;
 use onetdns_core::{HttpsOrigin, MutexExt};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_runtime::stream::StreamListener;
@@ -88,7 +89,7 @@ fn a_request_that_stops_its_listener_is_answered_however_long_it_works() {
         )
         .unwrap();
     stopped_reading
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(WAIT)
         .expect("자기 요청의 답을 기다리느라 리스너가 멈추지 않았습니다");
     let response = response(&mut client);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");

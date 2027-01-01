@@ -147,7 +147,7 @@ fn keep_self_signed(file: &Path, host: &str, made: &SelfSigned) {
 }
 
 fn kept_self_signed(file: &Path, host: &str) -> Option<Identity> {
-    if !file.exists() {
+    if matches!(file.try_exists(), Ok(false)) {
         return None;
     }
     let identity = match load_identity(file, file) {
@@ -571,10 +571,12 @@ pub(crate) fn acme_issue(
     let res = acme::run_issue(params, resolver, stop)?;
 
     if let Some(path) = &files.account_key {
-        if !path.exists() {
-            atomic_write_private(path, res.account_key_pem.as_bytes())
-                .map_err(|e| format!("Could not save the ACME account key: {e}"))?;
-        }
+        path.try_exists()
+            .and_then(|exists| match exists {
+                true => Ok(()),
+                false => atomic_write_private(path, res.account_key_pem.as_bytes()),
+            })
+            .map_err(|e| format!("Could not save the ACME account key: {e}"))?;
     }
 
     let (Some(cert), Some(key)) = (&res.cert_pem, &res.cert_key_pem) else {

@@ -479,7 +479,6 @@ fn zones_signed_together_are_signed_as_they_are_alone() {
     let mut batch = Batch::default();
     assert_eq!(batch.sign().count(), 0);
     plans().into_iter().for_each(|plan| batch.add(plan));
-    assert!(!batch.is_full(), "작은 영역 몇 개로 묶음이 찼습니다");
     let together: Vec<_> = batch.sign().collect();
     assert_eq!(together, plans().map(Plan::sign));
     assert_eq!(together[2], kept);

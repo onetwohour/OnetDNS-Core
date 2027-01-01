@@ -1,7 +1,7 @@
 use super::*;
-use std::time::Duration;
 
 use onetdns_core::memory::Budget;
+use onetdns_core::test_time::WAIT;
 
 use crate::testing::rows;
 
@@ -92,7 +92,9 @@ fn a_row_value_that_is_not_utf8_is_refused() {
 #[test]
 fn pbkdf2_rfc7677_vector() {
     let salt = from_base64("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
-    let salted = pbkdf2_sha256(b"pencil", &salt, 4096, || true).unwrap();
+    let mut salted = Pbkdf2::start(b"pencil", &salt);
+    salted.iterate(4095);
+    let salted = salted.finish();
     let client_key = hmac_sha256(&salted[..], b"Client Key");
     let stored_key = sha256(&client_key);
     let auth_message = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
@@ -125,6 +127,10 @@ fn a_salted_password_is_kept_while_the_salt_and_the_count_stay() {
         let hash = conn.salted_password(password, salt.to_vec(), count);
         hash.map(|hash| *hash)
     };
+    let count = 3 * MIN_SCRAM_ITERATIONS;
+    let mut whole = Pbkdf2::start(b"pencil", b"salt");
+    whole.iterate(count - 1);
+    assert_eq!(salted("pencil", b"salt", count).unwrap(), *whole.finish());
     let first = salted("pencil", b"salt", 4096).unwrap();
     assert_eq!(salted("eraser", b"salt", 4096).unwrap(), first);
     let other = salted("pencil", b"other", 4096).unwrap();
@@ -135,6 +141,22 @@ fn a_salted_password_is_kept_while_the_salt_and_the_count_stay() {
     stop.raise();
     let error = conn.salted_password("pencil", b"salt".to_vec(), u32::MAX);
     assert!(error.unwrap_err().contains("4294967295 SCRAM iterations"));
+}
+
+#[test]
+fn a_salted_password_is_given_up_when_its_time_or_the_server_ends() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut conn = PgConn::connect("127.0.0.1", port, None).unwrap();
+    let count = 2 * MIN_SCRAM_ITERATIONS;
+    let salted = |conn: &PgConn, until| conn.derive("pencil", b"salt", count, until);
+    let (now, later) = (Instant::now(), Instant::now() + 2 * WAIT);
+    assert!(salted(&conn, later).is_some());
+    assert!(salted(&conn, now).is_none());
+    let stop = Arc::new(Signal::default());
+    stop.raise();
+    conn.stop = Some(stop);
+    assert!(salted(&conn, later).is_none());
 }
 
 fn message(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -205,9 +227,7 @@ fn startup_server(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
         let mut length = [0u8; 4];
         socket.read_exact(&mut length).unwrap();
         let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
@@ -296,9 +316,7 @@ fn a_failed_query_leaves_the_connection_ready_for_the_next() {
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
         read_message(&mut socket);
         let mut reply = message(b'E', b"SERROR\0Mfunction sha256 does not exist\0\0");
         reply.extend(message(b'Z', b"I"));

@@ -4,11 +4,10 @@ use std::net::TcpListener;
 
 use onetdns_core::memory::Budget;
 use onetdns_core::test_sockets::deadline_accept;
+use onetdns_core::test_time::WAIT;
 use onetdns_proto::Record;
 
 use crate::secondary::testing::{zone_entry, Receiving};
-
-const LIMIT: Duration = Duration::from_secs(5);
 
 impl Transfers {
     pub(in crate::secondary) fn len(&self) -> usize {
@@ -48,7 +47,7 @@ impl Asked {
     fn accept_while(listener: &TcpListener, receiving: &mut Receiving) -> Self {
         let listener = listener.try_clone().unwrap();
         let accepting = std::thread::spawn(move || Self::accept(&listener));
-        let limit = Instant::now() + LIMIT;
+        let limit = Instant::now() + WAIT;
         while !accepting.is_finished() {
             assert!(Instant::now() < limit, "질의를 보내지 못했습니다");
             assert!(receiving.poll().is_empty());
@@ -56,7 +55,7 @@ impl Asked {
         accepting.join().unwrap()
     }
 
-    fn answer(&mut self, rcode: ResponseCode, answers: Vec<Record>) {
+    fn answer_with(&self, rcode: ResponseCode, answers: Vec<Record>) -> Vec<u8> {
         let mut response = Message::default();
         response.header.id = self.query.header.id;
         response.header.response = true;
@@ -65,9 +64,12 @@ impl Asked {
         response.answers = answers;
         let wire = response.try_encode().unwrap();
         let length = u16::try_from(wire.len()).unwrap().to_be_bytes();
-        self.stream
-            .write_all(&[&length, &wire[..]].concat())
-            .unwrap();
+        [&length, &wire[..]].concat()
+    }
+
+    fn answer(&mut self, rcode: ResponseCode, answers: Vec<Record>) {
+        let answer = self.answer_with(rcode, answers);
+        self.stream.write_all(&answer).unwrap();
     }
 }
 
@@ -80,7 +82,7 @@ fn a_forced_axfr_ignores_the_zone_held() {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     for (force_axfr, qtype) in [(false, 251), (true, 252)] {
         let asked = SecondaryRefreshJob {
             current_serial: Some(40),
@@ -105,19 +107,15 @@ fn a_forced_axfr_ignores_the_zone_held() {
 fn a_connection_is_watched_for_its_next_step_until_it_falls_silent() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     assert_eq!(receiving.transfers.wake_at(), None);
-    let started = Instant::now();
     receiving.start(job("watched.test", primary), None).unwrap();
     let interest = |receiving: &Receiving| {
         let transfer = receiving.transfers.slots[0].as_ref();
         transfer.unwrap().interest()
     };
     assert_eq!(interest(&receiving), Interest::Write);
-    assert!(receiving
-        .transfers
-        .wake_at()
-        .is_some_and(|at| at >= started + LIMIT));
+    assert_eq!(receiving.transfers.wake_at(), Some(receiving.now + WAIT));
 
     let mut asked = Asked::accept_while(&listener, &mut receiving);
     assert_eq!(
@@ -135,27 +133,60 @@ fn a_connection_is_watched_for_its_next_step_until_it_falls_silent() {
     assert_eq!(receiving.transfers.len(), 0);
 }
 
+/// The transfer in the first slot has read as many bytes of its frame.
+fn wait_to_read(receiving: &mut Receiving, bytes: usize) {
+    let limit = Instant::now() + WAIT;
+    let read = |receiving: &Receiving| {
+        let transfer = receiving.transfers.slots[0].as_ref();
+        transfer.unwrap().length_and_wire_read
+    };
+    while read(receiving) != bytes {
+        assert!(Instant::now() < limit, "바이트를 읽지 못했습니다");
+        assert!(receiving.poll().is_empty());
+    }
+}
+
 #[test]
 fn a_primary_that_falls_silent_loses_the_transfer() {
+    const TICK: Duration = Duration::from_nanos(1);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let silence = Duration::from_millis(200);
-    let mut receiving = Receiving::new(silence);
+    let mut receiving = Receiving::new(WAIT);
     receiving.start(job("silent.test", primary), None).unwrap();
     let mut asked = Asked::accept_while(&listener, &mut receiving);
-    let soa = records("silent.test").swap_remove(0);
-    asked.answer(ResponseCode::NoError, vec![soa]);
-    let answered = Instant::now();
-    let Ended::Failed(_, error) = receiving.next() else {
-        panic!("닫는 SOA 없이 끝난 전송을 받았습니다");
+    receiving.now += WAIT / 2;
+    asked.stream.write_all(&[0]).unwrap();
+    wait_to_read(&mut receiving, 1);
+    receiving.now += WAIT - TICK;
+    assert!(
+        receiving.poll().is_empty(),
+        "마지막 바이트를 받은 때부터 기다립니다"
+    );
+    receiving.now += TICK;
+    let ended = receiving.poll();
+    let [Ended::Failed(_, error)] = &ended[..] else {
+        panic!("조용한 프라이머리를 계속 기다립니다");
     };
     assert!(error.contains("Timed out"), "{error}");
-    let waited = answered.elapsed();
-    assert!(
-        waited >= silence / 2 && waited < LIMIT,
-        "마지막 바이트를 받은 때부터 기다립니다: {waited:?}"
-    );
     assert_eq!(receiving.transfers.len(), 0);
+}
+
+#[test]
+fn a_transfer_goes_on_for_as_long_as_bytes_keep_coming() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary = listener.local_addr().unwrap();
+    let mut receiving = Receiving::new(WAIT);
+    receiving.start(job("slow.test", primary), None).unwrap();
+    let mut asked = Asked::accept_while(&listener, &mut receiving);
+    let answer = asked.answer_with(ResponseCode::NoError, records("slow.test"));
+    let (last, first) = answer.split_last().unwrap();
+    for (read, byte) in (1..).zip(first) {
+        asked.stream.write_all(&[*byte]).unwrap();
+        wait_to_read(&mut receiving, read);
+        receiving.now += WAIT - Duration::from_nanos(1);
+    }
+    asked.stream.write_all(&[*last]).unwrap();
+    assert!(matches!(receiving.next(), Ended::Received(_)));
 }
 
 #[test]
@@ -163,7 +194,7 @@ fn each_message_is_charged_its_slot_as_well_as_its_bytes() {
     const MESSAGES: usize = 64;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     receiving
         .start(job("messages.test", primary), None)
         .unwrap();
@@ -185,13 +216,13 @@ fn each_message_is_charged_its_slot_as_well_as_its_bytes() {
 fn a_turn_reads_one_message_of_each_transfer() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     receiving.start(job("turns.test", primary), None).unwrap();
     let mut asked = Asked::accept_while(&listener, &mut receiving);
     for record in records("turns.test") {
         asked.answer(ResponseCode::NoError, vec![record]);
     }
-    let limit = Instant::now() + LIMIT;
+    let limit = Instant::now() + WAIT;
     let mut read = 0;
     while read < 2 {
         assert!(Instant::now() < limit, "메시지를 읽지 못했습니다");
@@ -207,7 +238,7 @@ fn a_turn_reads_one_message_of_each_transfer() {
 fn a_transfer_turned_away_waits_for_the_others_of_its_primary() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     let room = |receiving: &mut Receiving| receiving.transfers.room(primary, 100, 1);
     assert_eq!(
         room(&mut receiving),
@@ -219,7 +250,7 @@ fn a_transfer_turned_away_waits_for_the_others_of_its_primary() {
     let mut first = Asked::accept_while(&listener, &mut receiving);
     let all = records("first.test");
     first.answer(ResponseCode::NoError, vec![all[0].clone()]);
-    let limit = Instant::now() + LIMIT;
+    let limit = Instant::now() + WAIT;
     while receiving.transfers.take_touched().is_empty() {
         assert!(Instant::now() < limit, "첫 답이 오지 않았습니다");
         assert!(receiving.poll().is_empty());
@@ -255,7 +286,7 @@ fn a_transfer_turned_away_waits_for_the_others_of_its_primary() {
 fn a_transfer_cut_short_is_tried_again_after_the_others() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     receiving.start(job("open.test", primary), None).unwrap();
     let open = Asked::accept_while(&listener, &mut receiving);
 
@@ -295,17 +326,18 @@ fn a_transfer_cut_short_is_tried_again_after_the_others() {
 fn a_transfer_left_silent_is_tried_again_after_the_others() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(Duration::from_millis(200));
+    let mut receiving = Receiving::new(WAIT);
     receiving.start(job("one.test", primary), None).unwrap();
     receiving.start(job("two.test", primary), None).unwrap();
-    let limit = Instant::now() + LIMIT;
-    let mut ended = Vec::new();
-    while ended.len() < 2 {
-        assert!(Instant::now() < limit, "전송이 끝나지 않았습니다");
-        ended.extend(receiving.poll());
+    let limit = Instant::now() + WAIT;
+    let is_asking = |slot: &Option<Transfer>| slot.as_ref().unwrap().interest() == Interest::Write;
+    while receiving.transfers.slots.iter().any(is_asking) {
+        assert!(Instant::now() < limit, "질의를 보내지 못했습니다");
+        assert!(receiving.poll().is_empty());
     }
+    receiving.now += WAIT;
     assert!(matches!(
-        ended[..],
+        receiving.poll()[..],
         [Ended::TurnedAway(..), Ended::Failed(..)]
     ));
 }
@@ -331,7 +363,7 @@ fn a_primary_is_asked_for_one_more_after_as_many_as_it_took_at_once() {
 #[test]
 fn a_primary_that_stalls_leaves_sockets_to_the_others() {
     let silent = "192.0.2.53:53".parse().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     let transfers = &mut receiving.transfers;
     assert_eq!(
         transfers.room(silent, 1, usize::MAX),
@@ -342,7 +374,7 @@ fn a_primary_that_stalls_leaves_sockets_to_the_others() {
     primary.open = 1;
     for _ in 0..3 {
         primary.unanswered.departed();
-        primary.unanswered.landed(Some(LIMIT));
+        primary.unanswered.landed(Some(WAIT));
     }
     assert_eq!(transfers.room(silent, 100, usize::MAX), 0);
     let primary = transfers.primaries.get_mut(&silent).unwrap();
@@ -360,7 +392,7 @@ fn a_primary_that_stalls_leaves_sockets_to_the_others() {
 #[test]
 fn transfers_that_end_at_once_widen_the_window_too() {
     let primary = "192.0.2.53:53".parse().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     let transfers = &mut receiving.transfers;
     let mut asked = 1;
     for _ in 0..4 {
@@ -375,14 +407,14 @@ fn transfers_that_end_at_once_widen_the_window_too() {
 #[test]
 fn transfers_leave_half_the_sockets_to_the_resolver() {
     let primary = "192.0.2.53:53".parse().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     let transfers = &mut receiving.transfers;
     transfers.room(primary, 1, 1);
     let asked = transfers.primaries.get_mut(&primary).unwrap();
     asked.open = 1;
     for _ in 0..upstream::limit() {
         asked.unanswered.departed();
-        asked.unanswered.landed(Some(LIMIT));
+        asked.unanswered.landed(Some(WAIT));
     }
     let room = transfers.room(primary, upstream::limit(), 1);
     assert!((1..=upstream::limit() / 2).contains(&room), "{room}");
@@ -390,7 +422,7 @@ fn transfers_leave_half_the_sockets_to_the_resolver() {
 
 #[test]
 fn a_transfer_that_cannot_start_takes_no_slot() {
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     let mut entry = zone_entry("signed.test", "127.0.0.1:53".parse().unwrap());
     entry.tsig_key = Some("missing.test".into());
     let unsigned = SecondaryRefreshJob::new(Arc::new(entry), true);
@@ -403,7 +435,7 @@ fn a_transfer_that_cannot_start_takes_no_slot() {
 fn a_zone_no_longer_wanted_ends_its_transfer() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = listener.local_addr().unwrap();
-    let mut receiving = Receiving::new(LIMIT);
+    let mut receiving = Receiving::new(WAIT);
     receiving.start(job("gone.test", primary), None).unwrap();
     receiving.transfers.retain(|_| true);
     assert_eq!(receiving.transfers.len(), 1);

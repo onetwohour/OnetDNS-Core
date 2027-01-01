@@ -1,6 +1,7 @@
 use super::*;
-use onetdns_core::tcp::INITIAL_TIMEOUT;
+use onetdns_core::tcp::{INITIAL_TIMEOUT, SUSPECT_AFTER};
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_time::WAIT;
 use std::io::{Read, Write};
 
 #[test]
@@ -94,7 +95,7 @@ fn serve(root: &Path, configure: impl FnOnce(&mut Server)) -> Running {
 
 fn peer() -> UdpSocket {
     let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.set_read_timeout(Some(WAIT)).unwrap();
     sock
 }
 
@@ -118,6 +119,20 @@ fn header(sock: &UdpSocket) -> Option<(u16, u16)> {
     receive(sock).map(|(op, number, ..)| (op, number))
 }
 
+/// The server sends its last packet again when it hears nothing for a while.
+fn receive_past(sock: &UdpSocket, seen: u16) -> Option<(u16, u16, Vec<u8>, SocketAddr)> {
+    loop {
+        let received = receive(sock)?;
+        if received.0 == OP_ERROR || received.1 > seen {
+            return Some(received);
+        }
+    }
+}
+
+fn header_past(sock: &UdpSocket, seen: u16) -> Option<(u16, u16)> {
+    receive_past(sock, seen).map(|(op, number, ..)| (op, number))
+}
+
 #[test]
 fn a_file_goes_out_block_by_block_from_its_own_port() {
     let root = ScratchDir::new();
@@ -131,7 +146,8 @@ fn a_file_goes_out_block_by_block_from_its_own_port() {
         client.send_to(&request(OP_RRQ, name), server.addr).unwrap();
         let mut received = Vec::new();
         for block in 1.. {
-            let (op, number, data, from) = receive(&client).expect("다음 블록이 오지 않았다");
+            let next = receive_past(&client, block - 1);
+            let (op, number, data, from) = next.expect("다음 블록이 오지 않았다");
             assert_eq!((op, number), (OP_DATA, block));
             assert_ne!(from, server.addr, "전송은 자기 포트에서 보낸다");
             received.extend_from_slice(&data);
@@ -162,12 +178,20 @@ fn a_late_ack_brings_the_block_again_and_a_repeated_one_does_not() {
         "디스크 스레드가 바쁜 동안 늦은 ACK 의 블록을 다시 보내지 않았다"
     );
     drop(release);
-    let ack = packet(OP_ACK, 1, b"");
-    client.send_to(&ack, from).unwrap();
-    client.send_to(&ack, from).unwrap();
-    assert_eq!(header(&client), Some((OP_DATA, 2)));
-    client.set_read_timeout(Some(INITIAL_TIMEOUT / 2)).unwrap();
-    assert_eq!(header(&client), None, "되풀이한 ACK 에 블록을 또 보냈다");
+    // More than the server sends one packet before it gives up.
+    let repeats = 2 * (SUSPECT_AFTER.as_secs() / INITIAL_TIMEOUT.as_secs()) as usize;
+    for _ in 0..repeats {
+        client.send_to(&packet(OP_ACK, 1, b""), from).unwrap();
+    }
+    client.send_to(&packet(OP_ACK, 2, b""), from).unwrap();
+    let sent = std::iter::from_fn(|| header_past(&client, 1)).take_while(|&(_, number)| number < 3);
+    let sent: Vec<_> = sent.collect();
+    assert!(sent.iter().all(|&sent| sent == (OP_DATA, 2)), "{sent:?}");
+    assert!(
+        (1..repeats).contains(&sent.len()),
+        "되풀이한 ACK 에 블록을 또 보냈다: {}",
+        sent.len()
+    );
 }
 
 /// Where glibc can answer, the code under test does not.
@@ -206,16 +230,14 @@ fn a_cached_block_goes_out_while_the_disk_is_busy() {
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         assert_eq!(
-            header(&client),
+            header_past(&client, 1),
             None,
             "캐시를 바로 읽을 수 없는데 디스크 스레드를 거치지 않았다"
         );
         drop(release);
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
     }
-    let next = receive(&client).map(|(op, number, data, _)| (op, number, data.len()));
+    let next = receive_past(&client, 1).map(|(op, number, data, _)| (op, number, data.len()));
     assert_eq!(
         next,
         Some((OP_DATA, 2, 10)),
@@ -235,19 +257,19 @@ fn an_upload_lands_whole_under_its_name() {
     assert_eq!((op, number), (OP_ACK, 0));
     let first = packet(OP_DATA, 1, &[3u8; BLOCK]);
     client.send_to(&first, from).unwrap();
-    assert_eq!(header(&client), Some((OP_ACK, 1)));
+    assert_eq!(header_past(&client, 0), Some((OP_ACK, 1)));
     client.send_to(&first, from).unwrap();
     assert_eq!(
-        header(&client),
+        header_past(&client, 0),
         Some((OP_ACK, 1)),
         "되풀이한 블록에 ACK 가 없다"
     );
     assert!(
-        !root.join("up.bin").exists(),
+        !root.join("up.bin").try_exists().unwrap(),
         "끝나지 않은 업로드가 제 이름으로 보였다"
     );
     client.send_to(&packet(OP_DATA, 2, b"end"), from).unwrap();
-    assert_eq!(header(&client), Some((OP_ACK, 2)));
+    assert_eq!(header_past(&client, 1), Some((OP_ACK, 2)));
     let written = std::fs::read(root.join("up.bin")).unwrap();
     assert_eq!(written, [&[3u8; BLOCK][..], b"end"].concat());
 }
@@ -275,7 +297,7 @@ fn transfers_share_the_server_thread_while_they_fit() {
     assert!(message.starts_with(b"Server busy"));
     for (client, port) in clients.iter().zip(&ports).rev() {
         client.send_to(&packet(OP_ACK, 1, b""), *port).unwrap();
-        let (op, number, data, _) = receive(client).unwrap();
+        let (op, number, data, _) = receive_past(client, 1).unwrap();
         assert_eq!((op, number, data.len()), (OP_DATA, 2, 100));
     }
 }
@@ -292,7 +314,7 @@ fn stopping_leaves_no_partial_upload() {
     client
         .send_to(&packet(OP_DATA, 1, &[3u8; BLOCK]), from)
         .unwrap();
-    assert_eq!(header(&client), Some((OP_ACK, 1)));
+    assert_eq!(header_past(&client, 0), Some((OP_ACK, 1)));
     assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 1);
     drop(server);
     assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0);
@@ -320,11 +342,15 @@ fn a_slow_install_holds_up_no_other_transfer() {
         "옮기는 동안 다른 전송이 멈췄다"
     );
     uploader.set_nonblocking(true).unwrap();
-    assert_eq!(header(&uploader), None, "옮기기 전에 마지막 ACK 를 보냈다");
-    assert!(!root.join("up.bin").exists());
+    assert_eq!(
+        header_past(&uploader, 0),
+        None,
+        "옮기기 전에 마지막 ACK 를 보냈다"
+    );
+    assert!(!root.join("up.bin").try_exists().unwrap());
     uploader.set_nonblocking(false).unwrap();
     drop(release);
-    assert_eq!(header(&uploader), Some((OP_ACK, 1)));
+    assert_eq!(header_past(&uploader, 0), Some((OP_ACK, 1)));
     assert_eq!(std::fs::read(root.join("up.bin")).unwrap(), b"end");
 }
 
@@ -355,7 +381,7 @@ fn a_transfer_holds_its_slot_until_its_disk_job_is_done() {
         "디스크 일을 기다리는 전송이 자리를 내줬다"
     );
     drop(release);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     loop {
         second
             .send_to(&request(OP_WRQ, "two.bin"), server.addr)
@@ -371,7 +397,11 @@ fn a_transfer_holds_its_slot_until_its_disk_job_is_done() {
     let left = std::fs::read_dir(&*root).unwrap().count();
     assert_eq!(left, 1, "두 번째 업로드의 임시 파일만 있어야 한다");
     uploader.set_nonblocking(true).unwrap();
-    assert_eq!(header(&uploader), None, "포기한 상대에게 ACK 를 보냈다");
+    assert_eq!(
+        header_past(&uploader, 0),
+        None,
+        "포기한 상대에게 ACK 를 보냈다"
+    );
 }
 
 #[test]
@@ -475,7 +505,7 @@ fn dirfd_pins_root_against_ancestor_replacement() {
         std::fs::read(pinned.join("written.bin")).unwrap(),
         b"pinned"
     );
-    assert!(!outside.join("written.bin").exists());
+    assert!(!outside.join("written.bin").try_exists().unwrap());
 }
 
 #[test]

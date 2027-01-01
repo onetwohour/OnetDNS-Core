@@ -149,7 +149,7 @@ pub(crate) fn undo_unstarted(reason: &str) -> Result<(), String> {
 pub(crate) fn rollback_target() -> Option<String> {
     let install = install::current().ok()?;
     committed(install)
-        .filter(|_| install.previous().exists())
+        .filter(|_| matches!(install.previous().try_exists(), Ok(true)))
         .map(|record| record.from)
 }
 

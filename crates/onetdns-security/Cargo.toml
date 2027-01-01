@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 onetdns-core.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 zeroize.workspace = true
 
 [lints]

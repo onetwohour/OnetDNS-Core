@@ -13,28 +13,27 @@ use crate::memory::{Budget, Share};
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// Blocks from other threads can make it negative.
-    static HELD: Cell<isize> = const { Cell::new(0) };
-    static IN_BLOCKS: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
+    /// Blocks freed on another thread leave it negative there and past 32 bits here.
+    static HELD: Cell<i64> = const { Cell::new(0) };
+    static IN_BLOCKS: Cell<i64> = const { Cell::new(0) };
+    static PEAK: Cell<i64> = const { Cell::new(0) };
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
-// A layout's size never exceeds isize::MAX.
 fn hold(bytes: usize) {
     if !INSTALLED.load(Ordering::Relaxed) {
         INSTALLED.store(true, Ordering::Relaxed);
     }
-    let held = HELD.get() + bytes as isize;
+    let held = HELD.get() + bytes as i64;
     HELD.set(held);
-    IN_BLOCKS.set(IN_BLOCKS.get() + heap_block(bytes) as isize);
+    IN_BLOCKS.set(IN_BLOCKS.get() + heap_block(bytes) as i64);
     PEAK.set(PEAK.get().max(held));
     ALLOCATIONS.set(ALLOCATIONS.get() + 1);
 }
 
 fn release(bytes: usize) {
-    HELD.set(HELD.get() - bytes as isize);
-    IN_BLOCKS.set(IN_BLOCKS.get() - heap_block(bytes) as isize);
+    HELD.set(HELD.get() - bytes as i64);
+    IN_BLOCKS.set(IN_BLOCKS.get() - heap_block(bytes) as i64);
 }
 
 pub struct Counting<A>(pub A);
@@ -82,7 +81,7 @@ fn read<T: Copy>(count: &'static LocalKey<Cell<T>>) -> T {
     count.get()
 }
 
-pub fn held() -> isize {
+pub fn held() -> i64 {
     read(&HELD)
 }
 
@@ -107,7 +106,7 @@ pub fn kept_blocks<T>(run: impl FnOnce() -> T) -> usize {
     grown(&IN_BLOCKS, run)
 }
 
-fn grown<T>(held: &'static LocalKey<Cell<isize>>, run: impl FnOnce() -> T) -> usize {
+fn grown<T>(held: &'static LocalKey<Cell<i64>>, run: impl FnOnce() -> T) -> usize {
     let before = read(held);
     let result = run();
     let kept = held.get() - before;

@@ -186,7 +186,10 @@ fn a_set_leaving_no_trusted_key_is_not_taken_in() {
     revoked.flags |= 0x0080;
     let (keys, sigs) = signed_set(&[revoked, new.dnskey()], &old, now + 60);
     assert!(!job.observe(&keys, &sigs, now + 60, &signals));
-    assert!(!job.file.exists(), "쓸 앵커가 없는 상태를 저장했습니다");
+    assert!(
+        !job.file.try_exists().unwrap(),
+        "쓸 앵커가 없는 상태를 저장했습니다"
+    );
     assert!(Arc::ptr_eq(&published, &job.anchors.load_full()));
 }
 
@@ -204,7 +207,10 @@ fn a_stopped_job_saves_nothing() {
 
     let (keys, sigs) = signed_set(&[signer.dnskey()], &signer, now + 60);
     assert!(!job.observe(&keys, &sigs, now + 60, &signals));
-    assert!(!job.file.exists(), "버린 체인의 작업이 상태를 저장했습니다");
+    assert!(
+        !job.file.try_exists().unwrap(),
+        "버린 체인의 작업이 상태를 저장했습니다"
+    );
 }
 
 #[test]

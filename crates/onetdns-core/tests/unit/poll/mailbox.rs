@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::poll::{handle, Interest, Poller, Ready, Watch};
+use crate::test_time::WAIT;
 
 const TAG: u32 = 7;
 
@@ -33,7 +34,7 @@ fn a_ticket_from_another_thread_wakes_the_poller() {
     .join()
     .unwrap();
 
-    let woken = events(&poller, Duration::from_secs(5));
+    let woken = events(&poller, WAIT);
     assert_eq!(woken.len(), 1);
     assert_eq!(
         (woken[0].socket, woken[0].tag),
@@ -62,7 +63,7 @@ fn a_collected_mailbox_sleeps_until_the_next_ticket() {
     let mut tickets = Vec::new();
     for ticket in 0..3 {
         mailbox.post(ticket);
-        assert_eq!(events(&poller, Duration::from_secs(5)).len(), 1);
+        assert_eq!(events(&poller, WAIT).len(), 1);
         mailbox.collect(&mut tickets);
         assert!(
             events(&poller, Duration::ZERO).is_empty(),

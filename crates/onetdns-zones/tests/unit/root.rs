@@ -277,13 +277,9 @@ fn the_transfer_restart_keeps_the_published_catalog_current() {
     })
     .unwrap()();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while zones.store.load().zone_exact(&origin).unwrap().soa().serial == stale_serial {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "재시작 훅이 카탈로그 게시 작업을 띄우지 않았습니다"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    onetdns_core::test_time::wait_until(
+        "재시작 훅이 카탈로그 게시 작업을 띄우지 않았습니다",
+        || zones.store.load().zone_exact(&origin).unwrap().soa().serial != stale_serial,
+    );
     jobs.retire_all();
 }

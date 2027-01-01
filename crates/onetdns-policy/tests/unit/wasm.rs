@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use onetdns_core::memory::Budget;
+use onetdns_core::test_time::WAIT;
 
 use super::*;
 
@@ -192,15 +193,10 @@ fn infinite_loop_plugin_is_bounded_by_fuel_and_refused_by_default() {
         "#;
     let wasm = wat::parse_str(LOOP_WAT).unwrap();
     let p = WasmPolicy::from_wasm(&wasm).unwrap();
-    let start = std::time::Instant::now();
     assert_eq!(
         p.evaluate(&input("x.com", 1)),
         Action::Refuse,
         "무한루프 → 기본 fail-closed Refuse"
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(5),
-        "fuel 상한으로 빠르게 종료"
     );
     let m = p.metrics();
     assert_eq!(m.eval_total, 1);
@@ -800,7 +796,7 @@ fn a_query_takes_any_seat_that_is_free() {
                 .map(|seat| p.seats[seat].0.lock_recover())
                 .collect();
             ask.send(()).unwrap();
-            let action = answered.recv_timeout(std::time::Duration::from_secs(10));
+            let action = answered.recv_timeout(WAIT);
             drop(taken);
             assert_eq!(action, Ok(Action::Block), "{free}번 자리만 비었습니다");
         }

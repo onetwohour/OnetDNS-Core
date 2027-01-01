@@ -43,7 +43,7 @@ fn a_start_without_the_dashboard_reads_the_file_but_creates_none() {
     let scratch = ScratchDir::new();
     let path = scratch.join("auto-config").join(CONFIG_FILE_NAME);
     assert_eq!(open_auto_config(path.clone(), false).unwrap(), None);
-    assert!(!path.exists());
+    assert!(!path.try_exists().unwrap());
     open_auto_config(path.clone(), true).unwrap();
     assert_eq!(
         open_auto_config(path.clone(), false).unwrap().as_deref(),

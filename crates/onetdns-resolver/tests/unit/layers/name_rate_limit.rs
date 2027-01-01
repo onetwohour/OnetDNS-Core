@@ -1,29 +1,32 @@
 use super::*;
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use onetdns_proto::{Name, RecordType, ResponseCode};
 
+use crate::chain::Chain;
 use crate::layers::testing::*;
+use crate::net::Cx;
+use crate::testing::wait;
+use crate::trace::Trace;
 
 #[test]
 fn name_ratelimit_caps_cache_miss_per_name() {
-    let within_a_second = || {
-        let second = this_second();
-        let inner = Mock::new(7, 0);
-        let layer = over(inner.clone(), NameRateLimitLayer::new(3, 2));
-        let is_answered = |name: &str| {
-            let answer = layer.resolve(&query(name, RecordType::A)).unwrap();
-            answer.header.rcode != ResponseCode::ServFail.0
-        };
-        let answered = (0..10).filter(|i| is_answered(&format!("r{i}.victim.com")));
-        let answered = answered.count();
-        let calls = inner.calls.load(Ordering::SeqCst);
-        let other = is_answered("a.other.com");
-        (this_second() == second).then_some((answered, calls, other))
+    let layer = NameRateLimitLayer::new(3, 2);
+    let start = Uptime::now();
+    let is_refused = |name: &str, now| {
+        let refusal = layer.refusal(&query(name, RecordType::A), now);
+        refusal.is_some_and(|answer| {
+            assert_eq!(answer.header.rcode, ResponseCode::ServFail.0);
+            true
+        })
     };
-    let mut runs = std::iter::repeat_with(within_a_second).take(100).flatten();
-    assert_eq!(runs.next(), Some((3, 3, true)));
+    for now in [start, start + Duration::from_secs(1)] {
+        let refused = [0, 1, 2, 3, 4].map(|i| is_refused(&format!("r{i}.victim.com"), now));
+        assert_eq!(refused, [false, false, false, true, true]);
+        assert!(!is_refused("a.other.com", now));
+    }
 }
 
 #[test]
@@ -33,23 +36,22 @@ fn name_ratelimit_includes_response_cache_hits() {
         inner.clone(),
         crate::cache::CacheLayer::new(8, 1, 0, 3_600, 0, 3_600),
     );
-    let layer = over(cache, NameRateLimitLayer::new(1, 2));
-    let mut limited = 0;
-    for _ in 0..4 {
-        let response = layer
-            .resolve(&query("hot.victim.example", RecordType::A))
-            .unwrap();
-        limited += usize::from(response.header.rcode == ResponseCode::ServFail.0);
-    }
-    assert!(
-        limited >= 2,
-        "초 경계가 한 번 끼어도 캐시 히트가 이름 제한을 우회하면 안 됨"
-    );
-    assert_eq!(
-        inner.calls.load(Ordering::SeqCst),
-        1,
-        "허용된 후속 질의는 응답 캐시에서 처리"
-    );
+    let chain: Chain = over(cache, NameRateLimitLayer::new(1, 2)).into();
+    let request = query("hot.victim.example", RecordType::A);
+    chain.resolve_outcome(&request);
+    let trace = Trace::default();
+    let rcodes = wait(async |net| {
+        let cx = Cx { net, trace: &trace };
+        let mut rcodes = Vec::new();
+        for _ in 0..3 {
+            let answer = chain.resolve(&cx, &request).await.into_response();
+            rcodes.push(answer.unwrap().header.rcode);
+        }
+        rcodes
+    });
+    // The first may be in a later second than the query that filled the cache.
+    assert_eq!(rcodes[1..], [ResponseCode::ServFail.0; 2]);
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

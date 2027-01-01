@@ -1,7 +1,6 @@
 use super::*;
 
 use onetdns_proto::Name;
-use onetdns_resolver::backend::Base;
 
 use crate::edns::OPT_NSID;
 
@@ -33,10 +32,7 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
             "",
             BlockResponse::NxDomain,
         ))),
-        Base::from(Forwarder::new(
-            vec![mock_upstream()],
-            Duration::from_secs(2),
-        )),
+        forwarding_to(mock_upstream()),
         60,
     )
     .behind(IpAcl::new(vec![], vec![], false));
