@@ -189,7 +189,12 @@ impl Entry {
     }
 
     pub(super) fn is_expired_at(&self, age: u32) -> bool {
-        age >= self.head.lifetime_secs
+        self.secs_left(age, 0) == 0
+    }
+
+    pub(super) fn secs_left(&self, age: u32, window: u64) -> u64 {
+        let end = u64::from(self.head.lifetime_secs).saturating_add(window);
+        end.saturating_sub(age.into())
     }
 
     pub(super) fn is_vouched(&self, tag: u64) -> bool {

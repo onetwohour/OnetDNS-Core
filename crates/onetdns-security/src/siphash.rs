@@ -18,6 +18,21 @@ fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     *v2 = v2.rotate_left(32);
 }
 
+fn tail_word(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let part = |at: usize, value: u64| value << (8 * at);
+    match (bytes.first_chunk(), bytes.last_chunk()) {
+        (Some(first), Some(last)) => {
+            part(0, u32::from_le_bytes(*first).into())
+                | part(len - 4, u32::from_le_bytes(*last).into())
+        }
+        _ if len == 0 => 0,
+        _ => [0, len / 2, len - 1]
+            .into_iter()
+            .fold(0, |word, at| word | part(at, bytes[at].into())),
+    }
+}
+
 pub struct SipHasher<const C: usize, const D: usize> {
     v0: u64,
     v1: u64,
@@ -54,44 +69,24 @@ impl<const C: usize, const D: usize> SipHasher<C, D> {
         self.v0 ^= m;
     }
 
-    pub fn write(&mut self, msg: &[u8]) {
-        let len = msg.len();
-        self.length += len;
-
-        let mut consumed = 0;
+    pub fn write(&mut self, mut msg: &[u8]) {
+        self.length += msg.len();
         if self.ntail != 0 {
-            let needed = 8 - self.ntail;
-            let take = needed.min(len);
-            let mut add = 0u64;
-            for (i, &b) in msg[..take].iter().enumerate() {
-                add |= (b as u64) << (8 * (self.ntail + i));
-            }
-            self.tail |= add;
-            if take < needed {
-                self.ntail += take;
+            let (fill, rest) = msg.split_at(msg.len().min(8 - self.ntail));
+            self.tail |= tail_word(fill) << (8 * self.ntail);
+            self.ntail += fill.len();
+            if self.ntail < 8 {
                 return;
             }
-            let t = self.tail;
-            self.compress(t);
-            self.ntail = 0;
-            self.tail = 0;
-            consumed = take;
+            self.compress(self.tail);
+            msg = rest;
         }
-
-        let rest = &msg[consumed..];
-        let nchunks = rest.len() / 8;
-        for chunk in rest[..nchunks * 8].chunks_exact(8) {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(chunk);
-            self.compress(u64::from_le_bytes(word));
+        let (words, tail) = msg.as_chunks();
+        for word in words {
+            self.compress(u64::from_le_bytes(*word));
         }
-        let leftover = &rest[nchunks * 8..];
-        let mut t = 0u64;
-        for (i, &b) in leftover.iter().enumerate() {
-            t |= (b as u64) << (8 * i);
-        }
-        self.tail = t;
-        self.ntail = leftover.len();
+        self.tail = tail_word(tail);
+        self.ntail = tail.len();
     }
 
     pub fn finish(&self) -> u64 {

@@ -42,7 +42,7 @@ fn invalid_prefetch_ttl_percentage_is_rejected_instead_of_ignored() {
 }
 
 #[test]
-fn prefetch_requires_an_enabled_nonzero_response_cache() {
+fn prefetch_requires_an_enabled_response_cache() {
     let mut disabled = Config {
         prefetch: true,
         cache_enabled: false,
@@ -56,15 +56,14 @@ fn prefetch_requires_an_enabled_nonzero_response_cache() {
     assert!(!disabled.advisories().is_empty());
 
     disabled.max_ttl = 60;
-    disabled.cache_size = 0;
-    assert!(!disabled.advisories().is_empty());
-
-    disabled.cache_size = 16;
-    assert!(disabled.validate().is_ok());
+    for size in [0, 16] {
+        disabled.cache_size = size;
+        assert!(disabled.advisories().is_empty(), "{size}");
+    }
 }
 
 #[test]
-fn serve_stale_requires_an_enabled_nonzero_response_cache() {
+fn serve_stale_requires_an_enabled_response_cache() {
     let mut disabled = Config {
         serve_stale_secs: 60,
         cache_enabled: false,
@@ -78,9 +77,8 @@ fn serve_stale_requires_an_enabled_nonzero_response_cache() {
     assert!(!disabled.advisories().is_empty());
 
     disabled.max_ttl = 60;
-    disabled.cache_size = 0;
-    assert!(!disabled.advisories().is_empty());
-
-    disabled.cache_size = 16;
-    assert!(disabled.validate().is_ok());
+    for size in [0, 16] {
+        disabled.cache_size = size;
+        assert!(disabled.advisories().is_empty(), "{size}");
+    }
 }

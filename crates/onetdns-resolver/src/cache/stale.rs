@@ -16,15 +16,16 @@ pub struct StaleRules {
 }
 
 impl StaleRules {
-    pub(super) fn keeps(&self, entry: &Entry, age: u32) -> bool {
-        let lifetime = entry.lifetime_secs();
+    pub(super) fn window(&self, entry: &Entry) -> u64 {
+        if !entry.marks().stale_ok() {
+            return 0;
+        }
         let restarted = if self.failures_restart_window {
-            entry.marks().due().saturating_sub(lifetime)
+            entry.marks().due().saturating_sub(entry.lifetime_secs())
         } else {
             0
         };
-        entry.marks().stale_ok()
-            && u64::from(age - lifetime) < self.window_secs.saturating_add(restarted.into())
+        self.window_secs.saturating_add(restarted.into())
     }
 
     pub(super) fn mark(&self, answer: &mut Message) {

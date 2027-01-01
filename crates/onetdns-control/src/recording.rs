@@ -1,5 +1,6 @@
 //! The data path never waits for the collector: a full shard drops the record.
 
+mod collect;
 mod collector;
 mod event_count;
 mod ignored;
@@ -20,7 +21,7 @@ pub use recorder::{QueryName, QueryRecord, Recorder};
 pub use stats::{PersistChange, Stats};
 pub(crate) use subscription::{LastRead, QuerySubscription};
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use stats::CollectorEvent;
@@ -80,11 +81,9 @@ pub fn channel(
 ) -> (Recorder, Stats) {
     let (tx, rx) = mpsc::sync_channel(queue.max(1));
     let stats = Stats::open(persist, log_cap, retention_secs, &opts, tx.clone());
-    let log_cap = Arc::new(AtomicUsize::new(log_cap.max(1)));
-    let idle = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = sampler::spawn(Arc::downgrade(&stats.metrics), stop.clone());
-    let collector = collector::spawn(stats.clone(), log_cap.clone(), idle.clone(), rx);
+    let collector = collector::spawn(stats.clone(), rx);
     // The files may hold whole addresses from before.
     if let Some(prefixes) = opts.anonymize {
         let _ = tx.send(CollectorEvent::Anonymize(prefixes));
@@ -95,6 +94,6 @@ pub fn channel(
         collector_events: tx.clone(),
         collector: Mutex::new(collector),
     });
-    let recorder = Recorder::new(&stats, &opts, tx, idle, log_cap, runtime);
+    let recorder = Recorder::new(&stats, &opts, tx, runtime);
     (recorder, stats)
 }

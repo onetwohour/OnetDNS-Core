@@ -3,12 +3,9 @@
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::sync::Arc;
 
 use onetdns_config::Config;
-use onetdns_core::signal::Signal;
 use onetdns_dnscrypt::relay::Relay;
 use onetdns_dnscrypt::Provider;
 use onetdns_runtime::stream::StreamListener;
@@ -61,7 +58,6 @@ pub(super) fn reconcile_dnscrypt(
     sockets: &Sockets,
     handler: &Arc<NativeServer>,
     config_path: Option<&Path>,
-    tasks: &Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) -> Result<(), String> {
     let loops = worker_count(cfg.workers);
     let wanted = Key::each(&cfg.listen_dnscrypt, &settings(cfg, loops));
@@ -80,11 +76,6 @@ pub(super) fn reconcile_dnscrypt(
                 relay: relay.clone(),
             };
             let listener = Listener::open(sockets, server, addr, loops)?;
-            // Last, as only a listener stops it.
-            let renewal = listener.renew_certificate().map_err(|error| {
-                format!("Could not start the DNSCrypt certificate renewal task: {error}")
-            })?;
-            onetdns_core::jobs::track_service_thread(tasks, renewal);
             onetdns_core::info!(event = "dnscrypt.started", %addr, "Accepting DNSCrypt queries (UDP and TCP)");
             Ok(listener)
         })?;
@@ -107,7 +98,6 @@ impl Server {
 }
 
 pub(super) struct Listener {
-    stop: Arc<Signal>,
     udp: StreamListener<UdpSocket>,
     tcp: StreamListener,
     provider: Provider,
@@ -133,28 +123,7 @@ impl Listener {
         };
         let (udp, tcp) =
             serve().map_err(|error| listener_open_error(SocketRole::Dnscrypt, addr, &error))?;
-        Ok(Self {
-            stop: Arc::default(),
-            udp,
-            tcp,
-            provider,
-        })
-    }
-
-    fn renew_certificate(&self) -> io::Result<JoinHandle<()>> {
-        let (stop, provider) = (self.stop.clone(), self.provider.clone());
-        std::thread::Builder::new()
-            .name("dnscrypt-cert-refresh".into())
-            .spawn(move || loop {
-                if stop.sleep(Duration::from_secs((CERT_VALID_SECS / 2) as u64)) {
-                    break;
-                }
-                provider.reissue_cert(CERT_VALID_SECS);
-                onetdns_core::info!(
-                    event = "dnscrypt.cert_rotated",
-                    "Renewed the DNSCrypt resolver certificate before it expired"
-                );
-            })
+        Ok(Self { udp, tcp, provider })
     }
 
     pub(super) fn addr(&self) -> SocketAddr {
@@ -177,7 +146,6 @@ impl Listener {
 
 impl group::Listener for Listener {
     fn signal_stop(&mut self) {
-        self.stop.raise();
         self.udp.signal_stop();
         self.tcp.signal_stop();
     }

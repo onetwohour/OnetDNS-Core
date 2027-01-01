@@ -75,6 +75,33 @@ fn an_answer_is_renewed_early_only_with_prefetch() {
 }
 
 #[test]
+fn answers_are_kept_and_sharded_only_as_set() {
+    let request = query("kept.example");
+    let layer = |change: fn(&mut Config)| {
+        let cfg = changed(&forward_config(), change);
+        response_cache(&ChainPlan::new(&cfg))
+    };
+    let keeps = |layer: crate::cache::CacheLayer| {
+        let handle = layer.handle();
+        let answer = crate::outcome::ResolveOutcome::Response(address(&request, 100, OLD));
+        handle.keep(handle.epoch(), &request, answer);
+        handle.stored_outcome(&request).is_some()
+    };
+    assert!(keeps(layer(|_| ())));
+    assert!(!keeps(layer(|cfg| cfg.cache_enabled = false)));
+
+    let shards = |sharded| {
+        let layer = layer(if sharded {
+            |cfg| (cfg.sharded_cache, cfg.cache_shards) = (true, 4)
+        } else {
+            |cfg| (cfg.sharded_cache, cfg.cache_shards) = (false, 4)
+        });
+        layer.handle().shard_count()
+    };
+    assert_eq!([false, true].map(shards), [1, 4]);
+}
+
+#[test]
 fn an_expired_answer_waits_for_its_renewal_as_long_as_set() {
     let patience = |refresh, timeout| {
         let mut cfg = forward_config();

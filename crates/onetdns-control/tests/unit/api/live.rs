@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
 use onetdns_core::test_sockets::deadline_connect;
+use onetdns_core::test_time::wait_until;
 use onetdns_core::SecretString;
 use onetdns_runtime::stream::TestQueries;
 
@@ -13,6 +14,7 @@ use crate::api::testing::{
     exchange, masked_frame, serve, state_over, test_state, NoQueries, Sample, Served,
 };
 use crate::api::websocket::{CLOSE, CLOSE_PROTOCOL_ERROR, PING, PONG, TEXT};
+use crate::recording::testing::{ask, log, logged_names};
 use crate::recording::{channel, PersistOpts, RecorderOpts};
 
 fn open_dashboard(addr: SocketAddr, protocols: &str) -> TcpStream {
@@ -216,6 +218,23 @@ fn a_dashboard_gets_what_it_missed_then_follows_the_query_log() {
     );
 }
 
+#[test]
+fn rounds_keep_their_distance_however_fast_queries_come() {
+    const ASKED: u32 = 100;
+    let mut st = test_state("adm", "ro");
+    let (recorder, stats) = channel(8, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    st.stats = stats;
+    let served = serve(&st);
+    let mut ws = open_dashboard(served.listener.addr(), "onetdns.v1");
+    next_of(&mut ws, "jobs");
+    let started = Instant::now();
+    for _ in 0..ASKED {
+        ask(&recorder, "asked.example", Action::Resolved, true);
+        next_of(&mut ws, "query");
+    }
+    assert!(started.elapsed() >= ROUND * (ASKED - 2));
+}
+
 fn follower(viewer: Weak<Viewer>, st: &AppState) -> Follower {
     Follower {
         viewer,
@@ -301,6 +320,17 @@ fn a_dashboard_gets_no_more_until_its_last_message_has_left() {
     assert!(!goes_out(), "나가지 않은 메시지 뒤에 더 보냈습니다");
     viewer.ready.store(true, Ordering::Relaxed);
     assert!(goes_out());
+}
+
+#[test]
+fn a_round_collects_what_was_asked_since_the_last() {
+    let server = ControlServer::new(test_state("adm", "ro"));
+    let mut publisher = Publisher::default();
+    for asked in 0..2 {
+        publisher.round(&server.dashboards);
+        assert_eq!(logged_names(&server.state.stats).len(), asked);
+        log(&server.state.stats, "asked.example", 1);
+    }
 }
 
 #[test]
@@ -417,6 +447,8 @@ fn dashboards_share_a_publisher_that_ends_with_the_last() {
             next_of(ws, "snapshot");
         }
         assert!(served.server.dashboards.new.lock_recover().is_some());
+        let arrived = &served.server.state.stats.arrived;
+        assert_eq!(arrived.listeners(), 1);
         drop(both);
         let deadline = Instant::now() + Duration::from_secs(10);
         while served.server.dashboards.new.lock_recover().is_some() {
@@ -426,6 +458,10 @@ fn dashboards_share_a_publisher_that_ends_with_the_last() {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        wait_until(
+            "발행 스레드가 끝났는데 질의를 계속 알립니다",
+            || arrived.listeners() == 0,
+        );
     }
 }
 

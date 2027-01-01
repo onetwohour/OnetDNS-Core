@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::bounded_map::MAX_CAPACITY;
-use onetdns_core::memory::{caches, Claim};
+use onetdns_core::memory::Claim;
 use onetdns_core::order::UNIT;
 use onetdns_core::{BoundedMap, MutexExt, Uptime};
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
@@ -16,7 +16,7 @@ use super::{
     answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
     suffix_starts,
 };
-use crate::cache::{ReadMostly, ENTRY_ALLOWANCE};
+use crate::cache::{Capacity, ReadMostly};
 use proof::{signed_proofs, Proof};
 use zone::{NsecZone, NsecZoneEntry};
 
@@ -55,14 +55,14 @@ fn zone_bytes(name: &[u8], proofs: usize) -> usize {
 }
 
 impl AggressiveNsecLayer {
-    pub fn new(cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
-        let cap = cap.max(1);
-        let zones = ReadMostly::new(cap);
-        let bytes = cap.saturating_mul(ENTRY_ALLOWANCE) - zones.capacity_bytes();
+    pub fn new(capacity: impl Into<Capacity>, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
+        let capacity = capacity.into();
+        let zones = ReadMostly::new(capacity.entries());
+        let bytes = capacity.bytes().saturating_sub(zones.capacity_bytes());
         Self {
             zones,
             store: Mutex::new(NsecStore::within(bytes)),
-            claim: caches().claim(bytes),
+            claim: capacity.leftover().claim(bytes),
             bytes,
             neg_min_ttl,
             neg_max_ttl,

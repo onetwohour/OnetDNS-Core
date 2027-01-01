@@ -1,5 +1,5 @@
 use super::event::QueryEvent;
-use super::record::RecordView;
+use super::record::{frames, Frame, RecordView};
 
 /// Copied out so conversion runs without the ring's lock.
 #[derive(Default)]
@@ -42,10 +42,5 @@ impl CopiedRecords {
 }
 
 pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> + Clone {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let record = RecordView::parse(bytes.get(at..)?)?;
-        at += record.bytes().len();
-        Some(record)
-    })
+    frames(bytes).map(Frame::known)
 }

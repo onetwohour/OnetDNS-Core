@@ -33,6 +33,10 @@ fn encode_one(name: &str, diag: &EventDiag<'_>) -> Vec<u8> {
     out
 }
 
+fn read(bytes: &[u8]) -> Option<RecordView<'_>> {
+    Frame::parse(bytes)?.view()
+}
+
 #[test]
 fn a_record_keeps_the_client_entry_it_matched() {
     let diag = EventDiag {
@@ -40,7 +44,7 @@ fn a_record_keeps_the_client_entry_it_matched() {
         ..diag()
     };
     let mut bytes = encode_one("ads.example", &diag);
-    let record = RecordView::parse(&bytes).unwrap();
+    let record = read(&bytes).unwrap();
     assert_eq!(
         (record.text(Tag::Profile), record.profile_by()),
         ("Kids", Some(ClientSource::Neighbor))
@@ -60,7 +64,7 @@ fn a_record_keeps_the_client_entry_it_matched() {
         "검색어는 질의가 맞은 정책 이름에서도 찾아야 합니다"
     );
     let unmatched = encode_one("ads.example", &self::diag());
-    let unmatched = RecordView::parse(&unmatched).unwrap();
+    let unmatched = read(&unmatched).unwrap();
     assert!(!found("profile_by=mac", &unmatched));
     assert!(!found("q=KID", &unmatched));
 
@@ -68,7 +72,7 @@ fn a_record_keeps_the_client_entry_it_matched() {
     let at = bytes.windows(4).position(|field| field == by).unwrap();
     bytes[at + 3] = 0;
     assert!(
-        RecordView::parse(&bytes).is_none(),
+        read(&bytes).is_none(),
         "모르는 출처를 담은 레코드는 읽지 않아야 합니다"
     );
 }
@@ -85,7 +89,7 @@ fn a_full_record_keeps_the_whole_policy_and_what_matched_it() {
             ..diag()
         };
         let bytes = encode_one("ads.example", &diag);
-        let record = RecordView::parse(&bytes).unwrap();
+        let record = read(&bytes).unwrap();
         assert_eq!(
             (record.text(Tag::Profile), record.profile_by()),
             ("Kids", Some(ClientSource::Neighbor)),
@@ -107,7 +111,7 @@ fn a_full_record_keeps_the_whole_policy_and_what_matched_it() {
         for diag in [policy, client] {
             let bytes = encode_one("ads.example", &diag);
             assert!(bytes.len() <= MAX_RECORD, "이름 {len}바이트");
-            let record = RecordView::parse(&bytes).unwrap();
+            let record = read(&bytes).unwrap();
             let (policy, client) = (record.text(Tag::Profile), record.text(Tag::ClientId));
             assert!(
                 [policy, client]
@@ -123,7 +127,7 @@ fn a_full_record_keeps_the_whole_policy_and_what_matched_it() {
 #[test]
 fn a_record_reads_back_what_was_written() {
     let bytes = encode_one("Ads.Example", &diag());
-    let record = RecordView::parse(&bytes).expect("방금 쓴 레코드를 읽지 못했다");
+    let record = read(&bytes).expect("방금 쓴 레코드를 읽지 못했다");
     assert_eq!(record.bytes().len(), bytes.len());
     assert_eq!(record.ts_us(), 1_700_000_000_123_456);
     assert_eq!(record.latency_us(), 321);
@@ -185,7 +189,7 @@ fn the_record_shows_the_response_the_client_got() {
             delivery.add(wire);
         }
         add_response(&mut bytes, &delivery);
-        let record = RecordView::parse(&bytes).expect("고친 레코드를 읽지 못했다");
+        let record = read(&bytes).expect("고친 레코드를 읽지 못했다");
         assert_eq!(record.bytes().len(), bytes.len());
         assert_eq!(record.text(Tag::Rule), "||ads.example^");
         assert_eq!(
@@ -243,7 +247,7 @@ fn a_reader_skips_tags_it_does_not_know() {
     bytes.splice(at..at, [200u8, 3, 0, 1, 2, 3]);
     let len = bytes.len() as u16;
     bytes[LEN..LEN + 2].copy_from_slice(&len.to_le_bytes());
-    let record = RecordView::parse(&bytes).expect("모르는 태그 때문에 레코드를 버렸다");
+    let record = read(&bytes).expect("모르는 태그 때문에 레코드를 버렸다");
     assert_eq!(record.text(Tag::Reason), "FILTER_BLOCKED");
     assert_eq!(record.text(Tag::ClientId), "laptop");
 }
@@ -257,7 +261,7 @@ fn a_record_holding_a_value_only_a_later_version_knows_is_carried_not_shown() {
         bytes[field] = value as u8;
         let frame = Frame::parse(&bytes).expect("모르는 값 때문에 레코드를 버렸다");
         assert_eq!(frame.bytes().len(), bytes.len());
-        assert_eq!(frame.ts_us(), RecordView::parse(&encoded).unwrap().ts_us());
+        assert_eq!(frame.ts_us(), read(&encoded).unwrap().ts_us());
         assert!(
             frame.view().is_none(),
             "모르는 값을 가진 레코드를 보여 주었다"
@@ -288,29 +292,23 @@ fn malformed_bytes_are_refused_not_read() {
     let bytes = encode_one("a.example", &diag());
     for cut_at in 0..bytes.len() {
         assert!(
-            RecordView::parse(&bytes[..cut_at]).is_none(),
+            read(&bytes[..cut_at]).is_none(),
             "{cut_at}바이트로 잘린 레코드를 받아들였다"
         );
     }
     let mut bad_name = bytes.clone();
     bad_name[HEADER_LEN] = 64;
-    assert!(
-        RecordView::parse(&bad_name).is_none(),
-        "길이 64 레이블을 받아들였다"
-    );
+    assert!(read(&bad_name).is_none(), "길이 64 레이블을 받아들였다");
     let mut bad_text = bytes.clone();
     let at = field_span(&bytes, Tag::Reason).unwrap().start + FIELD_HEAD;
     bad_text[at] = 0xFF;
     assert!(
-        RecordView::parse(&bad_text).is_none(),
+        read(&bad_text).is_none(),
         "UTF-8 이 아닌 텍스트를 받아들였다"
     );
     let mut bad_action = bytes;
     bad_action[ACTION] = 7;
-    assert!(
-        RecordView::parse(&bad_action).is_none(),
-        "없는 동작을 받아들였다"
-    );
+    assert!(read(&bad_action).is_none(), "없는 동작을 받아들였다");
 }
 
 #[test]
@@ -342,7 +340,7 @@ fn long_fields_are_cut_only_where_the_record_ends() {
         "레코드가 {}바이트다",
         bytes.len()
     );
-    let record = RecordView::parse(&bytes).expect("잘린 레코드가 깨졌다");
+    let record = read(&bytes).expect("잘린 레코드가 깨졌다");
     for whole in [Tag::ClientId, Tag::Reason, Tag::Rule] {
         assert_eq!(record.text(whole), long, "{whole:?} 를 잘랐다");
     }
@@ -367,7 +365,7 @@ fn answers_are_summarized_straight_into_the_record() {
         ..Default::default()
     };
     let bytes = encode_one("a.example", &diag);
-    let record = RecordView::parse(&bytes).unwrap();
+    let record = read(&bytes).unwrap();
     let mut text = String::new();
     record.write_answers(&mut text);
     assert_eq!(
@@ -432,7 +430,7 @@ fn stored_answers_read_as_the_summary_did() {
                     ..Default::default()
                 },
             );
-            let record = RecordView::parse(&bytes).expect("저장한 답을 읽지 못했다");
+            let record = read(&bytes).expect("저장한 답을 읽지 못했다");
             let mut text = String::new();
             record.write_answers(&mut text);
             assert_eq!(text, expected, "{rdatas:?}");
@@ -467,7 +465,7 @@ fn masking_rewrites_only_the_client() {
     let mut bytes = encode_one("a.example", &diag());
     let before = bytes.clone();
     mask_client(&mut bytes, AnonymizePrefixes { v4: 24, v6: 48 });
-    let record = RecordView::parse(&bytes).unwrap();
+    let record = read(&bytes).unwrap();
     assert_eq!(record.client().to_string(), "2001:db8::");
     assert_eq!(bytes[..CLIENT], before[..CLIENT]);
     assert_eq!(bytes[CLIENT + 16..], before[CLIENT + 16..]);

@@ -6,6 +6,8 @@ use onetdns_core::{MutexExt, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::action::Action;
+use crate::metrics::{TopCounters, Totals};
+use crate::persist::{atomic_write, stats_json};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 use crate::querylog::{CopiedRecords, QueryEvent};
@@ -76,7 +78,11 @@ pub fn ask(recorder: &Recorder, name: &str, action: Action, log: bool) {
     );
 }
 
-pub(super) fn logged_names(stats: &Stats) -> Vec<(u64, String)> {
+pub(crate) fn save_stats(path: &Path, totals: Totals, top: &TopCounters) -> std::io::Result<()> {
+    atomic_write(path, stats_json(totals, top, None).as_bytes())
+}
+
+pub(crate) fn logged_names(stats: &Stats) -> Vec<(u64, String)> {
     stats
         .recent
         .lock_recover()
@@ -126,7 +132,7 @@ pub fn push_event(recent: &mut RecentLog, event: QueryEvent) {
     recent.push(event.id, &encoded, 1);
 }
 
-pub(super) fn log(stats: &Stats, name: &str, ts_us: u64) {
+pub(crate) fn log(stats: &Stats, name: &str, ts_us: u64) {
     let name = Name::from_str(name).unwrap();
     let mut encoded = Vec::new();
     let entry = Entry {

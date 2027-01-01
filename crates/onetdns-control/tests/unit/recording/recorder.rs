@@ -6,44 +6,85 @@ use onetdns_core::{unix_now_ms, MutexExt};
 
 use crate::querylog::record::{flag, Rcode};
 use crate::querylog::QueryEvent;
-use crate::recording::testing::{push_event, wait_collected};
-use crate::recording::{channel, RecorderOpts};
+use crate::recording::testing::{ask, push_event, wait_collected};
+use crate::recording::{channel, RecorderOpts, RecorderRuntime};
+
+fn unattended(requests: usize) -> (Recorder, Stats, mpsc::Receiver<CollectorEvent>) {
+    let opts = RecorderOpts::default();
+    let (events, received) = mpsc::sync_channel(requests);
+    let stats = Stats::open(PersistOpts::default(), 100, 0, &opts, events.clone());
+    let runtime = Arc::new(RecorderRuntime {
+        stop: Arc::default(),
+        sampler: Mutex::new(None),
+        collector_events: events.clone(),
+        collector: Mutex::new(None),
+    });
+    let recorder = Recorder::new(&stats, &opts, events, runtime);
+    (recorder, stats, received)
+}
+
+fn arrivals(stats: &Stats) -> u64 {
+    let mut seen = 0;
+    stats.arrived.wait(&mut seen, Instant::now());
+    seen
+}
 
 #[test]
-fn a_held_wakeup_is_sent_on_release() {
-    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !recorder.collector_idle.load(Ordering::Acquire) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(
-        recorder.collector_idle.load(Ordering::Acquire),
-        "수집기가 쉬지 않는다"
-    );
-    let name = Name::from_str("held.example.").unwrap();
+fn a_full_batch_wakes_the_collector_once_the_responses_are_out() {
+    let (recorder, stats, requests) = unattended(8);
+    let _listening = stats.arrived.listen();
     recorder.hold_log();
-    recorder.record(
-        Transport::Do53Udp,
-        Action::Resolved,
-        "127.0.0.1".parse().unwrap(),
-        Some(&name),
-        Some(RecordType::A),
-        true,
-        true,
-    );
+    let mut asked = 0;
+    while !HELD.get().unwrap().filled {
+        ask(&recorder, "held.example.", Action::Resolved, true);
+        asked += 1;
+    }
+    assert!(asked > 1, "기록 하나로 묶음이 찼습니다");
+    ask(&recorder, "held.example.", Action::Resolved, true);
+    asked += 1;
     assert_eq!(
         recorder.metrics().snapshot().total,
-        1,
+        asked,
         "계수는 기다리지 않는다"
     );
-    assert!(WAKE_HELD.get(), "깨우기를 미뤄 두지 않았다");
+    assert!(
+        requests.try_recv().is_err(),
+        "응답을 보내는 동안 수집기를 깨웠습니다"
+    );
     recorder.release_log();
-    assert!(!WAKE_HELD.get());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while stats.recent(4).is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert_eq!(stats.recent(4).len(), 1);
+    assert!(matches!(requests.try_recv(), Ok(CollectorEvent::Ready)));
+    assert_eq!(arrivals(&stats), 1, "묶음이 차자 시작을 잊었습니다");
+    ask(&recorder, "held.example.", Action::Resolved, true);
+    assert!(
+        requests.try_recv().is_err(),
+        "찬 묶음을 두고 수집기를 거듭 깨웠습니다"
+    );
+}
+
+#[test]
+fn a_query_is_announced_only_while_someone_listens() {
+    let (recorder, stats, _requests) = unattended(8);
+    ask(&recorder, "alone.example.", Action::Resolved, true);
+    assert_eq!(arrivals(&stats), 0, "듣는 곳이 없는데 알렸습니다");
+
+    let listening = stats.arrived.listen();
+    stats.collect();
+    ask(&recorder, "first.example.", Action::Resolved, true);
+    assert_eq!(arrivals(&stats), 1);
+    ask(&recorder, "second.example.", Action::Resolved, true);
+    assert_eq!(arrivals(&stats), 1, "이미 알린 묶음을 다시 알렸습니다");
+    stats.collect();
+    recorder.hold_log();
+    ask(&recorder, "held.example.", Action::Resolved, true);
+    ask(&recorder, "also-held.example.", Action::Resolved, true);
+    assert_eq!(arrivals(&stats), 1, "응답을 보내는 동안 알렸습니다");
+    recorder.release_log();
+    assert_eq!(arrivals(&stats), 2);
+
+    drop(listening);
+    stats.collect();
+    ask(&recorder, "gone.example.", Action::Resolved, true);
+    assert_eq!(arrivals(&stats), 2, "듣던 곳이 떠났는데 알렸습니다");
 }
 
 #[test]

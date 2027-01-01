@@ -78,15 +78,6 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     onetdns_core::fs::atomic_write_private(path, data)
 }
 
-pub(crate) fn save_stats(
-    path: &Path,
-    totals: Totals,
-    top: &TopCounters,
-    handover: Option<u64>,
-) -> std::io::Result<()> {
-    atomic_write(path, stats_json(totals, top, handover).as_bytes())
-}
-
 pub(crate) fn check_writable(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_dir_private(dir)?;

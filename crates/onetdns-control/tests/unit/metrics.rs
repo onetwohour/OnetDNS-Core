@@ -4,12 +4,6 @@ use onetdns_core::Transport;
 
 use crate::action::Action;
 
-impl Metrics {
-    pub(crate) fn shard(&self) -> &Shard {
-        self.shards.current()
-    }
-}
-
 #[test]
 fn carried_totals_show_in_no_graph() {
     let metrics = Metrics::default();

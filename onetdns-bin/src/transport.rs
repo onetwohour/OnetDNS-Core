@@ -22,7 +22,6 @@ mod tls;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use onetdns_config::Config;
 use onetdns_runtime::stream::{DatagramService, Service, StreamListener};
@@ -67,7 +66,6 @@ pub(crate) fn reconcile_listeners(
     handler: &Arc<onetdns_server::NativeServer>,
     tls: &Arc<Mutex<Option<Arc<TlsSlots>>>>,
     config_path: Option<&std::path::Path>,
-    tasks: &Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) -> Result<(), String> {
     set.free_ports_for(cfg);
     reconcile_plain(cfg, set, handler)?;
@@ -78,7 +76,7 @@ pub(crate) fn reconcile_listeners(
     };
     opener.reconcile(cfg, tls, config_path)?;
     let (open, sockets) = (&set.dnscrypt, &set.sockets);
-    dnscrypt::reconcile_dnscrypt(cfg, open, sockets, handler, config_path, tasks)?;
+    dnscrypt::reconcile_dnscrypt(cfg, open, sockets, handler, config_path)?;
     set.release_streams();
     Ok(())
 }

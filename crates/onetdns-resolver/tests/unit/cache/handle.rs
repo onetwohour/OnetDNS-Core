@@ -21,6 +21,10 @@ impl CacheSlot {
 }
 
 impl CacheHandle {
+    pub(crate) fn shard_count(&self) -> usize {
+        self.cache.shard_count()
+    }
+
     /// As a client gets it `after` from now, if the wire path has it.
     fn sent(&self, request: &Message, tag: u64, after: Duration) -> Option<Message> {
         self.sent_by(true, request, tag, after)

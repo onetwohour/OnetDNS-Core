@@ -10,13 +10,6 @@ use onetdns_proto::{Name, RecordType};
 use crate::action::Action;
 use crate::querylog::record::{self, Entry, EventDiag};
 
-impl Shard {
-    pub(crate) fn holds_records(&self) -> bool {
-        let state = self.state.lock_recover();
-        !state.log.is_empty() || !state.stat.is_empty()
-    }
-}
-
 #[test]
 fn hits_never_grow_more_than_lookups_between_reads() {
     const HITS: usize = 200_000;
@@ -73,40 +66,35 @@ fn shards_stay_small_and_apart() {
     );
 }
 
+fn resolved() -> Tally {
+    Tally::bare(Transport::Do53Udp, Action::Resolved)
+}
+
 #[test]
 fn a_record_the_share_cannot_pay_for_is_dropped_but_counted() {
     let record = vec![0u8; 1000];
-    let resolved = Tally::bare(Transport::Do53Udp, Action::Resolved);
-    let budget = Arc::new(Budget::new(4 * record.len()));
-    let share = Share::new(budget.clone());
+    let pay = Payment::from(Arc::new(Budget::new(4 * record.len())));
     let mut state = ShardState::default();
-    assert_eq!(
-        state.push(&record, &resolved, (true, true), &share),
-        Ok(true),
-        "빈 샤드에 들어간 첫 레코드는 수집기를 깨워야 한다"
-    );
-    assert_eq!(
-        state.push(&record, &resolved, (false, true), &share),
-        Ok(false)
-    );
-    let mut accepted = 2;
-    while state.push(&record, &resolved, (true, true), &share).is_ok() {
+    let mut accepted = 0;
+    while state.push(&record, &resolved(), (true, true), &pay).is_ok() {
         accepted += 1;
     }
+    assert!(accepted > 0);
     assert_eq!(
-        share.held(),
-        state.log.capacity() + state.stat.capacity(),
+        pay.share.held(),
+        state.batch.log.capacity(),
         "몫이 버퍼가 쥔 만큼 치르지 않습니다"
     );
+    let budget = pay.share.budget();
     assert!(budget.used() <= budget.limit());
-    assert_eq!(state.log_count as usize, accepted - 1);
+    assert_eq!(state.batch.logged, accepted);
     assert_eq!(
         state.counted.total,
         accepted as u64 + 1,
         "버린 레코드도 세야 한다"
     );
     assert_eq!(
-        state.push(&record, &resolved, (true, false), &share),
+        state.push(&record, &resolved(), (true, false), &pay),
         Err(2),
         "샤드가 버린 수를 세지 않는다"
     );
@@ -117,4 +105,99 @@ fn a_record_the_share_cannot_pay_for_is_dropped_but_counted() {
     );
     assert_eq!(state.counted.dropped_log_events, 2);
     assert_eq!(state.counted.dropped_stat_events, 0);
+}
+
+#[test]
+fn a_batch_fills_once_in_the_room_it_got_first() {
+    let record = [0u8; 100];
+    let pay = Payment::from(Arc::new(Budget::new(1 << 30)));
+    let mut state = ShardState::default();
+    let first = state.push(&record, &resolved(), (true, true), &pay);
+    assert!(first.unwrap().began);
+    let room = state.batch.log.capacity();
+    let mut filled = 0;
+    while state.batch.log.len() + record.len() <= room {
+        let pushed = state.push(&record, &resolved(), (true, true), &pay);
+        let pushed = pushed.unwrap();
+        assert!(!pushed.began);
+        if pushed.filled {
+            filled += 1;
+            assert_eq!(
+                state.batch.log.len(),
+                BATCH_BYTES.next_multiple_of(record.len())
+            );
+        }
+    }
+    assert_eq!((filled, state.batch.log.capacity()), (1, room));
+
+    let counted = state.push(&record, &resolved(), (false, true), &pay);
+    assert_eq!(
+        counted,
+        Ok(Pushed::default()),
+        "세기만 하는 기록이 실시간 화면을 깨웁니다"
+    );
+}
+
+#[test]
+fn every_shard_gets_room_for_a_batch() {
+    let pay = Payment::from(Arc::new(Budget::new(SHARDS * 1024)));
+    let mut states: [ShardState; SHARDS] = std::array::from_fn(|_| ShardState::default());
+    for state in &mut states {
+        let pushed = state.push(&[0; 100], &resolved(), (true, true), &pay);
+        assert!(
+            pushed.is_ok(),
+            "먼저 기록한 샤드들이 메모리를 다 가져갔습니다"
+        );
+    }
+}
+
+#[test]
+fn a_batch_that_got_less_room_still_fills() {
+    let record = [0u8; 100];
+    let budget = Arc::new(Budget::new(64 * 1024));
+    let taken = Share::new(budget.clone());
+    assert!(taken.resize(0, budget.limit()));
+    let pay = Payment::from(budget);
+    assert!(pay.share.resize(0, pay.batch + pay.batch / 2));
+    let mut others = Vec::new();
+    let (mut state, mut filled) = loop {
+        let mut state = ShardState::default();
+        let pushed = state.push(&record, &resolved(), (true, true), &pay);
+        let pushed = pushed.expect("다른 몫이 예산을 다 쓰면 샤드가 기록을 받지 못합니다");
+        if state.batch.log.capacity() < pay.batch {
+            break (state, pushed.filled);
+        }
+        others.push(state);
+    };
+    while let Ok(pushed) = state.push(&record, &resolved(), (true, true), &pay) {
+        filled |= pushed.filled;
+    }
+    assert!(!others.is_empty() && state.batch.log.len() < pay.batch);
+    assert!(filled, "가득 찬 샤드가 수집기를 깨우지 않았습니다");
+}
+
+#[test]
+fn what_is_taken_is_paid_for_until_it_is_dropped() {
+    let shards = Shards::default();
+    for log in [true, false] {
+        shards.push(&[0; 100], &resolved(), log, true).unwrap();
+    }
+    let held = shards.pay.share.held();
+    let (counted, taken) = shards.take();
+    assert_eq!(counted.total, 2);
+    let [batch] = &taken.batches[..] else {
+        panic!(
+            "한 스레드가 넣은 기록이 샤드 {}개에 있습니다",
+            taken.batches.len()
+        );
+    };
+    assert_eq!(
+        (batch.log.len(), batch.logged, batch.stat.len()),
+        (100, 1, 100)
+    );
+    assert_eq!(shards.pay.share.held(), held);
+    drop(taken);
+    assert_eq!(shards.pay.share.held(), 0);
+    let (counted, taken) = shards.take();
+    assert_eq!((counted.total, taken.batches.len()), (2, 0));
 }

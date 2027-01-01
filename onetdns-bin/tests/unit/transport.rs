@@ -29,7 +29,6 @@ struct Generation {
     handler: Arc<onetdns_server::NativeServer>,
     dir: ScratchDir,
     tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Generation {
@@ -43,14 +42,13 @@ impl Generation {
             handler: Arc::new(handler),
             dir: ScratchDir::new(),
             tls: Arc::default(),
-            tasks: Arc::default(),
         }
     }
 
     fn reconcile(&self, cfg: &Config) -> Result<(), String> {
         let path = Some(self.dir.join(CONFIG_FILE_NAME));
         let (set, handler, tls) = (&self.set, &self.handler, &self.tls);
-        reconcile_listeners(cfg, set, handler, tls, path.as_deref(), &self.tasks)
+        reconcile_listeners(cfg, set, handler, tls, path.as_deref())
     }
 
     fn open(&self, cfg: &Config) {
@@ -719,7 +717,6 @@ fn a_dnscrypt_address_given_up_leaves_nothing_to_show() {
         bound: second,
     };
     assert_eq!(listed, [expected]);
-    assert_eq!(generation.tasks.lock().unwrap().len(), 2);
     let identity = generation.set.dnscrypt_identity().expect("제공자");
     assert_eq!(
         identity.provider_name,
@@ -761,10 +758,6 @@ fn a_dnscrypt_listener_that_fails_to_open_leaves_nothing_behind() {
     assert!(
         generation.reconcile(&cfg).is_err(),
         "TCP 주소가 쓰이는 중인데 DNSCrypt 리스너가 열렸습니다"
-    );
-    assert!(
-        generation.tasks.lock().unwrap().is_empty(),
-        "열지 못한 리스너의 인증서 갱신 작업이 세대 종료를 붙잡습니다"
     );
     assert!(
         generation.set.open_addresses().is_empty(),

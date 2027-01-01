@@ -1,15 +1,18 @@
 use super::*;
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::Arc;
 
 use onetdns_core::test_scratch::ScratchDir;
+use onetdns_core::test_time::wait_until;
 use onetdns_core::{unix_now, unix_now_us, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::action::Action;
 use crate::metrics::{GraphRange, Tally};
-use crate::querylog::record::{self, Entry, EventDiag, Rcode};
+use crate::querylog::record::{self, flag, Entry, EventDiag, Rcode};
+use crate::querylog::store::Limits;
 use crate::querylog::{CopiedRecords, QueryEvent};
 use crate::recording::channel;
 use crate::recording::options::{PersistOpts, RecorderOpts};
@@ -247,10 +250,9 @@ fn bench_record_call() {
             querylog,
             ..RecorderOpts::default()
         };
-        let (recorder, _stats) = channel(64, 200, 0, opts, PersistOpts::default());
+        let (recorder, stats) = channel(64, 200, 0, opts, PersistOpts::default());
         let busy_ns = AtomicU64::new(0);
         let work = || {
-            let shard = recorder.metrics().shard();
             for _ in 0..BENCH_ROUNDS {
                 let started = Instant::now();
                 for i in 0..BENCH_CALLS {
@@ -266,9 +268,7 @@ fn bench_record_call() {
                     );
                 }
                 busy_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                while shard.holds_records() {
-                    std::thread::yield_now();
-                }
+                stats.collect();
             }
         };
         std::thread::scope(|scope| {
@@ -338,7 +338,6 @@ fn bench_collector_drain() {
         let unattended = mpsc::sync_channel(1).0;
         let held = 2 * BENCH_CALLS;
         let stats = Stats::open(PersistOpts::default(), held, 0, &opts, unattended);
-        let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(held)));
         let diag = if querylog {
             bench_diag(&answers)
         } else {
@@ -356,8 +355,11 @@ fn bench_collector_drain() {
             for round in 0..BENCH_ROUNDS {
                 bench_push(&stats, &name, &diag, querylog);
                 let started = Instant::now();
-                assert!(collector.drain());
+                stats.collect();
                 spent += started.elapsed();
+                if live {
+                    stats.arrived.advance();
+                }
                 let next = (BENCH_CALLS * (round + 1) + 1) as u64;
                 while live && (1..next).contains(&read_to.load(Ordering::Acquire)) {
                     std::thread::yield_now();
@@ -423,7 +425,7 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
 }
 
 #[test]
-fn an_idle_collector_sleeps_until_woken_or_a_save_is_due() {
+fn a_shorter_period_wakes_the_collector() {
     let dir = ScratchDir::new();
     let persist = PersistOpts {
         stats_file: Some(dir.join("stats.json")),
@@ -431,41 +433,155 @@ fn an_idle_collector_sleeps_until_woken_or_a_save_is_due() {
         ..PersistOpts::default()
     };
     let (wake, woken) = mpsc::sync_channel(1);
-    let stats = Stats::open(persist.clone(), 8, 60, &RecorderOpts::default(), wake);
-    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
-    assert_eq!(collector.wait(true), Some(BUSY_DRAIN_INTERVAL));
-    assert_eq!(
-        collector.wait(false),
-        None,
-        "저장할 것이 없는데 수집기가 정해진 때에 깹니다"
-    );
-
-    collector.dirty = true;
-    let due = collector
-        .wait(false)
-        .expect("저장할 것이 있는데 저장할 때를 기다리지 않습니다");
+    let stats = Stats::open(persist.clone(), 8, 0, &RecorderOpts::default(), wake);
+    let mut collector = Collector::new(stats.clone());
+    let due = collector.wait();
     assert!(due <= Duration::from_secs(60) && due > Duration::from_secs(30));
 
-    stats
-        .reconfigure_persist(PersistOpts {
-            flush_secs: 5,
-            ..persist
-        })
-        .unwrap();
+    let shorter = PersistOpts {
+        flush_secs: 5,
+        ..persist
+    };
+    stats.reconfigure_persist(shorter.clone()).unwrap();
     assert!(
         matches!(woken.try_recv(), Ok(CollectorEvent::Ready)),
         "저장 주기가 바뀌었는데 수집기를 깨우지 않습니다"
     );
-    assert!(collector
-        .wait(false)
-        .is_some_and(|due| due <= Duration::from_secs(5)));
+    assert!(collector.wait() <= Duration::from_secs(5));
 
-    give_up_stats_file(&stats, &mut collector, &woken);
-    assert_eq!(
-        collector.wait(false),
-        None,
-        "통계 파일이 없는데 수집기가 저장하려고 깹니다"
+    collector.last_flush = Instant::now() - Duration::from_secs(5);
+    assert_eq!(collector.wait(), Duration::ZERO);
+    let _ = collector.answer(CollectorEvent::Ready);
+    assert!(collector.wait() > Duration::ZERO);
+
+    let none = PersistOpts {
+        flush_secs: 0,
+        ..shorter
+    };
+    stats.reconfigure_persist(none).unwrap();
+    assert!(
+        stats.flush_period() > Duration::ZERO,
+        "수집기가 쉬지 않고 돕니다"
     );
+}
+
+fn flush(collector: &mut Collector) {
+    collector.last_flush = Instant::now() - collector.stats.flush_period();
+    assert!(collector.answer(CollectorEvent::Ready).is_continue());
+}
+
+#[test]
+fn every_event_first_collects_what_the_shards_hold() {
+    let dir = ScratchDir::new();
+    let (events, _requests) = mpsc::sync_channel(1);
+    let stats = Stats::open(with_store(&dir), 8, 0, &RecorderOpts::default(), events);
+    let mut collector = Collector::new(stats.clone());
+    log(&stats, "ready.example", unix_now_us());
+    assert!(collector.answer(CollectorEvent::Ready).is_continue());
+    assert_eq!(logged_names(&stats), [(1, "ready.example.".to_string())]);
+
+    log(&stats, "saved.example", unix_now_us());
+    let (reply, saved) = mpsc::sync_channel(1);
+    let _ = collector.answer(CollectorEvent::Save(reply));
+    saved.recv().unwrap().unwrap();
+    assert_eq!(stored(&stats).len(), 2);
+
+    log(&stats, "last.example", unix_now_us());
+    assert!(collector.answer(CollectorEvent::Stop).is_break());
+    stats.disk.lock_recover().as_ref().unwrap().sync().unwrap();
+    assert_eq!(stored(&stats).len(), 3);
+}
+
+#[test]
+fn a_flush_applies_the_limits_of_the_store() {
+    let dir = ScratchDir::new();
+    let persist = PersistOpts {
+        flush_secs: 1,
+        ..with_store(&dir)
+    };
+    let (events, _requests) = mpsc::sync_channel(1);
+    let stats = Stats::open(persist, 8, 0, &RecorderOpts::default(), events);
+    let mut collector = Collector::new(stats.clone());
+    log(&stats, "old.example", 1);
+    flush(&mut collector);
+    let disk = stats.disk.lock_recover().clone().unwrap();
+    disk.sync().unwrap();
+    assert_eq!(stored(&stats).len(), 1);
+
+    disk.set_limits(Limits {
+        max_bytes: 1 << 30,
+        retention_us: 1,
+    });
+    flush(&mut collector);
+    wait_until(
+        "저장 주기가 지났는데 보관 기간이 지난 기록이 남아 있습니다",
+        || stored(&stats).is_empty(),
+    );
+}
+
+#[test]
+fn what_a_successor_took_over_is_saved_at_the_next_flush() {
+    let dir = ScratchDir::new();
+    let path = dir.join("stats.json");
+    let open = |persist: PersistOpts| {
+        let unattended = mpsc::sync_channel(1).0;
+        Stats::open(persist, 8, 0, &RecorderOpts::default(), unattended)
+    };
+    let old = open(PersistOpts::default());
+    log(&old, "old.example", unix_now_us());
+    let (reply, state) = mpsc::sync_channel(1);
+    let _ = Collector::new(old).answer(CollectorEvent::Export(usize::MAX, reply));
+    let carried = crate::persist::decode_carried(&state.recv().unwrap()).unwrap();
+
+    let mut collector = Collector::new(open(PersistOpts {
+        stats_file: Some(path.clone()),
+        flush_secs: 1,
+        ..PersistOpts::default()
+    }));
+    let (reply, merged) = mpsc::sync_channel(1);
+    let _ = collector.answer(CollectorEvent::Merge(Box::new(carried), reply));
+    merged.recv().unwrap();
+    flush(&mut collector);
+    let saved = crate::persist::read_stats(&path).unwrap().unwrap();
+    assert_eq!(saved.totals.total, 1);
+}
+
+#[test]
+fn a_flush_saves_what_the_shards_hold_and_nothing_twice() {
+    let dir = ScratchDir::new();
+    let path = dir.join("stats.json");
+    let persist = PersistOpts {
+        stats_file: Some(path.clone()),
+        flush_secs: 1,
+        ..with_store(&dir)
+    };
+    let (events, _requests) = mpsc::sync_channel(1);
+    let stats = Stats::open(persist, 8, 0, &RecorderOpts::default(), events);
+    let mut collector = Collector::new(stats.clone());
+    flush(&mut collector);
+    assert!(!path.exists(), "센 것이 없는데 통계 파일을 썼습니다");
+
+    log(&stats, "waiting.example", unix_now_us());
+    flush(&mut collector);
+    let total = || {
+        crate::persist::read_stats(&path)
+            .unwrap()
+            .unwrap()
+            .totals
+            .total
+    };
+    assert_eq!(total(), 1);
+    assert!(!stats.unsaved.load(Ordering::Relaxed));
+    stats.disk.lock_recover().as_ref().unwrap().sync().unwrap();
+    assert_eq!(stored(&stats), [(1, "waiting.example.".to_string())]);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    log(&stats, "unsaved.example", unix_now_us());
+    flush(&mut collector);
+    std::fs::remove_dir(&path).unwrap();
+    flush(&mut collector);
+    assert_eq!(total(), 2, "실패한 저장을 다음 주기에 다시 하지 않았습니다");
 }
 
 #[test]
@@ -479,7 +595,7 @@ fn a_stats_file_given_up_last_saves_what_is_queued() {
     };
     let (events, requests) = mpsc::sync_channel(1);
     let stats = Stats::open(persist, 8, 0, &RecorderOpts::default(), events);
-    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    let mut collector = Collector::new(stats.clone());
     log(&stats, "queued.example", unix_now_us());
     give_up_stats_file(&stats, &mut collector, &requests);
 
@@ -598,9 +714,9 @@ fn clearing_takes_what_the_shards_still_hold() {
     let dir = ScratchDir::new();
     let (events, requests) = mpsc::sync_channel(1);
     let stats = Stats::open(with_store(&dir), 8, 0, &RecorderOpts::default(), events);
-    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    let mut collector = Collector::new(stats.clone());
     log(&stats, "collected.example", unix_now_us());
-    assert!(collector.drain());
+    stats.collect();
     log(&stats, "waiting.example", unix_now_us());
 
     let before = std::thread::scope(|scope| {
@@ -612,7 +728,7 @@ fn clearing_takes_what_the_shards_still_hold() {
         let _ = collector.answer(request);
         clearing.join().unwrap().unwrap()
     });
-    collector.drain();
+    stats.collect();
     assert_eq!(before, 3, "두 기록 다음 번호를 돌려줘야 합니다");
     assert!(
         stats.recent(8).is_empty(),
@@ -634,11 +750,10 @@ fn reads_skip_logged_queries_past_the_retention() {
         &RecorderOpts::default(),
         events,
     );
-    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
     let now = unix_now_us();
     log(&stats, "fresh.example", now);
     log(&stats, "stale.example", now - 120_000_000);
-    assert!(collector.drain());
+    stats.collect();
     assert_eq!(
         logged_names(&stats).len(),
         2,
@@ -667,32 +782,35 @@ fn reads_skip_logged_queries_past_the_retention() {
 
 #[test]
 fn an_idle_collector_drops_logged_queries_as_they_expire() {
+    let retention = Duration::from_secs(1);
     let (events, _requests) = mpsc::sync_channel(1);
+    let persist = PersistOpts {
+        flush_secs: 3_600,
+        ..PersistOpts::default()
+    };
     let stats = Stats::open(
-        PersistOpts::default(),
+        persist,
         8,
-        1,
+        retention.as_secs(),
         &RecorderOpts::default(),
         events,
     );
-    let mut collector = Collector::new(stats.clone(), Arc::new(AtomicUsize::new(8)));
+    let mut collector = Collector::new(stats.clone());
     assert_eq!(
-        collector.wait(false),
-        None,
-        "기록이 없는데 깨어날 때를 정했습니다"
+        collector.wait(),
+        retention,
+        "샤드에만 있는 기록이 보관 기간보다 오래 남을 수 있습니다"
     );
     log(&stats, "aging.example", unix_now_us() - 700_000);
-    assert!(collector.drain());
+    stats.collect();
 
-    let due = collector
-        .wait(false)
-        .expect("만료될 기록이 있는데 깨어날 때를 정하지 않았습니다");
+    let due = collector.wait();
     assert!(due <= Duration::from_millis(300), "{due:?}");
     std::thread::sleep(due + Duration::from_millis(2));
-    collector.expire();
+    let _ = collector.answer(CollectorEvent::Ready);
     assert!(
         logged_names(&stats).is_empty(),
         "만료된 기록이 메모리에 남았습니다"
     );
-    assert_eq!(collector.wait(false), None);
+    assert_eq!(collector.wait(), retention);
 }

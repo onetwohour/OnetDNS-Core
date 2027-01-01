@@ -175,7 +175,7 @@ keys! {
         upstream_proxy_password: Option<SecretString> = None;
     }
     cache {
-        cache_size: usize = 4096, meta: "entries";
+        cache_size: usize = 0, meta: "entries";
         min_ttl: u32 = 0, meta: "seconds";
         max_ttl: u32 = 86_400, meta: "seconds";
         neg_min_ttl: u32 = 0, meta: "seconds";

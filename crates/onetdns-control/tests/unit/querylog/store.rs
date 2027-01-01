@@ -84,7 +84,7 @@ fn append_at(store: &mut Store, count: u64, now_us: u64) {
     let from = store.next_id();
     let records = batch(from, count, now_us);
     store
-        .append(from, &records, count as u32, None, now_us)
+        .append(from, &records, None, now_us)
         .expect("쓰기가 실패했다");
 }
 
@@ -190,7 +190,6 @@ fn kept(store: &Store) -> u32 {
 #[test]
 fn records_holding_values_only_a_later_version_knows_are_kept_and_masked_not_shown() {
     let dir = Dir::new();
-    let mut store = open(&dir, unlimited());
     let mut records = batch(0, 4, T0);
     let mut at = 0;
     for id in 0..4 {
@@ -200,13 +199,20 @@ fn records_holding_values_only_a_later_version_knows_are_kept_and_masked_not_sho
         }
         at += len;
     }
-    store
-        .append(0, &records, 4, None, T0)
+    let (data, index) = segment_paths(&dir.0, 0, "");
+    let mut files = SegmentFiles::create(data, index, 0, T0, None).unwrap();
+    let written = Chunk {
+        first_id: 0,
+        count: 4,
+        records: &records,
+    };
+    files
+        .write_chunk(&written, |frame| frame.view())
         .expect("쓰기가 실패했다");
-    assert_eq!(find(&store, &LogQuery::default()), [2, 0]);
-    drop(store);
+    drop(files);
 
     let mut store = open(&dir, unlimited());
+    assert_eq!(find(&store, &LogQuery::default()), [2, 0]);
     assert_eq!(
         (store.next_id(), kept(&store)),
         (4, 4),
@@ -271,27 +277,111 @@ fn an_index_that_does_not_fit_is_rebuilt_from_the_data() {
 }
 
 #[test]
-fn blocks_stay_within_the_target_however_records_arrive() {
+fn blocks_fill_up_however_records_arrive() {
+    let records = batch(1, 5_000, 1);
+    let longest = frames(&records).map(|record| record.bytes().len()).max();
+    let room = (longest.unwrap() + CHUNK_HEADER) as u64;
+    for at_once in [5_000, 7] {
+        let dir = Dir::new();
+        let mut store = open(&dir, unlimited());
+        for _ in 0..5_000 / at_once {
+            append(&mut store, at_once);
+        }
+        let files = store.current.as_ref().unwrap();
+        assert!(files.sealed.len() >= 5, "{at_once}: {}", files.sealed.len());
+        for block in &files.sealed {
+            assert!(
+                block.len <= BLOCK_TARGET && block.len + room > BLOCK_TARGET,
+                "{at_once}: {}",
+                block.len
+            );
+        }
+        if at_once == 5_000 {
+            let blocks = files.sealed.len() + usize::from(files.open.is_some());
+            let bytes = records.len() + blocks * CHUNK_HEADER;
+            assert_eq!(
+                files.data_len,
+                FILE_HEADER + bytes as u64,
+                "한 블록에 들어갈 기록을 여러 묶음으로 나눴습니다"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_chunk_may_fill_its_block_to_the_last_byte() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
-    append(&mut store, 5000);
-    for _ in 0..300 {
-        append(&mut store, 7);
-    }
-    let catalog = store.catalog.load();
-    let sealed = &catalog.segments[0].sealed;
-    for block in sealed.iter() {
-        assert!(
-            block.len <= BLOCK_TARGET + CHUNK_HEADER as u64,
-            "블록이 목표 크기를 넘었다: {}",
-            block.len
+    let room = BLOCK_TARGET as usize - CHUNK_HEADER;
+    let padded = |upstream: &str| {
+        let diag = EventDiag {
+            upstream,
+            ..Default::default()
+        };
+        let mut record = Vec::new();
+        encode(
+            &mut record,
+            &Entry {
+                ts_us: T0,
+                latency_us: 0,
+                transport: Transport::Do53Udp,
+                action: Action::Resolved,
+                client: client(0),
+                qname: None,
+                qtype: None,
+                stat: false,
+                diag: &diag,
+            },
         );
-    }
-    assert!(
-        sealed.len() >= 6,
-        "블록이 봉인되지 않았다: {}",
-        sealed.len()
-    );
+        record
+    };
+    let bare = padded("x").len();
+    let mut records = padded("x").repeat(room / bare - 1);
+    let last = "x".repeat(1 + room - records.len() - bare);
+    records.extend_from_slice(&padded(&last));
+    assert_eq!(records.len(), room);
+    let written = store.append(0, &records, None, T0);
+    written.expect("쓰기가 실패했다");
+    let files = store.current.as_ref().unwrap();
+    assert_eq!((files.sealed.len(), files.open.is_none()), (1, true));
+    assert_eq!(files.sealed[0].len, BLOCK_TARGET);
+}
+
+#[test]
+fn every_client_and_every_name_has_an_item_of_its_own() {
+    let clients = [
+        "10.0.0.1",
+        "10.0.0.2",
+        "10.0.1.1",
+        "10.1.0.1",
+        "11.0.0.1",
+        "::a00:1",
+        "2001:db8::1",
+        "2001:db8::2",
+        "2001:db8:0:1::1",
+        "a00:1::",
+    ];
+    let names: [&[u8]; 3] = [b"\x01a\x04test\0", b"\x01b\x04test\0", b"\x04test\0"];
+    let key = [1, 2];
+    let clients = clients.map(|client| client_item(key, client.parse().unwrap()));
+    let names = names.map(|name| suffix_item(key, name));
+    let all: Items = clients.into_iter().chain(names).collect();
+    assert_eq!(all.len(), clients.len() + names.len());
+}
+
+#[test]
+fn a_parent_name_finds_a_query_logged_once() {
+    let dir = Dir::new();
+    let mut store = open(&dir, unlimited());
+    append(&mut store, 40);
+    store.rotate().unwrap();
+    store.publish();
+    assert!(store.catalog.load().segments[0].open.is_none());
+    let parent = LogQuery {
+        domain: Some(b"\x07example\0".to_vec()),
+        ..Default::default()
+    };
+    assert_eq!(find(&store, &parent).len(), 40);
 }
 
 #[test]
@@ -314,14 +404,16 @@ fn filters_match_and_unmatched_blocks_are_not_read() {
     let segment = &catalog.segments[0];
     let intact = fs::read(&segment.data).unwrap();
     fs::write(&segment.data, vec![0; intact.len()]).unwrap();
-    let scan = search(&catalog, &missing, None, |_, _| true);
-    fs::write(&segment.data, &intact).unwrap();
     let blocks = segment.sealed.len();
-    assert!(
-        (scan.unreadable as usize) < blocks / 2,
-        "bloom 이 블록을 건너뛰지 못했다: {} / {blocks}",
-        scan.unreadable
-    );
+    for query in [&query, &missing] {
+        let scan = search(&catalog, query, None, |_, _| true);
+        assert!(
+            (scan.unreadable as usize) < blocks / 2,
+            "bloom 이 블록을 건너뛰지 못했다: {} / {blocks}",
+            scan.unreadable
+        );
+    }
+    fs::write(&segment.data, &intact).unwrap();
 
     let domain = |name: &str| LogQuery {
         domain: Some(
@@ -581,7 +673,7 @@ fn append_masked(store: &mut Store, count: u64, masked: Option<AnonymizePrefixes
     let from = store.next_id();
     let records = batch(from, count, now_us);
     store
-        .append(from, &records, count as u32, masked, now_us)
+        .append(from, &records, masked, now_us)
         .expect("쓰기가 실패했다");
 }
 
@@ -635,7 +727,7 @@ fn a_segment_that_cannot_be_read_is_left_as_it_is() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     store
-        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .append(100, &batch(100, 3, T0), None, T0)
         .expect("쓰기가 실패했다");
     drop(store);
     let older = dir.0.join("0000000000000000.qlog");
@@ -669,7 +761,7 @@ fn ids_go_on_past_a_segment_that_cannot_be_read() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     store
-        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .append(100, &batch(100, 3, T0), None, T0)
         .expect("쓰기가 실패했다");
     drop(store);
     fs::write(dir.0.join("0000000000000200.qlog"), [0x5Au8; 200]).unwrap();
@@ -693,7 +785,7 @@ fn beside_unreadable(
 ) -> (Store, PathBuf) {
     let mut store = open(dir, limits);
     store
-        .append(100, &batch(100, 3, ts_us), 3, None, ts_us)
+        .append(100, &batch(100, 3, ts_us), None, ts_us)
         .expect("쓰기가 실패했다");
     store.set_masked(masked).unwrap();
     drop(store);
@@ -756,11 +848,11 @@ fn the_oldest_goes_first_whether_it_can_be_read_or_not() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     store
-        .append(1, &batch(1, 3, T0), 3, None, T0)
+        .append(1, &batch(1, 3, T0), None, T0)
         .expect("쓰기가 실패했다");
     store.rotate().unwrap();
     store
-        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .append(100, &batch(100, 3, T0), None, T0)
         .expect("쓰기가 실패했다");
     drop(store);
     let unreadable = dir.0.join("0000000000000010.qlog");
@@ -781,7 +873,7 @@ fn a_mask_reaches_a_segment_that_cannot_be_read_alone() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     store
-        .append(100, &batch(100, 3, T0), 3, None, T0)
+        .append(100, &batch(100, 3, T0), None, T0)
         .expect("쓰기가 실패했다");
     store.clear(0, T0).unwrap();
     drop(store);
@@ -843,7 +935,7 @@ fn a_segment_that_cannot_be_created_leaves_no_file_behind() {
     let mut store = open(&dir, unlimited());
     let (data, index) = segment_paths(&dir.0, 0, "");
     fs::write(&index, b"x").unwrap();
-    assert!(store.append(0, &batch(0, 1, T0), 1, None, T0).is_err());
+    assert!(store.append(0, &batch(0, 1, T0), None, T0).is_err());
     assert!(!data.exists(), "만들다 만 데이터 파일이 남았다");
     assert_eq!(fs::read(&index).unwrap(), b"x", "있던 파일을 건드렸다");
     append(&mut store, 3);
@@ -856,11 +948,8 @@ fn ids_that_go_back_are_refused() {
     let mut store = open(&dir, unlimited());
     append(&mut store, 10);
     let records = batch(5, 1, T0);
-    assert!(store.append(5, &records, 1, None, T0).is_err());
-    assert!(
-        store.append(10, &records, 2, None, T0).is_err(),
-        "개수가 틀린 묶음을 받았다"
-    );
+    let refused = store.append(5, &records, None, T0).unwrap_err();
+    assert_eq!(refused.records, 1);
     assert_eq!(find(&store, &LogQuery::default()), newest_first(0..10));
 }
 
@@ -884,9 +973,7 @@ fn an_empty_segment_does_not_keep_expired_ones() {
     let (data, index) = segment_paths(&dir.0, 0, "");
     store.current = Some(SegmentFiles::create(data, index, 0, T0, None).unwrap());
     refuse_writes(&mut store, true);
-    let unsaved = store
-        .append(0, &batch(0, 10, T0), 10, None, T0)
-        .unwrap_err();
+    let unsaved = store.append(0, &batch(0, 10, T0), None, T0).unwrap_err();
     assert_eq!(unsaved.records, 10, "쓰지 못한 레코드 수가 틀렸다");
     append_at(&mut store, 100, T0 + DAY_US);
     append_at(&mut store, 100, T0 + 3 * DAY_US);
@@ -913,7 +1000,7 @@ fn a_chunk_whose_index_failed_is_kept() {
     append(&mut store, 10);
     refuse_writes(&mut store, false);
     let unsaved = store
-        .append(10, &batch(10, 3000, T0), 3000, None, T0)
+        .append(10, &batch(10, 3000, T0), None, T0)
         .unwrap_err();
     let kept = find(&store, &LogQuery::default()).len() as u64 - 10;
     assert!(kept > 0, "데이터에 쓴 청크까지 잃었다고 했다");

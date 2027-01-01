@@ -368,6 +368,9 @@ fn put(out: &mut Vec<u8>, start: usize, tag: Tag, value: &[u8]) {
 }
 
 fn put_text(out: &mut Vec<u8>, start: usize, tag: Tag, text: &str) {
+    if text.is_empty() {
+        return;
+    }
     let text = cut(text, room(out, start).saturating_sub(FIELD_HEAD));
     if !text.is_empty() {
         put(out, start, tag, text.as_bytes());
@@ -722,6 +725,14 @@ pub(crate) fn valid_wire_name(wire: &[u8]) -> bool {
     false
 }
 
+pub(crate) fn frames(mut bytes: &[u8]) -> impl Iterator<Item = Frame<'_>> + Clone {
+    std::iter::from_fn(move || {
+        let frame = Frame::parse(bytes)?;
+        bytes = &bytes[frame.0.len()..];
+        Some(frame)
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a>(&'a [u8]);
 
@@ -740,6 +751,11 @@ impl<'a> Frame<'a> {
 
     pub(crate) fn ts_us(&self) -> u64 {
         u64::from_le_bytes(self.0[TS..TS + 8].try_into().unwrap_or_default())
+    }
+
+    /// Only for one that `encode` wrote here or `view` has passed.
+    pub(crate) fn known(self) -> RecordView<'a> {
+        RecordView(self.0)
     }
 
     pub(crate) fn view(self) -> Option<RecordView<'a>> {
@@ -784,10 +800,6 @@ impl<'a> Frame<'a> {
 pub(crate) struct RecordView<'a>(&'a [u8]);
 
 impl<'a> RecordView<'a> {
-    pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
-        Frame::parse(bytes)?.view()
-    }
-
     pub(crate) fn bytes(&self) -> &'a [u8] {
         self.0
     }
@@ -905,7 +917,15 @@ impl<'a> RecordView<'a> {
 }
 
 /// An address of a family this version does not know is cleared.
-pub(crate) fn mask_client(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
+pub(crate) fn mask_records(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
+    let mut at = 0;
+    while let Some(len) = Frame::parse(&bytes[at..]).map(|record| record.bytes().len()) {
+        mask_client(&mut bytes[at..at + len], prefixes);
+        at += len;
+    }
+}
+
+fn mask_client(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
     let Some(family) = Frame::parse(bytes).map(|frame| frame.0[FAMILY]) else {
         return;
     };

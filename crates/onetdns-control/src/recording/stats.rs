@@ -1,14 +1,14 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use onetdns_core::{json, MutexExt};
 
 use crate::anonymize::{AnonymizePrefixes, AnonymizeState};
-use crate::metrics::{waiting, Metrics, TopCounters, TopLists, Totals};
-use crate::persist::{SavedStats, UnreadStats};
+use crate::metrics::{waiting, Metrics, TopCounters, TopLists};
+use crate::persist::{atomic_write, read_stats, stats_json, SavedStats, UnreadStats};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::RecordView;
 use crate::querylog::store::{search, Store};
@@ -43,7 +43,9 @@ pub struct Stats {
     pub(crate) arrived: Arc<EventCount>,
     pub top: Arc<Mutex<TopCounters>>,
 
+    pub(super) log_cap: Arc<AtomicUsize>,
     pub(super) retention_ms: Arc<AtomicU64>,
+    pub(super) unsaved: Arc<AtomicBool>,
 
     pub(super) anonymize: Arc<AnonymizeState>,
 
@@ -111,7 +113,7 @@ impl Stats {
             Some(opts) => match open_store(opts) {
                 Ok(store) => {
                     let retention_ms = retention_ms.load(Ordering::Relaxed);
-                    let recent = initial_log(&store, log_cap.max(1), retention_ms);
+                    let recent = initial_log(&store, log_cap, retention_ms);
                     (recent, Some(store))
                 }
                 Err(error) => {
@@ -123,7 +125,7 @@ impl Stats {
         };
         let mut disk = None;
         if let (Some(store), Some(opts)) = (store, &persist.querylog_store) {
-            match DiskLog::start(store, persist.flush_secs, metrics.clone(), waiting()) {
+            match DiskLog::start(store, metrics.clone(), waiting()) {
                 Ok(writer) => disk = Some(Arc::new(writer)),
                 Err(error) => warn_store_unusable(opts, &error),
             }
@@ -133,7 +135,9 @@ impl Stats {
             recent: Arc::new(Mutex::new(recent)),
             arrived: Arc::default(),
             top: Arc::new(Mutex::new(top)),
+            log_cap: Arc::new(AtomicUsize::new(log_cap)),
             retention_ms,
+            unsaved: Arc::default(),
             anonymize: Arc::new(AnonymizeState::new(opts.anonymize)),
             persist: Arc::new(RwLock::new(persist)),
             unread: Arc::new(unread),
@@ -148,6 +152,7 @@ impl Stats {
     }
 
     pub(crate) fn copy_recent(&self, limit: usize) -> CopiedRecords {
+        self.collect();
         let cutoff = self.cutoff_us();
         let recent = self.recent.lock_recover();
         let newest = recent.newest_first().take(limit);
@@ -171,11 +176,12 @@ impl Stats {
             // A string doubles as it grows, so past half it could outgrow the room.
             left > 0 && out.len() < room / 2
         };
+        self.collect();
         let disk = self.disk.lock_recover().clone();
         let (next_before, unreadable, stored_bytes) = match disk {
             Some(disk) => {
-                let catalog = disk.catalog();
                 let until = Instant::now() + SEARCH_TIME;
+                let catalog = disk.catalog_by(until);
                 let scan = search(&catalog, query, Some(until), take);
                 (scan.next_before, scan.unreadable, catalog.bytes())
             }
@@ -212,13 +218,9 @@ impl Stats {
             .clone()
     }
 
-    pub(super) fn save_period(&self) -> Option<Duration> {
-        let persist = self
-            .persist
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let period = Duration::from_secs(persist.flush_secs.max(1));
-        persist.stats_file.is_some().then_some(period)
+    pub(super) fn flush_period(&self) -> Duration {
+        let persist = self.persist.read().unwrap_or_else(PoisonError::into_inner);
+        Duration::from_secs(persist.flush_secs.max(1))
     }
 
     pub fn clear_queries(&self) -> std::io::Result<u64> {
@@ -254,11 +256,21 @@ impl Stats {
             .map_err(std::io::Error::other)
     }
 
-    /// Only the collector saves, so the totals and the top lists hold the same queries.
-    pub(super) fn save_file(&self, path: &Path, counted: Totals) -> std::io::Result<()> {
+    pub(super) fn save_file(&self, path: &Path) -> std::io::Result<()> {
+        self.add_unread(path)?;
+        let handover = self.handover.get().copied();
+        let saved = {
+            let (counted, top) = self.counted();
+            self.unsaved.store(false, Ordering::Relaxed);
+            stats_json(self.metrics.total_of(counted), &top, handover)
+        };
+        atomic_write(path, saved.as_bytes())
+    }
+
+    fn add_unread(&self, path: &Path) -> std::io::Result<()> {
         let mut unread = self.unread.lock_recover();
         if let Some(pending) = unread.as_ref().filter(|pending| pending.path == path) {
-            if let Some(saved) = crate::persist::read_stats(path)? {
+            if let Some(saved) = read_stats(path)? {
                 let top = &mut self.top.lock_recover();
                 let masked = self.anonymize.load();
                 pending
@@ -267,22 +279,15 @@ impl Stats {
             }
             *unread = None;
         }
-        drop(unread);
-        let totals = self.metrics.total_of(counted);
-        let handover = self.handover.get().copied();
-        crate::persist::save_stats(path, totals, &self.top.lock_recover(), handover)
+        Ok(())
     }
 
-    fn flush_file(
-        &self,
-        path: &Path,
-        counted: Totals,
-        warnings: &mut PersistWarnings,
-    ) -> std::io::Result<()> {
-        let saved = self.save_file(path, counted);
+    fn flush_file(&self, path: &Path, warnings: &mut PersistWarnings) -> std::io::Result<()> {
+        let saved = self.save_file(path);
         match &saved {
             Ok(()) => warnings.forget(),
             Err(error) => {
+                self.unsaved.store(true, Ordering::Relaxed);
                 self.metrics
                     .persist_failures
                     .fetch_add(1, Ordering::Relaxed);
@@ -294,11 +299,7 @@ impl Stats {
         saved
     }
 
-    pub(super) fn save_named(
-        &self,
-        counted: Totals,
-        warnings: &mut PersistWarnings,
-    ) -> std::io::Result<()> {
+    pub(super) fn save_named(&self, warnings: &mut PersistWarnings) -> std::io::Result<()> {
         let path = self
             .persist
             .read()
@@ -306,7 +307,7 @@ impl Stats {
             .stats_file
             .clone();
         match path {
-            Some(path) => self.flush_file(&path, counted, warnings),
+            Some(path) => self.flush_file(&path, warnings),
             None => Ok(()),
         }
     }
@@ -369,12 +370,11 @@ impl Stats {
                 let disk = self.disk.lock_recover();
                 if let (Some(disk), Some(opts)) = (disk.as_ref(), &next.querylog_store) {
                     disk.set_limits(opts.limits());
-                    disk.set_flush_secs(next.flush_secs);
                 }
             }
             Reopen::To(store) => {
                 let started = store.and_then(|store| {
-                    let started = store.map(|store| self.start_writer(*store, next.flush_secs));
+                    let started = store.map(|store| self.start_writer(*store));
                     started.transpose()
                 });
                 if let (Err(error), Some(opts)) = (&started, &next.querylog_store) {
@@ -407,12 +407,7 @@ impl Stats {
         }
     }
 
-    pub(super) fn move_file_at(
-        &self,
-        counted: Totals,
-        next: Option<PathBuf>,
-        warnings: &mut PersistWarnings,
-    ) -> std::io::Result<()> {
+    pub(super) fn move_file_at(&self, next: Option<PathBuf>, warnings: &mut PersistWarnings) {
         let previous = std::mem::replace(
             &mut self
                 .persist
@@ -422,7 +417,7 @@ impl Stats {
             next.clone(),
         );
         if let Some(path) = previous {
-            if let Err(error) = self.save_file(&path, counted) {
+            if let Err(error) = self.save_file(&path) {
                 self.metrics
                     .persist_failures
                     .fetch_add(1, Ordering::Relaxed);
@@ -434,17 +429,15 @@ impl Stats {
                 );
             }
         }
-        match next {
-            Some(path) => self.flush_file(&path, counted, warnings),
-            None => Ok(()),
+        if let Some(path) = next {
+            let _ = self.flush_file(&path, warnings);
         }
     }
 
     pub(super) fn release_file(
         &self,
-        counted: Totals,
         warnings: &mut PersistWarnings,
-    ) -> (Totals, Option<UnreadStats>) {
+    ) -> (String, Option<UnreadStats>) {
         let path = self
             .persist
             .write()
@@ -452,14 +445,17 @@ impl Stats {
             .stats_file
             .take();
         if let Some(path) = &path {
-            let _ = self.flush_file(path, counted, warnings);
+            let _ = self.flush_file(path, warnings);
         }
-        // Read after the save, so the file holds no count past these.
+        // Counted after the save, so the file holds no count past these.
+        let (counted, top) = self.counted();
         let totals = self.metrics.total_of(counted);
+        let stats_line = stats_json(totals, &top, None);
         let Some(path) = path else {
-            return (totals, None);
+            return (stats_line, None);
         };
-        let handed = SavedStats::of(totals, &self.top.lock_recover());
+        let handed = SavedStats::of(totals, &top);
+        drop(top);
         let mut unread = self.unread.lock_recover();
         match unread.as_mut().filter(|pending| pending.path == path) {
             Some(pending) => {
@@ -469,14 +465,12 @@ impl Stats {
                 };
                 pending.handed = Some((handover, handed));
                 let read = pending.base.is_some();
-                (
-                    totals,
-                    Some(UnreadStats {
-                        path,
-                        handover,
-                        read,
-                    }),
-                )
+                let unread = UnreadStats {
+                    path,
+                    handover,
+                    read,
+                };
+                (stats_line, Some(unread))
             }
             // A successor writes over it, so taking it back adds what that saved.
             None => {
@@ -485,7 +479,7 @@ impl Stats {
                     base: Some(handed),
                     handed: None,
                 });
-                (totals, None)
+                (stats_line, None)
             }
         }
     }
@@ -496,13 +490,14 @@ impl Stats {
         recent.hold_from(from, &self.metrics, &waiting());
     }
 
-    fn start_writer(&self, store: Store, flush_secs: u64) -> std::io::Result<(DiskLog, u64)> {
+    fn start_writer(&self, store: Store) -> std::io::Result<(DiskLog, u64)> {
         let base = store.next_id();
-        let disk = DiskLog::start(store, flush_secs, self.metrics.clone(), waiting())?;
+        let disk = DiskLog::start(store, self.metrics.clone(), waiting())?;
         Ok((disk, base))
     }
 
     fn switch_store(&self, started: Option<(DiskLog, u64)>) {
+        self.collect();
         if started.is_some() {
             self.hold_for_store();
         }
@@ -522,7 +517,12 @@ impl Stats {
         if let Some(prefixes) = masked {
             disk.mask(prefixes);
         }
-        recent.release(base, |id, record| disk.push(id, record.bytes(), 1, masked));
+        recent.release(base, |id, record| {
+            let record = record.bytes();
+            if let Some(mut records) = disk.append(id, record.len(), masked) {
+                records.push(record);
+            }
+        });
         recent.advance_to(base);
         *self.disk.lock_recover() = Some(Arc::new(disk));
     }
@@ -546,7 +546,8 @@ impl Stats {
     }
 
     pub fn top(&self, n: usize) -> TopLists {
-        self.top.lock_recover().lists(n)
+        let (_, top) = self.counted();
+        top.lists(n)
     }
 }
 

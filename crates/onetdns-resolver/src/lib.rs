@@ -1200,21 +1200,20 @@ impl ChainLayers {
 }
 
 fn response_cache(plan: &ChainPlan) -> crate::cache::CacheLayer {
-    let positive = plan.cache_enabled && plan.cache_size > 0;
-    let shards = if positive && plan.sharded_cache {
+    let shards = if plan.sharded_cache {
         plan.cache_shards
     } else {
         1
     };
     crate::cache::CacheLayer::new(
-        plan.cache_size.max(1),
+        plan.cache_size,
         shards,
         plan.min_ttl,
         plan.max_ttl,
         plan.neg_min_ttl,
         plan.neg_max_ttl,
     )
-    .with_positive_cache(positive)
+    .with_positive_cache(plan.cache_enabled)
     .with_minimal_responses(plan.minimal_responses)
     .with_renewal(
         plan.prefetch.then_some(plan.prefetch_ttl_pct),

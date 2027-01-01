@@ -218,9 +218,8 @@ fn a_setting_that_no_query_shows_closes_only_its_lane() {
         authority: false,
         ..open
     };
-    let closing: [(&str, crate::LaneGates, fn(&mut Config)); 10] = [
+    let closing: [(&str, crate::LaneGates, fn(&mut Config)); 9] = [
         ("cache_enabled", without_cache, |c| c.cache_enabled = false),
-        ("cache_size", without_cache, |c| c.cache_size = 0),
         ("name_ratelimit_per_sec", without_cache, |c| {
             c.name_ratelimit_per_sec = 1
         }),

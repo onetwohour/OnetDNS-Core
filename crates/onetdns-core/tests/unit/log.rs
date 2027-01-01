@@ -90,8 +90,10 @@ fn logs_lines_for_a_parent_test() {
 #[test]
 fn sampled_keeps_powers_of_two() {
     let counter = AtomicU64::new(0);
-    let logged: Vec<u64> = (0..20).filter_map(|_| super::sampled(&counter)).collect();
-    assert_eq!(logged, [1, 2, 4, 8, 16]);
+    for call in 1..=20 {
+        let sampled = [1, 2, 4, 8, 16].contains(&call).then_some(call);
+        assert_eq!(super::sampled(&counter), sampled, "{call}");
+    }
 }
 
 #[test]

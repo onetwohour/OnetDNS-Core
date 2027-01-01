@@ -358,7 +358,9 @@ File used to save cumulative counters and top domain and client statistics.
 persist_flush_secs = 30
 ```
 
-Interval used to write in-memory query logs and statistics to disk.
+Interval used to write in-memory query logs and statistics to disk. The query log is also written as
+soon as a worker thread holds 32 KiB of it. If the server is killed or the power fails, whatever was not
+written yet is lost.
 
 **Unit:** seconds.
 

@@ -70,7 +70,11 @@ impl NativeCache {
             neg_min,
             neg_max,
         };
-        Self::new(capacity, shards, ttls)
+        Self::new(capacity.into(), shards, ttls)
+    }
+
+    pub(crate) fn shard_count(&self) -> usize {
+        self.table.shard_count()
     }
 
     pub(super) fn get(&self, request: &Message) -> Option<Message> {
@@ -146,21 +150,31 @@ fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
 }
 
 #[test]
-fn a_cache_holds_nothing_once_the_settings_take_all_the_memory() {
+fn settings_that_take_all_the_memory_leave_only_the_part_kept_for_responses() {
     if !onetdns_core::test_process::in_child() {
         return onetdns_core::test_process::run_alone(
-            "cache::store::tests::a_cache_holds_nothing_once_the_settings_take_all_the_memory",
+            "cache::store::tests::settings_that_take_all_the_memory_leave_only_the_part_kept_for_responses",
         );
     }
-    let cache = NativeCache::with_ttls(64, 1, [0, 86400, 0, 60]);
+    let caches = [64, 0].map(|entries| NativeCache::with_ttls(entries, 1, [0, 86400, 0, 60]));
     let request = Message::query(1, Name::from_str("a.test").unwrap(), RecordType::A);
-    let holds = || {
+    let holds = |cache: &NativeCache| {
         cache.put(&request, 0, &[rec("a.test", 300)], &[], &[], false);
         cache.get(&request).is_some()
     };
-    assert!(holds());
+    assert_eq!(caches.each_ref().map(holds), [true, true]);
     let _taken = onetdns_core::test_process::settings_that_take_all_the_memory();
-    assert!(!holds());
+    assert_eq!(caches.each_ref().map(holds), [false, true]);
+}
+
+#[test]
+fn a_cache_sized_by_memory_may_fill_the_part_kept_for_responses() {
+    let part = Capacity::ByMemory.bytes();
+    let most = NativeCache::with_ttls(0, 1, [0, 86400, 0, 60])
+        .table
+        .most_bytes();
+    let least = part - Table::LEAST_SLOT - onetdns_core::order::UNIT;
+    assert!((least..=part).contains(&most), "{most}/{part}");
 }
 
 #[test]
@@ -202,11 +216,7 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
     }
 
     let tiny = NativeCache::with_ttls(3, 16, [0, 86400, 0, 60]);
-    assert_eq!(
-        tiny.table.shard_count(),
-        2,
-        "shards must shrink below capacity"
-    );
+    assert_eq!(tiny.shard_count(), 2, "shards must shrink below capacity");
     fill(&tiny, 1_000);
     assert!(
         tiny.len() <= 3,
@@ -214,7 +224,7 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
     );
 
     let uneven = NativeCache::with_ttls(17, 16, [0, 86400, 0, 60]);
-    assert_eq!(uneven.table.shard_count(), 16);
+    assert_eq!(uneven.shard_count(), 16);
     fill(&uneven, 2_000);
     assert!(
         uneven.len() <= 17,
@@ -428,6 +438,42 @@ fn repeated_failures_increase_backoff_after_expiry() {
         cache.failure(&request).unwrap(),
         (FAILURE_CACHE_MIN_TTL * 2, true)
     );
+}
+
+#[test]
+fn an_entry_is_cleared_out_once_nothing_can_use_it() {
+    let mut cache = NativeCache::with_ttls(64, 1, [0, 60, 0, 60]);
+    let query = |name| Message::query(9, Name::from_str(name).unwrap(), RecordType::A);
+    let (answered, failed) = (query("answer.ended.test"), query("failure.ended.test"));
+    cache.put(
+        &answered,
+        0,
+        &[rec("answer.ended.test", 60)],
+        &[],
+        &[],
+        false,
+    );
+    cache.lose(&failed);
+    let ends = |cache: &NativeCache, request: &Message| {
+        let key = FlightKey::from_request(request).unwrap();
+        let entry = cache.find(cache.hashed(key.as_slice())).unwrap();
+        let now = Uptime::now();
+        u64::from(entry.age(now)) + cache.secs_of_use(&entry, now)
+    };
+    let failure = FAILURE_CACHE_MIN_TTL + FAILURE_CACHE_MAX_TTL;
+    assert_eq!(ends(&cache, &answered), 60);
+    assert_eq!(ends(&cache, &failed), failure.as_secs());
+    cache.stale = Some(crate::cache::testing::RULES);
+    cache.put(
+        &answered,
+        0,
+        &[rec("answer.ended.test", 60)],
+        &[],
+        &[],
+        false,
+    );
+    let window = crate::cache::testing::RULES.window_secs;
+    assert_eq!(ends(&cache, &answered), 60 + window);
 }
 
 #[test]

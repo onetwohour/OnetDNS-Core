@@ -150,6 +150,26 @@ fn internal_addresses_wrapped_in_ipv6_are_not_globally_routable() {
     }
 }
 
+#[test]
+fn networks_hash_apart_by_address_prefix_and_family() {
+    let key = std::hash::RandomState::new();
+    let hash = |text: &str| std::hash::BuildHasher::hash_one(&key, text.parse::<IpNet>().unwrap());
+    assert_eq!(hash("10.0.0.1/8"), hash("10.0.0.0/8"));
+    let apart = [
+        "0.0.0.0/0",
+        "::/0",
+        "10.0.0.0/8",
+        "10.0.0.0/9",
+        "11.0.0.0/8",
+        "::a00:0/128",
+        "2001:db8::/32",
+        "2001:db8::/33",
+        "2001:db9::/32",
+    ];
+    let hashes: std::collections::HashSet<u64> = apart.into_iter().map(hash).collect();
+    assert_eq!(hashes.len(), apart.len());
+}
+
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }

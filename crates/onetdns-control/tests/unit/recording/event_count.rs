@@ -1,6 +1,12 @@
 use super::*;
 use std::time::Duration;
 
+impl EventCount {
+    pub(crate) fn listeners(&self) -> usize {
+        self.listeners.load(Ordering::Relaxed)
+    }
+}
+
 #[test]
 fn an_event_between_waits_ends_the_next_one_for_every_thread() {
     let events = EventCount::default();

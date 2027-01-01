@@ -48,3 +48,23 @@ fn streaming_equals_oneshot() {
     };
     assert_eq!(a.finish(), one);
 }
+
+#[test]
+#[allow(deprecated)]
+fn any_split_hashes_as_the_standard_hasher_does() {
+    use std::hash::Hasher;
+    let input: Vec<u8> = (0..40).map(|i| 0xFF - i * 5).collect();
+    for len in 0..=input.len() {
+        let mut standard = std::hash::SipHasher::new_with_keys(3, 5);
+        standard.write(&input[..len]);
+        for first in 0..=len {
+            for second in first..=len {
+                let mut split = SipHasher24::new_with_keys(3, 5);
+                split.write(&input[..first]);
+                split.write(&input[first..second]);
+                split.write(&input[second..len]);
+                assert_eq!(split.finish(), standard.finish(), "{len} {first} {second}");
+            }
+        }
+    }
+}

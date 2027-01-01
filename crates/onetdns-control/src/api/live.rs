@@ -26,6 +26,8 @@ use crate::recording::{EventCount, LastRead, QuerySubscription};
 /// How often a graph with wider bins is sent, as its last bin fills.
 const HISTORY_SECS: u64 = 5;
 
+const ROUND: Duration = Duration::from_millis(1);
+
 pub(super) struct Subscriber {
     switching: Vec<u8>,
     credentials: Credentials,
@@ -191,8 +193,11 @@ impl Dashboards {
 
     fn publish(&self) {
         let mut publisher = Publisher::default();
+        let arrived = &self.state.stats.arrived;
+        let _listening = arrived.listen();
         let mut seen = 0;
         while self.take_up(&mut publisher.followers) {
+            let next_round = Instant::now() + ROUND;
             if catch_request(|| publisher.round(self)).is_err() {
                 for follower in publisher.followers.drain(..) {
                     follower.close(CLOSE_INTERNAL_ERROR);
@@ -201,7 +206,8 @@ impl Dashboards {
             if !publisher.followers.is_empty() {
                 let left = 1000 - unix_now_ms() % 1000;
                 let next_second = Instant::now() + Duration::from_millis(left);
-                self.state.stats.arrived.wait(&mut seen, next_second);
+                arrived.wait(&mut seen, next_second);
+                std::thread::sleep(next_round.saturating_duration_since(Instant::now()));
             }
         }
     }
@@ -230,6 +236,7 @@ impl Default for Publisher {
 impl Publisher {
     fn round(&mut self, dashboards: &Dashboards) {
         let (st, now_sec) = (&*dashboards.state, unix_now());
+        st.stats.collect();
         for topic in &mut self.topics {
             topic.renew(st, now_sec);
         }

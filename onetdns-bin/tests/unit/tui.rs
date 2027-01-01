@@ -57,8 +57,8 @@ fn the_console_shows_serving_only_once_queries_are_answered() {
         ..Config::default()
     };
     let handler = Arc::new(crate::testing::handler_answering([192, 0, 2, 1].into()));
-    let (tls, tasks) = Default::default();
-    crate::transport::reconcile_listeners(&cfg, &open, &handler, &tls, None, &tasks).unwrap();
+    let tls = Default::default();
+    crate::transport::reconcile_listeners(&cfg, &open, &handler, &tls, None).unwrap();
     let shown = feed.status().listeners;
     let [("do53-udp", addr)] = &shown[..] else {
         panic!("{shown:?}");

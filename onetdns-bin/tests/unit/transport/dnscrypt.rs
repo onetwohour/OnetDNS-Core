@@ -6,6 +6,7 @@ use onetdns_dnscrypt::relay;
 use onetdns_proto::Message;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 fn server(
     handler: &Arc<NativeServer>,
@@ -101,7 +102,7 @@ fn native_handler(acl: onetdns_security::IpAcl, upstream: SocketAddr) -> Arc<Nat
 }
 
 #[test]
-fn a_stopped_listener_answers_what_it_took_and_ends_its_renewal() {
+fn a_stopped_listener_answers_what_it_took() {
     let provider = testing::provider();
     let open = |upstream| {
         let server = Server {
@@ -117,7 +118,6 @@ fn a_stopped_listener_answers_what_it_took_and_ends_its_renewal() {
         let (upstream, asked, release) =
             onetdns_core::test_sockets::held_upstream([192, 0, 2, 1].into());
         let (addr, mut listener) = open(upstream);
-        let renewal = listener.renew_certificate().unwrap();
         let (packet, _) = testing::sealer(&provider).seal(&testing::query("slow.test"), 256);
         let _asking: Box<dyn std::any::Any> = if transport == Transport::Do53Udp {
             let udp = onetdns_core::udp::connect(addr).unwrap();
@@ -137,17 +137,7 @@ fn a_stopped_listener_answers_what_it_took_and_ends_its_renewal() {
             "답을 마친 리스너가 비어야 합니다",
             || group::Listener::drained(&listener),
         );
-        onetdns_core::test_time::wait_until("갱신 작업이 끝나야 합니다", || {
-            renewal.is_finished()
-        });
     }
-    let (_, listener) = open(([127, 0, 0, 1], 9).into());
-    let renewal = listener.renew_certificate().unwrap();
-    drop(listener);
-    onetdns_core::test_time::wait_until(
-        "닫은 리스너의 갱신 작업이 끝나야 합니다",
-        || renewal.is_finished(),
-    );
 }
 
 fn many_answers_upstream(answers: u8) -> SocketAddr {

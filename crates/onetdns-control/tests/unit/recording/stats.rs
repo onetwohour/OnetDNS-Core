@@ -8,10 +8,11 @@ use onetdns_proto::{Name, RecordType};
 
 use crate::action::Action;
 use crate::anonymize::AnonymizePrefixes;
+use crate::metrics::Totals;
 use crate::recording::channel;
 use crate::recording::options::RecorderOpts;
 use crate::recording::recorder::Recorder;
-use crate::recording::testing::{ask, stored, with_store};
+use crate::recording::testing::{ask, log, save_stats, stored, with_store};
 
 #[test]
 fn a_search_pages_through_the_store_and_the_recent_log() {
@@ -46,6 +47,20 @@ fn a_search_pages_through_the_store_and_the_recent_log() {
         let (by_client, _) = page(&LogQuery::from_params("q=192.0.2.1").unwrap().0);
         assert_eq!(by_client.len(), 2, "q 가 클라이언트 주소를 찾지 못했다");
         drop((recorder, stats));
+    }
+}
+
+#[test]
+fn a_search_shows_every_query_asked_before_it() {
+    let dir = ScratchDir::new();
+    let unattended = mpsc::sync_channel(1).0;
+    let stats = Stats::open(with_store(&dir), 1, 0, &RecorderOpts::default(), unattended);
+    for asked in 1..=32 {
+        log(&stats, "asked.example", asked);
+        let text = stats.search_json(&LogQuery::default(), 64, usize::MAX);
+        let page = json::parse(&text).unwrap();
+        let found = page.get("queries").and_then(json::Json::as_array);
+        assert_eq!(found.unwrap().len() as u64, asked);
     }
 }
 
@@ -384,7 +399,7 @@ fn a_stats_file_never_read_goes_over_unread() {
             total: 5,
             ..Totals::default()
         };
-        crate::persist::save_stats(path, earlier, &TopCounters::default(), None).unwrap();
+        save_stats(path, earlier, &TopCounters::default()).unwrap();
     };
     let hand_over = |persist: &PersistOpts| {
         let (old, old_stats) = channel(8, 8, 60, RecorderOpts::default(), persist.clone());
@@ -478,7 +493,7 @@ fn a_stats_file_still_unread_goes_over_unread_again() {
         total: 5,
         ..Totals::default()
     };
-    crate::persist::save_stats(&path(&persist), earlier, &TopCounters::default(), None).unwrap();
+    save_stats(&path(&persist), earlier, &TopCounters::default()).unwrap();
     assert_eq!(
         successor(&state, &persist),
         7,
@@ -492,7 +507,7 @@ fn a_stats_file_still_unread_goes_over_unread_again() {
     let (old, old_stats) = start(&persist);
     let state = release(&old, &old_stats);
     std::fs::remove_dir(path(&persist)).unwrap();
-    crate::persist::save_stats(&path(&persist), earlier, &TopCounters::default(), None).unwrap();
+    save_stats(&path(&persist), earlier, &TopCounters::default()).unwrap();
     assert_eq!(successor(&state, &persist), 7);
     hide(&persist);
     old_stats.reconfigure_persist(persist.clone()).unwrap();
@@ -569,7 +584,7 @@ fn searches_move_to_a_new_store_when_it_takes_over() {
     recorder.save_now().unwrap();
     let found = |stats: &Stats| stats.search_json(&LogQuery::default(), 10, usize::MAX);
     let store = open_store(new.querylog_store.as_ref().unwrap()).unwrap();
-    let (disk, base) = stats.start_writer(store, 3_600).unwrap();
+    let (disk, base) = stats.start_writer(store).unwrap();
     let during = found(&stats);
     assert!(
         during.contains("old.example") && !during.contains("new.example"),
@@ -808,7 +823,7 @@ fn a_stats_file_read_late_is_masked() {
     std::fs::remove_dir(path).unwrap();
     let mut earlier = TopCounters::default();
     earlier.clients.insert("192.0.2.7".parse().unwrap(), 5);
-    crate::persist::save_stats(path, Totals::default(), &earlier, None).unwrap();
+    save_stats(path, Totals::default(), &earlier).unwrap();
 
     recorder.save_now().unwrap();
     assert_eq!(stats.top(8).clients, [("192.0.2.0/24".to_string(), 5)]);
@@ -859,7 +874,7 @@ fn assert_added_once_readable(recorder: &Recorder, persist: &PersistOpts) {
         total: 5,
         ..Totals::default()
     };
-    crate::persist::save_stats(path, earlier, &TopCounters::default(), None).unwrap();
+    save_stats(path, earlier, &TopCounters::default()).unwrap();
 
     recorder.save_now().unwrap();
     assert_eq!(recorder.metrics().snapshot().total, 6);

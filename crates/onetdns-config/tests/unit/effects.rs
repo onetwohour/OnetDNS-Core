@@ -26,7 +26,7 @@ fn the_keys_that_close_a_lane_are_pinned() {
     );
     assert_eq!(
         closing(Lane::Cache),
-        ["cache_size", "cache_enabled", "name_ratelimit_per_sec"]
+        ["cache_enabled", "name_ratelimit_per_sec"]
     );
     assert_eq!(
         closing(Lane::Authority),

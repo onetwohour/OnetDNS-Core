@@ -485,18 +485,21 @@ Synthesizes DNS64 addresses from A records even when AAAA records already exist.
 ### `cache_size`
 
 **Type:** integer  
-**Default:** `4096`
+**Default:** `0`
 
 **TOML:**
 
 ```toml
-cache_size = 4096
+cache_size = 0
 ```
 
-Maximum number of DNS responses kept in memory, for all clients together. Zero disables the response
-cache. The responses, and the failed lookups remembered for up to five minutes (RFC 9520), use at most
-about `cache_size` × 1,232 bytes, so a response of thousands of records takes the room of many small
-ones. The caches shrink when zones, filter lists and policies leave less memory than they ask for.
+Maximum number of DNS responses kept in memory, for all clients together. Zero sizes the cache by how
+much memory there is: it may use 1/38 of the memory the server is allowed, which is about 220 MB on an
+8 GB machine. Turn the response cache off with [`cache_enabled`](#cache_enabled).
+
+With a number, the responses and the failed lookups remembered for up to five minutes (RFC 9520) use at
+most about `cache_size` × 1,232 bytes, so a response of thousands of records takes the room of many small
+ones. Such a cache shrinks when zones, filter lists and policies leave less memory than it asks for.
 
 **Unit:** entries.
 

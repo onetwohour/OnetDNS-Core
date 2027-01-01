@@ -9,9 +9,10 @@ use onetdns_proto::{Name, RecordType};
 
 use crate::action::Action;
 use crate::anonymize::{AnonymizePrefixes, AnonymizeState};
-use crate::metrics::{Metrics, Tally};
+use crate::metrics::{Metrics, Pushed, Tally};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{self, Entry, EventDiag};
+use crate::recording::event_count::EventCount;
 use crate::recording::ignored::IgnoredNames;
 use crate::recording::options::PersistOpts;
 use crate::recording::stats::{mark_unread, CollectorEvent, Stats, Unread, COLLECTOR_GONE};
@@ -19,8 +20,7 @@ use crate::recording::store::saved_log;
 use crate::recording::{retention_cutoff_us, RecorderOpts, RecorderRuntime};
 
 thread_local! {
-    static HOLDING_LOG: Cell<bool> = const { Cell::new(false) };
-    static WAKE_HELD: Cell<bool> = const { Cell::new(false) };
+    static HELD: Cell<Option<Pushed>> = const { Cell::new(None) };
     static ENCODED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -175,9 +175,8 @@ impl<'a> From<&'a Name> for QueryName<'a> {
 #[derive(Clone)]
 pub struct Recorder {
     metrics: Arc<Metrics>,
-    /// A send makes a system call even with no waiter, so sustained load sends nothing.
     log_tx: mpsc::SyncSender<CollectorEvent>,
-    collector_idle: Arc<AtomicBool>,
+    arrived: Arc<EventCount>,
     querylog: Arc<AtomicBool>,
 
     /// Without a management listener or a stats or log file nothing could read the records.
@@ -199,20 +198,18 @@ impl Recorder {
         stats: &Stats,
         opts: &RecorderOpts,
         log_tx: mpsc::SyncSender<CollectorEvent>,
-        collector_idle: Arc<AtomicBool>,
-        log_cap: Arc<AtomicUsize>,
         runtime: Arc<RecorderRuntime>,
     ) -> Self {
         Recorder {
             metrics: stats.metrics.clone(),
             log_tx,
-            collector_idle,
+            arrived: stats.arrived.clone(),
             querylog: Arc::new(AtomicBool::new(opts.querylog)),
             collecting: Arc::new(AtomicBool::new(true)),
             anonymize: stats.anonymize.clone(),
             ignored_active: Arc::new(AtomicBool::new(!opts.ignored.is_empty())),
             ignored: Arc::new(SnapshotCell::from_pointee(IgnoredNames::new(&opts.ignored))),
-            log_cap,
+            log_cap: stats.log_cap.clone(),
             retention_ms: stats.retention_ms.clone(),
             recent: stats.recent.clone(),
             unread: stats.unread.clone(),
@@ -243,13 +240,13 @@ impl Recorder {
         self.ignored.store(Arc::new(IgnoredNames::new(&ignored)));
 
         self.ignored_active.store(ignored_active, Ordering::Release);
-        self.log_cap.store(log_cap.max(1), Ordering::Release);
+        self.log_cap.store(log_cap, Ordering::Release);
         let retention_ms = retention_secs.saturating_mul(1000);
         let old_retention_ms = self.retention_ms.swap(retention_ms, Ordering::AcqRel);
         self.metrics.set_history_retention(stats_retention_secs);
         self.recent
             .lock_recover()
-            .trim(log_cap.max(1), retention_cutoff_us(retention_ms));
+            .trim(log_cap, retention_cutoff_us(retention_ms));
         if old_retention_ms != retention_ms {
             // The expiry it sleeps until has moved.
             let _ = self.log_tx.try_send(CollectorEvent::Ready);
@@ -317,7 +314,7 @@ impl Recorder {
     }
 
     fn after_saved(&self, persist: &PersistOpts, mut carried: RecentLog) -> RecentLog {
-        let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
+        let log_cap = self.log_cap.load(Ordering::Acquire);
         let retention_ms = self.retention_ms.load(Ordering::Acquire);
         let mut saved = persist
             .querylog_store
@@ -364,8 +361,7 @@ impl Recorder {
     fn push(&self, record: &[u8], tally: &Tally, log: bool, stat: bool) {
         let pushed = self.metrics.push(record, tally, log, stat);
         match pushed {
-            Ok(true) => self.wake(),
-            Ok(false) => {}
+            Ok(pushed) => self.wake(pushed),
             Err(dropped) => Self::note_full(log, dropped),
         }
     }
@@ -390,24 +386,32 @@ impl Recorder {
         }
     }
 
-    fn wake(&self) {
-        if HOLDING_LOG.get() {
-            WAKE_HELD.set(true);
-        } else if self.collector_idle.swap(false, Ordering::AcqRel) {
-            // A full channel means the collector already has work.
+    fn wake(&self, pushed: Pushed) {
+        if pushed == Pushed::default() {
+            return;
+        }
+        if let Some(held) = HELD.get() {
+            HELD.set(Some(Pushed {
+                began: held.began | pushed.began,
+                filled: held.filled | pushed.filled,
+            }));
+            return;
+        }
+        if pushed.began {
+            self.arrived.tell_listeners();
+        }
+        if pushed.filled {
             let _ = self.log_tx.try_send(CollectorEvent::Ready);
         }
     }
 
-    /// Waking the collector is a system call, which should not delay responses.
     pub fn hold_log(&self) {
-        HOLDING_LOG.set(true);
+        HELD.set(Some(Pushed::default()));
     }
 
     pub fn release_log(&self) {
-        HOLDING_LOG.set(false);
-        if WAKE_HELD.replace(false) {
-            self.wake();
+        if let Some(held) = HELD.take() {
+            self.wake(held);
         }
     }
 

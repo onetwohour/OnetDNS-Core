@@ -43,7 +43,7 @@ These are examples of syntax. A full configuration can omit any option whose def
 # Unquoted keys, quoted string values.
 backend = "forward"
 cache_enabled = true
-cache_size = 4096
+cache_size = 20000
 listen = ["127.0.0.1:53", "192.168.1.10:53"]
 
 # Each [[clients]] starts a separate client profile.
@@ -84,7 +84,6 @@ listen = ["127.0.0.1:53", "192.168.1.10:53"]
 block_rules = ["||example.com^"]
 
 cache_enabled = true
-cache_size = 4096
 ```
 
 Replace the LAN address. Confirm `example.com` resolves without the temporary rule, then enable the rule and compare `dig @192.168.1.10 example.com A` from a LAN client.

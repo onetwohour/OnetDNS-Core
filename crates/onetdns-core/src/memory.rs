@@ -9,7 +9,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-pub use leftover::{caches, Claim, Leftover};
+pub use leftover::{caches, unsized_caches, Claim, Leftover};
 
 /// Zero when the system does not say, so what is budgeted from it is refused.
 pub fn limit() -> usize {
@@ -57,6 +57,7 @@ pub enum Holder {
     DhcpLeases,
     TsigSignatures,
     ClusterState,
+    ResponseCaches,
 }
 
 /// Those that count what they keep, so others may borrow the rest.
@@ -72,7 +73,7 @@ const LENDERS: [Holder; 8] = [
 ];
 
 impl Holder {
-    const COUNT: usize = 18;
+    const COUNT: usize = 19;
 
     pub fn bytes(self) -> usize {
         // Naming every holder makes a new one fail to compile until it is counted.
@@ -94,7 +95,8 @@ impl Holder {
             | Self::RateLimitBuckets
             | Self::DhcpLeases
             | Self::TsigSignatures
-            | Self::ClusterState => limit() / 2 / Self::COUNT,
+            | Self::ClusterState
+            | Self::ResponseCaches => limit() / 2 / Self::COUNT,
         }
     }
 
@@ -485,8 +487,12 @@ impl Buffer {
         &self.share
     }
 
+    pub fn reserve(&mut self, more: usize, limit: usize) -> bool {
+        self.share.reserve(&mut self.bytes, more, limit)
+    }
+
     pub fn extend(&mut self, more: &[u8], limit: usize) -> bool {
-        if !self.share.reserve(&mut self.bytes, more.len(), limit) {
+        if !self.reserve(more.len(), limit) {
             return false;
         }
         self.bytes.extend_from_slice(more);

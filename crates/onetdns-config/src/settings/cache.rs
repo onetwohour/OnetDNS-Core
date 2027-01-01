@@ -10,8 +10,7 @@ impl Config {
                 "The minimum TTL cannot be greater than the maximum TTL".into(),
             ));
         }
-        let response_cache_available =
-            self.cache_enabled && self.max_ttl > 0 && self.cache_size > 0;
+        let response_cache_available = self.cache_enabled && self.max_ttl > 0;
         if self.prefetch && !response_cache_available {
             soft.push("`prefetch` needs an enabled response cache with a TTL above 0".into());
         }

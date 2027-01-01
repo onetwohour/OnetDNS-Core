@@ -1,4 +1,5 @@
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 use onetdns_core::MutexExt;
@@ -7,9 +8,30 @@ use onetdns_core::MutexExt;
 pub(crate) struct EventCount {
     count: Mutex<u64>,
     advanced: Condvar,
+    listeners: AtomicUsize,
+}
+
+pub(crate) struct Listening(Arc<EventCount>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.listeners.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl EventCount {
+    pub(crate) fn listen(self: &Arc<Self>) -> Listening {
+        self.listeners.fetch_add(1, Ordering::Relaxed);
+        Listening(self.clone())
+    }
+
+    /// A shard's lock orders this after the `listen` that came before the shard was emptied.
+    pub(crate) fn tell_listeners(&self) {
+        if self.listeners.load(Ordering::Relaxed) > 0 {
+            self.advance();
+        }
+    }
+
     pub(crate) fn advance(&self) {
         let mut count = self.count.lock_recover();
         *count = count.wrapping_add(1);

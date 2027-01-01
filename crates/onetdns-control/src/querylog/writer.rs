@@ -1,8 +1,8 @@
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use onetdns_core::memory::{Budget, Buffer, Share};
 use onetdns_core::{unix_now_us, MutexExt, Snapshot, SnapshotCell};
@@ -23,29 +23,31 @@ struct Shared {
     budget: Arc<Budget>,
     /// Read both at once: one old and one new could delete what neither would.
     limits: Mutex<Limits>,
-    flush_secs: AtomicU64,
     metrics: Arc<Metrics>,
 }
 
 impl Shared {
-    /// Read at each wake, so a shorter period counts at once.
-    fn period(&self) -> Duration {
-        Duration::from_secs(self.flush_secs.load(Ordering::Relaxed).max(1))
+    fn new(limits: Limits, metrics: Arc<Metrics>, budget: Arc<Budget>) -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                bytes: Buffer::new(Share::new(budget.clone())),
+                items: Vec::new(),
+                closing: false,
+                sealed: false,
+            }),
+            wake: Condvar::new(),
+            budget,
+            limits: Mutex::new(limits),
+            metrics,
+        }
     }
 
-    fn wait(&self, last_sync: Instant) -> MutexGuard<'_, Queue> {
-        let mut queue = self.queue.lock_recover();
-        while queue.items.is_empty() && !queue.closing {
-            let left = self.period().saturating_sub(last_sync.elapsed());
-            if left.is_zero() {
-                break;
-            }
-            queue = match self.wake.wait_timeout(queue, left) {
-                Ok((queue, _)) => queue,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
-        }
-        queue
+    fn wait(&self) -> MutexGuard<'_, Queue> {
+        let queue = self.queue.lock_recover();
+        let idle = |queue: &mut Queue| queue.items.is_empty() && !queue.closing;
+        self.wake
+            .wait_while(queue, idle)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -66,28 +68,72 @@ enum Item {
     Mask(AnonymizePrefixes),
     Clear(u64, mpsc::SyncSender<io::Result<()>>),
     Sync(mpsc::SyncSender<io::Result<()>>),
+    Written(mpsc::SyncSender<()>),
+    Flush,
+}
+
+pub(crate) struct Appending<'a> {
+    shared: &'a Shared,
+    queue: MutexGuard<'a, Queue>,
+    limit: usize,
+    first_id: u64,
+    masked: Option<AnonymizePrefixes>,
+    taken: u32,
+    dropped: u64,
+}
+
+impl Appending<'_> {
+    pub(crate) fn push(&mut self, record: &[u8]) {
+        if self.dropped == 0 && self.queue.bytes.extend(record, self.limit) {
+            self.taken += 1;
+        } else {
+            self.dropped += 1;
+        }
+    }
+}
+
+impl Drop for Appending<'_> {
+    fn drop(&mut self) {
+        if self.dropped > 0 {
+            count_dropped(&self.shared.metrics, self.dropped);
+        }
+        if self.taken == 0 {
+            return;
+        }
+        let Queue { bytes, items, .. } = &mut *self.queue;
+        let was_empty = items.is_empty();
+        match items.last_mut() {
+            Some(Item::Records {
+                first_id,
+                count,
+                end,
+                masked,
+            }) if first_id.saturating_add(u64::from(*count)) == self.first_id
+                && *masked == self.masked =>
+            {
+                *count += self.taken;
+                *end = bytes.len();
+            }
+            _ => items.push(Item::Records {
+                first_id: self.first_id,
+                count: self.taken,
+                end: bytes.len(),
+                masked: self.masked,
+            }),
+        }
+        if was_empty {
+            self.shared.wake.notify_one();
+        }
+    }
 }
 
 impl DiskLog {
     pub(crate) fn start(
         store: Store,
-        flush_secs: u64,
         metrics: Arc<Metrics>,
         budget: Arc<Budget>,
     ) -> io::Result<Self> {
-        let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue {
-                bytes: Buffer::new(Share::new(budget.clone())),
-                items: Vec::new(),
-                closing: false,
-                sealed: false,
-            }),
-            wake: Condvar::new(),
-            budget,
-            limits: Mutex::new(store.limits()),
-            flush_secs: AtomicU64::new(flush_secs),
-            metrics,
-        });
+        let shared = Arc::new(Shared::new(store.limits(), metrics, budget));
         let catalog = store.catalog().clone();
         let thread = std::thread::Builder::new()
             .name("onetdns-querylog-writer".into())
@@ -106,50 +152,36 @@ impl DiskLog {
         self.catalog.load()
     }
 
-    pub(crate) fn push(
+    pub(crate) fn catalog_by(&self, until: Instant) -> Snapshot<Catalog> {
+        let (reply, written) = mpsc::sync_channel(1);
+        if self.send(Item::Written(reply)).is_ok() {
+            let _ = written.recv_timeout(until.saturating_duration_since(Instant::now()));
+        }
+        self.catalog()
+    }
+
+    pub(crate) fn append(
         &self,
         first_id: u64,
-        bytes: &[u8],
-        count: usize,
+        bytes: usize,
         masked: Option<AnonymizePrefixes>,
-    ) {
-        if count == 0 {
-            return;
-        }
-        let mut queue = self.shared.queue.lock_recover();
+    ) -> Option<Appending<'_>> {
+        let shared = &*self.shared;
+        let mut queue = shared.queue.lock_recover();
         if queue.closing || queue.sealed {
-            return;
+            return None;
         }
-        if !queue.bytes.extend(bytes, self.shared.budget.limit()) {
-            drop(queue);
-            count_dropped(&self.shared.metrics, count as u64);
-            return;
-        }
-        let was_empty = queue.items.is_empty();
-        let end = queue.bytes.len();
-        match queue.items.last_mut() {
-            Some(Item::Records {
-                first_id: first,
-                count: queued,
-                end: queued_end,
-                masked: queued_masked,
-            }) if first.saturating_add(u64::from(*queued)) == first_id
-                && *queued_masked == masked =>
-            {
-                *queued += count as u32;
-                *queued_end = end;
-            }
-            _ => queue.items.push(Item::Records {
-                first_id,
-                count: count as u32,
-                end,
-                masked,
-            }),
-        }
-        drop(queue);
-        if was_empty {
-            self.shared.wake.notify_one();
-        }
+        let limit = shared.budget.limit();
+        queue.bytes.reserve(bytes, limit);
+        Some(Appending {
+            shared,
+            queue,
+            limit,
+            first_id,
+            masked,
+            taken: 0,
+            dropped: 0,
+        })
     }
 
     pub(crate) fn seal(&self) {
@@ -176,9 +208,8 @@ impl DiskLog {
         *self.shared.limits.lock_recover() = limits;
     }
 
-    pub(crate) fn set_flush_secs(&self, flush_secs: u64) {
-        self.shared.flush_secs.store(flush_secs, Ordering::Relaxed);
-        self.shared.wake.notify_one();
+    pub(crate) fn flush(&self) {
+        let _ = self.send(Item::Flush);
     }
 
     pub(crate) fn close(&self) -> io::Result<()> {
@@ -236,7 +267,6 @@ fn gone() -> io::Error {
 fn run(shared: &Shared, mut store: Store) {
     let metrics = &shared.metrics;
     let mut items = Vec::new();
-    let mut last_sync = Instant::now();
     let mut failures = 0u64;
     let mut report = |result: io::Result<()>, what: &'static str| {
         let Err(error) = result else {
@@ -255,8 +285,9 @@ fn run(shared: &Shared, mut store: Store) {
         }
     };
     loop {
+        let mut flush = false;
         let (bytes, closing) = {
-            let mut queue = shared.wait(last_sync);
+            let mut queue = shared.wait();
             std::mem::swap(&mut queue.items, &mut items);
             let empty = Buffer::new(Share::new(shared.budget.clone()));
             (std::mem::replace(&mut queue.bytes, empty), queue.closing)
@@ -266,13 +297,13 @@ fn run(shared: &Shared, mut store: Store) {
             match item {
                 Item::Records {
                     first_id,
-                    count,
                     end,
                     masked,
+                    ..
                 } => {
                     let records = &bytes[start..end];
                     start = end;
-                    let appended = store.append(first_id, records, count, masked, unix_now_us());
+                    let appended = store.append(first_id, records, masked, unix_now_us());
                     if let Err(unsaved) = appended {
                         let dropped = &metrics.dropped_store_events;
                         dropped.fetch_add(unsaved.records, Ordering::Relaxed);
@@ -286,18 +317,21 @@ fn run(shared: &Shared, mut store: Store) {
                 Item::Sync(reply) => {
                     let _ = reply.send(store.sync());
                 }
+                Item::Written(reply) => {
+                    let _ = reply.send(());
+                }
+                Item::Flush => flush = true,
             }
         }
         // Before a sync, which can take long.
         drop(bytes);
-        if closing || last_sync.elapsed() >= shared.period() {
+        if closing || flush {
             store.set_limits(*shared.limits.lock_recover());
             report(store.tick(unix_now_us()), "sync");
             if !closing {
                 // The next run asks for the mask again when its store opens.
                 report(store.finish_mask(), "mask");
             }
-            last_sync = Instant::now();
         }
         if closing {
             return;

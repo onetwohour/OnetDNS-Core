@@ -7,6 +7,7 @@ use onetdns_core::Uptime;
 use onetdns_proto::Message;
 use onetdns_runtime::Now;
 
+use super::capacity::Capacity;
 use super::handle::CacheHandle;
 use super::key::{FlightKey, KeyRef, NormalizedRequestKey};
 use super::stale::StaleRules;
@@ -21,7 +22,7 @@ pub struct CacheLayer {
 
 impl CacheLayer {
     pub fn new(
-        capacity: usize,
+        capacity: impl Into<Capacity>,
         shards: usize,
         min_ttl: u32,
         max_ttl: u32,
@@ -34,7 +35,11 @@ impl CacheLayer {
             neg_min,
             neg_max,
         };
-        Self::over(CacheHandle::new(NativeCache::new(capacity, shards, ttls)))
+        Self::over(CacheHandle::new(NativeCache::new(
+            capacity.into(),
+            shards,
+            ttls,
+        )))
     }
 
     pub(crate) fn over(cache: CacheHandle) -> Self {

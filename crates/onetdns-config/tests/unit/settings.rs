@@ -79,9 +79,9 @@ fn effective_json_is_valid_and_masks_secrets() {
     let parsed = onetdns_core::json::parse(&j).expect("유효한 JSON이어야");
 
     assert_eq!(
-        parsed.get("cache_size").and_then(|v| v.as_num()),
-        Some(4096.0),
-        "기본 cache_size 노출"
+        parsed.get("prefetch_ttl_pct").and_then(|v| v.as_num()),
+        Some(f64::from(Config::default().prefetch_ttl_pct)),
+        "기본값 노출"
     );
     assert_eq!(
         parsed

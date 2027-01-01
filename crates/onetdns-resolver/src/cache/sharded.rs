@@ -9,7 +9,7 @@ use onetdns_core::memory::Leftover;
 use onetdns_core::{BoundedMap, KeyCounts, Sharded, SnapshotCell};
 use onetdns_proto::arc_block;
 
-use super::store::ENTRY_ALLOWANCE;
+use super::capacity::ENTRY_ALLOWANCE;
 
 const READ_MOSTLY_PER_SHARD: usize = 256;
 

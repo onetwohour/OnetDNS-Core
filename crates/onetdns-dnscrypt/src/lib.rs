@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20Legacy;
 use ed25519_dalek::{Signer, SigningKey};
-use onetdns_core::{BoundedMap, Sharded};
+use onetdns_core::{BoundedMap, MutexExt, Sharded};
 use poly1305::universal_hash::KeyInit as _;
 use poly1305::Poly1305;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -45,20 +45,26 @@ pub struct Provider {
 
     pub client_magic: [u8; CLIENT_MAGIC_LEN],
 
-    cert: Arc<Mutex<Vec<u8>>>,
+    valid_secs: u32,
+    issued: Arc<Mutex<Issued>>,
     pub provider_name: String,
 
     shared_keys: Arc<Sharded<BoundedMap<[u8; 32], Zeroizing<[u8; 32]>>>>,
+}
+
+#[derive(Default)]
+struct Issued {
+    at: u32,
+    cert: Vec<u8>,
 }
 
 fn build_cert(
     signing: &SigningKey,
     resolver_pk: &[u8; 32],
     client_magic: &[u8; CLIENT_MAGIC_LEN],
+    now: u32,
     valid_secs: u32,
 ) -> Vec<u8> {
-    let now = unix_now();
-
     let serial: u32 = now;
     let ts_start = now;
     let ts_end = now.saturating_add(valid_secs);
@@ -100,31 +106,35 @@ impl Provider {
         let mut client_magic = [0u8; CLIENT_MAGIC_LEN];
         client_magic.copy_from_slice(&resolver_pk[..CLIENT_MAGIC_LEN]);
 
-        let cert = build_cert(&signing, &resolver_pk, &client_magic, valid_secs);
-
         Self {
             signing,
             resolver_sk,
             resolver_pk,
             client_magic,
-            cert: Arc::new(Mutex::new(cert)),
+            valid_secs,
+            issued: Arc::default(),
             provider_name: provider_name.to_string(),
             shared_keys: Arc::new(Sharded::maps(shared_key_capacity())),
         }
     }
 
-    pub fn reissue_cert(&self, valid_secs: u32) {
-        let fresh = build_cert(
-            &self.signing,
-            &self.resolver_pk,
-            &self.client_magic,
-            valid_secs,
-        );
-        *self.cert.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
+    pub fn cert_bytes(&self) -> Vec<u8> {
+        self.cert_at(unix_now())
     }
 
-    pub fn cert_bytes(&self) -> Vec<u8> {
-        self.cert.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    fn cert_at(&self, now: u32) -> Vec<u8> {
+        let mut issued = self.issued.lock_recover();
+        let not_yet_valid = now < issued.at;
+        if issued.cert.is_empty() || not_yet_valid || now - issued.at >= self.valid_secs / 2 {
+            let (signing, magic) = (&self.signing, &self.client_magic);
+            let cert = build_cert(signing, &self.resolver_pk, magic, now, self.valid_secs);
+            *issued = Issued { at: now, cert };
+            onetdns_core::info!(
+                event = "dnscrypt.cert_issued",
+                "Signed a DNSCrypt resolver certificate"
+            );
+        }
+        issued.cert.clone()
     }
 
     pub fn provider_public_key(&self) -> [u8; 32] {

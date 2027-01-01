@@ -157,9 +157,14 @@ fn print_limits(cfg: &Config) {
     } else {
         format!("{}", cfg.max_inflight)
     };
+    let cached = match (cfg.cache_enabled, cfg.cache_size) {
+        (false, _) => "off".to_string(),
+        (true, 0) => "sized by memory".to_string(),
+        (true, entries) => format!("{entries} entries"),
+    };
     println!(
-        "  Resources: cache entries {}, concurrent queries {inflight}, query timeout {} s",
-        cfg.cache_size, cfg.query_timeout_secs
+        "  Resources: response cache {cached}, concurrent queries {inflight}, query timeout {} s",
+        cfg.query_timeout_secs
     );
 }
 

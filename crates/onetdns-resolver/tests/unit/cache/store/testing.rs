@@ -31,9 +31,8 @@ impl NativeCache {
     pub fn backdate(&self, request: &Message, age: Duration) {
         let key = FlightKey::from_request(request).unwrap();
         let key = self.hashed(key.as_slice());
-        let kept = self
-            .table
-            .put(key, |old| old.expect("넣어 둔 답").backdated(key, age));
+        let old = |old: Option<&Entry>| old.expect("넣어 둔 답").backdated(key, age);
+        let kept = self.table.put(key, Uptime::now(), old, |_| u64::MAX);
         kept.expect("같은 크기의 항목");
     }
 }

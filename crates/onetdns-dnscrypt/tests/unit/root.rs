@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::Certificate;
 use crate::testing::{pad, respond, secretbox_seal, txt_query, unsealed};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
@@ -59,19 +60,23 @@ fn malformed_padding_is_rejected() {
 }
 
 #[test]
-fn reissue_cert_keeps_keys_and_refreshes_window() {
-    let p = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
-    let before = p.cert_bytes();
-    let pk_before = p.resolver_pk;
-    let magic_before = p.client_magic;
-    p.reissue_cert(86400);
-    let after = p.cert_bytes();
-    assert_eq!(p.resolver_pk, pk_before);
-    assert_eq!(p.client_magic, magic_before);
-
-    assert_eq!(before.len(), after.len());
-    let (rpk, _) = client_parse_cert(&after, &p.provider_public_key());
-    assert_eq!(rpk, p.resolver_pk);
+fn a_certificate_is_signed_again_once_half_its_life_or_the_clock_has_passed_it() {
+    const NOW: u32 = 1_800_000_000;
+    let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
+    let at = |now| {
+        let cert = provider.cert_at(now);
+        let verified = Certificate::verify(&cert, &provider.provider_public_key(), now);
+        let start = u32::from_be_bytes(cert[116..120].try_into().unwrap());
+        let end = u32::from_be_bytes(cert[120..].try_into().unwrap());
+        assert_eq!(verified.unwrap().resolver_pk, provider.resolver_pk);
+        assert_eq!(end - start, 86_400);
+        start
+    };
+    assert_eq!(at(NOW), NOW);
+    assert_eq!(at(NOW + 43_199), NOW);
+    assert_eq!(at(NOW + 43_200), NOW + 43_200);
+    assert_eq!(at(NOW), NOW);
+    assert_eq!(at(100), 100);
 }
 
 #[test]

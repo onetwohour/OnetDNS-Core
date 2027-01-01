@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use onetdns_core::memory::caches;
 use onetdns_core::{FilterVerdict, Hashed, Uptime};
 use onetdns_proto::alias::answers_question;
 use onetdns_proto::labels::MAX_NAME_LEN;
@@ -11,20 +10,18 @@ use onetdns_proto::walk::skip_name;
 use onetdns_proto::wire::HEADER_LEN;
 use onetdns_proto::{Edns, Message, RecordType, ResponseCode, Writer, EDE_OPTION};
 
+use super::capacity::{Capacity, ENTRY_ALLOWANCE};
 use super::entry::{Content, Entry, Kind};
 use super::key::KeyRef;
 use super::marks::Marks;
 use super::stale::StaleRules;
 use super::table::{Found, Table};
-use super::ttl::{cache_dnssec_ttl_cap, negative_soa_minimum};
+use super::ttl::{cache_dnssec_ttl_cap, negative_soa_minimum, FAILURE_CACHE_MAX_TTL};
 use super::wire::push_opt;
 use crate::answer::{error_resp, minimize};
 use crate::cache::failure_ttl;
 use crate::cache::key::TYPE_AND_CLASS_LEN;
 use crate::outcome::{ResolveOutcome, Ticket};
-
-/// The largest answer one datagram brings, so most caches still count answers.
-pub(crate) const ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
 
 /// Taken before resolving, so an answer that returns after a clear is not stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,9 +64,13 @@ thread_local! {
 }
 
 impl NativeCache {
-    pub(super) fn new(capacity: usize, shards: usize, ttls: TtlBounds) -> Self {
-        let table = Table::new(capacity, shards, ENTRY_ALLOWANCE);
-        table.claim(&caches().claim(capacity.saturating_mul(ENTRY_ALLOWANCE)));
+    pub(super) fn new(capacity: Capacity, shards: usize, ttls: TtlBounds) -> Self {
+        let (entries, allowance) = match capacity {
+            Capacity::ByMemory => (capacity.bytes() / Table::LEAST_SLOT, Table::LEAST_ENTRY),
+            Capacity::Entries(entries) => (entries, ENTRY_ALLOWANCE),
+        };
+        let table = Table::new(entries, shards, allowance);
+        table.claim(&capacity.leftover().claim(capacity.bytes()));
         Self {
             table,
             epoch: AtomicU64::new(0),
@@ -131,14 +132,34 @@ impl NativeCache {
     }
 
     fn lasts(&self, entry: &Entry, age: u32) -> bool {
-        !entry.is_expired_at(age) || self.stale.is_some_and(|rules| rules.keeps(entry, age))
+        let window = self.stale.map_or(0, |rules| rules.window(entry));
+        entry.secs_left(age, window) > 0
+    }
+
+    fn secs_of_use(&self, entry: &Entry, now: Uptime) -> u64 {
+        let window = if entry.is_failure() {
+            FAILURE_CACHE_MAX_TTL.as_secs()
+        } else {
+            self.stale.map_or(0, |rules| rules.window(entry))
+        };
+        entry.secs_left(entry.age(now), window)
+    }
+
+    fn insert(
+        &self,
+        key: KeyRef<'_>,
+        now: Uptime,
+        make: impl FnOnce(Option<&Entry>) -> Option<Box<Entry>>,
+    ) -> Option<Ticket> {
+        self.table
+            .put(key, now, make, |entry| self.secs_of_use(entry, now))
     }
 
     pub(super) fn stale(&self, asked: Asked<'_>) -> Option<Message> {
         let rules = self.stale?;
         let entry = self.find(asked.key)?;
         let age = entry.age(asked.now);
-        if !entry.is_expired_at(age) || !rules.keeps(&entry, age) {
+        if !entry.is_expired_at(age) || !self.lasts(&entry, age) {
             return None;
         }
         let mut stale = parse(&entry, asked.request, 0)?;
@@ -207,8 +228,7 @@ impl NativeCache {
             })
         });
         if let Some(entry) = entry {
-            let current = |_: Option<&Entry>| self.is_current(epoch).then_some(entry);
-            return self.table.put(key, current);
+            return self.insert(key, now, |_| self.is_current(epoch).then_some(entry));
         }
         if self.table.find(key).is_some() {
             self.table.remove_if(key, |_| self.is_current(epoch));
@@ -269,7 +289,7 @@ impl NativeCache {
     }
 
     pub(super) fn keep_local(&self, key: KeyRef<'_>, answer: &Message) -> Option<Ticket> {
-        let epoch = self.epoch();
+        let (epoch, now) = (self.epoch(), Uptime::now());
         draft(key, answer, |wire, ede| {
             if let Some(kept) = self.table.find(key) {
                 if kept.wire() == wire {
@@ -281,12 +301,11 @@ impl NativeCache {
                 key,
                 wire,
                 ede,
-                inserted: Uptime::now(),
+                inserted: now,
                 lifetime_secs: u32::MAX,
                 marks: Marks::default(),
             })?;
-            let current = |_: Option<&Entry>| self.is_current(epoch).then_some(entry);
-            self.table.put(key, current)
+            self.insert(key, now, |_| self.is_current(epoch).then_some(entry))
         })
     }
 
@@ -314,7 +333,7 @@ impl NativeCache {
 
     /// One still remembered came from the same try, so it is not a repeat.
     fn remember_failure(&self, epoch: CacheEpoch, key: KeyRef<'_>, now: Uptime) {
-        self.table.put(key, |known| {
+        self.insert(key, now, |known| {
             let mut previous = None;
             if let Some(known) = known {
                 if self.lasts(known, known.age(now)) {

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use super::{settings, Budget};
+use super::{settings, Budget, Holder};
 
 const FREED_PER_BYTE_STORED: usize = 16;
 
@@ -20,6 +20,11 @@ pub struct Claim {
 pub fn caches() -> &'static Arc<Leftover> {
     static CACHES: OnceLock<Arc<Leftover>> = OnceLock::new();
     CACHES.get_or_init(|| Leftover::of(settings().clone()))
+}
+
+pub fn unsized_caches() -> &'static Arc<Leftover> {
+    static CACHES: OnceLock<Arc<Leftover>> = OnceLock::new();
+    CACHES.get_or_init(|| Leftover::of(Holder::ResponseCaches.budget().clone()))
 }
 
 impl Leftover {

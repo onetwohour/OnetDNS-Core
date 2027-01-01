@@ -846,9 +846,8 @@ impl Generation {
         let set = listeners.clone();
         let slots = self.slots.tls.clone();
         let path = self.config_path.clone();
-        let tracker = self.service_cleanup.tracker();
         Arc::new(move |next: &Config| -> Result<(), String> {
-            reconcile_listeners(next, &set, &handler, &slots, path.as_deref(), &tracker)
+            reconcile_listeners(next, &set, &handler, &slots, path.as_deref())
         })
     }
 }

@@ -1,17 +1,18 @@
 //! A chunk whose checksum fails is skipped; a torn tail is cut off at startup.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, IoSlice, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use onetdns_core::fs::{open_private, PrivateOpen};
 use onetdns_core::lock::FileLock;
-use onetdns_core::SnapshotCell;
+use onetdns_core::{Prehashed, SnapshotCell};
 use onetdns_security::siphash::SipHasher13;
 
-use super::record::{self, Frame, RecordView};
+use super::record::{frames, mask_records, Frame, RecordView};
 use crate::anonymize::AnonymizePrefixes;
 
 mod search;
@@ -168,37 +169,49 @@ fn checksum(key: [u64; 2], parts: &[&[u8]]) -> u64 {
     hasher.finish()
 }
 
-fn item_hash(key: [u64; 2], kind: u8, bytes: &[u8]) -> u64 {
-    let mut hasher = SipHasher13::new_with_keys(key[0], key[1]);
-    hasher.write(&[kind]);
-    hasher.write(bytes);
-    hasher.finish()
+fn item_hash(key: [u64; 2], kind_and_value: &[u8]) -> u64 {
+    checksum(key, &[kind_and_value])
 }
 
-fn record_items(key: [u64; 2], record: &RecordView<'_>, out: &mut Vec<u64>) {
-    out.push(client_item(key, record.client()));
-    let wire = record.name_wire();
-    let mut lower = [0u8; 255];
-    let lower = &mut lower[..wire.len()];
-    for (to, from) in lower.iter_mut().zip(wire) {
-        *to = from.to_ascii_lowercase();
-    }
-    let mut at = 0;
-    while at + 1 < lower.len() {
-        out.push(suffix_item(key, &lower[at..]));
-        at += 1 + lower[at] as usize;
+type Items = HashSet<u64, Prehashed>;
+
+fn add_items(key: [u64; 2], record: &RecordView<'_>, items: &mut Items) {
+    items.insert(client_item(key, record.client()));
+    let mut item = [0u8; 256];
+    let name = item
+        .last_chunk_mut()
+        .and_then(|lower| record.lower_name_wire(lower));
+    let Some(end) = name.map(<[u8]>::len) else {
+        return;
+    };
+    let mut at = 1;
+    while at < end {
+        let next = at + 1 + item[at] as usize;
+        item[at - 1] = ITEM_SUFFIX;
+        let new = items.insert(item_hash(key, &item[at - 1..=end]));
+        if !new {
+            return;
+        }
+        at = next;
     }
 }
 
 pub(crate) fn client_item(key: [u64; 2], client: IpAddr) -> u64 {
     match client {
-        IpAddr::V4(ip) => item_hash(key, ITEM_CLIENT, &ip.octets()),
-        IpAddr::V6(ip) => item_hash(key, ITEM_CLIENT, &ip.octets()),
+        IpAddr::V4(ip) => {
+            let [a, b, c, d] = ip.octets();
+            item_hash(key, &[ITEM_CLIENT, a, b, c, d])
+        }
+        IpAddr::V6(ip) => {
+            let mut item = [ITEM_CLIENT; 17];
+            item[1..].copy_from_slice(&ip.octets());
+            item_hash(key, &item)
+        }
     }
 }
 
 pub(crate) fn suffix_item(key: [u64; 2], wire: &[u8]) -> u64 {
-    item_hash(key, ITEM_SUFFIX, wire)
+    item_hash(key, &[&[ITEM_SUFFIX], wire].concat())
 }
 
 fn probes(hash: u64, bits: usize) -> impl Iterator<Item = usize> {
@@ -207,14 +220,12 @@ fn probes(hash: u64, bits: usize) -> impl Iterator<Item = usize> {
     (0..BLOOM_PROBES).map(move |i| first.wrapping_add(i.wrapping_mul(step)) as usize & (bits - 1))
 }
 
-fn build_bloom(items: &mut Vec<u64>) -> Vec<u8> {
-    items.sort_unstable();
-    items.dedup();
+fn build_bloom(items: &Items) -> Vec<u8> {
     let bytes = (items.len() * BLOOM_BITS_PER_ITEM)
         .div_ceil(8)
         .next_power_of_two();
     let mut bloom = vec![0u8; bytes];
-    for &item in items.iter() {
+    for &item in items {
         for bit in probes(item, bytes * 8) {
             bloom[bit / 8] |= 1 << (bit % 8);
         }
@@ -283,7 +294,29 @@ fn random_u64() -> io::Result<u64> {
     ))
 }
 
-fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<Frame<'_>>)> {
+struct Chunk<'a> {
+    first_id: u64,
+    count: u32,
+    records: &'a [u8],
+}
+
+impl Chunk<'_> {
+    fn header(&self, key: [u64; 2]) -> [u8; CHUNK_HEADER] {
+        let mut header = [0u8; CHUNK_HEADER];
+        header[..4].copy_from_slice(&(self.records.len() as u32).to_le_bytes());
+        header[4..8].copy_from_slice(&self.count.to_le_bytes());
+        header[8..16].copy_from_slice(&self.first_id.to_le_bytes());
+        let sum = checksum(key, &[&header[..16], self.records]);
+        header[16..].copy_from_slice(&sum.to_le_bytes());
+        header
+    }
+
+    fn len(&self) -> usize {
+        CHUNK_HEADER + self.records.len()
+    }
+}
+
+fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<Chunk<'_>> {
     let header = bytes.get(..CHUNK_HEADER)?;
     let len = u32_at(header, 0) as usize;
     if len > CHUNK_TARGET {
@@ -293,8 +326,11 @@ fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<Frame<'_>>)>
     if checksum(key, &[&header[..16], records]) != u64_at(header, 16) {
         return None;
     }
-    let parsed = parse_records(records, u32_at(header, 4))?;
-    Some((CHUNK_HEADER + len, u64_at(header, 8), parsed))
+    Some(Chunk {
+        first_id: u64_at(header, 8),
+        count: u32_at(header, 4),
+        records,
+    })
 }
 
 fn walk_chunks<'a>(
@@ -303,26 +339,29 @@ fn walk_chunks<'a>(
     mut each: impl FnMut(u64, RecordView<'a>),
 ) -> usize {
     let mut at = 0;
-    while let Some((len, first_id, records)) = chunk_at(key, &bytes[at..]) {
-        for (index, frame) in records.into_iter().enumerate() {
+    while let Some(chunk) = chunk_at(key, &bytes[at..]) {
+        for (index, frame) in frames(chunk.records).enumerate() {
             if let Some(record) = frame.view() {
-                each(first_id + index as u64, record);
+                each(chunk.first_id + index as u64, record);
             }
         }
-        at += len;
+        at += chunk.len();
     }
     at
 }
 
-fn parse_records(records: &[u8], count: u32) -> Option<Vec<Frame<'_>>> {
-    let mut out = Vec::with_capacity((count as usize).min(records.len() / record::HEADER_LEN));
-    let mut at = 0;
-    while at < records.len() {
-        let frame = Frame::parse(&records[at..])?;
-        at += frame.bytes().len();
-        out.push(frame);
+fn write_both(file: &mut File, head: &[u8], body: &[u8]) -> io::Result<()> {
+    let mut parts = [IoSlice::new(head), IoSlice::new(body)];
+    let mut left = &mut parts[..];
+    while !left.is_empty() {
+        match file.write_vectored(left) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut left, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
-    (out.len() == count as usize).then_some(out)
+    Ok(())
 }
 
 fn read_chunk(file: &mut impl Read, key: [u64; 2], buf: &mut Vec<u8>) -> io::Result<bool> {
@@ -342,7 +381,6 @@ struct OpenBlock {
     offset: u64,
     len: u64,
     summary: Summary,
-    items: Vec<u64>,
 }
 
 struct SegmentFiles {
@@ -356,8 +394,8 @@ struct SegmentFiles {
     sealed: Vec<BlockMeta>,
     sealed_shared: Arc<[BlockMeta]>,
     open: Option<OpenBlock>,
+    open_items: Items,
     unsynced: bool,
-    chunk: Vec<u8>,
     masked: Option<AnonymizePrefixes>,
 }
 
@@ -447,8 +485,8 @@ impl SegmentFiles {
             sealed: Vec::new(),
             sealed_shared: Arc::from([]),
             open: None,
+            open_items: Items::default(),
             unsynced: true,
-            chunk: Vec::new(),
             masked: NO_RECORDS,
         })
     }
@@ -504,8 +542,8 @@ impl SegmentFiles {
             sealed,
             sealed_shared,
             open: None,
+            open_items: Items::default(),
             unsynced: false,
-            chunk: Vec::new(),
             masked,
         };
         let mut reader = BufReader::with_capacity(CHUNK_TARGET, File::open(&files.data_path)?);
@@ -522,19 +560,18 @@ impl SegmentFiles {
         Ok(files)
     }
 
-    fn note_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
-        let Some((len, first_id, records)) = chunk_at(self.header.key, chunk) else {
-            return Err(invalid("query log chunk does not check out"));
-        };
-        self.index_chunk(first_id, &records, len as u64)
+    fn note_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let chunk = chunk_at(self.header.key, bytes);
+        let chunk = chunk.ok_or_else(|| invalid("query log chunk does not check out"))?;
+        self.index_chunk(&chunk, |frame| frame.view())
     }
 
     fn index_chunk(
         &mut self,
-        first_id: u64,
-        records: &[Frame<'_>],
-        chunk_len: u64,
+        chunk: &Chunk<'_>,
+        view: impl Fn(Frame<'_>) -> Option<RecordView<'_>>,
     ) -> io::Result<()> {
+        let chunk_len = chunk.len() as u64;
         let ended = if self
             .open
             .as_ref()
@@ -550,14 +587,13 @@ impl SegmentFiles {
             offset,
             len: 0,
             summary: Summary::default(),
-            items: Vec::new(),
         });
-        for (index, frame) in records.iter().enumerate() {
-            let record = frame.view();
-            open.summary
-                .add(first_id + index as u64, frame.ts_us(), record.as_ref());
+        for (index, frame) in frames(chunk.records).enumerate() {
+            let record = view(frame);
+            let id = chunk.first_id + index as u64;
+            open.summary.add(id, frame.ts_us(), record.as_ref());
             if let Some(record) = &record {
-                record_items(key, record, &mut open.items);
+                add_items(key, record, &mut self.open_items);
             }
         }
         open.len += chunk_len;
@@ -570,32 +606,49 @@ impl SegmentFiles {
         Ok(())
     }
 
+    fn next_chunk<'a>(&self, first_id: u64, records: &'a [u8]) -> Chunk<'a> {
+        let size = |frame: Frame<'_>| frame.bytes().len();
+        let first = frames(records).next().map_or(0, size);
+        let open = self.open.as_ref().map_or(0, |open| open.len as usize);
+        let whole = BLOCK_TARGET as usize - CHUNK_HEADER;
+        let left = whole.saturating_sub(open);
+        let room = if first <= left {
+            left
+        } else {
+            whole.max(first)
+        };
+        let (mut bytes, mut count) = (0, 0);
+        for size in frames(records).map(size) {
+            if bytes + size > room {
+                break;
+            }
+            bytes += size;
+            count += 1;
+        }
+        Chunk {
+            first_id,
+            count,
+            records: &records[..bytes],
+        }
+    }
+
     fn write_chunk(
         &mut self,
-        first_id: u64,
-        records: &[Frame<'_>],
-        bytes: &[u8],
+        chunk: &Chunk<'_>,
+        view: impl Fn(Frame<'_>) -> Option<RecordView<'_>>,
     ) -> io::Result<()> {
-        let mut header = [0u8; CHUNK_HEADER];
-        header[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        header[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
-        header[8..16].copy_from_slice(&first_id.to_le_bytes());
-        let sum = checksum(self.header.key, &[&header[..16], bytes]);
-        header[16..24].copy_from_slice(&sum.to_le_bytes());
-        self.chunk.clear();
-        self.chunk.extend_from_slice(&header);
-        self.chunk.extend_from_slice(bytes);
-        self.data.write_all(&self.chunk)?;
+        let header = chunk.header(self.header.key);
+        write_both(&mut self.data, &header, chunk.records)?;
         self.unsynced = true;
-        self.index_chunk(first_id, records, self.chunk.len() as u64)
+        self.index_chunk(chunk, view)
     }
 
     /// The data may reach the disk later; reads check every chunk.
     fn seal(&mut self) -> io::Result<()> {
-        let Some(open) = self.open.as_mut() else {
+        let Some(open) = self.open.as_ref() else {
             return Ok(());
         };
-        let bloom = build_bloom(&mut open.items);
+        let bloom = build_bloom(&self.open_items);
         let summary = open.summary;
         let mut entry = Vec::with_capacity(ENTRY_FIXED + bloom.len());
         entry.extend_from_slice(&ENTRY_MAGIC);
@@ -615,6 +668,7 @@ impl SegmentFiles {
         entry.extend_from_slice(&sum.to_le_bytes());
         entry.extend_from_slice(&bloom);
         self.index.write_all(&entry)?;
+        self.open_items.clear();
         let open = self.open.take().expect("the open block was just sealed");
         self.sealed.push(BlockMeta {
             offset: open.offset,
@@ -896,20 +950,17 @@ impl Store {
         &mut self,
         first_id: u64,
         records: &[u8],
-        count: u32,
         masked: Option<AnonymizePrefixes>,
         now_us: u64,
     ) -> Result<(), Unsaved> {
-        let unsaved = |records: usize, error| Unsaved {
-            records: records as u64,
+        let unsaved = |records: &[u8], error| Unsaved {
+            records: frames(records).count() as u64,
             error,
         };
         if first_id < self.next_id {
             let error = io::Error::new(io::ErrorKind::InvalidInput, "query log ids must grow");
-            return Err(unsaved(count as usize, error));
+            return Err(unsaved(records, error));
         }
-        let frames = parse_records(records, count)
-            .ok_or_else(|| unsaved(count as usize, invalid("not a list of query log records")))?;
         // The marker first, so that it never claims more than the files hold.
         let marker = if self.holds_records() {
             weakest(self.masked, masked)
@@ -917,64 +968,58 @@ impl Store {
             masked
         };
         self.set_masked(marker)
-            .map_err(|error| unsaved(count as usize, error))?;
-        self.next_id = first_id + u64::from(count);
+            .map_err(|error| unsaved(records, error))?;
+        self.next_id = first_id;
+        let mut left = records;
         let mut result = Ok(());
-        let (mut start, mut byte_at) = (0, 0);
-        while start < frames.len() {
-            let (mut end, mut bytes) = (start, 0);
-            while end < frames.len()
-                && (end == start || bytes + frames[end].bytes().len() <= CHUNK_TARGET)
-            {
-                bytes += frames[end].bytes().len();
-                end += 1;
-            }
-            let chunk = &records[byte_at..byte_at + bytes];
-            let first = first_id + start as u64;
-            let written = self.write_chunk(first, &frames[start..end], chunk, masked, now_us);
-            if let Err((error, kept)) = written {
-                let lost_from = if kept { end } else { start };
-                result = Err(unsaved(frames.len() - lost_from, error));
-                break;
-            }
-            start = end;
-            byte_at += bytes;
+        while Frame::parse(left).is_some() && result.is_ok() {
+            let (written, saved) = self.write_next(left, masked, now_us);
+            left = &left[written..];
+            result = saved.map_err(|error| unsaved(left, error));
+        }
+        if let Err(unsaved) = &result {
+            self.next_id += unsaved.records;
         }
         self.publish();
         result
     }
 
-    fn write_chunk(
+    fn write_next(
         &mut self,
-        first_id: u64,
-        records: &[Frame<'_>],
-        bytes: &[u8],
+        records: &[u8],
         masked: Option<AnonymizePrefixes>,
         now_us: u64,
-    ) -> Result<(), (io::Error, bool)> {
+    ) -> (usize, io::Result<()>) {
         let full = |files: &SegmentFiles| self.limits.fills(files, now_us);
         if self.current.as_ref().is_some_and(full) {
             // A closed segment that failed to sync is synced again, and reported, by each sync.
             let _ = self.rotate();
         }
         if self.current.is_none() {
-            let (data, index) = segment_paths(&self.dir, first_id, "");
-            let files = SegmentFiles::create(data, index, first_id, now_us, None);
-            self.current = Some(files.map_err(|error| (error, false))?);
+            let (data, index) = segment_paths(&self.dir, self.next_id, "");
+            match SegmentFiles::create(data, index, self.next_id, now_us, None) {
+                Ok(files) => self.current = Some(files),
+                Err(error) => return (0, Err(error)),
+            }
         }
         let files = self
             .current
             .as_mut()
             .expect("the current segment was just opened");
         files.masked = weakest(files.masked, masked);
+        let chunk = files.next_chunk(self.next_id, records);
         let before = files.data_len;
-        let Err(error) = files.write_chunk(first_id, records, bytes) else {
-            return Ok(());
-        };
-        let kept = files.data_len > before;
-        // Appending after a torn chunk would hide what follows from the next recovery.
-        let _ = self.close_current();
-        Err((error, kept))
+        let saved = files.write_chunk(&chunk, |frame| Some(frame.known()));
+        let mut written = 0;
+        if files.data_len > before {
+            self.next_id += u64::from(chunk.count);
+            written = chunk.records.len();
+        }
+        if saved.is_err() {
+            // Appending after a torn chunk would hide what follows from the next recovery.
+            let _ = self.close_current();
+        }
+        (written, saved)
     }
 
     fn rotate(&mut self) -> io::Result<()> {
@@ -1290,18 +1335,14 @@ fn rewrite_masked(
     )?;
     let mut chunk = Vec::new();
     while read_chunk(&mut source, segment.key, &mut chunk)? {
-        let (first_id, count) = (u64_at(&chunk, 8), u32_at(&chunk, 4));
-        let records = &mut chunk[CHUNK_HEADER..];
-        let mut at = 0;
-        while at < records.len() {
-            let len = u16::from_le_bytes([records[at], records[at + 1]]) as usize;
-            record::mask_client(&mut records[at..at + len], prefixes);
-            at += len;
-        }
-        let records = &chunk[CHUNK_HEADER..];
-        let frames =
-            parse_records(records, count).ok_or_else(|| invalid("masking broke a record"))?;
-        files.write_chunk(first_id, &frames, records)?;
+        let (header, records) = chunk.split_at_mut(CHUNK_HEADER);
+        mask_records(records, prefixes);
+        let masked = Chunk {
+            first_id: u64_at(header, 8),
+            count: u32_at(header, 4),
+            records,
+        };
+        files.write_chunk(&masked, |frame| frame.view())?;
     }
     files.seal()?;
     files.sync()?;

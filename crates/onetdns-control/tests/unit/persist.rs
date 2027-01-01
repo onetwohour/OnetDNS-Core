@@ -1,6 +1,8 @@
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 
+use crate::recording::testing::save_stats;
+
 const CARRIED_LINES: &str = concat!(
     r#"{"next_event_id":"3","seconds":{"end":["1700000000"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]},"minutes":{"end":["1699999980"],"queries":["3"],"blocked":["1"],"latency_sum_us":["240"],"latency_count":["2"],"cache_hits":["1"],"cache_lookups":["2"]}}"#,
     "\n",
@@ -202,7 +204,7 @@ fn top_lists_past_the_cap_load_trimmed() {
     for index in 0..cap + 500 {
         top.domains.insert(name(index), index as u64);
     }
-    save_stats(&path, Totals::default(), &top, None).unwrap();
+    save_stats(&path, Totals::default(), &top).unwrap();
     let mut loaded = TopCounters::default();
     load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
     assert_eq!(loaded.domains.len(), cap, "상한까지만 남아야 합니다");
@@ -276,7 +278,7 @@ fn stats_roundtrip() {
     let clients = [("10.0.0.1", 3), ("10.0.0.1/24", 2)]
         .map(|(client, count)| (client.parse().expect("테스트용 주소"), count));
     top.clients.extend(clients);
-    save_stats(&path, m.snapshot(), &top, None).unwrap();
+    save_stats(&path, m.snapshot(), &top).unwrap();
 
     let m2 = Metrics::default();
     let mut top2 = TopCounters::default();
@@ -309,7 +311,7 @@ fn stats_larger_than_http_json_limit_roundtrip() {
             index as u64 + 1,
         );
     }
-    save_stats(&path, m.snapshot(), &top, None).unwrap();
+    save_stats(&path, m.snapshot(), &top).unwrap();
     assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
 
     let mut loaded = TopCounters::default();
@@ -345,7 +347,7 @@ fn the_longest_top_lists_read_back() {
         let client = format!("{client}/127").parse().unwrap();
         top.clients.insert(client, u64::MAX);
     }
-    save_stats(&path, Totals::default(), &top, None).unwrap();
+    save_stats(&path, Totals::default(), &top).unwrap();
     let size = std::fs::metadata(&path).unwrap().len();
     let mut loaded = TopCounters::default();
     load_stats(&path, &Metrics::default(), &mut loaded, None).unwrap();
@@ -365,7 +367,7 @@ fn stats_roundtrip_preserves_values_above_json_safe_integer() {
         total: expected,
         ..Totals::default()
     });
-    save_stats(&path, metrics.snapshot(), &TopCounters::default(), None).unwrap();
+    save_stats(&path, metrics.snapshot(), &TopCounters::default()).unwrap();
 
     let restored = Metrics::default();
     load_stats(&path, &restored, &mut TopCounters::default(), None).unwrap();

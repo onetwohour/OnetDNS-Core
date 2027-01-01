@@ -1,6 +1,7 @@
 use std::sync::{Condvar, Mutex};
 
 use super::*;
+use crate::test_time::wait_until;
 use crate::MutexExt;
 
 #[test]
@@ -17,6 +18,9 @@ fn a_thread_is_seen_to_sleep_each_time_it_does_and_not_once_it_ends() {
             changed.notify_one();
             assert!(slept, "{next}번째로 잠든 것을 보지 못했습니다");
         }
+        wait_until("스레드가 끝나지 않습니다", || {
+            waiter.thread.is_finished()
+        });
         assert!(!waiter.sleeps(), "끝난 스레드가 잔다고 합니다");
     });
 }

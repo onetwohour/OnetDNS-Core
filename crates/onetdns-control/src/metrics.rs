@@ -5,7 +5,7 @@ mod totals;
 
 pub use history::{GraphRange, MetricPoint};
 pub(crate) use history::{MetricBucket, MAX_MINUTES, MAX_SECONDS};
-pub(crate) use shard::waiting;
+pub(crate) use shard::{waiting, Batch, Pushed, Taken};
 pub(crate) use top::{ClientNet, TOP_CAP};
 pub use top::{TopCounters, TopLists};
 pub(crate) use totals::Tally;
@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use onetdns_core::{unix_now, MutexExt};
 
 use history::MetricHistory;
-use shard::{Shard, Shards};
+use shard::Shards;
 
 #[derive(Default)]
 pub struct Metrics {
@@ -38,12 +38,12 @@ impl Metrics {
         tally: &Tally,
         log: bool,
         stat: bool,
-    ) -> Result<bool, u64> {
+    ) -> Result<Pushed, u64> {
         self.shards.push(record, tally, log, stat)
     }
 
-    pub(crate) fn shards(&self) -> impl Iterator<Item = &Shard> {
-        self.shards.iter()
+    pub(crate) fn take(&self) -> (Totals, Taken<'_>) {
+        self.shards.take()
     }
 
     fn counted_with(&self, mut shards: Totals) -> Totals {

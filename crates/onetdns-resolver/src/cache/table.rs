@@ -1,17 +1,21 @@
+mod cell;
+
 use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::ops::Deref;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use onetdns_core::memory::Claim;
 use onetdns_core::order::{Digest, Order, Place, Places};
-use onetdns_core::{Hashed, MutexExt, Readers, Reading};
+use onetdns_core::{Hashed, MutexExt, Readers, Reading, Uptime};
+use onetdns_proto::wire::HEADER_LEN;
 
 use super::entry::{Entry, EntryRef, Head};
 use super::key::KeyRef;
 use crate::outcome::Ticket;
+use cell::{Cell, Tick};
 
 pub(super) struct Table {
     shards: Box<[Shard]>,
@@ -28,10 +32,18 @@ struct Shard {
 struct State {
     order: Order<EntryRef>,
     next_id: u32,
+    sweep: Sweep,
     retired: Retired,
 }
 
-struct Cells(Box<[AtomicPtr<Head>]>);
+#[derive(Clone, Copy)]
+struct Sweep {
+    next: usize,
+    turn_began: Tick,
+    last_turn_began: Tick,
+}
+
+struct Cells(Box<[Cell]>);
 
 struct Links;
 
@@ -58,6 +70,10 @@ struct Writer<'a> {
 unsafe impl Send for Retired where EntryRef: Send {}
 
 impl Table {
+    pub(super) const LEAST_ENTRY: usize = size_of::<Head>() + HEADER_LEN + Cells::BYTES_AN_ENTRY;
+
+    pub(super) const LEAST_SLOT: usize = Self::LEAST_ENTRY + Order::<EntryRef>::GHOST_BYTES;
+
     pub(super) fn new(capacity: usize, shards: usize, allowance: usize) -> Self {
         let capacity = capacity.max(1);
         let requested = shards.clamp(1, capacity);
@@ -144,7 +160,9 @@ impl Table {
     pub(super) fn put(
         &self,
         key: KeyRef<'_>,
+        now: Uptime,
         make: impl FnOnce(Option<&Entry>) -> Option<Box<Entry>>,
+        secs_of_use: impl Fn(&Entry) -> u64,
     ) -> Option<Ticket> {
         self.write(key.hash_value(), |shard| {
             let old = shard.find(key);
@@ -152,7 +170,7 @@ impl Table {
             let entry = make(old.map(|old| unsafe { old.get() }))?;
             Some(Ticket {
                 hash: key.hash_value(),
-                id: shard.put(old, entry)?,
+                id: shard.put(old, entry, Tick::of(now), secs_of_use)?,
                 age: 0,
             })
         })
@@ -196,6 +214,11 @@ impl Shard {
             state: Mutex::new(State {
                 order: Order::weighted(cap, budget),
                 next_id: 0,
+                sweep: Sweep {
+                    next: 0,
+                    turn_began: Tick::START,
+                    last_turn_began: Tick::START,
+                },
                 retired: Retired::default(),
             }),
         }
@@ -233,14 +256,14 @@ impl Places<EntryRef> for Links {
 }
 
 impl Cells {
-    const MIN: usize = 2;
+    const MIN: usize = Self::MOST_AN_ENTRY;
 
     const MOST_AN_ENTRY: usize = 8;
 
+    const BYTES_AN_ENTRY: usize = Self::MOST_AN_ENTRY * size_of::<Cell>();
+
     fn new(len: usize) -> Box<Self> {
-        Box::new(Self(
-            (0..len).map(|_| AtomicPtr::new(ptr::null_mut())).collect(),
-        ))
+        Box::new(Self((0..len).map(|_| Cell::empty()).collect()))
     }
 
     fn mask(&self) -> usize {
@@ -253,7 +276,7 @@ impl Cells {
         let mut index = digest as usize & mask;
         // Bounds only a read that writers keep shifting ahead of.
         for _ in 0..self.0.len() {
-            let at = EntryRef::from_ptr(self.0[index].load(Ordering::Acquire))?;
+            let at = self.0[index].entry(Ordering::Acquire)?;
             // SAFETY: as the caller promises.
             let entry = unsafe { at.get() };
             if entry.digest() == digest && is_it(entry) {
@@ -270,11 +293,7 @@ impl Cells {
         // SAFETY: as the caller promises.
         let mut index = unsafe { entry.get() }.digest() as usize & mask;
         loop {
-            let held = self.0[index].load(Ordering::Relaxed);
-            if held.is_null() {
-                return None;
-            }
-            if held == entry.as_ptr() {
+            if self.0[index].entry(Ordering::Relaxed)? == entry {
                 return Some(index);
             }
             index = (index + 1) & mask;
@@ -282,21 +301,21 @@ impl Cells {
     }
 
     /// Safety: As for `position`, and the table has an empty cell.
-    unsafe fn insert(&self, entry: EntryRef) {
+    unsafe fn insert(&self, entry: EntryRef, check: Tick) {
         let mask = self.mask();
         // SAFETY: as the caller promises.
         let mut index = unsafe { entry.get() }.digest() as usize & mask;
-        while !self.0[index].load(Ordering::Relaxed).is_null() {
+        while self.0[index].entry(Ordering::Relaxed).is_some() {
             index = (index + 1) & mask;
         }
-        self.0[index].store(entry.as_ptr(), Ordering::Release);
+        self.0[index].set(entry, check);
     }
 
     /// Safety: As for `position`.
-    unsafe fn replace(&self, old: EntryRef, new: EntryRef) {
+    unsafe fn replace(&self, old: EntryRef, new: EntryRef, check: Tick) {
         // SAFETY: as the caller promises.
         if let Some(at) = unsafe { self.position(old) } {
-            self.0[at].store(new.as_ptr(), Ordering::Release);
+            self.0[at].set(new, check);
         }
     }
 
@@ -308,17 +327,17 @@ impl Cells {
         };
         let mask = self.mask();
         let mut next = (hole + 1) & mask;
-        while let Some(held) = EntryRef::from_ptr(self.0[next].load(Ordering::Relaxed)) {
+        while let Some(held) = self.0[next].entry(Ordering::Relaxed) {
             // SAFETY: as the caller promises.
             let home = unsafe { held.get() }.digest() as usize & mask;
             // It may fill the hole when the hole lies between its home and its cell.
             if next.wrapping_sub(home) & mask >= next.wrapping_sub(hole) & mask {
-                self.0[hole].store(held.as_ptr(), Ordering::Release);
+                self.0[hole].set(held, self.0[next].check());
                 hole = next;
             }
             next = (next + 1) & mask;
         }
-        self.0[hole].store(ptr::null_mut(), Ordering::Release);
+        self.0[hole].clear();
     }
 }
 
@@ -371,9 +390,9 @@ impl Found<'_> {
     }
 }
 
-impl Writer<'_> {
-    fn cells(&self) -> &Cells {
-        // SAFETY: only writers replace the table, under the lock this writer holds.
+impl<'a> Writer<'a> {
+    fn cells(&self) -> &'a Cells {
+        // SAFETY: only writers replace the table, and it is freed after the one that did ends.
         unsafe { &*self.cells.load(Ordering::Relaxed) }
     }
 
@@ -383,12 +402,15 @@ impl Writer<'_> {
         unsafe { self.cells().find(digest, |entry| entry.is_for(key.key())) }
     }
 
-    fn put(&mut self, old: Option<EntryRef>, mut entry: Box<Entry>) -> Option<u32> {
-        let Some(weight) = self
-            .state
-            .order
-            .weigh(entry.footprint() + Cells::MOST_AN_ENTRY * size_of::<AtomicPtr<Head>>())
-        else {
+    fn put(
+        &mut self,
+        old: Option<EntryRef>,
+        mut entry: Box<Entry>,
+        now: Tick,
+        secs_of_use: impl Fn(&Entry) -> u64,
+    ) -> Option<u32> {
+        let bytes = entry.footprint() + Cells::BYTES_AN_ENTRY;
+        let Some(weight) = self.state.order.weigh(bytes) else {
             if let Some(old) = old {
                 self.state.order.remove(&mut Links, old);
                 self.retire(old);
@@ -399,11 +421,12 @@ impl Writer<'_> {
         let id = self.state.next_id;
         self.state.next_id = id.wrapping_add(1);
         entry.set_id(id);
+        let check = now.after(secs_of_use(&entry));
         let new = EntryRef::from(entry);
         if let Some(old) = old {
             self.state.order.succeed(&mut Links, old, new, weight);
             // SAFETY: the lock this writer holds.
-            unsafe { self.cells().replace(old, new) };
+            unsafe { self.cells().replace(old, new, check) };
             self.state.retired.push(old);
         } else {
             let main = self.state.order.recall(Links.digest(new));
@@ -411,10 +434,39 @@ impl Writer<'_> {
             self.state.order.push(&mut Links, new, weight, main);
             self.fit();
             // SAFETY: the lock this writer holds, and the table is at most half full.
-            unsafe { self.cells().insert(new) };
+            unsafe { self.cells().insert(new, check) };
         }
+        self.drop_ended(now, secs_of_use);
         self.settle();
         Some(id)
+    }
+
+    /// Enough cells to check an entry for each one stored, however empty the table is.
+    fn drop_ended(&mut self, now: Tick, secs_of_use: impl Fn(&Entry) -> u64) {
+        let cells = self.cells();
+        let sweep = &mut self.state.sweep;
+        let from = sweep.next & cells.mask();
+        if from == 0 {
+            sweep.last_turn_began = sweep.turn_began;
+            sweep.turn_began = now;
+        }
+        sweep.next = from + Cells::MOST_AN_ENTRY;
+        let (line, since) = (&cells.0[from..sweep.next], sweep.last_turn_began);
+        if !Cell::any_due(line, since, now) {
+            return;
+        }
+        for cell in line {
+            while let Some(held) = cell.due(since, now) {
+                // SAFETY: the lock this writer holds.
+                let left = secs_of_use(unsafe { held.get() });
+                if left > 0 {
+                    cell.set(held, now.after(left));
+                    break;
+                }
+                self.state.order.remove(&mut Links, held);
+                self.retire(held);
+            }
+        }
     }
 
     fn settle(&mut self) {
@@ -441,13 +493,14 @@ impl Writer<'_> {
     fn fit(&mut self) {
         let live = self.state.order.len();
         let len = self.cells().0.len();
-        if live > len / 2 || live < len / Cells::MOST_AN_ENTRY {
+        let sparse = live < len / Cells::MOST_AN_ENTRY && len > Cells::MIN;
+        if live > len / 2 || sparse {
             let old = self.cells.load(Ordering::Relaxed);
-            let fitted = Cells::new((live * 2).next_power_of_two());
+            let fitted = Cells::new((live * 2).next_power_of_two().max(Cells::MIN));
             for cell in &*self.cells().0 {
-                if let Some(held) = EntryRef::from_ptr(cell.load(Ordering::Relaxed)) {
+                if let Some(held) = cell.entry(Ordering::Relaxed) {
                     // SAFETY: the lock this writer holds, and `fitted` is at most half full.
-                    unsafe { fitted.insert(held) };
+                    unsafe { fitted.insert(held, cell.check()) };
                 }
             }
             self.cells.store(Box::into_raw(fitted), Ordering::Release);

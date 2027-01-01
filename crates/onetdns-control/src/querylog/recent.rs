@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use onetdns_core::memory::{Budget, Share};
 
-use super::record::{self, RecordView};
+use super::record::{self, frames, mask_records, Frame, RecordView};
 use super::writer;
 use crate::anonymize::AnonymizePrefixes;
 use crate::metrics::Metrics;
@@ -64,13 +64,9 @@ impl Held {
             }
             return;
         }
-        let (mut at, mut id) = (skip_at, chunk.first_id.saturating_add(skip as u64));
-        while let Some(len) =
-            RecordView::parse(&chunk.bytes[at..]).map(|record| record.bytes().len())
-        {
-            self.keep(id, &chunk.bytes[at..at + len]);
-            at += len;
-            id = id.saturating_add(1);
+        let first = chunk.first_id.saturating_add(skip as u64);
+        for (index, record) in frames(&chunk.bytes[skip_at..]).enumerate() {
+            self.keep(first.saturating_add(index as u64), record.bytes());
         }
     }
 
@@ -263,7 +259,7 @@ impl RecentLog {
             self.pop_chunk();
             return;
         }
-        match RecordView::parse(&front.bytes[self.skip_at..]) {
+        match Frame::parse(&front.bytes[self.skip_at..]) {
             Some(record) => {
                 let id = front.first_id.saturating_add(self.skip as u64);
                 if let Some(held) = self.held.as_deref_mut() {
@@ -320,18 +316,15 @@ impl RecentLog {
 
     fn chunk(&self, at: usize) -> impl Iterator<Item = (u64, RecordView<'_>)> {
         let chunk = &self.chunks[at];
-        let (skip, mut offset) = if at == 0 {
+        let (skip, offset) = if at == 0 {
             (self.skip, self.skip_at)
         } else {
             (0, 0)
         };
-        let mut id = chunk.first_id.saturating_add(skip as u64);
-        std::iter::from_fn(move || {
-            let record = RecordView::parse(chunk.bytes.get(offset..)?)?;
-            offset += record.bytes().len();
-            id = id.saturating_add(1);
-            Some((id - 1, record))
-        })
+        let first = chunk.first_id.saturating_add(skip as u64);
+        let records = frames(&chunk.bytes[offset..]).map(Frame::known);
+        let ids = (0..).map(move |index| first.saturating_add(index));
+        ids.zip(records)
     }
 
     pub(crate) fn index_after(&self, id: u64) -> usize {
@@ -410,14 +403,6 @@ impl RecentLog {
 
     fn iter_from_id(&self, id: u64) -> impl Iterator<Item = (u64, RecordView<'_>)> {
         self.iter_from(self.index_after(id.saturating_sub(1)))
-    }
-}
-
-pub(crate) fn mask_records(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
-    let mut at = 0;
-    while let Some(len) = RecordView::parse(&bytes[at..]).map(|record| record.bytes().len()) {
-        record::mask_client(&mut bytes[at..at + len], prefixes);
-        at += len;
     }
 }
 

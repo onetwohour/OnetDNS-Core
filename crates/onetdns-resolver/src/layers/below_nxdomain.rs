@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_core::memory::caches;
 use onetdns_core::Uptime;
 use onetdns_proto::{arc_block, DnsClass, Message, Name, Record, RecordType, ResponseCode};
 
@@ -9,7 +8,7 @@ use super::{
     answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, retarget_message,
     suffix_starts,
 };
-use crate::cache::BoundedReadMostly;
+use crate::cache::{BoundedReadMostly, Capacity};
 
 #[derive(Clone)]
 struct BelowNxEntry {
@@ -32,9 +31,11 @@ pub struct BelowNxdomainLayer {
 }
 
 impl BelowNxdomainLayer {
-    pub fn new(cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
+    pub fn new(capacity: impl Into<Capacity>, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
+        let capacity = capacity.into();
+        let entries = capacity.entries();
         BelowNxdomainLayer {
-            nx: BoundedReadMostly::new(cap).claiming(caches(), cap),
+            nx: BoundedReadMostly::new(entries).claiming(capacity.leftover(), entries),
             neg_min_ttl,
             neg_max_ttl,
         }

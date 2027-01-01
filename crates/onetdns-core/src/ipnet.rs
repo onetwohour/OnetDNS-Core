@@ -1,13 +1,27 @@
 use std::cmp::Reverse;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// Host bits are cleared, so Eq and Hash see 10.0.0.1/8 and 10.0.0.0/8 as one network.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IpNet {
     network: IpAddr,
 
     prefix: u8,
+}
+
+impl Hash for IpNet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let prefix = u64::from(self.prefix);
+        match self.network {
+            IpAddr::V4(ip) => state.write_u64(prefix << 32 | u64::from(ip.to_bits())),
+            IpAddr::V6(ip) => {
+                state.write_u128(ip.to_bits());
+                state.write_u64(prefix);
+            }
+        }
+    }
 }
 
 impl IpNet {

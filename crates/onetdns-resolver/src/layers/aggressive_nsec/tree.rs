@@ -7,7 +7,7 @@ use onetdns_proto::arc_block;
 use super::proof::Proof;
 
 /// A node splits in two past twice this many entries.
-const FANOUT: usize = 32;
+const FANOUT: usize = 16;
 
 /// A write copies only the path from the root to one leaf.
 #[derive(Clone, Default)]

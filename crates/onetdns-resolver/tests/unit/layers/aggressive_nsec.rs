@@ -8,6 +8,7 @@ use onetdns_core::FilterVerdict;
 use onetdns_proto::{DnsClass, Edns, Name, RData};
 
 use super::proof::Proof;
+use crate::cache::ENTRY_ALLOWANCE;
 use crate::layers::testing::*;
 use crate::outcome::ResolveOutcome;
 

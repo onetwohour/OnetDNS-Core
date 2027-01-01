@@ -18,6 +18,8 @@ fn counts_from_many_threads_add_up() {
 #[test]
 fn a_thread_samples_its_powers_of_two() {
     let counter = Counter::default();
-    let sampled: Vec<_> = (0..9).filter_map(|_| counter.sampled()).collect();
-    assert_eq!(sampled, [1, 2, 4, 8]);
+    for call in 1..=9 {
+        let sampled = [1, 2, 4, 8].contains(&call).then_some(call);
+        assert_eq!(counter.sampled(), sampled, "{call}");
+    }
 }

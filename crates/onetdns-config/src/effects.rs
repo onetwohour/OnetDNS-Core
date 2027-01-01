@@ -198,12 +198,7 @@ static KEYS: &[KeySpec] = &[
     key!(upstream_proxy, Hot(Forward), Node, Lanes::OPEN),
     key!(upstream_proxy_username, Hot(Forward), Node, Lanes::OPEN),
     key!(upstream_proxy_password, Hot(Forward), Node, Lanes::OPEN),
-    key!(
-        cache_size,
-        Hot(Chain),
-        Shared,
-        closes(Lane::Cache, |c| c.cache_size == 0)
-    ),
+    key!(cache_size, Hot(Chain), Shared, Lanes::OPEN),
     key!(min_ttl, Hot(Chain), Shared, Lanes::OPEN),
     key!(max_ttl, Hot(Chain), Shared, Lanes::OPEN),
     key!(neg_min_ttl, Hot(Chain), Shared, Lanes::OPEN),

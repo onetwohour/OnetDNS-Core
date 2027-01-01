@@ -45,6 +45,7 @@ SCENARIOS = (
     Scenario("idle-list", FOOTPRINT, rates=(0,), rules=1_000_000, defaults=True),
     Scenario("rest", FOOTPRINT, transports=CONNECTED, rates=(0,), resting=1_000),
     Scenario("hit", HIT, warm="hot", cores=(1, 4)),
+    Scenario("hit-defaults", HIT, warm="hot", rates=(None, OFFICE, BUSY), defaults=True),
     Scenario("hit-latency", HIT, warm="hot", rates=(HOME, OFFICE, BUSY)),
     Scenario("hit-stream", HIT, warm="hot", transports=CONNECTED),
     Scenario("hit-newconn", HIT, warm="hot", transports=CONNECTED, per_connection=True),
