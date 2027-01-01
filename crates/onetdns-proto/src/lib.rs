@@ -1,6 +1,7 @@
 pub mod alias;
 pub mod canonical;
 mod compression;
+mod edns;
 pub mod labels;
 pub mod master_file;
 pub mod message;
@@ -11,11 +12,12 @@ mod ttl;
 pub mod walk;
 pub mod wire;
 
-pub use labels::{write_lower_labels, Labels};
-pub use message::{
-    ede_code, opt_head, Edns, Header, Message, Question, ResponseCode, EDE_OPTION, EDNS_CLIENT_MAC,
-    EDNS_CLIENT_SUBNET, EDNS_PADDING, EDNS_TCP_KEEPALIVE, EMPTY_OPT_LEN, UNFRAGMENTED_UDP_PAYLOAD,
+pub use edns::{
+    ede_code, opt_head, Edns, EdnsOptions, EDE_OPTION, EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET,
+    EDNS_PADDING, EDNS_TCP_KEEPALIVE, EMPTY_OPT_LEN, UNFRAGMENTED_UDP_PAYLOAD,
 };
+pub use labels::{write_lower_labels, Labels};
+pub use message::{Header, Message, Question, ResponseCode};
 pub use name::Name;
 pub use rdata::{DnsClass, Naptr, RData, Record, RecordType, Soa, MAX_TTL};
 pub use ttl::normalize_ttls;

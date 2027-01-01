@@ -8,10 +8,10 @@ use crate::testing::query;
 #[test]
 fn final_response_requires_relevant_class_and_negative_soa() {
     let request = query("host.example");
-    let question = request.questions[0].clone();
+    let question = request.asked().clone();
     let mut response = Message::default();
     response.header.response = true;
-    response.questions = request.questions.clone();
+    response.question = request.question.clone();
 
     let mut wrong_class = Record::new(
         question.name.clone(),
@@ -89,16 +89,16 @@ fn final_response_rejects_unrelated_any_and_conflicting_cname_data() {
 
     response.answers.clear();
     response.answers.push(Record::new(
-        any_request.questions[0].name.clone(),
+        any_request.asked().name.clone(),
         300,
         RData::A(Ipv4Addr::new(192, 0, 2, 2)),
     ));
     assert_eq!(response_class(&response), RespClass::Final);
 
-    any_request.questions[0].qtype = RecordType::A;
-    response.questions = any_request.questions.clone();
+    any_request.question.as_mut().unwrap().qtype = RecordType::A;
+    response.question = any_request.question.clone();
     response.answers.push(Record::new(
-        any_request.questions[0].name.clone(),
+        any_request.asked().name.clone(),
         300,
         RData::Cname(Name::from_str("target.example").unwrap()),
     ));

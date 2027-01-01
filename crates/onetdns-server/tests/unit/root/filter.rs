@@ -29,17 +29,12 @@ fn rebind_filter_never_leaves_empty_success() {
         ..NativeFeatures::default()
     });
     let mut request = q("private.example.");
-    request
-        .additionals
-        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    request.edns = Some(onetdns_proto::Edns::default());
     let response = srv.handle(&request, &ctx()).expect("응답");
     assert_eq!(response.header.rcode, ResponseCode::NXDomain.0);
     assert!(response.answers.is_empty());
     assert_eq!(negative_soa_ttl(&response), 60);
-    let ede = response
-        .opt()
-        .and_then(onetdns_proto::Edns::from_record)
-        .and_then(|edns| edns.ede());
+    let ede = response.edns.clone().and_then(|edns| edns.ede());
     assert!(ede.is_some(), "필터 이유를 EDE로 전달");
 }
 
@@ -48,21 +43,16 @@ fn ede_on_filter_block() {
     let srv = server("||blocked.test^\n");
 
     let mut req = q("blocked.test.");
-    req.additionals
-        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    req.edns = Some(onetdns_proto::Edns::default());
     let resp = srv.handle(&req, &ctx()).unwrap();
     assert_eq!(resp.header.rcode, ResponseCode::NXDomain.0);
-    let opt = resp.opt().expect("EDNS 클라엔 OPT 에코");
-    let (code, text) = onetdns_proto::Edns::from_record(opt)
-        .unwrap()
-        .ede()
-        .expect("EDE");
+    let (code, text) = resp.edns.unwrap().ede().unwrap();
     assert_eq!(code, onetdns_proto::ede_code::BLOCKED);
     assert_eq!(text, "blocked by filter");
 
     let resp2 = srv.handle(&q("blocked.test."), &ctx()).unwrap();
     assert_eq!(resp2.header.rcode, ResponseCode::NXDomain.0);
-    assert!(resp2.opt().is_none(), "비EDNS 클라엔 OPT 강제 안 함");
+    assert!(resp2.edns.is_none(), "비EDNS 클라엔 OPT 강제 안 함");
 }
 
 #[test]
@@ -118,7 +108,7 @@ fn ruled_name_server(asked: Arc<AtomicUsize>) -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), move |request| {
         asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut answer = parity_answer(request)?;
-        let name = &request.questions[0].name;
+        let name = &request.asked().name;
         let under = |zone| name.ends_with_ignore_case(&Name::from_str(zone).unwrap());
         if under("passthru") || under("garden") {
             answer.answers[0].rdata = RData::A(Ipv4Addr::new(192, 0, 2, 81));
@@ -286,7 +276,7 @@ fn dns64_keeps_the_nameserver_rule_of_the_a_answer() {
     prefix[..4].copy_from_slice(&[0x00, 0x64, 0xff, 0x9b]);
     update_features(&server, |features| features.dns64_prefix = Some(prefix));
     let mut query = q("v4only");
-    query.questions[0].qtype = RecordType::AAAA;
+    query.question.as_mut().unwrap().qtype = RecordType::AAAA;
 
     assert_eq!(
         server.handle(&query, &ctx()).unwrap().header.rcode,
@@ -883,7 +873,7 @@ fn block_aaaa_returns_nodata() {
     let s = server("");
     update_features(&s, |features| features.block_aaaa = true);
     let mut query = q("ipv6.test");
-    query.questions[0].qtype = RecordType::AAAA;
+    query.question.as_mut().unwrap().qtype = RecordType::AAAA;
     let resp = s.handle(&query, &ctx()).unwrap();
     assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
     assert!(resp.answers.is_empty(), "AAAA 비활성 → NODATA");
@@ -930,14 +920,13 @@ fn response_hook_verdict_blocks_final_answer() {
     s.policy.store(Arc::new(engine));
 
     let mut req = q("hooked.example.");
-    req.additionals
-        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    req.edns = Some(onetdns_proto::Edns::default());
     let resp = s.handle(&req, &ctx()).expect("응답");
     assert_eq!(resp.header.rcode, ResponseCode::NXDomain.0, "verdict 차단");
     assert_eq!(negative_soa_ttl(&resp), 60);
     let ede = resp
-        .opt()
-        .and_then(onetdns_proto::Edns::from_record)
+        .edns
+        .clone()
         .and_then(|e| e.ede())
         .map(|(code, _)| code);
     assert_eq!(ede, Some(onetdns_proto::ede_code::FILTERED));

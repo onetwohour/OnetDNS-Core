@@ -25,7 +25,7 @@ fn answer(query: &[u8]) -> Vec<u8> {
     let mut answer = Message::parse(query).unwrap();
     answer.header.response = true;
     answer.answers.push(Record::new(
-        answer.questions[0].name.clone(),
+        answer.asked().name.clone(),
         60,
         RData::A(Ipv4Addr::new(192, 0, 2, 7)),
     ));
@@ -52,7 +52,7 @@ fn upstream() -> (UdpSocket, SocketAddr) {
         while stream.read_exact(&mut len).is_ok() {
             let mut query = vec![0; usize::from(u16::from_be_bytes(len))];
             stream.read_exact(&mut query).unwrap();
-            if Message::parse(&query).unwrap().questions[0].name == name(SLOW) {
+            if Message::parse(&query).unwrap().asked().name == name(SLOW) {
                 std::thread::sleep(5 * MIN_PATIENCE);
             }
             let answer = answer(&query);
@@ -73,10 +73,14 @@ fn forwarder(upstream: Upstream) -> Arc<Forwarder> {
     Arc::new(Forwarder::with_upstreams(vec![upstream], PATIENCE))
 }
 
-fn submit(reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>, id: u16) {
+fn accepted(reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>, id: u16) -> bool {
     let request = Message::query(id, name(id), RecordType::A);
     let submitted = reactor.submit(forwarder, &request, u64::from(id), Instant::now());
-    assert!(matches!(submitted, Submit::Accepted));
+    matches!(submitted, Submit::Accepted)
+}
+
+fn submit(reactor: &mut ForwardReactor, forwarder: &Arc<Forwarder>, id: u16) {
+    assert!(accepted(reactor, forwarder, id));
 }
 
 fn all_answered(reactor: &mut ForwardReactor, poller: &Poller, count: usize) {
@@ -115,6 +119,25 @@ fn an_answer_cut_short_is_asked_for_over_tcp_without_a_second_socket() {
     let (query, from) = asked(&server);
     server.send_to(&cut_short(&query), from).unwrap();
     all_answered(&mut reactor, &poller, 1);
+}
+
+#[test]
+fn a_burst_leaves_few_sockets_behind_it() {
+    let _alone = alone();
+    let before = left();
+    let (server, address) = upstream();
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let forwarder = forwarder(Upstream::udp(address));
+    let burst = (0..).take_while(|&id| accepted(&mut reactor, &forwarder, id));
+    let burst = burst.count();
+    for _ in 0..burst {
+        let (query, from) = asked(&server);
+        server.send_to(&answer(&query), from).unwrap();
+    }
+    all_answered(&mut reactor, &poller, burst);
+    let kept = before - left();
+    assert!(kept <= 8 && burst > 8, "{kept} of {burst}");
 }
 
 #[test]

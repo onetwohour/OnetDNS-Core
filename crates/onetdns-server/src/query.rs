@@ -13,9 +13,7 @@ use onetdns_core::{
 };
 use onetdns_filter::safesearch::safe_target;
 use onetdns_filter::{FilterClient, NameKey};
-use onetdns_proto::{
-    ede_code, DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode,
-};
+use onetdns_proto::{ede_code, DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
 use onetdns_resolver::answer::{answer_ips, base_response, error_resp, retarget};
 use onetdns_resolver::cache::MAX_LARGE_QUERY_BYTES;
 use onetdns_resolver::chain::Chain;
@@ -67,7 +65,7 @@ impl NativeServer {
     }
 
     fn minimal_any_answer(chain: &Chain, request: &Message) -> Message {
-        let qname = &request.questions[0].name;
+        let qname = &request.asked().name;
         chain
             .zones()
             .and_then(|zones| zones.query_minimal_any(qname))
@@ -210,7 +208,7 @@ impl NativeServer {
         )
     }
 
-    /// A query that passes has exactly one question.
+    /// A query that passes has a question.
     pub(super) fn admit<'r, 'c>(
         &'r self,
         cx: &Cx<'_, '_>,
@@ -220,14 +218,10 @@ impl NativeServer {
         acl: AclDecision,
         checked: Checked,
     ) -> Stage<QueryScope<'r, 'c>> {
-        if request.questions.len() != 1 {
-            // RFC 9619 forbids QDCOUNT above 1, in this response too.
-            let mut response = edns_error_resp(request, ResponseCode::FormErr, f.edns_buffer);
-            response.questions.clear();
-            return ControlFlow::Break(Some(response));
-        }
-
-        let question = &request.questions[0];
+        let Some(question) = &request.question else {
+            let refused = edns_error_resp(request, ResponseCode::FormErr, f.edns_buffer);
+            return ControlFlow::Break(Some(refused));
+        };
         let mut scope = QueryScope {
             request,
             limiters: &f.admission.limiters,
@@ -298,7 +292,7 @@ impl NativeServer {
             return ControlFlow::Break(refused.err());
         }
 
-        let qclass = request.questions[0].qclass;
+        let qclass = request.asked().qclass;
         if qclass.0 == 3 && qtype == RecordType::TXT {
             if let Some((resp, action)) = self.handle_chaos(request, qname, f) {
                 cx.log.rec(&scope.client, action, Some(qname), Some(qtype));
@@ -491,7 +485,7 @@ impl NativeServer {
             return ControlFlow::Continue(resolved);
         }
         let mut a_request = Message::clone(&resolved.request);
-        if let Some(question) = a_request.questions.first_mut() {
+        if let Some(question) = a_request.question.as_mut() {
             question.qtype = RecordType::A;
         }
         let outcome = scope.chain.resolve(&cx.resolving(), &a_request).await;
@@ -607,7 +601,7 @@ impl NativeServer {
             resolved.ticket = None;
         }
 
-        let asked = &resolved.request.questions[0].name;
+        let asked = &resolved.request.asked().name;
         if !asked.eq_ignore_case(scope.qname) {
             let ttl = self.local_ttl.load(Ordering::Acquire);
             let target = RData::Cname(asked.clone());
@@ -686,8 +680,7 @@ struct Resolved<'r> {
 }
 
 fn relayed_mac(query: &Message) -> Option<MacText> {
-    let (_, mac) =
-        Edns::options_in(query.opt()?).find(|&(code, _)| code == onetdns_proto::EDNS_CLIENT_MAC)?;
+    let mac = query.option(onetdns_proto::EDNS_CLIENT_MAC)?;
     Some(MacText::new(mac.try_into().ok()?))
 }
 

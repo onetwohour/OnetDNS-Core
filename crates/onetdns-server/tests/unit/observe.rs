@@ -1,6 +1,9 @@
 use super::*;
 
 use onetdns_core::Transport;
+use onetdns_proto::Edns;
+use onetdns_resolver::cache::wire::scan_query;
+use onetdns_resolver::testing::q;
 use onetdns_runtime::Transport as RtTransport;
 
 #[test]
@@ -27,5 +30,31 @@ fn encrypted_runtime_transport_is_preserved() {
             (core, tap),
             "{runtime:?} 의 전송 구분이 바뀌었습니다"
         );
+    }
+}
+
+#[test]
+fn a_query_leaves_the_same_flags_parsed_or_scanned() {
+    for bits in 0..12 {
+        let mut expected = 0;
+        let mut request = q("flags.test");
+        request.header.recursion_desired = bits & 1 != 0;
+        request.header.checking_disabled = bits & 2 != 0;
+        for (sent, flag) in [
+            (request.header.recursion_desired, flag::RD),
+            (request.header.checking_disabled, flag::CD),
+            (bits >= 4, flag::EDNS),
+            (bits >= 8, flag::DO),
+        ] {
+            expected |= if sent { flag } else { 0 };
+        }
+        request.edns = (bits >= 4).then(|| Edns {
+            dnssec_ok: bits >= 8,
+            ..Edns::default()
+        });
+        let wire = request.try_encode().unwrap();
+        let scanned = scan_query(&wire).unwrap();
+        let read = (query_flags(&request), scanned_query_flags(&scanned));
+        assert_eq!(read, (expected, expected), "{bits:04b}");
     }
 }

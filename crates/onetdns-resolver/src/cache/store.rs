@@ -8,7 +8,7 @@ use onetdns_proto::alias::answers_question;
 use onetdns_proto::labels::MAX_NAME_LEN;
 use onetdns_proto::walk::skip_name;
 use onetdns_proto::wire::HEADER_LEN;
-use onetdns_proto::{Edns, Message, RecordType, ResponseCode, Writer, EDE_OPTION};
+use onetdns_proto::{Message, RecordType, ResponseCode, Writer, EDE_OPTION};
 
 use super::capacity::{Capacity, ENTRY_ALLOWANCE};
 use super::entry::{Content, Entry, Kind};
@@ -272,10 +272,8 @@ impl NativeCache {
         }
         let rest = response.authorities.iter_mut();
         for record in rest.chain(&mut response.additionals) {
-            if record.rtype != RecordType::OPT {
-                record.ttl = within(record.ttl, rest_min, rest_max);
-                lifetime = lifetime.min(record.ttl);
-            }
+            record.ttl = within(record.ttl, rest_min, rest_max);
+            lifetime = lifetime.min(record.ttl);
         }
         signed_for?;
         if denied_for.is_some() && lifetime > 0 {
@@ -377,7 +375,7 @@ impl NativeCache {
 }
 
 fn is_of_one_class(request: &Message, response: &Message) -> bool {
-    let class = request.questions.first().map(|question| question.qclass);
+    let class = request.question.as_ref().map(|question| question.qclass);
     let mut records = [
         &response.answers,
         &response.authorities,
@@ -385,7 +383,7 @@ fn is_of_one_class(request: &Message, response: &Message) -> bool {
     ]
     .into_iter()
     .flatten();
-    records.all(|record| record.rtype == RecordType::OPT || Some(record.class) == class)
+    records.all(|record| Some(record.class) == class)
 }
 
 fn question_in<'k>(key: KeyRef<'k>) -> Option<&'k [u8]> {
@@ -410,7 +408,7 @@ fn draft<T>(
         asked[..question.len() - TYPE_AND_CLASS_LEN].make_ascii_lowercase();
         debug_assert_eq!(asked, question);
         let wire_len = wire.len();
-        for (code, data) in answer.opt().into_iter().flat_map(Edns::options_in) {
+        for (code, data) in answer.edns.iter().flat_map(|edns| edns.options.iter()) {
             if code == EDE_OPTION {
                 wire.extend_from_slice(&code.to_be_bytes());
                 wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -423,7 +421,7 @@ fn draft<T>(
 }
 
 fn parse(entry: &Entry, request: &Message, age: u32) -> Option<Message> {
-    let name = &request.questions.first()?.name;
+    let name = &request.question.as_ref()?.name;
     SCRATCH.with_borrow_mut(|out| {
         let id = request.header.id.to_be_bytes();
         entry.copy_to(id, name.as_uncompressed_wire(), age, out);

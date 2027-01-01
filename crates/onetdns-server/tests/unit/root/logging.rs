@@ -63,8 +63,8 @@ impl Resolver for ReloadWhileResolving {
     fn resolve(&self, request: &Message) -> Option<Message> {
         self.filter.store(self.next.clone());
         if request
-            .questions
-            .first()?
+            .question
+            .as_ref()?
             .name
             .to_ascii_lower()
             .starts_with("failed.")
@@ -289,7 +289,7 @@ fn a_cache_lookup_is_counted_once_whether_it_hits_or_not() {
 fn withholding_upstream() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
         let hidden = Name::from_str("hidden.test").unwrap();
-        let rdata = match request.questions[0].name.to_ascii_lower().as_str() {
+        let rdata = match request.asked().name.to_ascii_lower().as_str() {
             "alias.test" => RData::Cname(hidden),
             "private.test" => RData::A(Ipv4Addr::new(10, 0, 0, 1)),
             _ => RData::A(Ipv4Addr::new(7, 7, 7, 7)),
@@ -404,7 +404,7 @@ fn every_answer_kept_from_a_client_is_logged_with_what_kept_it() {
         let server = server_over(rules, forwarding_to(upstream)).with_recorder(Some(recorder));
         setup(&server);
         let mut request = q(name);
-        request.questions[0].qtype = qtype;
+        request.question.as_mut().unwrap().qtype = qtype;
         let raw = (name == "large.test.").then_some(&oversized[..]);
         let answer = server.handle(&request, &RequestCtx { raw, ..ctx() });
 

@@ -21,7 +21,7 @@ fn forged(query: &Message) -> Message {
     let mut answer = query.clone();
     answer.header.response = true;
     let address = RData::A(Ipv4Addr::new(192, 0, 2, 7));
-    let record = Record::new(query.questions[0].name.clone(), 60, address);
+    let record = Record::new(query.asked().name.clone(), 60, address);
     answer.answers.push(record);
     answer
 }

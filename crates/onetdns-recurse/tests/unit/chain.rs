@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_dnssec::sign::SignAlgorithm;
-use onetdns_proto::{Edns, Message, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
 
 use crate::testing::{
     a_answer, bare_step, base, dnskey_rec, ecdsa_key, name_key, nsec_rec, rrsig_rec,
@@ -313,7 +313,7 @@ fn spawn_signed_cohosted_zones(
     let anchor = root.ds.clone();
     let told_apex = AtomicBool::new(false);
     spawn_server(&zone_ip.to_string(), port, move |req| {
-        let q = &req.questions[0];
+        let q = req.asked();
         let mut m = base(req);
         match (q.name.to_ascii_lower().as_str(), q.qtype) {
             ("parent.test", _) => parent.answer(req),
@@ -475,7 +475,7 @@ fn spawn_three_level_signed_hierarchy(
     spawn_server(test_ip, port, move |req| test.answer(req));
     let asked = leaf_queries.clone();
     spawn_server(sub_ip, port, move |req| {
-        if req.questions[0].qtype == RecordType::A {
+        if req.asked().qtype == RecordType::A {
             asked.fetch_add(1, Ordering::SeqCst);
         }
         sub.answer(req)
@@ -612,7 +612,7 @@ fn spawn_signed_zone_holding_its_answer(
             let Ok(req) = Message::parse(&buf[..n]) else {
                 continue;
             };
-            match req.questions.first().map(|q| q.qtype) {
+            match req.question.as_ref().map(|q| q.qtype) {
                 Some(RecordType::DNSKEY) => {
                     keys_asked = true;
                     let _ = sock.send_to(&reply(&req), from);
@@ -663,7 +663,7 @@ fn a_signed_zone_is_asked_for_its_keys_alongside_the_query() {
 fn unfetchable_keys_are_reported_as_an_unreachable_authority() {
     const PORT: u16 = 5424;
     let root = spawn_server("127.0.0.93", PORT, |req| {
-        if req.questions.first().unwrap().qtype == RecordType::DNSKEY {
+        if req.asked().qtype == RecordType::DNSKEY {
             let mut m = base(req);
             m.header.id = req.header.id.wrapping_add(1);
             return m;
@@ -686,10 +686,7 @@ fn unfetchable_keys_are_reported_as_an_unreachable_authority() {
         .resolve(&Name::from_str("host.test").unwrap(), RecordType::A)
         .expect("SERVFAIL 응답이어야 합니다");
     assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
-    let (code, _) = Edns::from_record(resp.opt().expect("OPT"))
-        .expect("EDNS")
-        .ede()
-        .expect("EDE");
+    let (code, _) = resp.edns.unwrap().ede().unwrap();
     assert_eq!(code, ede_code::NO_REACHABLE_AUTHORITY);
     assert_eq!(
         BOGUS_ANSWERS.get(),

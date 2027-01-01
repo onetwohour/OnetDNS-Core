@@ -6,7 +6,7 @@ use onetdns_core::memory::{caches, Holder, Leftover};
 use onetdns_core::{is_globally_routable, BoundedMap, IpNet, Sharded};
 use onetdns_proto::{Message, Name, RecordType, ResponseCode};
 
-use crate::exchange::randomize_name_case;
+use crate::exchange::Case;
 use crate::infra::{InfraKey, InfraStat, INFRA_KEY_MAX};
 use crate::response::is_within;
 use crate::Recursor;
@@ -158,13 +158,12 @@ impl Recursor {
         self
     }
 
-    pub(crate) fn outgoing_case(&self, name: &Name) -> Name {
+    /// A forger must guess a random one too, besides the ID and the port.
+    pub(crate) fn outgoing_case(&self) -> Option<Case> {
         if self.caps_for_id {
-            randomize_name_case(name)
-        } else if self.lowercase_outgoing {
-            name.to_ascii_lower_name().into_owned()
+            Some(onetdns_core::ephemeral_random_array())
         } else {
-            name.clone()
+            self.lowercase_outgoing.then_some(Case::default())
         }
     }
 

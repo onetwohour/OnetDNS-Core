@@ -15,9 +15,9 @@ fn a_later_message_may_repeat_the_question_or_leave_it_out() {
     asked.header.response = true;
     asked.header.authoritative = true;
     let mut other = asked.clone();
-    other.questions[0].name = onetdns_proto::Name::from_str("other.test").unwrap();
+    other.question.as_mut().unwrap().name = onetdns_proto::Name::from_str("other.test").unwrap();
     let mut empty = asked.clone();
-    empty.questions.clear();
+    empty.question = None;
     let exchange = |messages: [&onetdns_proto::Message; 2]| {
         let prepared = PreparedXfrIo {
             query: request.query.clone(),

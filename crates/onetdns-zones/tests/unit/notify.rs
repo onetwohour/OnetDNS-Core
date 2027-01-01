@@ -48,7 +48,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     wrong.header.response = true;
     wrong.header.opcode = 4;
     wrong.header.authoritative = true;
-    wrong.questions = first.questions.clone();
+    wrong.question = first.question.clone();
     receiver
         .send_to(&wrong.try_encode().unwrap(), source)
         .unwrap();
@@ -61,7 +61,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     ack.header.response = true;
     ack.header.opcode = 4;
     ack.header.authoritative = true;
-    ack.questions = retry.questions;
+    ack.question = retry.question;
     receiver
         .send_to(&ack.try_encode().unwrap(), retry_source)
         .unwrap();
@@ -123,7 +123,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
     unsigned_ack.header.response = true;
     unsigned_ack.header.opcode = 4;
     unsigned_ack.header.authoritative = true;
-    unsigned_ack.questions = request.questions.clone();
+    unsigned_ack.question = request.question.clone();
     receiver
         .send_to(&unsigned_ack.try_encode().unwrap(), source)
         .unwrap();
@@ -204,7 +204,7 @@ fn a_signed_badtime_refusal_ends_the_notification() {
     refusal.header.response = true;
     refusal.header.opcode = 4;
     refusal.header.rcode = 9;
-    refusal.questions = notify.questions;
+    refusal.question = notify.question;
     tsig::sign_badtime_response(&mut refusal, &key, &request, target_now).unwrap();
     receiver
         .send_to(&refusal.try_encode().unwrap(), source)
@@ -594,7 +594,7 @@ fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
     let mut wire = [0u8; 2048];
     let (length, _) = receiver.recv_from(&mut wire).unwrap();
     let request = onetdns_proto::Message::parse(&wire[..length]).unwrap();
-    assert_eq!(request.questions[0].name.to_ascii_lower(), "notify-v6.test");
+    assert_eq!(request.asked().name.to_ascii_lower(), "notify-v6.test");
     stop_worker(&shutdown, worker);
 }
 
@@ -909,7 +909,7 @@ fn received(receiver: &std::net::UdpSocket, count: usize) -> Vec<String> {
         .map(|_| {
             let (length, _) = receiver.recv_from(&mut wire).unwrap();
             let message = onetdns_proto::Message::parse(&wire[..length]).unwrap();
-            message.questions[0].name.to_ascii_lower()
+            message.asked().name.to_ascii_lower()
         })
         .collect();
     zones.sort();

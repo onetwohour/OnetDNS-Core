@@ -61,7 +61,7 @@ impl Asked {
         response.header.id = self.query.header.id;
         response.header.response = true;
         response.header.rcode = rcode.0;
-        response.questions.clone_from(&self.query.questions);
+        response.question.clone_from(&self.query.question);
         response.answers = answers;
         let wire = response.try_encode().unwrap();
         let length = u16::try_from(wire.len()).unwrap().to_be_bytes();
@@ -90,7 +90,7 @@ fn a_forced_axfr_ignores_the_zone_held() {
         receiving.start(asked, Some(current.clone())).unwrap();
         let transfer = receiving.transfers.slots.last().unwrap().as_ref().unwrap();
         assert_eq!(
-            transfer.request.query.questions[0].qtype,
+            transfer.request.query.asked().qtype,
             onetdns_proto::RecordType(qtype)
         );
         assert_eq!(

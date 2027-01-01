@@ -28,7 +28,7 @@ impl Mock {
 impl Resolver for Mock {
     fn resolve(&self, req: &Message) -> Option<Message> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let q = req.questions.first().unwrap();
+        let q = req.asked();
         let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
         m.header.rcode = self.rcode;
 
@@ -58,7 +58,7 @@ impl EmptyMock {
 impl Resolver for EmptyMock {
     fn resolve(&self, req: &Message) -> Option<Message> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
         if self.with_soa {
             response.authorities.push(Record::new(

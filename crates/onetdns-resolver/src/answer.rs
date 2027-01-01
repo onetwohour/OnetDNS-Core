@@ -8,18 +8,8 @@ pub fn retarget(response: &mut Message, request: &Message) {
     response.header.opcode = request.header.opcode;
     response.header.recursion_desired = request.header.recursion_desired;
     response.header.checking_disabled = request.header.checking_disabled;
-    let same_questions = response.questions.len() == request.questions.len()
-        && response
-            .questions
-            .iter()
-            .zip(&request.questions)
-            .all(|(response, request)| {
-                response.name == request.name
-                    && response.qtype == request.qtype
-                    && response.qclass == request.qclass
-            });
-    if !same_questions {
-        response.questions.clone_from(&request.questions);
+    if response.question != request.question {
+        response.question.clone_from(&request.question);
     }
 }
 
@@ -34,7 +24,7 @@ fn is_denial_proof(record: &Record) -> bool {
 
 pub fn minimize(response: &mut Message) {
     response.authorities.retain(is_denial_proof);
-    response.additionals.retain(|r| r.rtype == RecordType::OPT);
+    response.additionals.clear();
 }
 
 pub(crate) fn rdata_ip(rd: &RData) -> Option<IpAddr> {
@@ -55,7 +45,7 @@ pub fn base_response(request: &Message) -> Message {
     m.header.response = true;
     m.header.opcode = request.header.opcode;
     m.header.recursion_desired = request.header.recursion_desired;
-    m.questions = request.questions.clone();
+    m.question = request.question.clone();
     m
 }
 
@@ -119,7 +109,7 @@ pub(crate) fn forwarded_answer(request: &Message, mut response: Message) -> Mess
 
 pub(crate) fn recursed_answer(request: &Message, mut response: Message) -> Message {
     response.header.id = request.header.id;
-    response.questions.clone_from(&request.questions);
+    response.question.clone_from(&request.question);
     normalize_response_ttls(&mut response);
     response
 }
@@ -158,7 +148,7 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
         return;
     }
     let keep = |record: &Record| !is_dnssec_only_type(record.rtype);
-    let asked = request.questions.first().map(|question| question.qtype);
+    let asked = request.question.as_ref().map(|question| question.qtype);
     response
         .answers
         .retain(|record| keep(record) || Some(record.rtype) == asked);
@@ -173,9 +163,7 @@ pub(crate) fn cap_message_ttls(message: &mut Message, cap: u32) {
         .chain(message.authorities.iter_mut())
         .chain(message.additionals.iter_mut())
     {
-        if record.rtype != RecordType::OPT {
-            record.ttl = record.ttl.min(cap);
-        }
+        record.ttl = record.ttl.min(cap);
     }
 }
 

@@ -12,14 +12,14 @@ fn protocol_error_responses_echo_the_request_opt() {
     let with_edns = |mut request: Message| {
         let mut edns = Edns::default();
         edns.udp_payload = 1232;
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
         request
     };
 
     let mut not_implemented = with_edns(q("opcode.example"));
     not_implemented.header.opcode = 2;
     let mut zero_questions = with_edns(q("qdcount.example"));
-    zero_questions.questions.clear();
+    zero_questions.question = None;
     let mut bad_update = with_edns(q("update.example"));
     bad_update.header.opcode = 5;
     let mut bad_notify = with_edns(q("notify.example"));
@@ -34,7 +34,7 @@ fn protocol_error_responses_echo_the_request_opt() {
         let response = server.handle(&request, &ctx()).expect("오류 응답");
         assert_eq!(response.header.rcode, rcode, "{label}");
         assert!(
-            response.opt().is_some(),
+            response.edns.is_some(),
             "{label}: 요청 OPT를 그대로 돌려줘야 합니다"
         );
     }
@@ -43,7 +43,7 @@ fn protocol_error_responses_echo_the_request_opt() {
     plain.header.opcode = 2;
     let response = server.handle(&plain, &ctx()).expect("EDNS 없는 오류 응답");
     assert!(
-        response.opt().is_none(),
+        response.edns.is_none(),
         "요청에 OPT가 없으면 응답에도 넣지 않습니다"
     );
 
@@ -59,13 +59,9 @@ fn protocol_error_responses_echo_the_request_opt() {
         onetdns_dnssec::tsig::UnsignedTsigError::BadKey,
     );
     assert!(
-        unsigned_error.opt().is_some(),
+        unsigned_error.edns.is_some(),
         "TSIG BADKEY 응답도 요청 OPT를 그대로 돌려줘야 합니다"
     );
-    let types: Vec<u16> = unsigned_error
-        .additionals
-        .iter()
-        .map(|record| record.rtype.0)
-        .collect();
-    assert_eq!(types, vec![41, 250], "OPT가 TSIG보다 앞이어야 합니다");
+    let sent = Message::parse(&unsigned_error.try_encode().unwrap()).unwrap();
+    assert_eq!(sent, unsigned_error);
 }

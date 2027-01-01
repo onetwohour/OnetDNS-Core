@@ -27,9 +27,9 @@ fn asking(server: &Arc<KeyServer>) -> Ask {
     let request = query("sealed.test");
     Ask {
         forwarder: Arc::new(sealing(server, &[])),
-        question: request.questions[0].clone(),
+        question: request.asked().clone(),
         flags: Wanted::of(&request).unwrap().flags,
-        query: UpstreamQuery::of(&request).unwrap(),
+        query: UpstreamQuery::of(&request, Vec::new()).unwrap(),
         slot: 0,
     }
 }

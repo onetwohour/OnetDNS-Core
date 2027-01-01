@@ -92,7 +92,7 @@ fn an_answer_is_taken_only_for_the_query_it_was_sealed_with() {
     landed(&keeper.clone().fetch(&trust, LIMIT)).unwrap();
     let sealed = sealed(&keeper, &trust).unwrap();
     let mut asked = Message::parse(&sealed.packet()[1..]).unwrap();
-    let question = asked.questions[0].clone();
+    let question = asked.asked().clone();
     let open = |key: u8, asked: &Message| {
         let answer = answer_for(asked, ANSWER).try_encode().unwrap();
         sealed.open(&question, &[&[key], &answer[..]].concat())

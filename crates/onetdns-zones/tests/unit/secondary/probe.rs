@@ -61,7 +61,7 @@ fn next_result(
 }
 
 fn asked(primary: &std::net::UdpSocket) -> String {
-    soa_query(primary).0.questions[0].name.to_ascii_lower()
+    soa_query(primary).0.asked().name.to_ascii_lower()
 }
 
 fn job(origin: &str, primary: std::net::SocketAddr, notified: bool) -> SecondaryRefreshJob {
@@ -179,7 +179,7 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
     );
     let (next, peer) = soa_query(&silent);
     assert_eq!(
-        next.questions[0].name.to_ascii_lower(),
+        next.asked().name.to_ascii_lower(),
         "next.test",
         "다시 보낸 질의가 비운 자리로 다음 영역을 같은 회차에 보내야 합니다"
     );
@@ -461,12 +461,12 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
         let (stripped, request_mac) =
             tsig::verify_wire(&wire[..length], &server_key, unix_now(), None).unwrap();
         let request = Message::parse(&stripped).unwrap();
-        let origin = request.questions[0].name.clone();
+        let origin = request.asked().name.clone();
         let mut response = Message::default();
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.authoritative = true;
-        response.questions = request.questions;
+        response.question = request.question;
         response.answers.push(Record {
             name: origin.clone(),
             rtype: RecordType::SOA,
@@ -503,7 +503,7 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
         let mut response = Message::default();
         response.header.id = request.header.id;
         response.header.response = true;
-        response.questions = request.questions;
+        response.question = request.question;
         socket
             .send_to(&response.try_encode().unwrap(), peer)
             .unwrap();
@@ -628,7 +628,7 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
         wrong.header.response = true;
         wrong.header.authoritative = true;
         let wrong_name = onetdns_proto::Name::from_str("wrong.secondary.test").unwrap();
-        wrong.questions.push(onetdns_proto::Question {
+        wrong.question = Some(onetdns_proto::Question {
             name: wrong_name.clone(),
             qtype: RecordType::SOA,
             qclass: DnsClass::IN,
@@ -636,12 +636,12 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
         wrong.answers.push(answer(wrong_name));
         socket.send_to(&wrong.try_encode().unwrap(), peer).unwrap();
 
-        let origin = request.questions[0].name.clone();
+        let origin = request.asked().name.clone();
         let mut correct = Message::default();
         correct.header.id = request.header.id;
         correct.header.response = true;
         correct.header.authoritative = true;
-        correct.questions = request.questions;
+        correct.question = request.question;
         correct.answers.push(answer(origin));
         socket
             .send_to(&correct.try_encode().unwrap(), peer)

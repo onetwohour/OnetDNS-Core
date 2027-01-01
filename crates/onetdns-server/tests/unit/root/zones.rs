@@ -198,7 +198,7 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     let mut signed = query("host.any.test");
     let mut edns = Edns::default();
     edns.dnssec_ok = true;
-    signed.additionals.push(edns.try_to_record().unwrap());
+    signed.edns = Some(edns);
     let conventional = server.handle(&signed, &ctx()).expect("응답");
     let mut types: Vec<_> = conventional.answers.iter().map(|r| r.rtype).collect();
     types.sort_unstable_by_key(|rtype| rtype.0);
@@ -222,14 +222,14 @@ fn axfr_large_zone_streams_multiple_envelopes() {
         assert_eq!(message.header.id, axfr.header.id);
         assert!(message.header.authoritative);
         assert_eq!(
-            message.questions.len(),
-            usize::from(index == 0),
+            message.question.is_some(),
+            index == 0,
             "질문은 첫 envelope에만 있습니다"
         );
-        if let Some(question) = message.questions.first() {
+        if let Some(question) = message.question.as_ref() {
             assert_eq!(
                 question.name.as_uncompressed_wire(),
-                axfr.questions[0].name.as_uncompressed_wire(),
+                axfr.asked().name.as_uncompressed_wire(),
                 "질문의 글자가 요청과 다릅니다"
             );
         }
@@ -400,7 +400,7 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
     request.header.id = 0x5453;
     request.header.opcode = 4;
     request.header.authoritative = true;
-    request.questions.push(onetdns_proto::Question {
+    request.question = Some(onetdns_proto::Question {
         name: origin,
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,
@@ -465,7 +465,7 @@ fn a_primary_of_several_catalogs_may_sign_with_any_of_their_keys() {
         let mut request = Message::default();
         request.header.opcode = 4;
         request.header.authoritative = true;
-        request.questions.push(onetdns_proto::Question {
+        request.question = Some(onetdns_proto::Question {
             name: Name::from_str("member.test").unwrap(),
             qtype: RecordType::SOA,
             qclass: DnsClass::IN,

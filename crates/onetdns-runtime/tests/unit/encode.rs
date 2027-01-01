@@ -1,30 +1,34 @@
-use onetdns_proto::{Edns, Name, Question, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::wire::HEADER_LEN;
+use onetdns_proto::{Edns, Name, RData, Record, RecordType, ResponseCode, EMPTY_OPT_LEN};
 
 use super::*;
 use crate::testing::response_to;
 
 #[test]
-fn truncated_response_never_exceeds_negotiated_udp_limit() {
-    let mut request = Message::default();
-    request.header.id = 7;
-    for index in 0..40 {
-        request.questions.push(Question {
-            name: Name::from_str(&format!(
-                "question-{index:02}-aaaaaaaaaaaaaaaa.unique-{index:02}-bbbbbbbbbbbbbbbb"
-            ))
-            .unwrap(),
-            qtype: RecordType::A,
-            qclass: onetdns_proto::DnsClass::IN,
-        });
+fn a_cut_answer_gives_up_its_opt_before_its_question() {
+    let name = Name::from_str("question.example").unwrap();
+    let request = Message::query(7, name, RecordType::A);
+    let mut response = response_to(&request);
+    let question = response.try_encode().unwrap().len();
+    response.edns = Some(Edns::default());
+    let large = RData::Unknown(16, vec![0; SERVER_UDP_MAX]);
+    response.answers.push(Record::new(Name::root(), 0, large));
+    let mut writer = Writer::new();
+    for (limit, holds) in [
+        (question + EMPTY_OPT_LEN, (true, true)),
+        (question + EMPTY_OPT_LEN - 1, (true, false)),
+        (question, (true, false)),
+        (question - 1, (false, false)),
+        (HEADER_LEN, (false, false)),
+    ] {
+        writer.limit_to(limit);
+        let wire = encode_for(Transport::Do53Udp, &request, &response, &mut writer);
+        assert!(wire.len() <= limit);
+        let cut = Message::parse(wire).unwrap();
+        assert!(cut.header.truncated && cut.answers.is_empty());
+        assert_eq!((cut.question.is_some(), cut.edns.is_some()), holds);
+        assert_eq!(writer.limit(), limit);
     }
-    let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-    let response = response_to(&request);
-    let wire = encode_for(Transport::Do53Udp, &request, &response, &mut writer);
-
-    assert!(wire.len() <= 512);
-    let parsed = Message::parse(wire).unwrap();
-    assert!(parsed.header.truncated);
-    assert!(parsed.questions.is_empty(), "과대 question section 제거");
 }
 
 #[test]
@@ -39,15 +43,11 @@ fn a_response_that_fits_goes_out_whole() {
 #[test]
 fn truncated_response_preserves_small_opt() {
     let mut request = Message::query(9, Name::from_str("large.example").unwrap(), RecordType::A);
-    request.additionals.push(
-        Edns {
-            udp_payload: 1232,
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
+    request.edns = Some(Edns {
+        udp_payload: 1232,
+        dnssec_ok: true,
+        ..Default::default()
+    });
     let mut response = response_to(&request);
     let large = RData::Unknown(16, vec![0; 2000]);
     response
@@ -59,7 +59,7 @@ fn truncated_response_preserves_small_opt() {
     assert!(writer.buf.len() <= 1232);
     let parsed = Message::parse(&writer.buf).unwrap();
     assert!(parsed.header.truncated);
-    assert!(parsed.opt().is_some(), "작은 OPT 협상 정보 유지");
+    assert!(parsed.edns.is_some(), "작은 OPT 협상 정보 유지");
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn a_datagram_carries_no_more_than_its_writer_takes() {
         udp_payload: 1232,
         ..Default::default()
     };
-    request.additionals.push(edns.try_to_record().unwrap());
+    request.edns = Some(edns);
     let mut response = response_to(&request);
     let large = RData::Unknown(16, vec![0; 900]);
     response.answers.push(Record::new(Name::root(), 0, large));
@@ -103,7 +103,7 @@ fn a_stream_takes_the_response_a_datagram_has_no_room_for() {
     let mut response = response_to(&request);
     for octet in 1..=64 {
         let address = RData::A([198, 51, 100, octet].into());
-        let name = request.questions[0].name.clone();
+        let name = request.asked().name.clone();
         response.answers.push(Record::new(name, 300, address));
     }
     let mut writer = Writer::new();

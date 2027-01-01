@@ -45,7 +45,7 @@ pub use upstream::{Endpoint, HttpServer, HttpVersion, Transport, Upstream};
 use std::cell::RefCell;
 use std::io::ErrorKind;
 
-use onetdns_proto::{Question, RecordType, Writer};
+use onetdns_proto::{Question, Writer};
 use onetdns_tls::TlsError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,15 +135,11 @@ impl From<ForwardError> for Lost {
 
 /// Whatever case the names are in: a server may fold what it echoes.
 pub fn answers(question: &Question, response: &Message, id: Option<u16>) -> bool {
-    let own = |echoed: &Question| {
-        echoed.qtype == question.qtype
-            && echoed.qclass == question.qclass
-            && echoed.name.eq_ignore_case(&question.name)
-    };
+    let own = |echoed: &Question| echoed.eq_ignore_case(question);
     response.header.response
         && response.header.opcode == 0
         && id.is_none_or(|id| response.header.id == id)
-        && matches!(&response.questions[..], [echoed] if own(echoed))
+        && response.question.as_ref().is_some_and(own)
 }
 
 pub(crate) fn validate_response(
@@ -151,8 +147,8 @@ pub(crate) fn validate_response(
     response: &Message,
     expected_id: Option<u16>,
 ) -> Result<(), ForwardError> {
-    match &request.questions[..] {
-        [question] if answers(question, response, expected_id) => Ok(()),
+    match &request.question {
+        Some(question) if answers(question, response, expected_id) => Ok(()),
         _ => Err(ForwardError::BadResponse),
     }
 }
@@ -164,7 +160,7 @@ pub(crate) fn age_answer(answer: &mut Message, age: u32) {
         .iter_mut()
         .chain(&mut answer.authorities)
         .chain(&mut answer.additionals);
-    for record in records.filter(|record| record.rtype != RecordType::OPT) {
+    for record in records {
         record.ttl = record.ttl.saturating_sub(age);
     }
 }

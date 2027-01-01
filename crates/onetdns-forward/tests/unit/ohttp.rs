@@ -203,9 +203,9 @@ mod client {
             let mut answer = Message::default();
             answer.header.id = request.header.id;
             answer.header.response = true;
-            answer.questions = request.questions.clone();
+            answer.question = request.question.clone();
             answer.answers.push(Record::new(
-                request.questions[0].name.clone(),
+                request.asked().name.clone(),
                 60,
                 RData::A(Ipv4Addr::new(192, 0, 2, 7)),
             ));

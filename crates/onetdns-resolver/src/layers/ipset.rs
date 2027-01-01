@@ -142,8 +142,8 @@ impl IpsetLayer {
             return;
         };
         if req
-            .questions
-            .first()
+            .question
+            .as_ref()
             .is_some_and(|q| self.domains.covers(q.name.as_uncompressed_wire()))
         {
             self.add_answers(resp);

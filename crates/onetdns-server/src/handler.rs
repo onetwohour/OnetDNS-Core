@@ -81,10 +81,10 @@ impl NativeServer {
         let client = under.filter.client(client);
         let finish = |reply: Option<Message>, kept: Option<Kept<'r>>| {
             let mut message = reply?;
-            let whole = postprocess(features, &mut message, request);
+            postprocess(features, &mut message, request);
             Some(Reply {
                 message,
-                kept: kept.filter(|_| whole),
+                kept,
                 signer: None,
             })
         };
@@ -244,7 +244,7 @@ impl NativeServer {
             Ok(edns) => edns,
             Err(badvers) => return refuse(badvers),
         };
-        if request.questions[0].qclass != DnsClass::IN {
+        if request.asked().qclass != DnsClass::IN {
             return refuse(edns_error_resp(
                 request,
                 ResponseCode::FormErr,
@@ -262,7 +262,7 @@ impl NativeServer {
             ));
         }
         if features.admission.limiters.check(&client) == RateDecision::Throttle {
-            let question = &request.questions[0];
+            let question = request.asked();
             let (name, qtype) = (Some(&question.name), Some(question.qtype));
             log.rec(&client, Action::Throttled, name, qtype);
             return refuse(edns_refusal(

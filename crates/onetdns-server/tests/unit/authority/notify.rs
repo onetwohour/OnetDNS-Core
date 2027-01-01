@@ -19,7 +19,7 @@ fn notify_from_catalog_primary_wakes_member_refresh() {
     let mut request = Message::default();
     request.header.opcode = 4;
     request.header.authoritative = true;
-    request.questions.push(onetdns_proto::Question {
+    request.question = Some(onetdns_proto::Question {
         name: Name::from_str("Member.TEST").unwrap(),
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,
@@ -65,7 +65,7 @@ fn notify_finds_the_zone_without_case_and_only_from_its_primary() {
         let mut request = Message::default();
         request.header.opcode = 4;
         request.header.authoritative = true;
-        request.questions.push(onetdns_proto::Question {
+        request.question = Some(onetdns_proto::Question {
             name: Name::from_str(zone).unwrap(),
             qtype: RecordType::SOA,
             qclass: DnsClass::IN,
@@ -103,7 +103,7 @@ fn notify_only_acknowledges_known_master_requests_and_wakes_refresh() {
     request.header.id = 0x4e4f;
     request.header.opcode = 4;
     request.header.authoritative = true;
-    request.questions.push(onetdns_proto::Question {
+    request.question = Some(onetdns_proto::Question {
         name: origin,
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,

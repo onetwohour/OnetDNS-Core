@@ -730,7 +730,7 @@ fn a_chain_from_another_anchor_is_bogus_unless_told_to_pass_it() {
             assert!(!answer.header.authentic_data, "{case}");
             let served = answer.answers.iter().any(|record| record.rdata == address);
             assert_eq!(served, passed && qtype == RecordType::A, "{case}");
-            let edns = answer.opt().and_then(Edns::from_record);
+            let edns = answer.edns.clone();
             let ede = edns.and_then(|edns| edns.ede().map(|(code, _)| code));
             let told = if passed {
                 (ResponseCode::NoError.0, None)
@@ -755,13 +755,13 @@ fn spawn_unsigned_delegation(
     let glue = zone_ip.parse().unwrap();
     let root = spawn_server(root_ip, port, move |req| {
         root_asked.fetch_add(1, Ordering::SeqCst);
-        match req.questions[0].qtype {
+        match req.asked().qtype {
             RecordType::DNSKEY => signed.answer(req),
             _ => referral(req, "insecure.test", "ns.insecure.test", glue),
         }
     });
     spawn_server(zone_ip, port, move |req| {
-        let q = &req.questions[0];
+        let q = req.asked();
         if q.qtype == RecordType::DNSKEY {
             keys_asked.fetch_add(1, Ordering::SeqCst);
         }
@@ -844,20 +844,25 @@ fn a_strict_recursor_refuses_an_unproven_unsigned_delegation() {
 /// RFC 9276 asks for EDE 27, which tells high iterations apart from a broken signature.
 fn excessive_nsec3_iterations_report_their_own_ede() {
     let plain = bogus_servfail(
-        &Asked::new(Name::from_str("bogus.example").unwrap(), RecordType::A).message(),
+        &Asked::new(
+            Name::from_str("bogus.example").unwrap(),
+            RecordType::A,
+            None,
+        )
+        .message(),
         ede_code::DNSSEC_BOGUS,
     );
     let excessive = bogus_servfail(
-        &Asked::new(Name::from_str("bogus.example").unwrap(), RecordType::A).message(),
+        &Asked::new(
+            Name::from_str("bogus.example").unwrap(),
+            RecordType::A,
+            None,
+        )
+        .message(),
         ede_code::UNSUPPORTED_NSEC3_ITERATIONS,
     );
 
-    let ede_of = |msg: &Message| {
-        Edns::from_record(msg.opt().expect("OPT"))
-            .expect("EDNS")
-            .ede()
-            .expect("EDE")
-    };
+    let ede_of = |msg: &Message| msg.edns.as_ref().unwrap().ede().unwrap();
     assert_eq!(ede_of(&plain).0, ede_code::DNSSEC_BOGUS);
     assert_eq!(ede_of(&excessive).0, ede_code::UNSUPPORTED_NSEC3_ITERATIONS);
     assert_ne!(
@@ -876,7 +881,12 @@ fn excessive_nsec3_iterations_report_their_own_ede() {
 fn bogus_servfail_increments_observability_counter() {
     let global_before = validation_bogus_total();
     let before = BOGUS_ANSWERS.get();
-    let template = Asked::new(Name::from_str("bogus.example").unwrap(), RecordType::A).message();
+    let template = Asked::new(
+        Name::from_str("bogus.example").unwrap(),
+        RecordType::A,
+        None,
+    )
+    .message();
     let concurrent = template.clone();
     let noise = std::thread::spawn(move || {
         for _ in 0..32 {

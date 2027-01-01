@@ -42,7 +42,7 @@ impl RespClass {
 
 /// An SOA from elsewhere proves nothing, or anyone could deny any name.
 fn has_negative_soa(resp: &Message) -> bool {
-    let Some(question) = resp.questions.first() else {
+    let Some(question) = resp.question.as_ref() else {
         return false;
     };
     let Some(terminal) = chain_end(resp, &resp.answers) else {

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use onetdns_proto::{ede_code, Edns, Message, Record, RecordType};
+use onetdns_proto::{ede_code, Edns, Message};
 
 use super::entry::Entry;
 
@@ -30,22 +30,15 @@ impl StaleRules {
 
     pub(super) fn mark(&self, answer: &mut Message) {
         answer.header.authentic_data = false;
-        answer
-            .additionals
-            .retain(|record| record.rtype != RecordType::OPT);
         let ttl = self.reply_ttl.max(1);
         let rest = answer.authorities.iter_mut().chain(&mut answer.additionals);
         for record in answer.answers.iter_mut().chain(rest) {
             record.ttl = ttl;
         }
-        answer.additionals.push(notice());
+        let mut edns = Edns::default();
+        edns.push_ede(ede_code::STALE_ANSWER, "stale answer");
+        answer.edns = Some(edns);
     }
-}
-
-fn notice() -> Record {
-    let mut edns = Edns::default();
-    edns.push_ede(ede_code::STALE_ANSWER, "stale answer");
-    edns.try_to_record().expect("one short option always fits")
 }
 
 #[cfg(test)]

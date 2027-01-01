@@ -50,8 +50,7 @@ fn hickory_response_parsed_by_us() {
     let ours = Message::parse(&bytes).expect("This DNS implementation must parse the message");
     assert_eq!(ours.header.id, 0xABCD);
     assert!(ours.header.response);
-    assert_eq!(ours.questions.len(), 1);
-    assert_eq!(ours.questions[0].name.to_ascii_lower(), "a.example.com");
+    assert_eq!(ours.asked().name.to_ascii_lower(), "a.example.com");
     assert_eq!(ours.answers.len(), 2);
 
     match &ours.answers[0].rdata {
@@ -75,11 +74,11 @@ fn our_roundtrip_mixed() {
             rcode: ResponseCode::NoError.0,
             ..Default::default()
         },
-        questions: vec![Question {
+        question: Some(Question {
             name: Name::from_str("mail.test.org").unwrap(),
             qtype: RecordType::MX,
             qclass: DnsClass::IN,
-        }],
+        }),
         ..Default::default()
     };
     msg.answers.push(Record::new(
@@ -122,11 +121,11 @@ fn caa_roundtrip() {
             rcode: ResponseCode::NoError.0,
             ..Default::default()
         },
-        questions: vec![Question {
+        question: Some(Question {
             name: Name::from_str("example.com").unwrap(),
             qtype: RecordType::CAA,
             qclass: DnsClass::IN,
-        }],
+        }),
         ..Default::default()
     };
     msg.answers.push(Record::new(
@@ -162,11 +161,10 @@ fn ede_roundtrip() {
     let mut msg = Message::query(1, Name::from_str("blocked.test").unwrap(), RecordType::A);
     let mut edns = Edns::default();
     edns.push_ede(ede_code::BLOCKED, "blocked by filter");
-    msg.additionals.push(edns.try_to_record().unwrap());
+    msg.edns = Some(edns);
     let bytes = msg.try_encode().unwrap();
     let back = Message::parse(&bytes).unwrap();
-    let opt = back.opt().expect("Has OPT");
-    let (code, text) = Edns::from_record(opt).unwrap().ede().expect("EDE option");
+    let (code, text) = back.edns.unwrap().ede().expect("EDE option");
     assert_eq!(code, 15);
     assert_eq!(text, "blocked by filter");
 
@@ -176,19 +174,17 @@ fn ede_roundtrip() {
 #[test]
 fn edns_opt_roundtrip() {
     let mut msg = Message::query(1, Name::from_str("x.com").unwrap(), RecordType::A);
-    let edns = Edns {
+    let mut edns = Edns {
         udp_payload: 1232,
-        extended_rcode: 0,
-        version: 0,
         dnssec_ok: true,
-        options: vec![(10, vec![1, 2, 3, 4])],
+        ..Edns::default()
     };
-    msg.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(10, &[1, 2, 3, 4]);
+    msg.edns = Some(edns);
     let bytes = msg.try_encode().unwrap();
     let back = Message::parse(&bytes).unwrap();
-    let opt = back.opt().expect("Has OPT");
-    let e = Edns::from_record(opt).unwrap();
+    let e = back.edns.unwrap();
     assert_eq!(e.udp_payload, 1232);
     assert!(e.dnssec_ok);
-    assert_eq!(e.options[0], (10, vec![1, 2, 3, 4]));
+    assert_eq!(e.options.get(10), Some(&[1, 2, 3, 4][..]));
 }

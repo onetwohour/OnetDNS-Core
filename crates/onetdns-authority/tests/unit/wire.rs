@@ -3,7 +3,7 @@ use onetdns_core::fuzz::Rng;
 use onetdns_core::test_alloc::allocations;
 use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
 use onetdns_proto::alias::{answers_question, MAX_ALIASES};
-use onetdns_proto::{Message, Name, Record};
+use onetdns_proto::{Edns, Message, Name, Record};
 
 use crate::parse::parse_zone;
 use crate::testing::{n, random_name, random_zone};
@@ -94,16 +94,18 @@ fn a_written_answer_says_what_the_structured_one_does() {
             }
             let written = written.unwrap();
             longest = longest.max(written.len());
-            let mut message = Message::parse(&written).unwrap();
+            let message = Message::parse(&written).unwrap();
             let mut expected = structured(&store, &name, qtype, signed);
             let answers = &expected.answers;
             if request.minimal && expected.rcode == 0 && answers_question(&message, answers) {
                 shortened += usize::from(!expected.additional.is_empty());
                 expected.additional.clear();
             }
-            assert_eq!(message.dnssec_ok(), signed);
-            let opt = message.additionals.pop_if(|r| r.rtype == RecordType::OPT);
-            assert_eq!(opt.is_some(), signed);
+            let edns = signed.then(|| Edns {
+                dnssec_ok: true,
+                ..Edns::default()
+            });
+            assert_eq!(message.edns, edns);
             let header = &message.header;
             assert_eq!(header.id, 0x1234);
             assert!(header.response && header.recursion_desired && header.checking_disabled);
@@ -134,8 +136,8 @@ fn a_question_comes_back_as_it_was_asked() {
         let key = name.canonical_key();
         let wire = written(&store, &asking(&name, &key, RecordType::A, false), 512).unwrap();
         let message = Message::parse(&wire).unwrap();
-        assert_eq!(message.questions[0].name, name);
-        assert_eq!(message.questions[0].qtype, RecordType::A);
+        assert_eq!(message.asked().name, name);
+        assert_eq!(message.asked().qtype, RecordType::A);
         assert_eq!(message.header.rcode, rcode);
         let owners = message.answers.iter().chain(&message.authorities);
         for owner in owners.map(|record| record.name.to_string()) {

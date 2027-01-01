@@ -11,6 +11,7 @@ use onetdns_core::test_sockets::{answer_for, udp_server};
 use onetdns_core::workers::{Closures, Pool as WorkerPool};
 use onetdns_core::{BlockResponse, RateDecision, RateLimiter, SnapshotCell};
 use onetdns_filter::BlockEngine;
+use onetdns_proto::wire::HEADER_LEN;
 use onetdns_proto::{DnsClass, Edns, Name, RData, Record, RecordType, ResponseCode};
 use onetdns_resolver::backend::Base;
 use onetdns_resolver::cache::testing::{address, keep, new_address, Upstream, OLD};
@@ -61,9 +62,9 @@ fn resolutions(server: &NativeServer) -> usize {
 fn with_options(mut request: Message, options: &[(u16, &[u8])]) -> Message {
     let mut edns = Edns::default();
     for (code, data) in options {
-        edns.options.push((*code, data.to_vec()));
+        edns.options.push(*code, data);
     }
-    request.additionals.push(edns.try_to_record().unwrap());
+    request.edns = Some(edns);
     request
 }
 
@@ -209,9 +210,12 @@ fn a_lane_leaves_only_a_transfer_over_a_stream() {
             ttl: 0,
             rdata: RData::Unknown(250, vec![1, 2, 3]),
         });
-        let opt = Edns::default().try_to_record().unwrap();
-        query.additionals.push(opt);
+        let last = Record::new(Name::root(), 0, RData::A([192, 0, 2, 1].into()));
+        query.additionals.push(last);
     });
+    let mut twice = q("twice.example").try_encode().unwrap();
+    twice.extend_from_within(HEADER_LEN..);
+    twice[4..6].copy_from_slice(&2u16.to_be_bytes());
     let mut broken = q("broken.example").try_encode().unwrap();
     broken.truncate(20);
     use ResponseCode as Rcode;
@@ -227,6 +231,7 @@ fn a_lane_leaves_only_a_transfer_over_a_stream() {
         ("모르는 opcode", unknown.try_encode(), Some(Rcode::NotImp)),
         ("앞선 TSIG", tsig_first.try_encode(), Some(Rcode::FormErr)),
         ("잘린 질의", Ok(broken), Some(Rcode::FormErr)),
+        ("질문 두 개", Ok(twice), Some(Rcode::FormErr)),
     ] {
         lane.out.sent.clear();
         let disposition = lane.submit_packet(&packet.unwrap(), &ctx());
@@ -246,9 +251,9 @@ fn a_lane_waits_only_for_what_another_host_must_answer() {
         dnssec_ok: true,
         ..Edns::default()
     };
-    signed_any.additionals.push(edns.try_to_record().unwrap());
-    let chaos = edited(|query| query.questions[0].qclass = DnsClass(3));
-    let twice = edited(|query| query.questions.push(query.questions[0].clone()));
+    signed_any.edns = Some(edns);
+    let chaos = edited(|query| query.question.as_mut().unwrap().qclass = DnsClass(3));
+    let unasked = edited(|query| query.question = None);
     for (what, request, taken) in [
         ("보통 이름", q("ordinary.example"), true),
         ("임대 이름", ask("Printer.lan", RecordType::AAAA), true),
@@ -256,7 +261,7 @@ fn a_lane_waits_only_for_what_another_host_must_answer() {
         ("DO 를 켠 ANY", signed_any, true),
         ("최소 ANY", ask("any.example", RecordType::ANY), false),
         ("CHAOS", chaos, false),
-        ("질문 두 개", twice, false),
+        ("질문 없음", unasked, false),
     ] {
         let submitted = lane.submit(&request) == LaneDisposition::Submitted;
         assert_eq!(submitted, taken, "{what}");
@@ -348,7 +353,7 @@ fn a_query_that_joins_a_resolution_gets_its_own_question_back() {
     let sent = &mut lane.out.sent;
     sent.sort_by_key(|answer| answer.header.id);
     for (answer, (id, name)) in sent.iter().zip(asked) {
-        let question = answer.questions[0].name.to_string();
+        let question = answer.asked().name.to_string();
         assert_eq!((answer.header.id, question.as_str()), (id, name));
         assert_eq!(addresses(answer).len(), 1);
     }
@@ -383,7 +388,7 @@ fn a_query_costs_one_token_whichever_path_answers_it() {
     let spent = || limiter.0.load(Ordering::Relaxed);
 
     let mut transfer = q("ok.example");
-    transfer.questions[0].qtype = RecordType(252);
+    transfer.question.as_mut().unwrap().qtype = RecordType(252);
     let tcp = RequestCtx {
         transport: Transport::Do53Tcp,
         ..ctx()
@@ -544,19 +549,11 @@ fn lane_answer(server: &NativeServer, request: &Message) -> Message {
 fn shown(server: &NativeServer, mut answer: Message) -> String {
     let features = server.features.load();
     let keeper = features.cookies.keeper.as_ref().unwrap();
-    let mut opts = answer.additionals.iter_mut();
-    let opt = opts
-        .find(|record| record.rtype == RecordType::OPT)
-        .expect("응답에 OPT 가 없습니다");
-    let mut edns = Edns::from_record(opt).unwrap();
-    let mut options = edns.options.iter_mut();
-    let (_, cookie) = options
-        .find(|(code, _)| *code == OPT_COOKIE)
-        .expect("응답에 COOKIE 가 없습니다");
+    let options = &mut answer.edns.as_mut().unwrap().options;
+    let cookie = options.get(OPT_COOKIE).unwrap();
     let check = keeper.parse_and_validate(cookie, ctx().src.ip()).unwrap();
     assert!(check.valid, "응답에 실은 서버 쿠키가 맞지 않습니다");
-    cookie.truncate(8);
-    *opt = edns.try_to_record().unwrap();
+    options.set(OPT_COOKIE, &check.client);
     format!("{answer:#?}")
 }
 
@@ -590,7 +587,7 @@ fn a_lane_answers_what_a_blocking_caller_gets() {
                 assert_eq!(lane.answers.len(), 3, "2홉 추적의 답 누적이 어긋났다");
             }
             if parity == Parity::Forward && matches!(name, "servfail." | "refused.") {
-                let reason = lane.opt().and_then(Edns::from_record).unwrap().ede();
+                let reason = lane.edns.clone().unwrap().ede();
                 assert_eq!(
                     reason,
                     Some((22, "reason".to_string())),
@@ -629,8 +626,8 @@ fn a_lane_rewrites_names_like_a_blocking_caller() {
             });
             server
         });
-        request.questions[0].name = Name::from_str(name).unwrap();
-        request.questions[0].qtype = [RecordType::A, RecordType::AAAA][at / 3];
+        request.question.as_mut().unwrap().name = Name::from_str(name).unwrap();
+        request.question.as_mut().unwrap().qtype = [RecordType::A, RecordType::AAAA][at / 3];
         let request = with_options(request.clone(), &[(OPT_COOKIE, &[1; 8])]);
         let poller = Poller::new().unwrap();
         let mut lane = TestLane::new(&servers[0], &poller);
@@ -984,7 +981,7 @@ fn a_replaced_chain_answers_its_queries_and_goes() {
     let mut secured = q("old.");
     let mut edns = Edns::default();
     edns.dnssec_ok = true;
-    secured.additionals.push(edns.try_to_record().unwrap());
+    secured.edns = Some(edns);
     for request in [q("old."), secured] {
         assert_eq!(lane.submit(&request), LaneDisposition::Submitted);
     }
@@ -998,7 +995,7 @@ fn a_replaced_chain_answers_its_queries_and_goes() {
         .out
         .sent
         .iter()
-        .map(|answer| answer.questions[0].name.to_ascii_lower())
+        .map(|answer| answer.asked().name.to_ascii_lower())
         .collect();
     answered.sort();
     assert_eq!(answered, ["new", "old", "old"]);
@@ -1055,7 +1052,7 @@ fn a_panic_ends_its_query_alone() {
         .out
         .sent
         .iter()
-        .map(|answer| answer.questions[0].name.to_ascii_lower())
+        .map(|answer| answer.asked().name.to_ascii_lower())
         .collect();
     answered.sort();
     assert_eq!(answered, ["okfirst", "okthird"]);
@@ -1077,7 +1074,7 @@ fn a_panic_while_an_answer_is_written_sends_none_of_it() {
 fn wide_authority() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
         let address = |last| RData::A(Ipv4Addr::new(192, 0, 2, last));
-        let name = &request.questions[0].name;
+        let name = &request.asked().name;
         let more = if name.to_ascii_lower() == "wide" {
             40
         } else {
@@ -1158,7 +1155,7 @@ fn clients_of_every_udp_size_share_one_answer() {
             udp_payload: size,
             ..Edns::default()
         };
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
         request
     };
     let check = |answer: Message, size| {
@@ -1191,7 +1188,7 @@ fn clients_of_every_udp_size_share_one_answer() {
 fn spawn_cloaking_authority() -> SocketAddr {
     let tracker = Name::from_str("tracker.evil.example").unwrap();
     udp_server(([127, 0, 0, 1], 0), move |request| {
-        let rdata = if request.questions[0].name.eq_ignore_case(&tracker) {
+        let rdata = if request.asked().name.eq_ignore_case(&tracker) {
             RData::A(Ipv4Addr::new(203, 0, 113, 9))
         } else {
             RData::Cname(tracker.clone())
@@ -1226,7 +1223,7 @@ fn a_lane_blocks_an_answer_whose_alias_is_blocked() {
             "클로킹 CNAME 대상이 차단이면 답이 아니라 차단 응답이 나가야 한다"
         );
         assert!(
-            answer.opt().is_some() && answer.header.recursion_available,
+            answer.edns.is_some() && answer.header.recursion_available,
             "차단 응답이 다른 응답처럼 OPT와 RA를 갖추지 않았습니다"
         );
     }

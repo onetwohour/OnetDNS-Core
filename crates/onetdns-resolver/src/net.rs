@@ -43,7 +43,7 @@ pub struct Cx<'a, 'p> {
 impl Cx<'_, '_> {
     pub(crate) async fn resolve(&self, base: &Base, request: &Message) -> ResolveOutcome {
         let failed = ResolveOutcome::Failure;
-        if request.questions.is_empty() {
+        if request.question.is_none() {
             return failed(ResolveFailure::Permanent(None));
         }
         if !self.net.admit(Some(base)) {
@@ -289,7 +289,7 @@ impl<'p> State<'p> {
             self.recursing.len() - 1
         });
         let running = &mut self.recursing[at];
-        let question = &request.questions[0];
+        let question = request.asked();
         let recursor = &recursion.recursor;
         let validate = recursor.validates(request.header.checking_disabled);
         let submitted = self.waits.outlive(|| {

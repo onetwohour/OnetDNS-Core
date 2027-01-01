@@ -86,7 +86,7 @@ impl LocalAddressLayer {
     }
 
     pub(crate) fn answer(&self, req: &Message) -> Option<ResolveOutcome> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let (answers, ttl) = self.addresses.local_answer(&q.name, q.qtype)?;
         let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, answers);
         if response.answers.is_empty() {

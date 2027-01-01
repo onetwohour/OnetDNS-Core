@@ -6,7 +6,10 @@ use std::sync::Arc;
 use onetdns_core::poll::Poller;
 use onetdns_core::Transport;
 use onetdns_dnssec::tsig;
-use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{
+    DnsClass, Edns, EdnsOptions, Message, Name, RData, Record, RecordType, ResponseCode,
+    EDE_OPTION, EDNS_CLIENT_MAC,
+};
 use onetdns_resolver::answer::base_response;
 use onetdns_resolver::chain::Chains;
 use onetdns_resolver::testing::{q, Resolver};
@@ -20,6 +23,7 @@ use crate::CookiePolicy;
 
 #[test]
 fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
+    const SUBNET: [u8; 7] = [0, 1, 24, 0, 192, 0, 2];
     fn request(client: u8) -> Message {
         let mut request = q("edns-hop.example");
         let mut edns = Edns {
@@ -27,18 +31,14 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
             dnssec_ok: true,
             ..Default::default()
         };
-        edns.options.push((OPT_COOKIE, vec![client; 8]));
-        edns.options.push((OPT_NSID, Vec::new()));
-        edns.options.push((
-            onetdns_proto::EDNS_CLIENT_MAC,
-            vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, client],
-        ));
-        edns.options
-            .push((onetdns_proto::EDNS_TCP_KEEPALIVE, vec![0, 10]));
-        edns.options
-            .push((onetdns_proto::EDNS_PADDING, vec![0; 32]));
-        edns.options.push((8, vec![0, 1, 24, 0, 192, 0, 2]));
-        request.additionals.push(edns.try_to_record().unwrap());
+        edns.options.push(OPT_COOKIE, &[client; 8]);
+        edns.options.push(OPT_NSID, &[]);
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, client];
+        edns.options.push(EDNS_CLIENT_MAC, &mac);
+        edns.options.push(EDNS_TCP_KEEPALIVE, &[0, 10]);
+        edns.options.push(EDNS_PADDING, &[0; 32]);
+        edns.options.push(EDNS_CLIENT_SUBNET, &SUBNET);
+        request.edns = Some(edns);
         request.additionals.push(Record {
             name: Name::from_str("client-key").unwrap(),
             rtype: RecordType(250),
@@ -58,26 +58,23 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
         second.try_encode().unwrap(),
         "client cookies and relayed MAC addresses must not split cache keys"
     );
-    let edns = first.opt().and_then(Edns::from_record).unwrap();
+    let edns = first.edns.clone().unwrap();
     assert!(edns.dnssec_ok, "DO is resolver-semantic");
     assert_eq!(edns.udp_payload, 1232);
-    assert_eq!(edns.options, vec![(8, vec![0, 1, 24, 0, 192, 0, 2])]);
-    assert!(first
-        .additionals
-        .iter()
-        .all(|record| record.rtype != RecordType(250)));
+    let kept: Vec<_> = edns.options.iter().collect();
+    assert_eq!(kept, [(EDNS_CLIENT_SUBNET, &SUBNET[..])]);
+    assert!(first.additionals.is_empty());
     let again = for_resolver(&first, &name);
     assert!(matches!(again, Cow::Borrowed(_)), "{again:?}");
 
     let mut signed = request(1);
-    signed.additionals.remove(0);
-    assert!(for_resolver(&signed, &name).additionals.is_empty());
+    signed.edns = None;
+    let unsigned = for_resolver(&signed, &name);
+    assert!(unsigned.additionals.is_empty() && unsigned.edns.is_none());
 }
 
 fn read_cookie(response: &Message) -> Option<Vec<u8>> {
-    Edns::options_in(response.opt()?)
-        .find(|(code, _)| *code == OPT_COOKIE)
-        .map(|(_, cookie)| cookie.to_vec())
+    response.option(OPT_COOKIE).map(<[u8]>::to_vec)
 }
 
 #[test]
@@ -103,10 +100,8 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
     let client_cookie = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let mut cookie_request = q("cookie-wire.example");
     let mut edns = Edns::default();
-    edns.options.push((OPT_COOKIE, client_cookie.to_vec()));
-    cookie_request
-        .additionals
-        .push(edns.try_to_record().unwrap());
+    edns.options.push(OPT_COOKIE, &client_cookie);
+    cookie_request.edns = Some(edns);
     output.clear();
     assert_eq!(
         server.handle_wire(
@@ -131,18 +126,16 @@ fn lenient_cookie_keeps_plain_wire_and_handles_cookie_requests_structurally() {
         .handle(&plain, &ctx())
         .expect("strict 쿠키 없는 질의 응답");
     assert!(
-        strict.header.truncated && strict.opt().is_none(),
+        strict.header.truncated && strict.edns.is_none(),
         "OPT 없는 질의에는 OPT 없이 TC 로 답해 TCP 로 보냅니다"
     );
     let mut edns_only = q("cookie-wire.example");
-    edns_only
-        .additionals
-        .push(Edns::default().try_to_record().unwrap());
+    edns_only.edns = Some(Edns::default());
     let strict = server
         .handle(&edns_only, &ctx())
         .expect("strict 쿠키 없는 EDNS 질의 응답");
     assert!(
-        strict.header.truncated && strict.opt().is_some(),
+        strict.header.truncated && strict.edns.is_some(),
         "쿠키 없는 EDNS 질의에도 TC 로 답하되 OPT 는 싣습니다"
     );
     let strict = server
@@ -172,8 +165,8 @@ fn malformed_cookie_is_formerr_that_still_carries_opt() {
         let mut request = q("bad-cookie.example");
         let mut edns = Edns::default();
         edns.udp_payload = 1232;
-        edns.options.push((OPT_COOKIE, vec![0x5a; length]));
-        request.additionals.push(edns.try_to_record().unwrap());
+        edns.options.push(OPT_COOKIE, &vec![0x5a; length]);
+        request.edns = Some(edns);
 
         let response = server
             .handle(&request, &ctx())
@@ -184,7 +177,7 @@ fn malformed_cookie_is_formerr_that_still_carries_opt() {
             "COOKIE 길이 {length}"
         );
         assert!(
-            response.opt().is_some(),
+            response.edns.is_some(),
             "COOKIE 길이 {length}: 요청 OPT를 그대로 돌려줘야 합니다"
         );
         assert!(
@@ -196,8 +189,8 @@ fn malformed_cookie_is_formerr_that_still_carries_opt() {
     let mut valid = q("bad-cookie.example");
     let mut edns = Edns::default();
     edns.udp_payload = 1232;
-    edns.options.push((OPT_COOKIE, vec![0x5a; 8]));
-    valid.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(OPT_COOKIE, &[0x5a; 8]);
+    valid.edns = Some(edns);
     let response = server.handle(&valid, &ctx()).expect("정상 COOKIE 응답");
     assert_ne!(
         response.header.rcode,
@@ -212,13 +205,12 @@ fn only_a_tcp_or_dot_client_learns_how_long_an_idle_connection_stays() {
         tcp_keepalive_100ms: Some(300),
         ..NativeFeatures::default()
     };
-    let told = |transport, options: &[(u16, Vec<u8>)]| {
+    let told = |transport, asks: bool| {
         let mut request = q("keepalive.example");
-        let edns = Edns {
-            options: options.to_vec(),
-            ..Edns::default()
-        };
-        request.additionals.push(edns.try_to_record().unwrap());
+        let edns = request.edns.get_or_insert_default();
+        if asks {
+            edns.options.push(EDNS_TCP_KEEPALIVE, &[]);
+        }
         let client = ClientInfo {
             source_ip: ctx().src.ip(),
             client_id: None,
@@ -228,14 +220,14 @@ fn only_a_tcp_or_dot_client_learns_how_long_an_idle_connection_stays() {
         let edns = answer_edns(&features, &request, &client).unwrap().unwrap();
         edns.options
     };
-    let asking = [(onetdns_proto::EDNS_TCP_KEEPALIVE, Vec::new())];
-    let timeout = vec![(
-        onetdns_proto::EDNS_TCP_KEEPALIVE,
-        300u16.to_be_bytes().to_vec(),
-    )];
+    let mut timeout = EdnsOptions::default();
+    timeout.push(EDNS_TCP_KEEPALIVE, &300u16.to_be_bytes());
     for transport in [Transport::Do53Tcp, Transport::DoT] {
-        assert_eq!(told(transport, &asking), timeout, "{transport:?}");
-        assert!(told(transport, &[]).is_empty(), "{transport:?}: 묻지 않음");
+        assert_eq!(told(transport, true), timeout, "{transport:?}");
+        assert!(
+            told(transport, false).is_empty(),
+            "{transport:?}: 묻지 않음"
+        );
     }
     for transport in [
         Transport::Do53Udp,
@@ -244,25 +236,33 @@ fn only_a_tcp_or_dot_client_learns_how_long_an_idle_connection_stays() {
         Transport::DoQ,
         Transport::DnsCrypt,
     ] {
-        assert!(told(transport, &asking).is_empty(), "{transport:?}");
+        assert!(told(transport, true).is_empty(), "{transport:?}");
     }
 }
 
 #[test]
-fn an_answer_that_became_servfail_goes_out_empty() {
+fn a_padded_answer_grows_only_as_far_as_the_message_may() {
     let server = server_over("", fixed_answer_cache());
-    update_features(&server, |features| features.padding_block = 1 << 17);
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
-    let mut edns = Edns::default();
-    edns.options.push((onetdns_proto::EDNS_PADDING, Vec::new()));
     let mut request = q("padded.example");
-    request.additionals.push(edns.try_to_record().unwrap());
-    lane.submit(&request);
-    lane.finish();
-    let sent = lane.out.sent.remove(0);
-    assert_eq!(sent.header.rcode, ResponseCode::ServFail.0);
-    assert!(sent.answers.is_empty(), "캐시에 담긴 답을 냈습니다");
+    let edns = request.edns.get_or_insert_default();
+    edns.options.push(EDNS_PADDING, &[]);
+    let longest = usize::from(edns.udp_payload);
+    let packet = request.try_encode().unwrap();
+    for (block, len) in [
+        (128, 128),
+        (1000, 1000),
+        (1233, longest),
+        (u16::MAX, longest),
+    ] {
+        update_features(&server, |features| features.padding_block = block);
+        lane.submit_packet(&packet, &ctx());
+        lane.finish();
+        let sent = lane.out.sent.pop().unwrap();
+        assert_eq!(sent.answers.len(), 1, "{block}");
+        assert_eq!(sent.try_encode().unwrap().len(), len, "{block}");
+    }
 }
 
 #[test]
@@ -302,53 +302,50 @@ fn a_tsig_of_the_upstream_reaches_no_client() {
 
 #[test]
 fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
-    use onetdns_proto::EDE_OPTION;
-
-    let upstream = |options: Vec<(u16, Vec<u8>)>| {
+    let options = |options: &[(u16, &[u8])]| {
+        let mut held = EdnsOptions::default();
+        for (code, data) in options {
+            assert!(held.push(*code, data));
+        }
+        held
+    };
+    let upstream = |sent: &[(u16, &[u8])]| {
         let mut answer = Message::default();
-        let edns = Edns {
+        answer.edns = Some(Edns {
             udp_payload: 4096,
             dnssec_ok: true,
-            options,
+            options: options(sent),
             ..Edns::default()
-        };
-        answer.additionals.push(edns.try_to_record().unwrap());
+        });
         answer
     };
-    let reason = (EDE_OPTION, vec![0, 22, b'r']);
-    let cookie = (OPT_COOKIE, vec![7; 24]);
-    let answer = finalize_answer(upstream(vec![reason.clone()]), None);
+    let reason = (EDE_OPTION, &[0, 22, b'r'][..]);
+    let cookie = (OPT_COOKIE, &[7; 24][..]);
+    let nsid = (OPT_NSID, &[1][..]);
+    let answer = finalize_answer(upstream(&[reason]), None);
     assert!(
-        answer.opt().is_none(),
+        answer.edns.is_none(),
         "OPT 없는 질의에 업스트림 OPT를 담아 보냈습니다"
     );
 
     let ours = Edns {
-        udp_payload: 1232,
-        options: vec![(OPT_NSID, vec![1])],
+        options: options(&[nsid]),
         ..Edns::default()
     };
-    let sent = |options| {
-        let answer = finalize_answer(upstream(options), Some(ours.clone()));
-        let edns = answer.opt().and_then(Edns::from_record).unwrap();
-        assert_eq!((edns.udp_payload, edns.dnssec_ok), (1232, false));
-        edns.options
+    let sent = |sent: &[(u16, &[u8])], left: &[(u16, &[u8])]| {
+        let answer = finalize_answer(upstream(sent), Some(ours.clone()));
+        let expected = Edns {
+            options: options(left),
+            ..Edns::default()
+        };
+        assert_eq!(answer.edns, Some(expected));
     };
-    assert_eq!(
-        sent(vec![cookie, reason.clone()]),
-        [ours.options[0].clone(), reason.clone()]
-    );
-    let long = |spare: usize| (EDE_OPTION, vec![0; usize::from(u16::MAX) - 5 - 4 - spare]);
-    assert_eq!(sent(vec![long(0)]).len(), 2);
-    assert_eq!(
-        sent(vec![long(7), reason.clone()]),
-        [ours.options[0].clone(), long(7), reason.clone()]
-    );
-    assert_eq!(
-        sent(vec![long(6), reason]),
-        [ours.options[0].clone(), long(6)],
-        "OPT 에 들어가지 않는 사유가 답을 SERVFAIL 로 만듭니다"
-    );
+    sent(&[cookie, reason], &[nsid, reason]);
+    let zeros = vec![0; usize::from(u16::MAX) - (4 + 1) - 4];
+    let long = |spare| (EDE_OPTION, &zeros[spare..]);
+    sent(&[long(0)], &[nsid, long(0)]);
+    sent(&[long(7), reason], &[nsid, long(7), reason]);
+    sent(&[long(6), reason], &[nsid, long(6)]);
 }
 
 fn minimal_responses() -> NativeFeatures {
@@ -379,17 +376,17 @@ fn postprocess_minimal_responses_and_padding() {
         60,
         RData::A(Ipv4Addr::new(9, 9, 9, 9)),
     ));
-    msg.additionals
-        .push(Edns::default().try_to_record().unwrap());
+    msg.additionals.clone_from(&msg.authorities);
+    msg.edns = Some(Edns::default());
 
     let mut req = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
     let mut e = Edns::default();
-    e.options.push((onetdns_proto::EDNS_PADDING, vec![]));
-    req.additionals.push(e.try_to_record().unwrap());
+    e.options.push(EDNS_PADDING, &[]);
+    req.edns = Some(e);
 
     postprocess(&f, &mut msg, &req);
     assert!(
-        msg.authorities.is_empty(),
+        msg.authorities.is_empty() && msg.additionals.is_empty(),
         "minimal-responses가 권한 섹션 제거"
     );
     assert_eq!(
@@ -400,8 +397,7 @@ fn postprocess_minimal_responses_and_padding() {
 
     let mut msg2 = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
     msg2.header.response = true;
-    msg2.additionals
-        .push(Edns::default().try_to_record().unwrap());
+    msg2.edns = Some(Edns::default());
     let plain = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
     f.chains = Arc::default();
     let before = msg2.try_encode().unwrap().len();

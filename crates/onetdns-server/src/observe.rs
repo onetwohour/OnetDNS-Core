@@ -29,10 +29,9 @@ pub(crate) fn query_flags(request: &Message) -> u16 {
     if request.header.checking_disabled {
         flags |= flag::CD;
     }
-    if let Some(opt) = request.opt() {
+    if let Some(edns) = &request.edns {
         flags |= flag::EDNS;
-        // DO is the top bit of the low half of the OPT TTL.
-        if opt.ttl & 0x8000 != 0 {
+        if edns.dnssec_ok {
             flags |= flag::DO;
         }
     }
@@ -177,7 +176,7 @@ impl<'a> QueryLog<'a> {
         if !self.is_on() {
             return;
         }
-        let question = &request.questions[0];
+        let question = request.asked();
         let action = resolved_action(ResponseCode(resp.header.rcode));
         let (log, _) = client.log_stat();
         let mut flags = query_flags(request) | response_flags(resp);

@@ -131,7 +131,7 @@ fn every_opcode_costs_a_token() {
         let poller = Poller::new().unwrap();
         let mut lane = TestLane::new(&srv, &poller);
         let mut request = opcode(code);
-        request.questions[0].qtype = RecordType::SOA;
+        request.question.as_mut().unwrap().qtype = RecordType::SOA;
         for expected in [granted, Some(ResponseCode::ServFail)] {
             assert_eq!(lane.submit(&request), LaneDisposition::Respond);
             let answered = lane.out.sent.pop().map(|answer| answer.header.rcode);
@@ -169,7 +169,7 @@ fn a_signed_answer_is_cut_to_leave_room_for_its_signature() {
     use onetdns_dnssec::tsig;
 
     let wide = |request: &Message| {
-        let name = &request.questions[0].name;
+        let name = &request.asked().name;
         let records: u8 = name.to_string().split('.').next().unwrap().parse().unwrap();
         let address = |last| RData::A(Ipv4Addr::new(192, 0, 2, last));
         let record = |last| Record::new(name.clone(), 60, address(last));
@@ -200,7 +200,7 @@ fn a_signed_answer_is_cut_to_leave_room_for_its_signature() {
             "레코드 {records}개의 답이 {bytes}바이트입니다"
         );
         if answer.header.truncated {
-            assert!(answer.answers.is_empty() && answer.questions.len() == 1);
+            assert!(answer.answers.is_empty() && answer.question.is_some());
         } else {
             assert_eq!(answer.answers.len(), usize::from(records));
             whole = bytes;

@@ -114,7 +114,7 @@ fn a_named_target_is_looked_up_where_queries_are_resolved() {
         let asked = asked.clone();
         move |request: &Message| {
             asked.fetch_add(1, Ordering::Relaxed);
-            let question = &request.questions[0];
+            let question = request.asked();
             let name = question.name.to_ascii_lower();
             match (name.trim_end_matches('.'), question.qtype) {
                 ("both.example", RecordType::A) => {

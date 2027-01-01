@@ -102,8 +102,7 @@ fn a_throttled_answer_over_the_writer_limit_goes_the_structured_way() {
     let server = counted_server("", &Arc::default());
     server.set_limiters(vec![Arc::new(AlwaysThrottle)]);
     let mut query = q("ok.example");
-    let edns = onetdns_proto::Edns::default().try_to_record();
-    query.additionals.push(edns.unwrap());
+    query.edns = Some(onetdns_proto::Edns::default());
     let query = query.try_encode().unwrap();
     let (_, whole) = local_within(&server, &query, 1232);
     let full = whole.buf.len();

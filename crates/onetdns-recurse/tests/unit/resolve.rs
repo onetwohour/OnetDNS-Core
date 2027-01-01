@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_dnssec::sign::SignAlgorithm;
-use onetdns_proto::{Edns, RData, ResponseCode};
+use onetdns_proto::{RData, ResponseCode};
 
 use crate::testing::{
     a_answer, base, referral, spawn_server, spawn_signed_test_zone, SignedZones, AMPLE,
@@ -48,7 +48,7 @@ fn a_question_asked_again_goes_on_from_the_delegations_found() {
 fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
     const PORT: u16 = 5404;
     fn for_client(req: &Message, mut answer: Message) -> Message {
-        let edns = req.opt().and_then(Edns::from_record);
+        let edns = req.edns.clone();
         if !edns.is_some_and(|edns| edns.dnssec_ok) {
             for section in [&mut answer.answers, &mut answer.authorities] {
                 section
@@ -162,10 +162,7 @@ fn an_answer_carries_only_the_records_asked_for() {
     let answer = answer(&rec, "example", RecordType::A);
     assert_eq!(owners_of(&answer.answers, RecordType::A), ["example"]);
     assert!(answer.authorities.is_empty(), "{answer:?}");
-    assert!(answer
-        .additionals
-        .iter()
-        .all(|record| record.rtype == RecordType::OPT));
+    assert!(answer.additionals.is_empty(), "{answer:?}");
     assert!(!answer.header.authoritative && !answer.header.authentic_data);
 }
 
@@ -219,7 +216,7 @@ fn a_cname_to_a_missing_name_keeps_the_chain() {
         let name = |text: &str| Name::from_str(text).unwrap();
         let mut m = base(req);
         m.header.authoritative = true;
-        match req.questions[0].name.to_ascii_lower().as_str() {
+        match req.asked().name.to_ascii_lower().as_str() {
             "alias.test" => m.answers.push(Record::new(
                 name("alias.test"),
                 300,
@@ -288,7 +285,7 @@ fn a_cname_question_under_a_dname_stops_at_the_dname() {
         let name = |text: &str| Name::from_str(text).unwrap();
         let mut m = base(req);
         m.header.authoritative = true;
-        let qname = req.questions[0].name.clone();
+        let qname = req.asked().name.clone();
         let lower = qname.to_ascii_lower();
         if lower.ends_with("new.test") {
             asked.fetch_add(1, Ordering::Relaxed);
@@ -488,7 +485,7 @@ fn the_target_of_a_bogus_alias_is_not_asked() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (log, above) = (seen.clone(), zones.clone());
     let root = spawn_server("127.0.0.227", PORT, move |req| {
-        let asked = req.questions[0].name.to_ascii_lower();
+        let asked = req.asked().name.to_ascii_lower();
         log.lock().unwrap().push(asked);
         above.root_answer(req)
     });

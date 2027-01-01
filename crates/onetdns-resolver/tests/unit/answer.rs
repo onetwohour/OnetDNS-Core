@@ -1,6 +1,7 @@
 use super::*;
 
-use onetdns_proto::Edns;
+use onetdns_core::test_alloc;
+use onetdns_proto::{DnsClass, Edns};
 
 #[test]
 fn a_forwarded_answer_carries_the_id_of_its_request_and_claims_nothing() {
@@ -13,6 +14,32 @@ fn a_forwarded_answer_carries_the_id_of_its_request_and_claims_nothing() {
     let header = forwarded_answer(&request, answer).header;
     assert_eq!(header.id, 7);
     assert!(!header.authentic_data && !header.authoritative);
+}
+
+#[test]
+fn an_answer_whose_rrsets_are_whole_gets_its_ttls_without_an_allocation() {
+    let set = |rtype: RecordType, data: &[u8]| {
+        let rdata = RData::Unknown(rtype.0, data.to_vec());
+        Record {
+            name: Name::from_str("apex.test").unwrap(),
+            rtype,
+            class: DnsClass::IN,
+            ttl: 60,
+            rdata,
+        }
+    };
+    let mut answer = Message {
+        authorities: vec![
+            set(RecordType::NS, &[0]),
+            set(RecordType::SOA, &[0]),
+            set(RecordType::RRSIG, &[0, 2]),
+            set(RecordType::RRSIG, &[0, 6]),
+        ],
+        ..Message::default()
+    };
+    let before = test_alloc::allocations();
+    normalize_response_ttls(&mut answer);
+    assert_eq!(test_alloc::allocations() - before, 0);
 }
 
 #[test]
@@ -50,11 +77,7 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
     };
 
     let mut plain_request = Message::query(1, name.clone(), RecordType::A);
-    plain_request.additionals.push(
-        Edns::default()
-            .try_to_record()
-            .expect("OPT를 만들 수 있어야 합니다"),
-    );
+    plain_request.edns = Some(Edns::default());
     assert!(!plain_request.dnssec_ok());
     let mut plain = signed_response();
     strip_dnssec_unless_requested(&plain_request, &mut plain);
@@ -81,7 +104,7 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
     );
 
     let mut signatures_request = plain_request.clone();
-    signatures_request.questions[0].qtype = RecordType::RRSIG;
+    signatures_request.question.as_mut().unwrap().qtype = RecordType::RRSIG;
     let mut signatures = signed_response();
     strip_dnssec_unless_requested(&signatures_request, &mut signatures);
     assert_eq!(
@@ -94,11 +117,10 @@ fn dnssec_records_go_only_to_clients_that_asked_for_them() {
     );
 
     let mut do_request = Message::query(1, name.clone(), RecordType::A);
-    let mut edns = Edns::default();
-    edns.dnssec_ok = true;
-    do_request
-        .additionals
-        .push(edns.try_to_record().expect("OPT를 만들 수 있어야 합니다"));
+    do_request.edns = Some(Edns {
+        dnssec_ok: true,
+        ..Edns::default()
+    });
     assert!(do_request.dnssec_ok());
     let mut asked = signed_response();
     strip_dnssec_unless_requested(&do_request, &mut asked);

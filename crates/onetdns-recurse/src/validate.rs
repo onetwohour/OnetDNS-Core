@@ -193,10 +193,10 @@ pub(crate) fn bogus_servfail(template: &Message, ede: u16) -> Message {
     let mut sf = Message::default();
     sf.header.id = template.header.id;
     sf.header.rcode = ResponseCode::ServFail.0;
-    sf.questions = template.questions.clone();
+    sf.question = template.question.clone();
     let mut e = Edns::default();
     e.push_ede(ede, ede_text_for(ede));
-    sf.additionals.push(e.try_to_record().unwrap());
+    sf.edns = Some(e);
     sf
 }
 

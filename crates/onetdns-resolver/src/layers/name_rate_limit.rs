@@ -39,7 +39,7 @@ impl NameRateLimitLayer {
     }
 
     pub(crate) fn refusal(&self, req: &Message) -> Option<Message> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         if self.allow_in(&q.name, this_second()) {
             return None;
         }
@@ -49,7 +49,7 @@ impl NameRateLimitLayer {
     }
 
     pub(crate) fn refund(&self, req: &Message) {
-        if let Some(q) = req.questions.first() {
+        if let Some(q) = req.question.as_ref() {
             let second = this_second();
             for counter in self.counters_of(&q.name) {
                 let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {

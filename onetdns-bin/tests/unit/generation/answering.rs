@@ -16,7 +16,7 @@ fn asking(name: &str, qtype: RecordType) -> Message {
 fn configured(extra: &str) -> QueryHandler {
     let upstream = udp_server(([127, 0, 0, 1], 0), |request| {
         let address = Ipv4Addr::new(192, 0, 2, 1);
-        let answer = match request.questions[0].qtype {
+        let answer = match request.asked().qtype {
             RecordType::AAAA => RData::Aaaa(address.to_ipv6_mapped()),
             _ => RData::A(address),
         };
@@ -57,7 +57,7 @@ fn on_wire(server: &NativeServer, request: &Message, ctx: &RequestCtx<'_>) -> bo
     assert!(
         [before, structured()].contains(&out.buf),
         "{:?}",
-        request.questions
+        request.question
     );
     true
 }
@@ -69,8 +69,8 @@ fn a_setting_keeps_off_the_wire_only_the_queries_it_changes() {
     let own = asking("own.test", RecordType::A);
     let mut padded = hit.clone();
     let mut edns = Edns::default();
-    edns.options.push((EDNS_PADDING, vec![0; 4]));
-    padded.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(EDNS_PADDING, &[0; 4]);
+    padded.edns = Some(edns);
 
     let plain = configured("");
     for (set, changed) in [
@@ -170,8 +170,8 @@ fn each_answer_path_allocates_as_often_as_pinned() {
         [
             ("wire hit", 0),
             ("wire block", 0),
-            ("forward miss", 10),
-            ("structured hit", 4),
+            ("forward miss", 4),
+            ("structured hit", 2),
         ],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );

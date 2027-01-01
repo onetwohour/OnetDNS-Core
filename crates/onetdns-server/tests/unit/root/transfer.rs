@@ -6,7 +6,7 @@ use onetdns_proto::Name;
 fn with_edns(mut request: Message, version: u8) -> Message {
     let mut edns = Edns::default();
     edns.version = version;
-    request.additionals.push(edns.try_to_record().unwrap());
+    request.edns = Some(edns);
     request
 }
 
@@ -20,8 +20,8 @@ fn over(transport: RtTransport, raw: Option<&[u8]>) -> RequestCtx<'_> {
 }
 
 fn opt_and_question_in_first_only(messages: &[Message]) -> bool {
-    let whole = |m: &Message| (m.opt().is_some(), m.questions.len()) == (true, 1);
-    let bare = |m: &Message| (m.opt().is_some(), m.questions.len()) == (false, 0);
+    let whole = |m: &Message| m.edns.is_some() && m.question.is_some();
+    let bare = |m: &Message| m.edns.is_none() && m.question.is_none();
     messages.len() > 1 && whole(&messages[0]) && messages[1..].iter().all(bare)
 }
 
@@ -44,7 +44,7 @@ fn the_first_message_of_a_transfer_answers_the_request_opt() {
     assert!(opt_and_question_in_first_only(&built), "서명하지 않은 전송");
     let plain = srv.handle_multi(&axfr, &tcp).unwrap();
     assert!(
-        plain.iter().all(|m| m.opt().is_none()),
+        plain.iter().all(|m| m.edns.is_none()),
         "OPT 없는 요청에는 OPT 를 싣지 않습니다"
     );
 
@@ -71,7 +71,7 @@ fn the_first_message_of_a_transfer_answers_the_request_opt() {
         "대조군이 무효입니다: 최신 serial 의 IXFR 은 SOA 하나를 받습니다"
     );
     assert!(
-        answer.opt().is_some(),
+        answer.edns.is_some(),
         "UDP 로 받은 IXFR 의 답도 OPT 를 싣습니다"
     );
 }

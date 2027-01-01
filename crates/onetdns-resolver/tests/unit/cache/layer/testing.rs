@@ -12,7 +12,7 @@ impl CacheLayer {
     }
 
     pub fn lead(&self, request: &Message) -> Lead<'static> {
-        let key = FlightKey::from_request(request).unwrap();
+        let key = RequestKey::from_request(request).unwrap();
         let (_, leader) = self.flights.follow(self.cache.hashed(key), Instant::now());
         Lead {
             epoch: self.cache.epoch(),

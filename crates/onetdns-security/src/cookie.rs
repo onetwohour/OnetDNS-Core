@@ -5,6 +5,7 @@ use zeroize::Zeroize;
 
 /// RFC 9018 layout: version 1, reserved 3, timestamp 4, hash 8.
 pub const SERVER_COOKIE_LEN: usize = 16;
+const RESPONSE_COOKIE_LEN: usize = 8 + SERVER_COOKIE_LEN;
 
 /// A client cookie and the longest server cookie RFC 7873 allows.
 pub const MAX_COOKIE_LEN: usize = 40;
@@ -99,10 +100,15 @@ impl CookieKeeper {
         self.server_cookie_at(client_cookie, ip, unix_now())
     }
 
-    pub fn response_cookie(&self, client_cookie: &[u8; 8], ip: IpAddr) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + SERVER_COOKIE_LEN);
-        out.extend_from_slice(client_cookie);
-        out.extend_from_slice(&self.server_cookie(client_cookie, ip));
+    pub fn response_cookie(
+        &self,
+        client_cookie: &[u8; 8],
+        ip: IpAddr,
+    ) -> [u8; RESPONSE_COOKIE_LEN] {
+        let mut out = [0; RESPONSE_COOKIE_LEN];
+        let (client, server) = out.split_at_mut(8);
+        client.copy_from_slice(client_cookie);
+        server.copy_from_slice(&self.server_cookie(client_cookie, ip));
         out
     }
 

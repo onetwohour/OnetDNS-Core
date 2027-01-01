@@ -48,7 +48,7 @@ fn below_nxdomain_synthesizes_descendants() {
     impl Resolver for NxThenCount {
         fn resolve(&self, req: &Message) -> Option<Message> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let q = req.questions.first().unwrap();
+            let q = req.asked();
             let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
 
             let qn = q.name.to_ascii_lower();
@@ -77,14 +77,10 @@ fn below_nxdomain_synthesizes_descendants() {
     assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
 
     let mut descendant = query("deep.sub.gone.example", RecordType::AAAA);
-    descendant.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
+    descendant.edns = Some(Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    });
     let r = layer.resolve(&descendant).unwrap();
     assert_eq!(r.header.rcode, ResponseCode::NXDomain.0);
     assert!(
@@ -128,7 +124,7 @@ fn below_nxdomain_keeps_only_the_records_its_proof_uses() {
     impl Resolver for NxWithNoise {
         fn resolve(&self, req: &Message) -> Option<Message> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let q = req.questions.first()?;
+            let q = req.question.as_ref()?;
             let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
             m.header.rcode = ResponseCode::NXDomain.0;
             m.header.authentic_data = true;
@@ -155,14 +151,10 @@ fn below_nxdomain_keeps_only_the_records_its_proof_uses() {
     layer.resolve(&query("gone.example", RecordType::A));
 
     let mut descendant = query("deep.gone.example", RecordType::A);
-    descendant.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
+    descendant.edns = Some(Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    });
     let r = layer.resolve(&descendant).unwrap();
     assert_eq!(
         inner.calls.load(Ordering::SeqCst),
@@ -187,7 +179,7 @@ struct SignedNx {
 impl Resolver for SignedNx {
     fn resolve(&self, req: &Message) -> Option<Message> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let q = req.questions.first().unwrap();
+        let q = req.asked();
         let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
         m.header.rcode = ResponseCode::NXDomain.0;
         m.header.authentic_data = true;
@@ -258,7 +250,7 @@ fn below_nxdomain_caches_the_terminal_alias_target() {
     impl Resolver for AliasNx {
         fn resolve(&self, req: &Message) -> Option<Message> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let q = req.questions.first()?;
+            let q = req.question.as_ref()?;
             let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
             if q.name
                 .eq_ignore_case(&Name::from_str("alias.example").unwrap())
@@ -324,7 +316,7 @@ fn below_nxdomain_honors_configured_negative_ttl_bounds() {
     struct ShortNx;
     impl Resolver for ShortNx {
         fn resolve(&self, req: &Message) -> Option<Message> {
-            let q = req.questions.first()?;
+            let q = req.question.as_ref()?;
             let mut message = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
             message.header.rcode = ResponseCode::NXDomain.0;
             message.header.authentic_data = true;
@@ -370,7 +362,7 @@ fn below_nxdomain_charges_what_a_proof_holds() {
     struct HeavyNx;
     impl Resolver for HeavyNx {
         fn resolve(&self, req: &Message) -> Option<Message> {
-            let q = req.questions.first()?;
+            let q = req.question.as_ref()?;
             let mut message = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
             message.header.rcode = ResponseCode::NXDomain.0;
             message.header.authentic_data = true;
@@ -459,7 +451,7 @@ fn below_nxdomain_never_caches_zero_ttl_soa() {
     impl Resolver for ZeroTtlNx {
         fn resolve(&self, req: &Message) -> Option<Message> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let q = req.questions.first().unwrap();
+            let q = req.asked();
             let mut message = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
             message.header.rcode = ResponseCode::NXDomain.0;
             message.header.authentic_data = true;
@@ -533,6 +525,6 @@ fn a_query_meets_what_was_learned_before_the_recursor() {
         dnssec_ok: true,
         ..Default::default()
     };
-    request.additionals.push(edns.try_to_record().unwrap());
+    request.edns = Some(edns);
     assert_eq!(layer.resolve(&request).unwrap().answers.len(), 2);
 }

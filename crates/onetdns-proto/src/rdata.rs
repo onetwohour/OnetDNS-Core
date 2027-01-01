@@ -44,6 +44,7 @@ impl RecordType {
     pub const SVCB: RecordType = RecordType(64);
     pub const HTTPS: RecordType = RecordType(65);
     pub const CAA: RecordType = RecordType(257);
+    pub const TSIG: RecordType = RecordType(250);
     pub const ANY: RecordType = RecordType(255);
 
     pub fn name(self) -> &'static str {
@@ -647,13 +648,31 @@ impl Record {
     }
 
     pub fn encode(&self, w: &mut Writer) {
-        self.encode_as(w, self.class.0, self.ttl);
+        self.name.encode(w);
+        self.rdata
+            .encode_after_owner(w, self.rtype, self.class.0, self.ttl);
     }
 
-    /// OPT keeps the UDP size in its class and the extended rcode in its TTL.
-    pub(crate) fn encode_as(&self, w: &mut Writer, class: u16, ttl: u32) {
-        self.name.encode(w);
-        self.rdata.encode_after_owner(w, self.rtype, class, ttl);
+    pub(crate) fn encode_checked(&self, w: &mut Writer) -> Result<(), ProtoError> {
+        let held = self.rdata.record_type();
+        if self.rtype != held {
+            return Err(ProtoError::Message(format!(
+                "DNS record TYPE {} does not match RDATA TYPE {}",
+                self.rtype.0, held.0
+            )));
+        }
+        if held == RecordType::OPT {
+            return Err(ProtoError::Message(
+                "An OPT record belongs to the message, not to a section".into(),
+            ));
+        }
+        self.encode(w);
+        w.check()
+    }
+
+    /// RFC 8945 puts it behind every other record.
+    pub(crate) fn is_signature(&self) -> bool {
+        self.rtype == RecordType::TSIG
     }
 }
 

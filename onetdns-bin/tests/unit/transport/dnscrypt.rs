@@ -267,7 +267,7 @@ fn upstream_answering_together(count: usize) -> SocketAddr {
             };
             answer.header.response = true;
             answer.additionals.clear();
-            asked.insert(answer.questions[0].name.clone(), (answer, from));
+            asked.insert(answer.asked().name.clone(), (answer, from));
             for (answer, from) in asked.values().filter(|_| asked.len() == count) {
                 let _ = socket.send_to(&answer.try_encode().unwrap(), from);
             }

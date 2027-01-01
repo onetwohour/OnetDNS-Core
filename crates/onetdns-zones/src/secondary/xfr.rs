@@ -133,14 +133,9 @@ fn parse_xfr_message(
     let message = Message::parse(effective)
         .map_err(|_| "Could not parse the zone transfer response".to_string())?;
     // RFC 5936: a later message repeats the question or leaves it out.
-    let question_ok = match message.questions.as_slice() {
-        [] => message_index > 0,
-        [question] => {
-            question.name.eq_ignore_case(&query.questions[0].name)
-                && question.qtype == query.questions[0].qtype
-                && question.qclass == query.questions[0].qclass
-        }
-        _ => false,
+    let question_ok = match &message.question {
+        Some(question) => question.eq_ignore_case(query.asked()),
+        None => message_index > 0,
     };
     if message.header.rcode != 0 {
         return Err(XfrError::Rcode(message.header.rcode));

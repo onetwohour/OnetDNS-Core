@@ -34,6 +34,23 @@ fn a_hashed_key_finds_its_shard_and_slot_with_its_one_hash() {
 }
 
 #[test]
+fn what_a_map_is_given_through_its_shards_is_found_by_its_own_hash() {
+    let maps: Sharded<BoundedMap<String, u32>> = Sharded::weighted_maps(1 << 14, 64);
+    for value in 0..512 {
+        maps.put(value.to_string(), value, 1);
+    }
+    for value in 0..512 {
+        let key = value.to_string();
+        assert_eq!(maps.lock(&key).get(&key), Some(&value));
+        assert_eq!(maps.pop(&key), Some(value));
+        assert_eq!(maps.pop(&key), None);
+    }
+    let heaviest = maps.lock("a").heaviest();
+    maps.put("a".to_string(), 1, heaviest + 1);
+    assert_eq!(maps.pop("a"), None);
+}
+
+#[test]
 fn shards_split_the_capacity_and_small_maps_stay_whole() {
     let small = Sharded::new(MIN_PER_SHARD * 2 - 1, |part| part);
     assert_eq!(

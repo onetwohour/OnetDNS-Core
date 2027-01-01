@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_forward::{Encryption, MIN_PATIENCE};
 use onetdns_proto::labels::MAX_NAME_LEN;
-use onetdns_proto::{DnsClass, Message, Name, Question, RecordType};
+use onetdns_proto::{opt_head, Message, Name, Question, RecordType, EMPTY_OPT_LEN};
 
 use crate::trace::rtrace;
 use crate::{RecurseError, Recursor};
@@ -116,47 +116,49 @@ impl Recursor {
 const HEADER: [u8; 12] = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1];
 
 /// A validating client behind this server needs the signatures, so DO is always set.
-const OPT: [u8; 11] = {
-    let [high, low] = onetdns_forward::UPSTREAM_UDP_PAYLOAD.to_be_bytes();
-    [0, 0, 41, high, low, 0, 0, 0x80, 0, 0, 0]
-};
+const OPT: [u8; EMPTY_OPT_LEN] = opt_head(onetdns_forward::UPSTREAM_UDP_PAYLOAD, true, 0);
+
+pub(crate) type Case = [u8; (MAX_NAME_LEN + 1) / 8];
 
 /// Each resend is the same.
 pub(crate) struct Asked {
     pub(crate) id: u16,
     pub(crate) question: Question,
+    case: Option<Case>,
 }
 
 impl Asked {
     pub(crate) const MAX_BYTES: usize = HEADER.len() + MAX_NAME_LEN + 4 + OPT.len();
 
-    pub(crate) fn new(name: Name, qtype: RecordType) -> Self {
+    pub(crate) fn new(name: Name, qtype: RecordType, case: Option<Case>) -> Self {
         Self {
             id: u16::from_le_bytes(onetdns_core::ephemeral_random_array()),
-            question: Question {
-                name,
-                qtype,
-                qclass: DnsClass::IN,
-            },
+            question: Question::new(name, qtype),
+            case,
         }
     }
 
+    fn name<'a>(&self, out: &'a mut [u8]) -> &'a [u8] {
+        let name = self.question.name.as_uncompressed_wire();
+        let out = &mut out[..name.len()];
+        out.copy_from_slice(name);
+        if let Some(case) = &self.case {
+            for (at, octet) in out.iter_mut().enumerate() {
+                *octet = match case[at / 8] >> (at % 8) & 1 {
+                    1 => octet.to_ascii_uppercase(),
+                    _ => octet.to_ascii_lowercase(),
+                };
+            }
+        }
+        out
+    }
+
     pub(crate) fn wire<'a>(&self, out: &'a mut [u8; Self::MAX_BYTES]) -> &'a [u8] {
-        let Question {
-            name,
-            qtype,
-            qclass,
-        } = &self.question;
-        let mut header = HEADER;
-        header[..2].copy_from_slice(&self.id.to_be_bytes());
-        let mut len = 0;
-        for part in [
-            &header[..],
-            name.as_uncompressed_wire(),
-            &qtype.0.to_be_bytes(),
-            &qclass.0.to_be_bytes(),
-            &OPT,
-        ] {
+        let Question { qtype, qclass, .. } = &self.question;
+        out[..HEADER.len()].copy_from_slice(&HEADER);
+        out[..2].copy_from_slice(&self.id.to_be_bytes());
+        let mut len = HEADER.len() + self.name(&mut out[HEADER.len()..]).len();
+        for part in [&qtype.0.to_be_bytes()[..], &qclass.0.to_be_bytes(), &OPT] {
             out[len..len + part.len()].copy_from_slice(part);
             len += part.len();
         }
@@ -172,16 +174,12 @@ impl Asked {
         onetdns_forward::answers(&self.question, reply, Some(self.id))
     }
 
-    pub(crate) fn is_echoed_by(&self, reply: &Message) -> bool {
-        reply.questions.first() == Some(&self.question)
+    pub(crate) fn is_name_echoed_by(&self, reply: &Message) -> bool {
+        let echo = reply.question.as_ref();
+        echo.is_some_and(|echo| {
+            echo.name.as_uncompressed_wire() == self.name(&mut [0; MAX_NAME_LEN])
+        })
     }
-}
-
-/// A forger must guess the case too, besides the ID and the port.
-pub(crate) fn randomize_name_case(name: &Name) -> Name {
-    // A name is at most 255 octets long, so each has a bit.
-    let bits = onetdns_core::ephemeral_random_array::<32>();
-    name.with_case(|at| bits[at / 8] >> (at % 8) & 1 == 1)
 }
 
 #[cfg(test)]

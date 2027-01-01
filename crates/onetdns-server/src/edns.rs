@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 
 use onetdns_core::{ClientInfo, Transport};
-use onetdns_dnssec::tsig::TSIG_TYPE;
-use onetdns_proto::{ede_code, Edns, Message, Name, ProtoError, Record, RecordType, ResponseCode};
+use onetdns_proto::{
+    ede_code, Edns, Message, Name, Question, RecordType, ResponseCode, EDE_OPTION,
+    EDNS_CLIENT_SUBNET, EDNS_PADDING, EDNS_TCP_KEEPALIVE,
+};
 use onetdns_resolver::answer::{error_resp, minimize};
 
 use crate::{EdnsBuffer, NativeFeatures};
@@ -14,11 +16,7 @@ pub(crate) const OPT_NSID: u16 = 3;
 pub(crate) fn is_client_hop_option(code: u16) -> bool {
     matches!(
         code,
-        OPT_COOKIE
-            | OPT_NSID
-            | onetdns_proto::EDNS_TCP_KEEPALIVE
-            | onetdns_proto::EDNS_PADDING
-            | onetdns_proto::EDNS_CLIENT_MAC
+        OPT_COOKIE | OPT_NSID | EDNS_TCP_KEEPALIVE | EDNS_PADDING | onetdns_proto::EDNS_CLIENT_MAC
     )
 }
 
@@ -26,44 +24,29 @@ pub(crate) fn is_client_hop_option(code: u16) -> bool {
 pub(super) fn for_resolver<'r>(request: &'r Message, name: &Name) -> Cow<'r, Message> {
     // Meaningless in a query; left in, they would split the cache key.
     let plain_header = !request.header.recursion_available && request.header.rcode == 0;
+    let mut options = request.edns.iter().flat_map(|edns| edns.options.iter());
     if plain_header
-        && request.questions.iter().all(|asked| asked.name == *name)
-        && !request.additionals.iter().any(ends_here)
+        && request.asked().name == *name
+        && request.additionals.is_empty()
+        && !options.any(|(code, _)| is_client_hop_option(code))
     {
         return Cow::Borrowed(request);
     }
     let mut asked = Message {
         header: request.header.clone(),
-        questions: request.questions.clone(),
-        additionals: request
-            .opt()
-            .map(strip_client_hop_edns)
-            .into_iter()
-            .collect(),
+        question: Some(Question {
+            name: name.clone(),
+            ..request.asked().clone()
+        }),
+        edns: request.edns.clone(),
         ..Message::default()
     };
-    for question in &mut asked.questions {
-        question.name.clone_from(name);
-    }
     asked.header.recursion_available = false;
     asked.header.rcode = 0;
+    if let Some(edns) = &mut asked.edns {
+        edns.options.retain(|code| !is_client_hop_option(code));
+    }
     Cow::Owned(asked)
-}
-
-fn ends_here(record: &Record) -> bool {
-    record.rtype == RecordType(250)
-        || Edns::options_in(record).any(|(code, _)| is_client_hop_option(code))
-}
-
-fn strip_client_hop_edns(opt: &Record) -> Record {
-    let edns = Edns::from_record(opt).filter(|_| ends_here(opt));
-    let Some(mut edns) = edns else {
-        return opt.clone();
-    };
-    edns.options
-        .retain(|(code, _)| !is_client_hop_option(*code));
-    edns.try_to_record()
-        .expect("A record with EDNS options removed cannot be larger than the original")
 }
 
 /// RFC 6891. `Err` is the BADVERS response.
@@ -71,11 +54,11 @@ pub(crate) fn negotiate_edns(
     request: &Message,
     buffer: EdnsBuffer,
 ) -> Result<Option<Edns>, Message> {
-    let Some(opt) = request.opt() else {
+    let Some(asked) = &request.edns else {
         return Ok(None);
     };
     let edns = Some(base_edns(request, buffer));
-    if opt.ttl >> 16 & 0xff != 0 {
+    if asked.version != 0 {
         let refused = error_resp(request, ResponseCode::BadVers);
         return Err(finalize(refused, edns));
     }
@@ -96,27 +79,23 @@ pub(crate) fn answer_edns(
     client: &ClientInfo,
 ) -> Result<Option<Edns>, Message> {
     let mut edns = negotiate_edns(request, f.edns_buffer)?;
-    let sent = |code| {
-        Edns::options_in(request.opt()?)
-            .find(|&(sent, _)| sent == code)
-            .map(|(_, data)| data)
-    };
     let kept_open = matches!(client.transport, Transport::Do53Tcp | Transport::DoT);
     if let (true, Some(edns), Some(timeout)) = (kept_open, &mut edns, f.tcp_keepalive_100ms) {
-        if sent(onetdns_proto::EDNS_TCP_KEEPALIVE).is_some() {
-            edns.set_tcp_keepalive(timeout);
+        if request.option(EDNS_TCP_KEEPALIVE).is_some() {
+            edns.options
+                .push(EDNS_TCP_KEEPALIVE, &timeout.to_be_bytes());
         }
     }
     if let Some(keeper) = &f.cookies.keeper {
         let strict = f.cookies.strict && client.transport == Transport::Do53Udp;
-        match sent(OPT_COOKIE) {
+        match request.option(OPT_COOKIE) {
             Some(cookie) => {
                 let Some(check) = keeper.parse_and_validate(cookie, client.source_ip) else {
                     return Err(finalize(error_resp(request, ResponseCode::FormErr), edns));
                 };
                 let cookie = keeper.response_cookie(&check.client, client.source_ip);
                 if let Some(edns) = &mut edns {
-                    edns.options.push((OPT_COOKIE, cookie));
+                    edns.options.push(OPT_COOKIE, &cookie);
                 }
                 if strict && !check.valid {
                     return Err(finalize(error_resp(request, ResponseCode::BadCookie), edns));
@@ -132,8 +111,8 @@ pub(crate) fn answer_edns(
         }
     }
     if let (Some(edns), Some(nsid)) = (&mut edns, &f.nsid) {
-        if sent(OPT_NSID).is_some() {
-            edns.options.push((OPT_NSID, nsid.clone()));
+        if request.option(OPT_NSID).is_some() {
+            edns.options.push(OPT_NSID, nsid);
         }
     }
     Ok(edns)
@@ -161,7 +140,7 @@ pub(crate) fn edns_error_resp(
     code: ResponseCode,
     buffer: EdnsBuffer,
 ) -> Message {
-    let edns = request.opt().map(|_| base_edns(request, buffer));
+    let edns = request.edns.as_ref().map(|_| base_edns(request, buffer));
     finalize(error_resp(request, code), edns)
 }
 
@@ -179,24 +158,11 @@ fn echoed_client_subnet(raw: &[u8]) -> Option<Vec<u8>> {
     Some(echo)
 }
 
-/// False if it became SERVFAIL. Not on a signed response, as the MAC covers RA too.
-pub(crate) fn postprocess(f: &NativeFeatures, msg: &mut Message, request: &Message) -> bool {
-    let extended = extend(f, msg, request);
-    if let Err(error) = &extended {
-        onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
-            "EDNS post-processing of the response failed; replacing it with SERVFAIL");
-        *msg = error_resp(request, ResponseCode::ServFail);
-    }
-    extended.is_ok()
-}
-
-fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<(), ProtoError> {
-    if msg
-        .additionals
-        .last()
-        .is_some_and(|record| record.rtype == RecordType(TSIG_TYPE))
-    {
-        return Ok(());
+/// Not on a signed response, as the MAC covers RA too.
+pub(crate) fn postprocess(f: &NativeFeatures, msg: &mut Message, request: &Message) {
+    let last = msg.additionals.last();
+    if last.is_some_and(|record| record.rtype == RecordType::TSIG) {
+        return;
     }
     msg.header.recursion_available = f.recursion_available(msg.header.opcode);
     // An alias ending in no data or a referral leaves the SOA or NS the client needs.
@@ -206,49 +172,35 @@ fn extend(f: &NativeFeatures, msg: &mut Message, request: &Message) -> Result<()
     {
         minimize(msg);
     }
-
+    let Some(edns) = &mut msg.edns else {
+        return;
+    };
     // RFC 7871: the option goes back exactly when the query had one.
     if f.ecs_in_use {
-        if let Some(echo) = request
-            .opt()
-            .and_then(Edns::from_record)
-            .and_then(|e| e.client_subnet().map(<[u8]>::to_vec))
-            .and_then(|raw| echoed_client_subnet(&raw))
-        {
-            msg.set_client_subnet(echo)?;
+        let sent = request.option(EDNS_CLIENT_SUBNET);
+        if let Some(echo) = sent.and_then(echoed_client_subnet) {
+            edns.options.push(EDNS_CLIENT_SUBNET, &echo);
         }
     }
-
-    if f.padding_block > 0 && request.requested_padding() {
-        msg.pad_to(f.padding_block)?;
+    if f.padding_block > 0 && request.option(EDNS_PADDING).is_some() {
+        edns.pad_to = f.padding_block;
     }
-    Ok(())
 }
 
 pub(crate) fn finalize(mut msg: Message, edns: Option<Edns>) -> Message {
     // RFC 6891 and RFC 8945: both belong to the exchange with the upstream alone.
     msg.additionals
-        .retain(|record| !matches!(record.rtype, RecordType::OPT | RecordType(TSIG_TYPE)));
-    if let Some(e) = edns {
-        msg.additionals.push(
-            e.try_to_record()
-                .expect("Response EDNS limited internally can always be encoded"),
-        );
-    }
+        .retain(|record| record.rtype != RecordType::TSIG);
+    msg.edns = edns;
     msg
 }
 
 /// Reason codes of the upstream go on unless one overflows the OPT.
 pub(crate) fn finalize_answer(answer: Message, mut edns: Option<Edns>) -> Message {
-    if let (Some(edns), Some(opt)) = (&mut edns, answer.opt()) {
-        let size = |data: &[u8]| 4 + data.len();
-        let used: usize = edns.options.iter().map(|(_, data)| size(data)).sum();
-        let mut room = usize::from(u16::MAX).saturating_sub(used);
-        for (code, reason) in Edns::options_in(opt) {
-            if code == onetdns_proto::EDE_OPTION && size(reason) <= room {
-                room -= size(reason);
-                edns.options.push((code, reason.to_vec()));
-            }
+    if let (Some(edns), Some(sent)) = (&mut edns, &answer.edns) {
+        let sent = sent.options.iter();
+        for (code, reason) in sent.filter(|(code, _)| *code == EDE_OPTION) {
+            edns.options.push(code, reason);
         }
     }
     finalize(answer, edns)
@@ -273,7 +225,7 @@ pub(crate) fn with_ede(
 ) -> Option<Edns> {
     let mut e = match edns {
         Some(e) => e,
-        None if request.opt().is_some() => base_edns(request, buffer),
+        None if request.edns.is_some() => base_edns(request, buffer),
         None => return None,
     };
     e.push_ede(code, text);

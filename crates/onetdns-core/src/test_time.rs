@@ -9,7 +9,7 @@ pub fn ago(age: Duration) -> Uptime {
 
 pub const WAIT: Duration = Duration::from_secs(30);
 
-pub fn wait_until(failure: &str, done: impl Fn() -> bool) {
+pub fn wait_until(failure: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < deadline, "{failure}");

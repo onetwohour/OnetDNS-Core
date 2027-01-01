@@ -181,8 +181,9 @@ pub(super) fn unsigned_tsig_error_response(
 ) -> Message {
     onetdns_dnssec::tsig::append_unsigned_error(&mut response, request_tsig, error);
     if response.try_encode().is_err() {
-        response.questions.clear();
+        response.question = None;
         response.additionals.clear();
+        response.edns = None;
         onetdns_dnssec::tsig::append_unsigned_error(&mut response, request_tsig, error);
     }
     response
@@ -220,8 +221,9 @@ fn signed_badtime_response(
     if onetdns_dnssec::tsig::sign_badtime_response(&mut response, key, request_tsig, server_now)
         .is_err()
     {
-        response.questions.clear();
+        response.question = None;
         response.additionals.clear();
+        response.edns = None;
         onetdns_dnssec::tsig::sign_badtime_response(&mut response, key, request_tsig, server_now)
             .expect("A minimal BADTIME response can always be encoded before TSIG signing");
     }
@@ -236,8 +238,9 @@ pub(super) fn signed_tsig_error_response(
     if onetdns_dnssec::tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
         .is_err()
     {
-        response.questions.clear();
+        response.question = None;
         response.additionals.clear();
+        response.edns = None;
         onetdns_dnssec::tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
             .expect("A minimal TSIG error response can always be encoded before signing");
     }

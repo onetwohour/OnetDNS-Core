@@ -1,7 +1,7 @@
 use super::*;
 
 use onetdns_core::Uptime;
-use onetdns_proto::{Edns, Message, Name, Writer};
+use onetdns_proto::{Edns, Message, Name, Writer, EDE_OPTION};
 
 use crate::cache::testing::{address, query, OLD};
 use crate::cache::{CacheHandle, CacheLayer};
@@ -10,14 +10,10 @@ use crate::outcome::ResolveOutcome;
 fn query_wire(name: &str, qtype: RecordType, edns: bool) -> Vec<u8> {
     let mut message = Message::query(0x1234, Name::from_str(name).unwrap(), qtype);
     if edns {
-        message.additionals.push(
-            Edns {
-                udp_payload: 1232,
-                ..Default::default()
-            }
-            .try_to_record()
-            .unwrap(),
-        );
+        message.edns = Some(Edns {
+            udp_payload: 1232,
+            ..Default::default()
+        });
     }
     message.try_encode().unwrap()
 }
@@ -41,27 +37,22 @@ fn scan_accepts_plain_and_edns_queries() {
 #[test]
 fn an_opt_is_written_as_the_encoder_writes_it() {
     let request = query("opt.example");
-    let reasons: [&[(u16, Vec<u8>)]; 2] = [&[], &[(15, vec![0, 3, b'x']), (15, vec![0, 7])]];
+    let reasons: [&[&[u8]]; 2] = [&[], &[&[0, 3, b'x'], &[0, 7]]];
     for (glues, options) in reasons.into_iter().enumerate() {
         for dnssec_ok in [false, true] {
-            let edns = Edns {
-                udp_payload: 1232,
+            let mut edns = Edns {
                 dnssec_ok,
-                options: options.to_vec(),
                 ..Default::default()
             };
+            for option in options {
+                edns.options.push(EDE_OPTION, option);
+            }
+            let encoded = edns.options.as_bytes().to_vec();
             let mut answer = address(&request, 300, OLD);
             let glue = answer.answers[0].clone();
             answer.additionals.extend(vec![glue; glues]);
             let mut wire = answer.try_encode().unwrap();
-            answer.additionals.push(edns.try_to_record().unwrap());
-            let encoded: Vec<u8> = options
-                .iter()
-                .flat_map(|(code, data)| {
-                    let len = (data.len() as u16).to_be_bytes();
-                    [&code.to_be_bytes()[..], &len, data].concat()
-                })
-                .collect();
+            answer.edns = Some(edns);
             push_opt(&mut wire, 1232, dnssec_ok, &encoded);
             assert_eq!(wire, answer.try_encode().unwrap());
         }
@@ -80,7 +71,7 @@ fn scan_normalizes_case_but_preserves_original_span() {
     // The type is `A` in ASCII.
     let https = query_wire("host.example", RecordType::HTTPS, false);
     let request = Message::parse(&https).unwrap();
-    let key = crate::cache::NormalizedRequestKey::from_request(&request).unwrap();
+    let key = crate::cache::RequestKey::from_request(&request).unwrap();
     assert_eq!(scan_query(&https).unwrap().key(), key.as_slice());
 }
 
@@ -108,19 +99,17 @@ fn scan_inline_key_boundary_falls_back_without_rejecting_dns() {
 fn scan_rejects_semantic_edns_and_multi_question() {
     let mut message = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
     let mut edns = Edns::default();
-    edns.options.push((10, vec![1, 2, 3, 4, 5, 6, 7, 8]));
-    message.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(10, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    message.edns = Some(edns);
     assert!(
         scan_query(&message.try_encode().unwrap()).is_none(),
         "쿠키 옵션은 슬로우패스"
     );
 
-    let mut multi = Message::query(2, Name::from_str("x.test").unwrap(), RecordType::A);
-    multi.questions.push(multi.questions[0].clone());
-    assert!(
-        scan_query(&multi.try_encode().unwrap()).is_none(),
-        "다중 질의는 슬로우패스"
-    );
+    let mut multi = query_wire("x.test", RecordType::A, false);
+    multi.extend_from_within(HEADER_LEN..);
+    multi[4..6].copy_from_slice(&2u16.to_be_bytes());
+    assert!(scan_query(&multi).is_none(), "다중 질의는 슬로우패스");
 
     let any = query_wire("x.test", RecordType(255), false);
     assert!(scan_query(&any).is_none(), "ANY는 슬로우패스");

@@ -62,7 +62,7 @@ fn invalid_udp_flood_cannot_extend_query_deadline() {
         let mut response = Message::default();
         response.header.id = request.header.id.wrapping_add(1);
         response.header.response = true;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         let wire = response.try_encode().unwrap();
         let until = Instant::now() + Duration::from_millis(500);
         while Instant::now() < until {

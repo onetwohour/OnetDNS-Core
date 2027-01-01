@@ -129,7 +129,7 @@ struct ShortAlias;
 
 impl crate::testing::Resolver for ShortAlias {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         let target = onetdns_proto::Name::from_str("target.example").unwrap();
         let mut response = request.clone();
         response.header.response = true;
@@ -165,7 +165,7 @@ const AAAA_DELAY: Duration = Duration::from_secs(3);
 
 impl crate::testing::Resolver for SlowAaaa {
     fn resolve(&self, request: &onetdns_proto::Message) -> Option<onetdns_proto::Message> {
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         let mut response = request.clone();
         response.header.response = true;
         if question.qtype == onetdns_proto::RecordType::AAAA {
@@ -253,7 +253,7 @@ fn blocklist_hosts_resolve_through_the_upstreams_not_bootstrap() {
     let upstream = udp_server(([127, 0, 0, 1], 0), |request| {
         let address = RData::A(Ipv4Addr::new(192, 0, 2, 7));
         let mut response = onetdns_core::test_sockets::answer_for(request, address);
-        if request.questions[0].qtype != RecordType::A {
+        if request.asked().qtype != RecordType::A {
             response.answers.clear();
         }
         response

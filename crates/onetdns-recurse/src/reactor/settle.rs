@@ -155,9 +155,7 @@ impl Reactor<'_> {
             reply.header.rcode = ResponseCode::NoError.0;
             reply.answers.clear();
             reply.authorities.clear();
-            reply
-                .additionals
-                .retain(|record| record.rtype == RecordType::OPT);
+            reply.additionals.clear();
             root.complete(&mut reply);
             return self.deliver(r, idx, Ok(reply));
         }
@@ -191,7 +189,7 @@ impl Reactor<'_> {
             header.authoritative = false;
             header.recursion_available = true;
             header.authentic_data = root.status == SecurityStatus::Secure;
-            if let Some(question) = message.questions.first_mut() {
+            if let Some(question) = message.question.as_mut() {
                 question.name = qname.clone();
                 question.qtype = *qtype;
             }

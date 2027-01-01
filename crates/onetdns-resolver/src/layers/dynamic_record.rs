@@ -466,7 +466,7 @@ impl DynamicRecordLayer {
     }
 
     pub(crate) fn answer(&self, req: &Message) -> Option<ResolveOutcome> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let mut key = [0u8; 255];
         let rec = self.record(q.name.canonical_key_into(&mut key)?, q.qtype)?;
         Some(match rec.answer(&q.name) {

@@ -13,7 +13,7 @@ use onetdns_core::workers::{Closures, Pool};
 use onetdns_core::{BlockResponse, IpNet, MutexExt, SnapshotCell};
 use onetdns_filter::BlockEngine;
 use onetdns_forward::{Forwarder, Upstream};
-use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{Message, Name, RData, Record, RecordType, ResponseCode};
 use onetdns_recurse::Recursor;
 
 use super::dnssecfwd::ForwardValidateLayer;
@@ -353,9 +353,8 @@ pub fn spawn_parity_authority() -> SocketAddr {
 }
 
 pub fn parity_answer(request: &Message) -> Option<Message> {
-    let question = request.questions.first()?;
-    let options = |opt| Edns::options_in(opt).next().is_some();
-    if request.opt().is_some_and(options) {
+    let question = request.question.as_ref()?;
+    if (request.edns.as_ref()).is_some_and(|edns| !edns.options.is_empty()) {
         return None;
     }
     let asked = question.name.to_ascii_lower();
@@ -392,10 +391,8 @@ pub fn parity_answer(request: &Message) -> Option<Message> {
                 "refused" => ResponseCode::Refused.0,
                 _ => ResponseCode::ServFail.0,
             };
-            let mut edns = Edns::default();
-            let reason = [&22u16.to_be_bytes(), "reason".as_bytes()].concat();
-            edns.options.push((onetdns_proto::EDE_OPTION, reason));
-            response.additionals.push(edns.try_to_record().unwrap());
+            let edns = response.edns.get_or_insert_default();
+            edns.push_ede(22, "reason");
         }
         "extra" => {
             let bank = Record::new(name("bank."), 60, foreign(66));

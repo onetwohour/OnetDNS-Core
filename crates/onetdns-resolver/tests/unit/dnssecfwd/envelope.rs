@@ -57,7 +57,7 @@ fn dnssec_records_do_not_reach_a_client_that_did_not_ask() {
     );
 
     let mut asked = Message::query(8, owner, RecordType::A);
-    set_dnssec_ok(&mut asked);
+    asked.edns.get_or_insert_default().dnssec_ok = true;
     let ResolveOutcome::Response(response) = layer.resolve_outcome(&asked) else {
         panic!("오류 응답을 그대로 넘기지 않았습니다");
     };
@@ -90,52 +90,29 @@ fn an_unbuildable_chain_is_not_answered() {
 
 #[test]
 fn upstream_queries_carry_do_and_cd() {
-    struct Spy(Mutex<Vec<(bool, bool)>>);
-    impl Resolver for Spy {
-        fn resolve(&self, request: &Message) -> Option<Message> {
-            let dnssec_ok = request
-                .additionals
-                .iter()
-                .filter(|record| record.rtype == RecordType::OPT)
-                .filter_map(Edns::from_record)
-                .any(|edns| edns.dnssec_ok);
-            self.0
-                .lock_recover()
-                .push((dnssec_ok, request.header.checking_disabled));
-            None
-        }
-    }
-    let spy = Arc::new(Spy(Mutex::new(Vec::new())));
-    let layer = layer_without_anchors(spy.clone());
-    let request = Message::query(7, name("a.test"), RecordType::A);
-    let _ = layer.resolve_outcome(&request);
-    let seen = spy.0.lock_recover().clone();
-    assert_eq!(
-        seen,
-        vec![(true, true)],
-        "업스트림 질의에 DO 또는 CD가 없습니다"
-    );
-}
-
-#[test]
-fn existing_opt_keeps_its_payload_size() {
-    let mut request = Message::query(7, name("a.test"), RecordType::A);
-    let edns = Edns {
-        udp_payload: 4096,
-        ..Edns::default()
+    let anchors = Arc::new(onetdns_core::SnapshotCell::from_pointee(Vec::new()));
+    let layer = ForwardValidateLayer::new(anchors, strict_policy());
+    let asked_below = |request: &Message| {
+        let asked = Mutex::new(Vec::new());
+        let below = async |request: &Message| {
+            asked.lock_recover().push(request.clone());
+            ResolveOutcome::Failure(ResolveFailure::TransportExhausted)
+        };
+        wait(async |_| layer.resolve(request, below).await);
+        asked.into_inner().unwrap()
     };
-    request.additionals.push(edns.try_to_record().unwrap());
-    set_dnssec_ok(&mut request);
-
-    let found: Vec<Edns> = request
-        .additionals
-        .iter()
-        .filter(|record| record.rtype == RecordType::OPT)
-        .filter_map(Edns::from_record)
-        .collect();
-    assert_eq!(found.len(), 1, "OPT가 하나여야 합니다");
-    assert!(found[0].dnssec_ok, "DO를 설정하지 않았습니다");
-    assert_eq!(found[0].udp_payload, 4096, "요청이 알린 크기를 바꿨습니다");
+    let query = Message::query(7, name("a.test"), RecordType::A);
+    for size in [None, Some(4096)] {
+        let mut request = query.clone();
+        request.edns = size.map(|udp_payload| Edns {
+            udp_payload,
+            ..Edns::default()
+        });
+        let mut expected = request.clone();
+        expected.header.checking_disabled = true;
+        expected.edns.get_or_insert_default().dnssec_ok = true;
+        assert_eq!(asked_below(&request), [expected]);
+    }
 }
 
 #[test]

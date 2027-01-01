@@ -55,9 +55,9 @@ mod udp_reply {
         let read = |asked: &str| {
             let asked = Name::from_str(asked).unwrap();
             let reply = Message::parse_udp_reply(&reply_wire(), Some(&asked)).unwrap();
-            assert_eq!(reply.questions[0].name.to_ascii_lower(), "cut.example");
+            assert_eq!(reply.asked().name.to_ascii_lower(), "cut.example");
             assert_eq!(reply.answers.len(), 4);
-            reply.questions[0].name.shares(&asked) && reply.answers[3].name.shares(&asked)
+            reply.asked().name.shares(&asked) && reply.answers[3].name.shares(&asked)
         };
         assert!(read("cut.example"));
         for other in ["CUT.example", "cut", "cut.example.test", "."] {
@@ -71,7 +71,7 @@ mod udp_reply {
         let m = Message::parse_udp_reply(&wire[..wire.len() - 3], None).unwrap();
         assert!(m.header.truncated);
         assert_eq!(m.header.id, 7);
-        assert_eq!(m.questions.len(), 1);
+        assert!(m.question.is_some());
         assert!(m.answers.is_empty() && m.authorities.is_empty() && m.additionals.is_empty());
     }
 
@@ -84,118 +84,13 @@ mod udp_reply {
         query[2] &= 0x7f;
         assert!(Message::parse_udp_reply(&query[..wire.len() - 3], None).is_none());
 
+        let mut unasked = wire[..14].to_vec();
+        unasked[4..6].copy_from_slice(&[0, 0]);
+        assert!(Message::parse_udp_reply(&unasked, None).is_none());
+
         let mut trailing = wire.clone();
         trailing.push(0);
         assert!(Message::parse_udp_reply(&trailing, None).is_none());
-    }
-
-    #[test]
-    fn cut_reply_bounds_questions_by_the_bytes_left() {
-        let claimed = 4097usize;
-        let reply = |questions: usize| {
-            let mut wire = vec![0u8; 12 + questions * 5];
-            wire[2] = 0x80;
-            wire[4..6].copy_from_slice(&(claimed as u16).to_be_bytes());
-            wire
-        };
-        assert!(Message::cut_reply(&reply(claimed - 1)).is_none());
-        assert_eq!(
-            Message::cut_reply(&reply(claimed)).unwrap().questions.len(),
-            claimed
-        );
-    }
-}
-
-mod edns_option {
-    use super::super::*;
-
-    fn resp_with_opt() -> Message {
-        let mut m = Message::query(1, Name::from_str("example.com").unwrap(), RecordType::A);
-        m.header.response = true;
-        m.additionals.push(Edns::default().try_to_record().unwrap());
-        m
-    }
-
-    #[test]
-    fn pad_to_rounds_wire_size_to_block() {
-        let mut m = resp_with_opt();
-        m.pad_to(128).unwrap();
-        let size = m.try_encode().unwrap().len();
-        assert_eq!(
-            size % 128,
-            0,
-            "Padded wire size is a multiple of the block size"
-        );
-
-        let edns = Edns::from_record(m.opt().unwrap()).unwrap();
-        assert!(edns.has_option(EDNS_PADDING));
-
-        m.pad_to(468).unwrap();
-        assert_eq!(m.try_encode().unwrap().len() % 468, 0);
-    }
-
-    #[test]
-    fn pad_to_noop_without_opt() {
-        let mut m = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-        m.header.response = true;
-        let before = m.try_encode().unwrap().len();
-        m.pad_to(468).unwrap();
-        assert_eq!(
-            m.try_encode().unwrap().len(),
-            before,
-            "No padding without OPT"
-        );
-    }
-
-    #[test]
-    fn requested_padding_detects_query_option() {
-        let mut q = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-        let mut e = Edns::default();
-        e.options.push((EDNS_PADDING, vec![0u8; 4]));
-        q.additionals.push(e.try_to_record().unwrap());
-        assert!(q.requested_padding());
-
-        let q2 = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-        assert!(!q2.requested_padding());
-    }
-
-    #[test]
-    fn a_tcp_keepalive_takes_the_place_of_the_one_before() {
-        let mut edns = Edns::default();
-        edns.set_tcp_keepalive(7);
-        edns.set_tcp_keepalive(100);
-        assert_eq!(edns.options, [(EDNS_TCP_KEEPALIVE, vec![0x00, 0x64])]);
-    }
-
-    #[test]
-    fn options_are_read_in_place_up_to_the_first_malformed_one() {
-        const MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f];
-        let mut edns = Edns::default();
-        edns.options.push((EDNS_PADDING, vec![0; 3]));
-        edns.options.push((EDNS_CLIENT_MAC, MAC.to_vec()));
-        let mut query = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-        query.additionals.push(edns.try_to_record().unwrap());
-        let parsed = Message::parse(&query.try_encode().unwrap()).unwrap();
-        assert_eq!(
-            Edns::options_in(parsed.opt().unwrap()).collect::<Vec<_>>(),
-            [(EDNS_PADDING, &[0; 3][..]), (EDNS_CLIENT_MAC, &MAC[..])]
-        );
-
-        let mut cut = edns.try_to_record().unwrap();
-        if let crate::rdata::RData::Unknown(_, raw) = &mut cut.rdata {
-            raw.pop();
-        }
-        assert_eq!(
-            Edns::options_in(&cut).collect::<Vec<_>>(),
-            [(EDNS_PADDING, &[0; 3][..])],
-            "reading stops before the cut option"
-        );
-        assert!(
-            Edns::from_record(&cut).is_none(),
-            "copying the options refuses the same record"
-        );
-        query.additionals = vec![cut];
-        assert!(query.try_encode().is_err(), "a cut option is not sent");
     }
 }
 
@@ -222,8 +117,49 @@ mod hardening {
     #[test]
     fn rejects_count_allocation_bomb() {
         let mut wire = vec![0u8; 12];
-        wire[4..12].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        wire[6..12].fill(0xff);
         assert!(Message::parse(&wire).is_err());
+    }
+
+    #[test]
+    fn questions_are_one_whatever_the_case_of_their_names() {
+        let name = |text| Name::from_str(text).unwrap();
+        let asked = Question::new(name("asked.test"), RecordType::A);
+        assert_eq!(asked.qclass, DnsClass::IN);
+        for (other, alike) in [
+            (Question::new(name("ASKED.test"), RecordType::A), true),
+            (Question::new(name("other.test"), RecordType::A), false),
+            (Question::new(name("asked.test"), RecordType::AAAA), false),
+            (
+                Question {
+                    qclass: DnsClass(3),
+                    ..asked.clone()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(asked.eq_ignore_case(&other), alike, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_asks_one_question_at_most() {
+        let asking = |questions: u8| {
+            let mut wire = vec![0u8; 12];
+            wire[5] = questions;
+            for _ in 0..questions {
+                wire.extend_from_slice(&[0, 0, 2, 0, 1]);
+            }
+            Message::parse(&wire).map(|message| message.question.is_some())
+        };
+        assert_eq!(asking(0), Ok(false));
+        assert_eq!(asking(1), Ok(true));
+        assert!(asking(2).is_err());
+
+        let mut one_of_two = vec![0u8; 12];
+        one_of_two[5] = 2;
+        one_of_two.extend_from_slice(&[0, 0, 2, 0, 1]);
+        assert!(Message::parse(&one_of_two).is_err());
     }
 
     #[test]
@@ -252,11 +188,11 @@ mod hardening {
         assert_eq!(additionals, [&asked, &other].map(Name::clone));
         let same =
             |a: &Name, b: &Name| std::ptr::eq(a.as_uncompressed_wire(), b.as_uncompressed_wire());
-        assert!(same(&answers[0], &parsed.questions[0].name));
+        assert!(same(&answers[0], &parsed.asked().name));
         assert!(same(&answers[1], &answers[0]));
         assert!(same(&answers[3], &answers[2]));
         assert!(same(&authorities[1], &authorities[0]));
-        assert!(same(&additionals[0], &parsed.questions[0].name));
+        assert!(same(&additionals[0], &parsed.asked().name));
 
         let sections = [&parsed.answers, &parsed.authorities, &parsed.additionals];
         let records: usize = sections.into_iter().flatten().map(Record::footprint).sum();
@@ -296,7 +232,7 @@ mod hardening {
         wire[2..4].copy_from_slice(&flags.to_be_bytes());
 
         let parsed = Message::parse(&wire).expect("Dropped a query with the Z bit set");
-        assert_eq!(parsed.questions.len(), 1);
+        assert!(parsed.question.is_some());
         assert!(parsed.header.recursion_desired);
 
         let again = parsed.try_encode().expect("Could not rebuild");
@@ -311,7 +247,7 @@ mod hardening {
     fn update_accepts_empty_rdata_only_for_rfc2136_classes() {
         let mut update = Message::default();
         update.header.opcode = 5;
-        update.questions.push(Question {
+        update.question = Some(Question {
             name: Name::from_str("example.com").unwrap(),
             qtype: RecordType::SOA,
             qclass: DnsClass::IN,
@@ -351,7 +287,7 @@ mod hardening {
         let mut m = Message::query(7, Name::from_str("cookie.test").unwrap(), RecordType::A);
         m.header.response = true;
         m.header.rcode = ResponseCode::BadCookie.0;
-        m.additionals.push(Edns::default().try_to_record().unwrap());
+        m.edns = Some(Edns::default());
         let wire = m.try_encode().unwrap();
         let mut parsed = Message::parse(&wire).unwrap();
         assert_eq!(parsed.header.rcode, ResponseCode::BadCookie.0);
@@ -368,9 +304,9 @@ mod hardening {
             message.header.rcode = rcode;
             message
         };
-        for (rcode, opts) in [(0x0f, 0), (0x10, 1), (0x0fff, 1)] {
+        for (rcode, opt) in [(0x0f, false), (0x10, true), (0x0fff, true)] {
             let sent = Message::parse(&reply(rcode).try_encode().unwrap()).unwrap();
-            assert_eq!((sent.header.rcode, sent.additionals.len()), (rcode, opts));
+            assert_eq!((sent.header.rcode, sent.edns.is_some()), (rcode, opt));
         }
         let mut writer = Writer::new();
         let wide = reply(ResponseCode::BadCookie.0);
@@ -406,25 +342,11 @@ mod hardening {
         malformed[10..12].copy_from_slice(&1u16.to_be_bytes());
         malformed.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 5, 0, 1, 0, 5, 1]);
         assert!(Message::parse(&malformed).is_err());
-
-        let mut generated = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-        generated
-            .additionals
-            .push(Edns::default().try_to_record().unwrap());
-        generated
-            .additionals
-            .push(Edns::default().try_to_record().unwrap());
-        assert!(generated.try_encode().is_err());
     }
 
     #[test]
-    fn strict_encoder_reports_every_invalid_state() {
-        let message = Message::query(0x1234, Name::from_str("x.test").unwrap(), RecordType::A);
-        let mut edns = Edns::default();
-        edns.options.push((65001, vec![0u8; u16::MAX as usize + 1]));
-        assert!(edns.try_to_record().is_err());
-
-        let mut invalid = message.clone();
+    fn strict_encoder_rejects_an_rcode_of_more_than_twelve_bits() {
+        let mut invalid = Message::query(0x1234, Name::root(), RecordType::A);
         invalid.header.rcode = 0x1000;
         assert!(invalid.try_encode().is_err());
     }
@@ -453,15 +375,11 @@ mod hardening {
     #[test]
     fn an_answer_for_others_leaves_its_opt_out() {
         let mut message = Message::query(9, Name::from_str("a.example").unwrap(), RecordType::A);
-        message
-            .additionals
-            .push(Edns::default().try_to_record().unwrap());
+        message.edns = Some(Edns::default());
         message.header.rcode = ResponseCode::BadCookie.0;
         let mut writer = Writer::new();
         message.try_encode_without_opt_into(&mut writer).unwrap();
-        message
-            .additionals
-            .retain(|record| record.rtype != RecordType::OPT);
+        message.edns = None;
         message.header.rcode &= 0xf;
         assert_eq!(writer.buf, message.try_encode().unwrap());
     }
@@ -519,27 +437,6 @@ mod hardening {
         let full = response(MAX_RESPONSE_RECORDS).unwrap();
         assert!(full.len() + MIN_RECORD_LEN > MAX_DNS_WIRE_LEN);
         assert!(response(MAX_RESPONSE_RECORDS + 1).is_err());
-    }
-
-    #[test]
-    fn opt_is_rejected_outside_the_additional_section() {
-        let mut wire = vec![0u8; 12];
-        wire[6..8].copy_from_slice(&1u16.to_be_bytes());
-        wire.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
-        assert!(Message::parse(&wire).is_err());
-
-        let opt = Edns::default().try_to_record().unwrap();
-        for section in [Section::Answer, Section::Authority] {
-            assert!(holding(section, opt.clone()).try_encode().is_err());
-        }
-        assert!(holding(Section::Additional, opt.clone())
-            .try_encode()
-            .is_ok());
-        let named = Record {
-            name: Name::from_str("x.test").unwrap(),
-            ..opt
-        };
-        assert!(holding(Section::Additional, named).try_encode().is_err());
     }
 
     #[test]

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::Hashed;
-use onetdns_proto::Message;
+use onetdns_proto::labels::MAX_NAME_LEN;
+use onetdns_proto::wire::HEADER_LEN;
+use onetdns_proto::{Message, EMPTY_OPT_LEN};
 use onetdns_tls::TrustStore;
 
 use crate::protocol::LinkServer;
@@ -182,11 +184,20 @@ pub(crate) struct UpstreamQuery {
 
 impl UpstreamQuery {
     /// Reusing the client's ID would make it predictable.
-    pub(crate) fn of(request: &Message) -> Result<Self, ForwardError> {
-        let mut wire = with_query_wire(request, <[u8]>::to_vec)?;
+    pub(crate) fn of(request: &Message, room: Vec<u8>) -> Result<Self, ForwardError> {
+        let mut wire = room;
+        with_query_wire(request, |written| wire.extend_from_slice(written))?;
         let id = next_id();
         wire[0..2].copy_from_slice(&id.to_be_bytes());
         Ok(UpstreamQuery { wire, id })
+    }
+
+    pub(crate) fn into_room(self) -> Vec<u8> {
+        const WITHOUT_OPTIONS: usize = HEADER_LEN + MAX_NAME_LEN + 4 + EMPTY_OPT_LEN;
+        let mut room = self.wire;
+        room.clear();
+        room.shrink_to(WITHOUT_OPTIONS);
+        room
     }
 }
 

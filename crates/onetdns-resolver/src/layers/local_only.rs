@@ -70,7 +70,7 @@ impl LocalOnlyLayer {
     }
 
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         if !self.blocked(&q.name, q.qtype) {
             return None;
         }

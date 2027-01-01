@@ -22,7 +22,8 @@ const UPDATE: u8 = 5;
 
 pub(super) fn asks_transfer(request: &Message) -> bool {
     request.header.opcode == 0
-        && matches!(request.questions.as_slice(), [question] if matches!(question.qtype, RecordType(251 | 252)))
+        && (request.question.as_ref())
+            .is_some_and(|question| matches!(question.qtype, RecordType(251 | 252)))
 }
 
 pub(super) fn is_signed(request: &Message) -> bool {
@@ -43,15 +44,14 @@ impl NativeServer {
     ) -> Option<Message> {
         let opcode = request.header.opcode;
         let fail = |rcode| Some(edns_error_resp(request, rcode, f.edns_buffer));
+        let zone = request.question.as_ref();
         // A wrong ZCLASS on UPDATE is NOTAUTH, not a format error (RFC 2136).
-        let names_zone = matches!(
-            request.questions.as_slice(),
-            [zone] if zone.qtype == RecordType::SOA && (opcode == UPDATE || zone.qclass == DnsClass::IN)
-        );
+        let names_zone = zone.is_some_and(|zone| {
+            zone.qtype == RecordType::SOA && (opcode == UPDATE || zone.qclass == DnsClass::IN)
+        });
         if matches!(opcode, NOTIFY | UPDATE) && !names_zone {
             return fail(ResponseCode::FormErr);
         }
-        let zone = request.questions.first();
         let (name, rtype) = (zone.map(|zone| &zone.name), zone.map(|zone| zone.qtype));
         let refuse = |rcode, why| Some(edns_refusal(request, rcode, f.edns_buffer, why));
         if acl == AclDecision::Deny {

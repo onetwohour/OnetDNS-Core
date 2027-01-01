@@ -20,11 +20,11 @@ struct Canned {
 impl Resolver for Canned {
     fn resolve(&self, request: &Message) -> Option<Message> {
         self.asked.fetch_add(1, Ordering::Relaxed);
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         let key = (question.name.to_ascii_lower(), question.qtype.0);
         let mut response = self.answers.get(&key)?.clone();
         response.header.id = request.header.id;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         Some(response)
     }
 }
@@ -270,9 +270,11 @@ fn covers(record: &Record, rtype: RecordType) -> bool {
 
 impl Resolver for SignedTree {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         let key = (question.name.to_ascii_lower(), question.qtype);
         self.asked.lock_recover().push(key.clone());
+        let for_the_chain = matches!(question.qtype, RecordType::DS | RecordType::DNSKEY);
+        assert!(!for_the_chain || request.dnssec_ok() && request.header.checking_disabled);
         if let Some(canned) = self.canned.lock_recover().get(&key) {
             let mut response = canned.clone();
             response.header.id = request.header.id;
@@ -334,7 +336,7 @@ fn a_query(qname: &str) -> Message {
 
 fn do_query(qname: &str, qtype: RecordType) -> Message {
     let mut query = Message::query(7, name(qname), qtype);
-    set_dnssec_ok(&mut query);
+    query.edns.get_or_insert_default().dnssec_ok = true;
     query
 }
 

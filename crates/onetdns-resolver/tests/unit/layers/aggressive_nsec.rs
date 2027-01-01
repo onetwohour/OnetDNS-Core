@@ -90,7 +90,7 @@ struct NsecNx {
 impl Resolver for NsecNx {
     fn resolve(&self, req: &Message) -> Option<Message> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
         m.header.rcode = ResponseCode::NXDomain.0;
         m.header.authentic_data = self.ad;
@@ -131,14 +131,10 @@ fn aggressive_nsec_synthesizes_nxdomain() {
     assert_eq!(r2.authorities[0].rtype, RecordType::SOA);
 
     let mut dnssec_query = query("b3.example.com", RecordType::AAAA);
-    dnssec_query.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
+    dnssec_query.edns = Some(Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    });
     let r3 = layer.resolve(&dnssec_query).unwrap();
     assert!(r3
         .authorities
@@ -148,16 +144,11 @@ fn aggressive_nsec_synthesizes_nxdomain() {
         .authorities
         .iter()
         .any(|record| record.rtype == RecordType::RRSIG));
-    assert_eq!(r3.questions.len(), 1);
-    assert!(r3.questions[0]
-        .name
-        .eq_ignore_case(&dnssec_query.questions[0].name));
-    assert_eq!(r3.questions[0].qtype, dnssec_query.questions[0].qtype);
-    assert_eq!(r3.questions[0].qclass, dnssec_query.questions[0].qclass);
+    assert!(r3.asked().eq_ignore_case(dnssec_query.asked()));
     assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
 
     let mut other_class = query("b4.example.com", RecordType::A);
-    other_class.questions[0].qclass = DnsClass(3);
+    other_class.question.as_mut().unwrap().qclass = DnsClass(3);
     layer.resolve(&other_class).unwrap();
     assert_eq!(
         inner.calls.load(Ordering::SeqCst),
@@ -414,7 +405,8 @@ fn the_store_counts_the_most_that_its_zones_hold() {
         let (zone, name) = ("one.test", format!("x{index:04}"));
         let owner = nsec_record(&format!("{name}.{zone}"), &format!("{name}z.{zone}"), &[1]);
         let mut message = denial(zone);
-        message.questions[0].name = Name::from_str(&format!("{name}a.{zone}")).unwrap();
+        message.question.as_mut().unwrap().name =
+            Name::from_str(&format!("{name}a.{zone}")).unwrap();
         message.authorities.extend(with_rrsigs(vec![owner]));
         message
     }
@@ -836,14 +828,10 @@ fn aggressive_nsec_selects_proof_from_large_zone_cache() {
     assert_eq!(stored(&layer, "example.com"), 18);
 
     let mut request = query("b2.example.com", RecordType::A);
-    request.additionals.push(
-        Edns {
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
+    request.edns = Some(Edns {
+        dnssec_ok: true,
+        ..Default::default()
+    });
     let synthesized = layer
         .answer(&request)
         .expect("large zone cache must still synthesize from a minimal proof");
@@ -970,7 +958,7 @@ fn denied_by_nsec3(
 }
 
 fn synthesized_from(resp: Message, records: usize) -> Message {
-    let (question, rcode) = (resp.questions[0].clone(), resp.header.rcode);
+    let (question, rcode) = (resp.asked().clone(), resp.header.rcode);
     let inner = Arc::new(Fixed {
         resp,
         calls: AtomicU32::new(0),
@@ -987,7 +975,7 @@ fn synthesized_from(resp: Message, records: usize) -> Message {
         dnssec_ok: true,
         ..Default::default()
     };
-    asked.additionals.push(edns.try_to_record().unwrap());
+    asked.edns = Some(edns);
     let synthesized = layer.resolve(&asked).unwrap();
     assert_eq!(calls(), 1, "캐시한 NSEC3 로 답하지 않았습니다");
     assert_eq!(synthesized.header.rcode, rcode);

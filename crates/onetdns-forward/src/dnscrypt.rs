@@ -81,13 +81,10 @@ impl Server {
         let mut query = Message::query(id, name, RecordType::TXT);
         if self.behind.is_some() {
             // A relay passes back nothing larger than the lookup.
-            let opt = Edns::default()
-                .try_to_record()
-                .map_err(|_| ForwardError::BadResponse)?;
-            query.additionals.push(opt);
-            query
-                .pad_to(UDP_QUERY_MAX)
-                .map_err(|_| ForwardError::BadResponse)?;
+            query.edns = Some(Edns {
+                pad_to: UDP_QUERY_MAX as u16,
+                ..Edns::default()
+            });
         }
         let wire = query.try_encode().map_err(|_| ForwardError::BadResponse)?;
         let (to, wire) = (self.to, self.route(wire));

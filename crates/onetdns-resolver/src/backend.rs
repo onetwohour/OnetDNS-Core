@@ -95,7 +95,7 @@ impl Recursion {
         let mut answer = recursed_answer(request, answer);
         let rule = self.ns_rpz.as_ref().and_then(|filter| {
             filter.load().rpz_ns_verdict(
-                &request.questions[0].name,
+                &request.asked().name,
                 found.servers.names(),
                 found.servers.addresses(),
                 answer_ips(&answer.answers),

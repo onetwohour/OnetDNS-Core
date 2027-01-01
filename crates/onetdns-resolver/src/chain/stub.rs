@@ -31,7 +31,7 @@ impl StubLayer {
 
     /// The longest suffix wins.
     pub(crate) fn zone_of(&self, req: &Message) -> Option<&Arc<Cached>> {
-        let name = &req.questions.first()?.name;
+        let name = &req.question.as_ref()?.name;
         self.stubs.longest(name.as_uncompressed_wire())
     }
 }

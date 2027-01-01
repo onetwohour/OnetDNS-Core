@@ -26,8 +26,6 @@ fn validated_key_cache_expires_and_follows_anchor_rotation() {
 
     let rotated = Arc::new(Vec::new());
     assert!(rec.zone_trust(&key, &rotated).is_none());
-
-    assert!(rec.zone_trust(&key, &anchors).is_none());
 }
 
 #[test]

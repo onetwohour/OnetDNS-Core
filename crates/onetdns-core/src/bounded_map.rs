@@ -236,7 +236,13 @@ impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
 
     /// Without memory nothing is inserted: a panic here would kill the server.
     pub fn put_weighted(&mut self, key: K, val: V, bytes: usize) {
-        self.put_weighted_with(key, val, bytes, |_, _| false, |_, _| {});
+        self.put_hashed(self.hash_builder.hash_one(&key), key, val, bytes);
+    }
+
+    pub fn put_hashed(&mut self, hash: u64, key: K, val: V, bytes: usize) {
+        let digest = hash as Digest;
+        self.store(digest, key, val, bytes, &mut |_, _| false, &mut |_, _| {});
+        self.give_back();
     }
 
     /// `gone` receives every entry that leaves the map, and the new one if it is not stored.
@@ -248,19 +254,19 @@ impl<K: Hash + Eq, V, S: BuildHasher> BoundedMap<K, V, S> {
         mut used: impl FnMut(&K, &V) -> bool,
         mut gone: impl FnMut(K, V),
     ) {
-        self.store(key, val, bytes, &mut used, &mut gone);
+        self.store(self.digest(&key), key, val, bytes, &mut used, &mut gone);
         self.give_back();
     }
 
     fn store(
         &mut self,
+        digest: Digest,
         key: K,
         val: V,
         bytes: usize,
         used: &mut impl FnMut(&K, &V) -> bool,
         gone: &mut impl FnMut(K, V),
     ) {
-        let digest = self.digest(&key);
         let held = self.nodes.find(digest, &key);
         let Some(weight) = self.order.weigh(bytes) else {
             if let Some(id) = held {

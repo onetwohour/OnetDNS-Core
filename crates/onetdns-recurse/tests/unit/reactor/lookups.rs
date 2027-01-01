@@ -437,7 +437,7 @@ fn a_name_server_known_to_have_no_address_is_not_looked_up_again() {
 #[test]
 fn a_zone_served_with_its_parent_needs_no_glue() {
     let asked = ask_www_a(5483, 248, |req| {
-        if req.questions[0].qtype == RecordType::A {
+        if req.asked().qtype == RecordType::A {
             return a_answer(req, TARGET);
         }
         cut_in_the_answer(req, "ns.a")

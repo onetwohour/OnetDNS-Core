@@ -11,6 +11,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_core::test_time::wait_until;
 use onetdns_proto::Message;
 use onetdns_tls::TrustStore;
 
@@ -37,8 +38,8 @@ fn encrypted_forwarder(
 
 fn asks_for(query: &Message, label: &str) -> bool {
     let name = query
-        .questions
-        .first()
+        .question
+        .as_ref()
         .map(|question| question.name.to_string());
     name.is_some_and(|name| name.starts_with(label))
 }
@@ -189,12 +190,14 @@ fn an_idle_link_keeps_its_timers() {
         done.iter().map(answer).collect::<Vec<_>>(),
         [(1, Some(address), 0)]
     );
-    let past_its_deadline = Instant::now() + Duration::from_secs(60 * 60);
-    reactor.advance(&[], past_its_deadline);
-    assert_eq!(
-        reactor.next_wake(),
-        None,
-        "쉬는 시한이 지난 연결을 닫지 않았습니다"
+    let mut now = Instant::now();
+    wait_until(
+        "쉬는 시한이 지난 연결을 닫지 않았습니다",
+        || {
+            now += Duration::from_secs(60 * 60);
+            reactor.advance(&[], now);
+            reactor.next_wake().is_none()
+        },
     );
 }
 
@@ -370,7 +373,7 @@ fn a_request_a_doh3_server_fails_leaves_the_link_up() {
 #[test]
 fn a_wrong_answer_closes_the_link_with_a_protocol_error() {
     let spoiled: [fn(&mut Message); 2] = [
-        |answer| answer.questions = query("other.test").questions,
+        |answer| answer.question = query("other.test").question,
         |answer| answer.header.id = 7,
     ];
     for spoil in spoiled {

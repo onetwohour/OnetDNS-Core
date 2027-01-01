@@ -4,8 +4,10 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::udp_server;
-use onetdns_proto::{DnsClass, Edns, RecordType, ResponseCode};
+use onetdns_core::test_time::WAIT;
+use onetdns_proto::{DnsClass, Edns, RecordType, ResponseCode, EDNS_PADDING};
 
 use crate::deadline::INITIAL_RTO;
 use crate::forwarder::Strategy;
@@ -212,13 +214,13 @@ fn identical_queries_ask_upstream_once() {
 
 const DIFFERENCES: [(&str, fn(&mut Message)); 6] = [
     ("이름", |request| {
-        request.questions[0].name = query("other.test").questions[0].name.clone();
+        request.question.as_mut().unwrap().name = query("other.test").asked().name.clone();
     }),
     ("형", |request| {
-        request.questions[0].qtype = RecordType::AAAA
+        request.question.as_mut().unwrap().qtype = RecordType::AAAA
     }),
     ("클래스", |request| {
-        request.questions[0].qclass = DnsClass(3)
+        request.question.as_mut().unwrap().qclass = DnsClass(3)
     }),
     ("RD", |request| request.header.recursion_desired = false),
     ("CD", |request| request.header.checking_disabled = true),
@@ -227,7 +229,7 @@ const DIFFERENCES: [(&str, fn(&mut Message)); 6] = [
             dnssec_ok: true,
             ..Edns::default()
         };
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
     }),
 ];
 
@@ -247,9 +249,9 @@ fn only_the_same_question_is_asked_once() {
         assert!(matches!(submit(&request), Submit::Accepted), "{what}");
         assert!(matches!(submit(&request), Submit::Merged), "{what}");
     }
-    let mut twice = query("merge.test");
-    twice.questions.push(twice.questions[0].clone());
-    assert!(matches!(submit(&twice), Submit::Rejected));
+    let mut unasked = query("merge.test");
+    unasked.question = None;
+    assert!(matches!(submit(&unasked), Submit::Rejected));
 }
 
 #[test]
@@ -323,6 +325,45 @@ fn a_servfail_moves_on_to_the_next_upstream() {
     let stats = forwarder.stats();
     assert_eq!((stats[0].ok, stats[0].fail), (0, 1));
     assert_eq!((stats[1].ok, stats[1].fail), (1, 0));
+}
+
+#[test]
+fn an_ended_exchange_leaves_only_its_memory_to_the_next() {
+    let upstream = mock_udp(Ipv4Addr::new(10, 0, 0, 9));
+    let forwarder = forwarder(vec![Upstream::udp(upstream)], Strategy::Sequential);
+    let poller = Poller::new().unwrap();
+    let mut reactor = ForwardReactor::new(&poller);
+    let mut ask = |requests: &[Message]| {
+        let before = test_alloc::allocations();
+        for (token, request) in requests.iter().enumerate() {
+            reactor.submit(&forwarder, request, token as Token, Instant::now());
+        }
+        let allocations = test_alloc::allocations() - before;
+        let done = run(&poller, &mut reactor, requests.len(), WAIT);
+        assert_eq!((done.len(), reactor.live()), (requests.len(), 0));
+        assert_eq!(Arc::strong_count(&forwarder), 1);
+        let spares = reactor.spares.iter();
+        let batch = forwarder.batch();
+        assert!(spares
+            .clone()
+            .all(|spare| spare.attempts.capacity() == batch));
+        let rooms = spares.map(|spare| spare.wire.capacity());
+        (allocations, reactor.spares.capacity(), rooms.max())
+    };
+    let burst = |size: usize| {
+        let names = (0..size).map(|n| query(&format!("n{n}.of{size}.test")));
+        names.collect::<Vec<_>>()
+    };
+    let rounds = [(); 8].map(|()| ask(&burst(8)).0);
+    assert_eq!(rounds.iter().min(), Some(&0), "{rounds:?}");
+    let _ = [64, 1].map(|size| ask(&burst(size)));
+
+    let mut long = query("long.test");
+    let options = &mut long.edns.get_or_insert_default().options;
+    options.push(EDNS_PADDING, &[0; 10_000]);
+    let (_, places, longest) = ask(&[long]);
+    assert!((1..=8).contains(&places), "{places}");
+    assert!(longest < Some(1_000), "{longest:?}");
 }
 
 #[test]
@@ -588,7 +629,7 @@ fn a_datagram_that_does_not_answer_the_query_is_dropped() {
             let mut other_id = forged.clone();
             other_id.header.id ^= 1;
             let mut other_name = forged;
-            other_name.questions = query("other.test").questions;
+            other_name.question = query("other.test").question;
             for wrong in [other_id, other_name] {
                 let _ = upstream.send_to(&wrong.try_encode().unwrap(), from);
             }

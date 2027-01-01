@@ -81,7 +81,7 @@ struct Accepted {
 
 impl Accepted {
     fn answer(self, verdict: Verdict) {
-        let zone = &self.request.questions[0].name;
+        let zone = &self.request.asked().name;
         let (rcode, logged) = match verdict {
             Ok(changed) => {
                 if changed {
@@ -103,7 +103,7 @@ impl Accepted {
 fn each_zone(updates: Vec<Update>, update_zone: impl Fn(Vec<Update>)) {
     let mut zones: HashMap<Vec<u8>, Vec<Update>> = HashMap::new();
     for update in updates {
-        let zone = update.request.questions[0].name.canonical_key();
+        let zone = update.request.asked().name.canonical_key();
         zones.entry(zone).or_default().push(update);
     }
     for updates in zones.into_values() {
@@ -201,7 +201,7 @@ impl Updater {
         authority: &AuthoritySettings,
         updates: &[Accepted],
     ) -> (Vec<Verdict>, Result<(), ChangeError>) {
-        let origin = &updates[0].request.questions[0].name;
+        let origin = &updates[0].request.asked().name;
         let store = self.zones.store.load();
         // A zone with no file of its own would lose the update when it is next loaded.
         let kept = |zone: &&Zone| Keeper::of(zone) == Keeper::Config;
@@ -284,7 +284,7 @@ impl<'z> Edit<'z> {
             request, tsig, src, ..
         } = update;
         let (zone, apex) = (self.zone, self.zone.origin());
-        if request.questions[0].qclass != DnsClass::IN {
+        if request.asked().qclass != DnsClass::IN {
             return Err(NOT_AUTH.into());
         }
         let prerequisites = &request.answers;
@@ -332,7 +332,7 @@ impl<'z> Edit<'z> {
 }
 
 fn log_unsaved(update: &Accepted, error: &ChangeError) {
-    let (zone, src) = (&update.request.questions[0].name, update.src);
+    let (zone, src) = (&update.request.asked().name, update.src);
     let zone = zone.to_ascii_lower();
     if matches!(error, ChangeError::Invalid(_)) {
         onetdns_core::error!(event = "authority.ddns_zone_invalid", %zone, %src, %error, "Discarded a dynamic DNS update that would leave the zone inconsistent");

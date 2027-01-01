@@ -22,7 +22,7 @@ impl Resolver for HeldUpstream {
             entered.send(()).unwrap();
             self.release.lock().unwrap().recv().unwrap();
         }
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let mut response =
             crate::layers::answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
         response.answers.push(Record::new(

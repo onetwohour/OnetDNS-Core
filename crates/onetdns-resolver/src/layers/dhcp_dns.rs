@@ -113,7 +113,7 @@ impl DhcpDnsLayer {
 
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
         let domain = self.domain.as_ref()?;
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let record = match lease_question(
             q.name.as_uncompressed_wire(),
             q.qtype.0,

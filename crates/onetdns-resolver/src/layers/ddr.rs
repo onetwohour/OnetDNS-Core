@@ -105,7 +105,7 @@ impl DdrLayer {
 
     /// resolver.arpa is special-use and must not leak upstream.
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         if q.qclass != DnsClass::IN || !q.name.eq_ignore_case(&self.owner) {
             return None;
         }

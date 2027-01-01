@@ -92,15 +92,14 @@ fn queries_are_encoded_with_their_type_and_optional_edns() {
     let plain = baked(&lines, false).unwrap();
     let types: Vec<RecordType> = plain
         .iter()
-        .map(|wire| Message::parse(wire).unwrap().questions[0].qtype)
+        .map(|wire| Message::parse(wire).unwrap().asked().qtype)
         .collect();
     assert_eq!(types, [RecordType::A, RecordType::HTTPS, RecordType::A]);
     for wire in &plain {
-        assert!(Message::parse(wire).unwrap().opt().is_none());
+        assert!(Message::parse(wire).unwrap().edns.is_none());
     }
     for wire in &baked(&lines, true).unwrap() {
-        let opt = Message::parse(wire).unwrap().opt().cloned().unwrap();
-        assert_eq!(opt.class.0, EDNS_PAYLOAD);
+        assert_eq!(Message::parse(wire).unwrap().udp_size(), Some(EDNS_PAYLOAD));
     }
     assert!(baked(&["a.example NOSUCHTYPE".to_string()], false).is_err());
 }

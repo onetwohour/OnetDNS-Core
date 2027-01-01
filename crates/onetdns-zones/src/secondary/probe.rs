@@ -498,13 +498,11 @@ fn soa_response_matches_question(
     request_id: u16,
     origin: &onetdns_proto::Name,
 ) -> bool {
-    use onetdns_proto::{DnsClass, RecordType};
+    use onetdns_proto::{Question, RecordType};
 
-    response.header.id == request_id
-        && response.questions.len() == 1
-        && response.questions[0].name.eq_ignore_case(origin)
-        && response.questions[0].qtype == RecordType::SOA
-        && response.questions[0].qclass == DnsClass::IN
+    let sent = Question::new(origin.clone(), RecordType::SOA);
+    let echoed = |question: &Question| question.eq_ignore_case(&sent);
+    response.header.id == request_id && response.question.as_ref().is_some_and(echoed)
 }
 
 #[cfg(test)]

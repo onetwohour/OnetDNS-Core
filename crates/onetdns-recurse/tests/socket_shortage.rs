@@ -31,7 +31,7 @@ fn serve_root(sock: UdpSocket) {
 
 fn answer(query: &[u8], over_udp: bool) -> Option<Vec<u8>> {
     let request = Message::parse(query).ok()?;
-    let question = request.questions.first().cloned()?;
+    let question = request.question.clone()?;
     let mut response = Message {
         header: Header {
             id: request.header.id,
@@ -79,7 +79,7 @@ fn answer(query: &[u8], over_udp: bool) -> Option<Vec<u8>> {
                 .push(Record::new(question.name.clone(), 60, RData::A(address)));
         }
     }
-    response.questions.push(question);
+    response.question = Some(question);
     Some(response.try_encode().unwrap())
 }
 

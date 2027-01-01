@@ -138,7 +138,7 @@ impl BelowNxdomainLayer {
 
 impl BelowNxdomainLayer {
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let entry = self.ancestor_nx(&q.name, q.qclass)?;
         let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
         m.header.rcode = ResponseCode::NXDomain.0;
@@ -162,7 +162,7 @@ impl BelowNxdomainLayer {
     }
 
     pub(crate) fn learn(&self, req: &Message, resp: &Message) {
-        let Some(qclass) = req.questions.first().map(|q| q.qclass) else {
+        let Some(qclass) = req.question.as_ref().map(|q| q.qclass) else {
             return;
         };
         if resp.header.rcode == ResponseCode::NXDomain.0 && resp.header.authentic_data {

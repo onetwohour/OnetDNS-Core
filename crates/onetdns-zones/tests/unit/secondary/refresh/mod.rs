@@ -37,7 +37,7 @@ fn xfr_throttled_record_server(
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.authoritative = true;
-        response.questions = request.questions;
+        response.question = request.question;
         response.answers = records;
         let wire = response.try_encode().unwrap();
         stream
@@ -146,7 +146,7 @@ fn xfr_rcode_server(rcode: u16) -> (std::net::SocketAddr, std::thread::JoinHandl
         response.header.response = true;
         response.header.authoritative = true;
         response.header.rcode = rcode;
-        response.questions = request.questions;
+        response.question = request.question;
         let wire = response.try_encode().unwrap();
         stream
             .write_all(&(wire.len() as u16).to_be_bytes())
@@ -325,7 +325,7 @@ fn ixfr_notimp_primary(
         soa_response.header.id = soa_request.header.id;
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
-        soa_response.questions = soa_request.questions;
+        soa_response.question = soa_request.question;
         soa_response.answers.push(zone.soa_record());
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
@@ -337,14 +337,14 @@ fn ixfr_notimp_primary(
             let mut query_wire = vec![0; u16::from_be_bytes(length) as usize];
             stream.read_exact(&mut query_wire).unwrap();
             let query = Message::parse(&query_wire).unwrap();
-            let qtype = query.questions[0].qtype;
+            let qtype = query.asked().qtype;
             seen.send(qtype).unwrap();
 
             let mut response = Message::default();
             response.header.id = query.header.id;
             response.header.response = true;
             response.header.authoritative = true;
-            response.questions = query.questions;
+            response.question = query.question;
             if qtype == RecordType(251) {
                 response.header.rcode = onetdns_proto::ResponseCode::NotImp.0;
             } else {
@@ -386,7 +386,7 @@ fn stalls_after_first_frame_primary(
         soa_response.header.id = soa_request.header.id;
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
-        soa_response.questions = soa_request.questions;
+        soa_response.question = soa_request.question;
         soa_response.answers.push(zone.soa_record());
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
@@ -402,7 +402,7 @@ fn stalls_after_first_frame_primary(
         response.header.id = query.header.id;
         response.header.response = true;
         response.header.authoritative = true;
-        response.questions = query.questions;
+        response.question = query.question;
         response.answers = vec![zone.soa_record()];
         let response_wire = response.try_encode().unwrap();
         stream
@@ -446,7 +446,7 @@ fn signed_secondary_xfr_primary(
         soa_response.header.id = soa_request.header.id;
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
-        soa_response.questions = soa_request.questions;
+        soa_response.question = soa_request.question;
         soa_response.answers.push(zone.soa_record());
         tsig::sign_message(&mut soa_response, &key, unix_now(), Some(&soa_request_mac)).unwrap();
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
@@ -466,7 +466,7 @@ fn signed_secondary_xfr_primary(
         first.header.id = query.header.id;
         first.header.response = true;
         first.header.authoritative = true;
-        first.questions = query.questions;
+        first.question = query.question;
         first
             .answers
             .extend_from_slice(&records[..records.len() - 1]);
@@ -827,7 +827,7 @@ fn secondary_xfr_admission_test_server(
         soa_response.header.id = soa_request.header.id;
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
-        soa_response.questions = soa_request.questions;
+        soa_response.question = soa_request.question;
         soa_response.answers.push(zone.soa_record());
         if let Some(gate) = soa_gate {
             gate.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -857,7 +857,7 @@ fn secondary_xfr_admission_test_server(
         response.header.id = query.header.id;
         response.header.response = true;
         response.header.authoritative = true;
-        response.questions = query.questions;
+        response.question = query.question;
         response.answers = zone.axfr_records();
         let response_wire = response.try_encode().unwrap();
         stream

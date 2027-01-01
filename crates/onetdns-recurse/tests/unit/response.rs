@@ -85,11 +85,7 @@ fn any_query_accepts_normal_rrset_response() {
     );
     assert!(is_relevant_positive(&resp, &qname, RecordType::ANY));
     let req = Message::query(1, qname.clone(), RecordType::ANY);
-    assert!(response_usable_for_iteration(
-        &resp,
-        &req.questions[0],
-        &zone
-    ));
+    assert!(response_usable_for_iteration(&resp, req.asked(), &zone));
 
     let mut out = resp.clone();
     sanitize_terminal_response(&mut out, &qname, RecordType::ANY, Terminal::Answer, None);
@@ -126,18 +122,14 @@ fn a_negative_answer_from_a_hidden_child_is_usable() {
         resp.header.authoritative = true;
         resp.header.rcode = rcode;
         resp.authorities.push(soa("l.parent.test"));
-        assert!(response_usable_for_iteration(
-            &resp,
-            &query.questions[0],
-            &zone
-        ));
+        assert!(response_usable_for_iteration(&resp, query.asked(), &zone));
         assert_eq!(hidden_zone_cut(&resp, &qname, &zone), Some(qname.clone()));
 
         let mut not_authoritative = resp.clone();
         not_authoritative.header.authoritative = false;
         assert!(!response_usable_for_iteration(
             &not_authoritative,
-            &query.questions[0],
+            query.asked(),
             &zone
         ));
 
@@ -145,7 +137,7 @@ fn a_negative_answer_from_a_hidden_child_is_usable() {
         elsewhere.authorities = vec![soa("other.parent.test")];
         assert!(!response_usable_for_iteration(
             &elsewhere,
-            &query.questions[0],
+            query.asked(),
             &zone
         ));
         assert_eq!(hidden_zone_cut(&elsewhere, &qname, &zone), None);
@@ -196,18 +188,14 @@ fn bare_authoritative_nodata_is_terminal_and_usable() {
     resp.header.response = true;
     resp.header.authoritative = true;
 
-    assert!(response_usable_for_iteration(
-        &resp,
-        &query.questions[0],
-        &zone
-    ));
+    assert!(response_usable_for_iteration(&resp, query.asked(), &zone));
     assert!(is_terminal_response(&resp, &qname, &zone));
 
     let mut not_authoritative = resp.clone();
     not_authoritative.header.authoritative = false;
     assert!(!response_usable_for_iteration(
         &not_authoritative,
-        &query.questions[0],
+        query.asked(),
         &zone
     ));
     assert!(!is_terminal_response(&not_authoritative, &qname, &zone));
@@ -252,7 +240,7 @@ fn dname_yxdomain_is_terminal_and_usable() {
     assert!(is_dname_yxdomain(&resp, &qname));
     let req = Message::query(1, qname.clone(), RecordType::A);
     assert!(
-        response_usable_for_iteration(&resp, &req.questions[0], &zone),
+        response_usable_for_iteration(&resp, req.asked(), &zone),
         "권한적 YXDOMAIN은 재시도 대상이 아니라 usable해야 한다"
     );
 
@@ -305,7 +293,7 @@ fn unrelated_positive_answer_is_not_terminal() {
             3600,
             RData::A(Ipv4Addr::new(127, 0, 0, 61)),
         ));
-        let asked = &req.questions[0].name;
+        let asked = &req.asked().name;
         if asked.to_ascii_lower().ends_with("signed") {
             response.answers.push(signed_by("signed"));
         }
@@ -332,7 +320,7 @@ fn terminal_response_strips_unrelated_sections() {
         let mut response = base(req);
         response.header.authoritative = true;
         response.answers.push(Record::new(
-            req.questions[0].name.clone(),
+            req.asked().name.clone(),
             300,
             RData::A(Ipv4Addr::new(1, 2, 3, 4)),
         ));

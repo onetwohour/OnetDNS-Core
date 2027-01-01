@@ -13,7 +13,7 @@ fn ra_and_rcode_query_bits_share_the_normal_cache() {
         fn resolve(&self, request: &Message) -> Option<Message> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let mut response = base_response(request);
-            let name = request.questions.first().unwrap().name.clone();
+            let name = request.asked().name.clone();
             response
                 .answers
                 .push(Record::new(name, 300, RData::A(Ipv4Addr::new(1, 2, 3, 4))));
@@ -107,7 +107,7 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
     assert_eq!(second.header.id, 0x0202);
     assert_eq!(second.answers[0].rdata, first.answers[0].rdata);
     assert_eq!(
-        second.questions[0].name.to_ascii_lower(),
+        second.asked().name.to_ascii_lower(),
         "ok.example",
         "질의 이름은 요청 케이스 구간으로 패치"
     );
@@ -541,7 +541,7 @@ fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
     let second = Message::parse(&out2.buf).expect("히트 응답");
     assert_eq!(second.header.id, 0x0222);
     assert_eq!(second.answers[0].rdata, first.answers[0].rdata);
-    assert_eq!(second.questions[0].name.to_ascii_lower(), "ok.example");
+    assert_eq!(second.asked().name.to_ascii_lower(), "ok.example");
 }
 
 #[test]
@@ -690,7 +690,7 @@ fn a_wire_hit_applies_the_alias_rules_of_the_client_it_reaches() {
     impl Resolver for Cloaked {
         fn resolve(&self, request: &Message) -> Option<Message> {
             let mut response = base_response(request);
-            let name = request.questions.first().unwrap().name.clone();
+            let name = request.asked().name.clone();
             let tracker = Name::from_str("tracker.example").unwrap();
             response
                 .answers
@@ -939,7 +939,7 @@ fn refuses_alike_on_both_paths(server: &NativeServer, stats: &onetdns_control::S
                     dnssec_ok,
                     ..Edns::default()
                 };
-                query.additionals.push(opt.try_to_record().unwrap());
+                query.edns = Some(opt);
             }
             let wire = query.try_encode().unwrap();
             let case = format!("{by} {qtype:?} {name} edns={edns:?} rd={rd} cd={}", !rd);

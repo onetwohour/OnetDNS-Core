@@ -47,37 +47,45 @@ fn a_silent_server_is_not_waited_on_past_the_time_of_the_query() {
     assert!(started.elapsed() < MIN_SERVER_TIMEOUT);
 }
 
-#[test]
-fn caps_for_id_randomizes_but_preserves_name() {
-    let n = Name::from_str("www.Example.com").unwrap();
-
-    for _ in 0..50 {
-        let r = randomize_name_case(&n);
-        assert!(r.eq_ignore_case(&n), "0x20: 대소문자 무시 시 동일 이름");
-        assert_eq!(r.to_ascii_lower(), "www.example.com");
-    }
-
-    let differs = (0..50).any(|_| {
-        randomize_name_case(&n)
-            .labels()
-            .iter()
-            .zip(n.labels())
-            .any(|(a, b)| a != b)
-    });
-    assert!(differs, "0x20: 랜덤화로 바이트가 바뀌어야 함");
+fn sent(name: &Name, case: Option<Case>) -> Name {
+    let asked = Asked::new(name.clone(), RecordType::A, case);
+    asked.message().asked().name.clone()
 }
 
 #[test]
-fn lowercase_outgoing_normalizes_name() {
-    let name = Recursor::with_default_roots(Duration::from_secs(1))
-        .with_caps_for_id(false)
-        .with_lowercase_outgoing(true)
-        .outgoing_case(&Name::from_str("WwW.Example.COM").unwrap());
-    assert!(
-        name.labels()
-            .eq([b"www".as_slice(), b"example".as_slice(), b"com".as_slice()]),
-        "소문자로 묻는 설정을 따르지 않았습니다"
-    );
+fn a_name_goes_out_in_the_configured_case() {
+    let labels = [&[b'a'; 63][..], b"Z-09[`{", b"WwW", &[0xE1]];
+    let name = Name::from_labels(labels.map(<[u8]>::to_vec).to_vec()).unwrap();
+    let defaults = || Recursor::with_default_roots(Duration::from_secs(1));
+
+    let as_it_is = defaults().with_caps_for_id(false).outgoing_case();
+    assert_eq!(sent(&name, as_it_is), name);
+
+    let lower = defaults().with_caps_for_id(false);
+    let lower = lower.with_lowercase_outgoing(true).outgoing_case();
+    assert_eq!(sent(&name, lower), *name.to_ascii_lower_name());
+
+    let random = defaults().with_caps_for_id(true);
+    let random = [(); 8].map(|()| sent(&name, random.outgoing_case()));
+    assert!(random.iter().all(|sent| sent.eq_ignore_case(&name)));
+    assert!(random[1..].iter().any(|sent| *sent != random[0]));
+}
+
+#[test]
+fn each_octet_of_a_name_has_a_case_bit() {
+    let last = [&[b'x'; 63][..], &[b'x'; 63], &[b'x'; 63], &[b'x'; 61]];
+    let name = Name::from_labels(last.map(<[u8]>::to_vec).to_vec()).unwrap();
+    let len = name.as_uncompressed_wire().len();
+    for at in [1, 7, 8, 63, 65, len - 2] {
+        let mut case = Case::default();
+        case[at / 8] = 1 << (at % 8);
+        let sent = sent(&name, Some(case));
+        let upper = |octet: &u8| octet.is_ascii_uppercase();
+        let octets = sent.as_uncompressed_wire();
+        assert_eq!(octets.iter().position(upper), Some(at));
+        assert_eq!(octets.iter().rposition(upper), Some(at));
+        assert!(sent.eq_ignore_case(&name));
+    }
 }
 
 #[test]
@@ -86,9 +94,9 @@ fn a_reply_that_does_not_echo_the_case_is_asked_for_over_tcp() {
     const REAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
     let server = spawn_server("127.0.0.224", 5459, |req| {
         let mut forged = a_answer(req, FORGED);
-        let mut label = req.questions[0].name.labels().next().unwrap().to_vec();
+        let mut label = req.asked().name.labels().next().unwrap().to_vec();
         label[0] ^= 0x20;
-        forged.questions[0].name = Name::from_labels(vec![label]).unwrap();
+        forged.question.as_mut().unwrap().name = Name::from_labels(vec![label]).unwrap();
         forged
     });
     spawn_tcp_server(server, |req| a_answer(req, REAL));
@@ -167,7 +175,7 @@ fn authority_tcp_switch_bypasses_intercepted_udp() {
     const REAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 44);
 
     let answer = |req: &Message, ip: Ipv4Addr| {
-        let q = req.questions.first().unwrap().clone();
+        let q = req.asked().clone();
         let mut m = base(req);
         m.header.authoritative = true;
         if q.qtype == RecordType::A {
@@ -622,7 +630,7 @@ fn a_query_is_what_the_message_encoder_writes() {
         "WwW.Example.COM",
         &format!("{0}.{0}.{0}.{1}", "a".repeat(63), "b".repeat(61)),
     ] {
-        let asked = Asked::new(Name::from_str(name).unwrap(), RecordType::AAAA);
+        let asked = Asked::new(Name::from_str(name).unwrap(), RecordType::AAAA, None);
         let edns = Edns {
             udp_payload: onetdns_forward::UPSTREAM_UDP_PAYLOAD,
             dnssec_ok: true,
@@ -630,7 +638,7 @@ fn a_query_is_what_the_message_encoder_writes() {
         };
         let mut query = Message::query(asked.id, asked.question.name.clone(), RecordType::AAAA);
         query.header.recursion_desired = false;
-        query.additionals.push(edns.try_to_record().unwrap());
+        query.edns = Some(edns);
 
         let mut wire = [0; Asked::MAX_BYTES];
         assert_eq!(asked.wire(&mut wire), query.try_encode().unwrap(), "{name}");
@@ -640,28 +648,33 @@ fn a_query_is_what_the_message_encoder_writes() {
 
 #[test]
 fn a_reply_to_another_query_is_not_taken() {
-    let asked = Asked::new(Name::from_str("wWw.example").unwrap(), RecordType::A);
+    let mut case = Case::default();
+    case[0] = 1 << 2;
+    let name = Name::from_str("Www.example").unwrap();
+    let asked = Asked::new(name, RecordType::A, Some(case));
     let mut reply = asked.message();
     reply.header.response = true;
     assert!(asked.is_answered_by(&reply));
-    assert!(asked.is_echoed_by(&reply));
+    assert!(asked.is_name_echoed_by(&reply));
 
     let name = |name: &str| Name::from_str(name).unwrap();
     let changed = |change: &dyn Fn(&mut Message)| {
         let mut reply = reply.clone();
         change(&mut reply);
-        (asked.is_answered_by(&reply), asked.is_echoed_by(&reply))
+        (
+            asked.is_answered_by(&reply),
+            asked.is_name_echoed_by(&reply),
+        )
     };
     assert_eq!(
-        changed(&|r| r.questions[0].name = name("www.example")),
+        changed(&|r| r.question.as_mut().unwrap().name = name("www.example")),
         (true, false)
     );
-    assert!(!changed(&|r| r.questions[0].name = name("www.example.net")).0);
-    assert!(!changed(&|r| r.questions[0].qtype = RecordType::AAAA).0);
-    assert!(!changed(&|r| r.questions[0].qclass = DnsClass(3)).0);
+    assert!(!changed(&|r| r.question.as_mut().unwrap().name = name("www.example.net")).0);
+    assert!(!changed(&|r| r.question.as_mut().unwrap().qtype = RecordType::AAAA).0);
+    assert!(!changed(&|r| r.question.as_mut().unwrap().qclass = onetdns_proto::DnsClass(3)).0);
     assert!(!changed(&|r| r.header.id ^= 1).0);
     assert!(!changed(&|r| r.header.opcode = 4).0);
     assert!(!changed(&|r| r.header.response = false).0);
-    assert!(!changed(&|r| r.questions.push(r.questions[0].clone())).0);
-    assert_eq!(changed(&|r| r.questions.clear()), (false, false));
+    assert_eq!(changed(&|r| r.question = None), (false, false));
 }

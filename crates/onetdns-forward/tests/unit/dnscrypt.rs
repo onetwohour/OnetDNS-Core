@@ -51,7 +51,7 @@ impl Answers {
         let mut response = Message::parse(query).ok()?;
         self.ids.lock().unwrap().push(response.header.id);
         response.header.response = true;
-        let name = response.questions[0].name.clone();
+        let name = response.asked().name.clone();
         for index in 0..self.answers {
             let ip = std::net::Ipv4Addr::new(192, 0, 2, index as u8);
             response

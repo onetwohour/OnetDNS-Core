@@ -8,7 +8,7 @@ use onetdns_proto::{DnsClass, Message, Name, ProtoError, RData, Record, RecordTy
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-pub const TSIG_TYPE: u16 = 250;
+const TSIG_TYPE: u16 = RecordType::TSIG.0;
 
 pub const ALG_HMAC_SHA256: &str = "hmac-sha256";
 
@@ -486,7 +486,7 @@ pub fn contains_tsig(msg: &Message) -> bool {
         .iter()
         .chain(&msg.authorities)
         .chain(&msg.additionals)
-        .any(|record| record.rtype.0 == TSIG_TYPE)
+        .any(|record| record.rtype == RecordType::TSIG)
 }
 
 pub fn request_data(msg: &Message) -> Result<TsigRecordData, TsigError> {
@@ -528,7 +528,7 @@ fn find_tsig(msg: &Message) -> Option<(usize, &Record)> {
         .answers
         .iter()
         .chain(&msg.authorities)
-        .any(|record| record.rtype.0 == TSIG_TYPE)
+        .any(|record| record.rtype == RecordType::TSIG)
     {
         return None;
     }
@@ -536,7 +536,7 @@ fn find_tsig(msg: &Message) -> Option<(usize, &Record)> {
         .additionals
         .iter()
         .enumerate()
-        .filter(|(_, record)| record.rtype.0 == TSIG_TYPE);
+        .filter(|(_, record)| record.rtype == RecordType::TSIG);
     let found = records.next()?;
     if records.next().is_some() || found.0 + 1 != msg.additionals.len() {
         return None;

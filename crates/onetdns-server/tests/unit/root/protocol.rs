@@ -25,7 +25,7 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
     assert_eq!(response.header.id, 0xbeef);
     assert!(response.header.response);
     assert!(response.header.recursion_desired);
-    assert!(response.questions.is_empty());
+    assert!(response.question.is_none());
 
     let denied = NativeServer::over(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
@@ -66,57 +66,20 @@ fn edns_request_gets_an_opt_back_and_a_plain_one_does_not() {
     let name = Name::from_str("allowed.test").unwrap();
 
     let mut with_edns = Message::query(1, name.clone(), RecordType::A);
-    with_edns
-        .additionals
-        .push(Edns::default().try_to_record().unwrap());
+    with_edns.edns = Some(Edns::default());
     let response = srv.handle(&with_edns, &ctx).expect("응답이 없습니다");
-    let opt = response.opt().expect("EDNS 질의인데 응답에 OPT가 없습니다");
-    let echoed = Edns::from_record(opt).expect("OPT를 읽지 못했습니다");
-    assert_eq!(echoed.version, 0, "응답 OPT의 버전 번호는 0이어야 합니다");
-    assert_eq!(
-        echoed.udp_payload, 700,
-        "이 서버의 UDP 크기를 알려야 합니다"
-    );
+    let own = Edns {
+        udp_payload: 700,
+        ..Edns::default()
+    };
+    assert_eq!(response.edns, Some(own));
 
     let plain = Message::query(2, name, RecordType::A);
     let response = srv.handle(&plain, &ctx).expect("응답이 없습니다");
     assert!(
-        response.opt().is_none(),
+        response.edns.is_none(),
         "EDNS 없는 질의에 OPT를 붙이면 안 됩니다"
     );
-}
-
-#[test]
-/// RFC 9619 forbids QDCOUNT above 1 in the response too, so BIND also clears it.
-fn a_multi_question_query_gets_formerr_without_echoing_it() {
-    let srv = server("");
-    let ctx = RequestCtx {
-        src: "127.0.0.1:5555".parse().unwrap(),
-        transport: RtTransport::Do53Udp,
-        raw: None,
-        auth_identity: None,
-    };
-
-    let mut request = Message::query(1, Name::from_str("a.example.com").unwrap(), RecordType::A);
-    let second = request.questions[0].clone();
-    request.questions.push(second);
-
-    let response = srv.handle(&request, &ctx).expect("응답이 없습니다");
-    assert_eq!(
-        response.header.rcode,
-        ResponseCode::FormErr.0,
-        "질문이 둘이면 FORMERR입니다"
-    );
-    assert!(
-        response.questions.is_empty(),
-        "1보다 큰 QDCOUNT를 그대로 돌려주면 응답이 같은 규칙을 어깁니다"
-    );
-
-    let mut empty = Message::default();
-    empty.header.id = 7;
-    let response = srv.handle(&empty, &ctx).expect("응답이 없습니다");
-    assert_eq!(response.header.rcode, ResponseCode::FormErr.0);
-    assert!(response.questions.is_empty());
 }
 
 #[test]
@@ -156,18 +119,11 @@ fn unimplemented_opcodes_answer_not_implemented() {
 }
 
 #[test]
-fn special_opcodes_require_exactly_one_well_formed_zone_question() {
+fn an_update_or_a_notify_needs_the_soa_question_of_a_zone() {
     let srv = server("");
     let tcp = tcp_ctx();
-    let zone_question = onetdns_proto::Question {
-        name: Name::from_str("example.com").unwrap(),
-        qtype: RecordType::SOA,
-        qclass: DnsClass::IN,
-    };
-
     let mut update = Message::default();
     update.header.opcode = 5;
-    update.questions = vec![zone_question.clone(), zone_question.clone()];
     assert_eq!(
         srv.handle(&update, &tcp).unwrap().header.rcode,
         ResponseCode::FormErr.0
@@ -175,20 +131,12 @@ fn special_opcodes_require_exactly_one_well_formed_zone_question() {
 
     let mut notify = Message::default();
     notify.header.opcode = 4;
-    notify.questions.push(onetdns_proto::Question {
-        qtype: RecordType::A,
-        ..zone_question.clone()
-    });
+    let name = Name::from_str("example.com").unwrap();
+    notify.question = Some(onetdns_proto::Question::new(name, RecordType::A));
     assert_eq!(
         srv.handle(&notify, &tcp).unwrap().header.rcode,
         ResponseCode::FormErr.0
     );
-
-    let mut axfr = Message::query(1, zone_question.name.clone(), RecordType(252));
-    axfr.questions.push(zone_question);
-    let responses = srv.handle_multi(&axfr, &tcp).unwrap();
-    assert_eq!(responses.len(), 1);
-    assert_eq!(responses[0].header.rcode, ResponseCode::FormErr.0);
 }
 
 #[test]
@@ -199,7 +147,7 @@ fn chaos_id_version_respects_hide_flags() {
     let srv_open = server("").with_features(feat.clone());
     let ch = |name: &str| {
         let mut m = Message::query(7, Name::from_str(name).unwrap(), RecordType::TXT);
-        m.questions[0].qclass = DnsClass(3);
+        m.question.as_mut().unwrap().qclass = DnsClass(3);
         m
     };
     let resp = srv_open.handle(&ch("version.server"), &ctx()).unwrap();
@@ -264,7 +212,7 @@ fn chaos_id_version_respects_hide_flags() {
 fn any_query_answers_with_the_minimal_hinfo() {
     let s = server("");
     let mut query = q("any.test");
-    query.questions[0].qtype = RecordType::ANY;
+    query.question.as_mut().unwrap().qtype = RecordType::ANY;
     let resp = s.handle(&query, &ctx()).unwrap();
 
     assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
@@ -287,13 +235,7 @@ fn any_query_answers_with_the_minimal_hinfo() {
     }
 
     let mut signed_query = query.clone();
-    signed_query.additionals.push(Record {
-        name: Name::root(),
-        rtype: RecordType::OPT,
-        class: DnsClass(1232),
-        ttl: 0x0000_8000,
-        rdata: RData::Unknown(RecordType::OPT.0, Vec::new()),
-    });
+    signed_query.edns.get_or_insert_default().dnssec_ok = true;
     let resp = s.handle(&signed_query, &ctx()).unwrap();
     assert!(
         resp.answers
@@ -310,13 +252,8 @@ fn nsid_attached_to_response() {
 
     let mut req = q("allowed.test");
     let mut edns = Edns::default();
-    edns.options.push((OPT_NSID, Vec::new()));
-    req.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(OPT_NSID, &[]);
+    req.edns = Some(edns);
     let resp = s.handle(&req, &ctx()).unwrap();
-    let opt = resp.opt().expect("OPT 부착");
-    let edns = Edns::from_record(opt).unwrap();
-    assert!(edns
-        .options
-        .iter()
-        .any(|(c, v)| *c == OPT_NSID && v == b"onetdns"));
+    assert_eq!(resp.option(OPT_NSID), Some(&b"onetdns"[..]));
 }

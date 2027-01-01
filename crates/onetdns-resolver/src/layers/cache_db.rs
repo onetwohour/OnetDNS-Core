@@ -7,7 +7,7 @@ use std::time::Duration;
 use hmac::{Hmac, Mac};
 use onetdns_core::{SecretString, Snapshot, SnapshotCell};
 use onetdns_dnssec::Ds;
-use onetdns_proto::{Message, RecordType, ResponseCode};
+use onetdns_proto::{Message, ResponseCode};
 use sha2::Sha256;
 
 use crate::anchors::TrustAnchors;
@@ -29,16 +29,8 @@ fn response_not_cacheable(req: &Message, resp: &Message) -> bool {
         || !resp.header.response
         || resp.header.truncated
         || resp.header.opcode != req.header.opcode
-        || req.questions.len() != resp.questions.len()
-        || !req
-            .questions
-            .iter()
-            .zip(&resp.questions)
-            .all(|(request, response)| {
-                request.qtype == response.qtype
-                    && request.qclass == response.qclass
-                    && request.name.eq_ignore_case(&response.name)
-            })
+        || !(req.question.as_ref().zip(resp.question.as_ref()))
+            .is_some_and(|(asked, echoed)| echoed.eq_ignore_case(asked))
         || !onetdns_proto::alias::answers_question(req, &resp.answers)
 }
 
@@ -63,7 +55,7 @@ impl Namespace {
     }
 
     fn key(&self, request: &Message) -> Option<Vec<u8>> {
-        let request = crate::cache::NormalizedRequestKey::from_request(request)?;
+        let request = crate::cache::RequestKey::from_request(request)?;
         let mut key = Vec::with_capacity(self.prefix.len() + request.as_slice().len());
         key.extend_from_slice(&self.prefix);
         key.extend_from_slice(request.as_slice());
@@ -210,9 +202,6 @@ impl CacheDbLayer {
         let elapsed = elapsed.min(u64::from(u32::MAX)) as u32;
         let age_section = |records: &mut Vec<onetdns_proto::Record>| {
             records.retain_mut(|record| {
-                if record.rtype == RecordType::OPT {
-                    return true;
-                }
                 record.ttl = record.ttl.saturating_sub(elapsed);
                 record.ttl > 0
             });
@@ -221,12 +210,9 @@ impl CacheDbLayer {
         age_section(&mut message.authorities);
         age_section(&mut message.additionals);
         cap_message_ttls(&mut message, remaining_cap);
-        let any_live = message
-            .answers
-            .iter()
-            .chain(message.authorities.iter())
-            .chain(message.additionals.iter())
-            .any(|record| record.rtype != RecordType::OPT);
+        let any_live = !message.answers.is_empty()
+            || !message.authorities.is_empty()
+            || !message.additionals.is_empty();
         any_live.then_some((message, u64::from(elapsed)))
     }
 
@@ -244,7 +230,7 @@ impl CacheDbLayer {
             .iter()
             .chain(m.authorities.iter())
             .chain(m.additionals.iter())
-            .any(|record| record.rtype != RecordType::OPT && record.ttl > 0);
+            .any(|record| record.ttl > 0);
         let dnssec_fresh = crate::cache::cache_dnssec_ttl_cap(
             m.header.authentic_data,
             &m.answers,
@@ -255,11 +241,7 @@ impl CacheDbLayer {
         if !ttl_fresh || !dnssec_fresh || response_not_cacheable(req, &m) {
             return None;
         }
-        m.header.id = req.header.id;
-        m.header.opcode = req.header.opcode;
-        m.header.recursion_desired = req.header.recursion_desired;
-        m.header.checking_disabled = req.header.checking_disabled;
-        m.questions = req.questions.clone();
+        crate::answer::retarget(&mut m, req);
         Some(m)
     }
 
@@ -280,18 +262,14 @@ impl CacheDbLayer {
         }
         let mut stored = resp.clone();
         for record in &mut stored.answers {
-            if record.rtype != RecordType::OPT {
-                record.ttl = record.ttl.clamp(self.min_ttl, self.max_ttl);
-            }
+            record.ttl = record.ttl.clamp(self.min_ttl, self.max_ttl);
         }
         for record in stored
             .authorities
             .iter_mut()
             .chain(stored.additionals.iter_mut())
         {
-            if record.rtype != RecordType::OPT {
-                record.ttl = record.ttl.min(self.max_ttl);
-            }
+            record.ttl = record.ttl.min(self.max_ttl);
         }
         let Some(dnssec_cap) = crate::cache::cache_dnssec_ttl_cap(
             resp.header.authentic_data,
@@ -305,7 +283,6 @@ impl CacheDbLayer {
         let rr_ttl = stored
             .answers
             .iter()
-            .filter(|record| record.rtype != RecordType::OPT)
             .map(|record| u64::from(record.ttl))
             .min()
             .unwrap_or(0)

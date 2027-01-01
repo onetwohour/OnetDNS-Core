@@ -12,7 +12,7 @@ use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 
 use crate::alone::Alone;
-use crate::cache::key::FlightKey;
+use crate::cache::key::RequestKey;
 use crate::cache::testing::*;
 use crate::cache::MAX_LARGE_QUERY_BYTES;
 use crate::chain::Chain;
@@ -114,12 +114,12 @@ impl Resolver for SlowAnswer {
     fn resolve(&self, request: &Message) -> Option<Message> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(150));
-        let question = request.questions.first()?.clone();
+        let question = request.question.as_ref()?.clone();
         let mut response = Message::default();
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.recursion_available = true;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         response.answers.push(Record::new(
             question.name,
             60,
@@ -133,12 +133,12 @@ struct LongTtlAnswer;
 
 impl Resolver for LongTtlAnswer {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        let question = request.questions.first()?.clone();
+        let question = request.question.as_ref()?.clone();
         let mut response = Message::default();
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.recursion_available = true;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         response.answers.push(Record::new(
             question.name.clone(),
             86_400,
@@ -160,7 +160,7 @@ impl Resolver for ReferralAnswer {
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.recursion_available = true;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         response
             .authorities
             .push(Record::new(zone, 86_400, RData::Ns(nameserver.clone())));
@@ -177,12 +177,12 @@ struct AnswerWithSoa;
 
 impl Resolver for AnswerWithSoa {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         let mut response = Message::default();
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.recursion_available = true;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         response.answers.push(Record::new(
             question.name.clone(),
             86_400,
@@ -197,12 +197,12 @@ struct CnameNodataAnswer;
 
 impl Resolver for CnameNodataAnswer {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         let mut response = Message::default();
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.recursion_available = true;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         response.answers.push(Record::new(
             question.name.clone(),
             86_400,
@@ -323,7 +323,8 @@ fn concurrent_identical_client_queries_share_one_resolution() {
     for (request, response) in &exchanges {
         assert_eq!(response.header.id, request.header.id);
         assert_eq!(
-            response.questions[0].name, request.questions[0].name,
+            response.asked().name,
+            request.asked().name,
             "질문은 대소문자까지 요청과 같아야 합니다"
         );
         assert!(
@@ -397,10 +398,11 @@ fn a_cache_hit_answers_the_request_that_hit_it() {
 
     let hit = layer.resolve(&second).expect("캐시 응답");
 
-    let header = hit.header;
+    let header = &hit.header;
     assert_eq!(header.id, 0x2222);
     assert_eq!(
-        hit.questions[0].name, second.questions[0].name,
+        hit.asked().name,
+        second.asked().name,
         "질문은 대소문자까지 요청과 같아야 합니다"
     );
     assert!(header.response && !header.authoritative);
@@ -420,18 +422,12 @@ fn oversized_or_malformed_cache_keys_bypass_cache() {
         CacheLayer::new(128, 1, 0, 86_400, 0, 60),
     );
     let query = |id, option_len: usize| {
-        let mut option = 65_001u16.to_be_bytes().to_vec();
-        option.extend_from_slice(&(option_len as u16).to_be_bytes());
-        option.resize(4 + option_len, 0);
         let mut query = Message::query(id, Name::from_str("large.example").unwrap(), RecordType::A);
-        query.additionals.push(Record::new(
-            Name::root(),
-            0,
-            RData::Unknown(RecordType::OPT.0, option),
-        ));
+        let options = &mut query.edns.get_or_insert_default().options;
+        options.push(65_001, &vec![0; option_len]);
         query
     };
-    let base = FlightKey::from_request(&query(1, 0))
+    let base = RequestKey::from_request(&query(1, 0))
         .unwrap()
         .as_slice()
         .len();
@@ -442,7 +438,7 @@ fn oversized_or_malformed_cache_keys_bypass_cache() {
 
     let longest = query(2, MAX_LARGE_QUERY_BYTES - base);
     assert_eq!(
-        FlightKey::from_request(&longest).unwrap().as_slice().len(),
+        RequestKey::from_request(&longest).unwrap().as_slice().len(),
         MAX_LARGE_QUERY_BYTES
     );
     assert!(layer.resolve(&longest).is_some());
@@ -454,7 +450,7 @@ fn oversized_or_malformed_cache_keys_bypass_cache() {
 
     let mut malformed = Message::query(3, Name::from_str("bad.example").unwrap(), RecordType::A);
     malformed.header.rcode = 0x1000;
-    assert!(FlightKey::from_request(&malformed).is_none());
+    assert!(RequestKey::from_request(&malformed).is_none());
     assert!(layer.resolve(&malformed).is_none());
     assert_eq!((layer.cache.cache.len(), layer.flights.in_flight()), (1, 0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -476,7 +472,7 @@ fn non_query_envelopes_bypass_cache_state() {
     );
     request.answers.push(rec("injected.example", 60));
 
-    assert!(FlightKey::from_request(&request).is_none());
+    assert!(RequestKey::from_request(&request).is_none());
     assert!(layer.resolve(&request).is_some());
     assert!(layer.resolve(&request).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);

@@ -109,14 +109,11 @@ impl IxfrSequence {
 }
 
 pub(super) fn build_ixfr_query(current: &Zone) -> Message {
-    let mut query = Message::default();
-    query.questions.push(Question {
-        name: current.origin().clone(),
-        qtype: RecordType(251),
-        qclass: DnsClass::IN,
-    });
-    query.authorities.push(current.soa_record());
-    query
+    Message {
+        question: Some(Question::new(current.origin().clone(), RecordType(251))),
+        authorities: vec![current.soa_record()],
+        ..Message::default()
+    }
 }
 
 /// The primary may send the whole zone instead of changes; the shape tells which.

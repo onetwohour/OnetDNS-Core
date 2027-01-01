@@ -42,13 +42,11 @@ impl<K: Hash + Eq + Clone> TokenBucket<K> {
         let now = Instant::now();
         let mut map = self.buckets.lock_hashed(hash);
         let Some(bucket) = map.get_mut_hashed(hash, key) else {
-            map.put(
-                key.clone(),
-                Bucket {
-                    tokens: self.burst - 1.0,
-                    last: now,
-                },
-            );
+            let bucket = Bucket {
+                tokens: self.burst - 1.0,
+                last: now,
+            };
+            map.put_hashed(hash, key.clone(), bucket, 0);
             return true;
         };
         let elapsed = now.duration_since(bucket.last).as_secs_f64();

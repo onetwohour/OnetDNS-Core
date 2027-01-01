@@ -427,21 +427,6 @@ fn from_str_rejects_multiple_trailing_root_labels() {
 }
 
 #[test]
-fn a_changed_case_touches_nothing_but_letters() {
-    let longest_label = vec![b'a'; 63];
-    let name = Name::from_labels(vec![longest_label, b"Z-09[`{".to_vec(), vec![0xE1]]).unwrap();
-    let upper = name.with_case(|_| true);
-    let labels = [vec![b'A'; 63], b"Z-09[`{".to_vec(), vec![0xE1]];
-    assert!(upper.labels().eq(labels.iter().map(Vec::as_slice)));
-    let first_letter_only = name.with_case(|at| at == 1);
-    assert_eq!(
-        &first_letter_only.as_uncompressed_wire()[..3],
-        &[63, b'A', b'a']
-    );
-    assert!(first_letter_only.eq_ignore_case(&name));
-}
-
-#[test]
 fn to_ascii_lower_name_folds_case_and_shares_when_already_lower() {
     use std::collections::HashSet;
 

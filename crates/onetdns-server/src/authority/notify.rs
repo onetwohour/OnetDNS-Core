@@ -7,7 +7,7 @@ use onetdns_resolver::answer::base_response;
 use onetdns_runtime::RequestCtx;
 
 use super::tsig::signed_tsig_error_response;
-use crate::edns::{base_edns, edns_error_resp, finalize};
+use crate::edns::{base_edns, edns_error_resp};
 use crate::NativeServer;
 
 impl NativeServer {
@@ -21,13 +21,9 @@ impl NativeServer {
         let mut m = base_response(request);
         m.header.opcode = 4;
         m.header.authoritative = true;
-        m.additionals.clear();
         // RFC 6891 applies here too; before the TSIG, so the signature covers it.
-        if request.opt().is_some() {
-            m = finalize(
-                m,
-                Some(base_edns(request, self.features.load().edns_buffer)),
-            );
+        if request.edns.is_some() {
+            m.edns = Some(base_edns(request, self.features.load().edns_buffer));
         }
         match authority.notify.keys(origin, ctx.src.ip()) {
             Some(keys) => {

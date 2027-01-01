@@ -76,7 +76,6 @@ fn server_with_upstream(upstream: SocketAddr) -> NativeServer {
 fn record_keys(records: &[Record]) -> Vec<String> {
     let mut keys: Vec<String> = records
         .iter()
-        .filter(|record| record.rtype != RecordType::OPT)
         .map(|record| {
             format!(
                 "{}|{:?}|{:?}",

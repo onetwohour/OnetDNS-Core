@@ -106,7 +106,7 @@ pub(in crate::tests) fn asking(
         let mut edns = Edns::default();
         edns.udp_payload = udp_payload;
         edns.dnssec_ok = dnssec_ok;
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
     }
     request
 }
@@ -184,7 +184,7 @@ fn answers_alike(server: &NativeServer, request: &Message) -> Message {
     if let Some(lane) = on_lane(server, request, &ctx()) {
         let mut expected = Writer::with_limit(1232);
         onetdns_runtime::encode_for(RtTransport::Do53Udp, request, &structured, &mut expected);
-        assert_eq!(lane, expected.buf, "{:?}", request.questions);
+        assert_eq!(lane, expected.buf, "{:?}", request.question);
     }
     structured
 }
@@ -235,8 +235,8 @@ fn the_lane_leaves_acme_challenges_and_options_to_the_structured_path() {
 
     let mut asks_nsid = asking("mail.plain.test", RecordType::A, None);
     let mut edns = Edns::default();
-    edns.options.push((OPT_NSID, Vec::new()));
-    asks_nsid.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(OPT_NSID, &[]);
+    asks_nsid.edns = Some(edns);
     assert!(!takes(&asks_nsid));
 }
 
@@ -252,7 +252,7 @@ fn a_zones_answer_on_the_lane_keeps_what_the_query_carried() {
     assert_eq!(header.id, 0x4567);
     assert!(header.authoritative && header.recursion_available && header.checking_disabled);
     let answer = answers_alike(&server, &request);
-    let opt = Edns::from_record(answer.opt().unwrap()).unwrap();
+    let opt = answer.edns.as_ref().unwrap();
     assert_eq!((opt.version, opt.dnssec_ok), (0, false));
     assert!(opt.options.is_empty());
 }
@@ -302,12 +302,11 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
 
     let mut asks_nsid = asking("lan", RecordType::A, None);
     let mut edns = Edns::default();
-    edns.options.push((OPT_NSID, Vec::new()));
-    asks_nsid.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(OPT_NSID, &[]);
+    asks_nsid.edns = Some(edns);
     assert!(on_lane(&server, &asks_nsid, &ctx()).is_none());
     let answer = server.handle(&asks_nsid, &ctx()).unwrap();
-    let echoed = Edns::from_record(answer.opt().unwrap()).unwrap();
-    assert!(echoed.options.contains(&(OPT_NSID, b"ns1".to_vec())));
+    assert_eq!(answer.option(OPT_NSID), Some(&b"ns1"[..]));
 }
 
 #[test]

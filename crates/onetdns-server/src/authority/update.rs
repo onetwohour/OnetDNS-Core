@@ -81,8 +81,8 @@ impl NativeServer {
         });
         let Some((response, logged)) = answered.await else {
             let zone = request
-                .questions
-                .first()
+                .question
+                .as_ref()
                 .map(|zone| (&zone.name, zone.qtype));
             cx.log.failure(client, zone, "internal", "update", || {
                 "The thread that applies updates did not finish this one".into()
@@ -121,7 +121,6 @@ fn update_response(request: &Message, rcode: u16, tsig: Option<&TsigContext>) ->
     let mut m = base_response(request);
     m.header.opcode = 5;
     m.header.rcode = rcode;
-    m.additionals.clear();
     if let Some((key, request_tsig)) = tsig {
         onetdns_dnssec::tsig::sign_response_message(&mut m, key, unix_now(), request_tsig)
             .expect("A minimal UPDATE response can always be encoded before TSIG signing");

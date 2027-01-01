@@ -153,16 +153,12 @@ fn notify_request(
     id: u16,
     target: &NotifyRuntimeTarget,
 ) -> Result<NotifyRequest, String> {
-    use onetdns_proto::{DnsClass, Message, Question, RecordType};
+    use onetdns_proto::{Message, Question, RecordType};
     let mut message = Message::default();
     message.header.id = id;
     message.header.opcode = 4;
     message.header.authoritative = true;
-    message.questions.push(Question {
-        name: origin.clone(),
-        qtype: RecordType::SOA,
-        qclass: DnsClass::IN,
-    });
+    message.question = Some(Question::new(origin.clone(), RecordType::SOA));
     let signed = target
         .tsig_key
         .as_ref()
@@ -199,7 +195,7 @@ fn notify_ack(
     key: &NotifyJobKey,
     outstanding: &OutstandingNotify,
 ) -> Option<NotifyAnswer> {
-    use onetdns_proto::{DnsClass, Message, RecordType, ResponseCode};
+    use onetdns_proto::{Message, Question, RecordType, ResponseCode};
     if source != key.target || wire.get(..2) != Some(&outstanding.id.to_be_bytes()[..]) {
         return None;
     }
@@ -227,14 +223,9 @@ fn notify_ack(
     if header.rcode == ResponseCode::NotImp.0 {
         return Some(NotifyAnswer::NotImplemented);
     }
-    let [question] = message.questions.as_slice() else {
-        return None;
-    };
-    (header.authoritative
-        && question.name.eq_ignore_case(&outstanding.origin)
-        && question.qtype == RecordType::SOA
-        && question.qclass == DnsClass::IN)
-        .then_some(NotifyAnswer::Acknowledged)
+    let sent = Question::new(outstanding.origin.clone(), RecordType::SOA);
+    let echoed = message.question?.eq_ignore_case(&sent);
+    (header.authoritative && echoed).then_some(NotifyAnswer::Acknowledged)
 }
 
 fn family(address: std::net::SocketAddr) -> usize {

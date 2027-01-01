@@ -97,13 +97,13 @@ fn bootstrap_rejects_conflicting_alias_data() {
 fn alias_server(per: usize, end: usize) -> SocketAddr {
     let link = |index: usize| Name::from_str(&format!("n{index}.example")).unwrap();
     onetdns_core::test_sockets::udp_server(([127, 0, 0, 1], 0), move |request| {
-        let question = &request.questions[0];
+        let question = request.asked();
         let name = question.name.to_ascii_lower();
         let start: usize = name[1..name.find('.').unwrap()].parse().unwrap();
         let mut response = Message::default();
         response.header.id = request.header.id;
         response.header.response = true;
-        response.questions = request.questions.clone();
+        response.question = request.question.clone();
         let last = (start + per).min(end);
         for index in start..last {
             let alias = RData::Cname(link(index + 1));

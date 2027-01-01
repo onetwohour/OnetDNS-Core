@@ -184,8 +184,8 @@ pub fn answer_for(request: &Message, rdata: RData) -> Message {
     reply.header.id = request.header.id;
     reply.header.response = true;
     reply.header.recursion_available = true;
-    reply.questions = request.questions.clone();
-    let name = request.questions[0].name.clone();
+    reply.question = request.question.clone();
+    let name = request.asked().name.clone();
     reply.answers.push(Record::new(name, 60, rdata));
     reply
 }

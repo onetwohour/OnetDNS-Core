@@ -65,7 +65,7 @@ fn with_edns(mut request: Message, dnssec_ok: bool) -> Message {
         dnssec_ok,
         ..Default::default()
     };
-    request.additionals.push(edns.try_to_record().unwrap());
+    request.edns = Some(edns);
     request
 }
 
@@ -83,7 +83,7 @@ fn a_reply_is_copied_with_its_own_header_and_opt() {
         reply.header.authoritative = true;
         let mut edns = Edns::default();
         edns.push_ede(ede_code::OTHER, "why");
-        reply.additionals = vec![edns.try_to_record().unwrap()];
+        reply.edns = Some(edns);
         let expected = reply.try_encode().unwrap();
 
         let mut out = Writer::new();
@@ -295,7 +295,7 @@ fn a_signature_that_ends_early_ends_the_wire_answer_too() {
     let sent = |secs| handle.sent(&request, 7, Duration::from_secs(secs));
     let first = sent(0).unwrap();
     assert!(first.answers.iter().all(|record| record.ttl <= 5));
-    assert!(Edns::from_record(first.opt().unwrap()).unwrap().dnssec_ok);
+    assert!(first.edns.as_ref().unwrap().dnssec_ok);
     assert!(sent(5).is_none());
 }
 
@@ -385,25 +385,22 @@ fn the_reasons_of_an_answer_go_only_to_clients_with_edns() {
     let mut answer = address(&request, 300, OLD);
     let mut edns = Edns::default();
     edns.push_ede(ede_code::STALE_ANSWER, "old");
-    edns.options.push((onetdns_proto::EDNS_PADDING, vec![0; 9]));
-    answer.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(onetdns_proto::EDNS_PADDING, &[0; 9]);
+    answer.edns = Some(edns);
     let kept = handle.keep(handle.epoch(), &request, ResolveOutcome::Response(answer));
     handle.vouch(&kept, 7);
 
     let stored = handle.stored_outcome(&request).unwrap();
     let stored = stored.into_response().unwrap();
-    let edns = Edns::from_record(stored.opt().unwrap()).unwrap();
+    let edns = stored.edns.as_ref().unwrap();
     assert_eq!(edns.ede().unwrap(), (ede_code::STALE_ANSWER, "old".into()));
     let sent = handle.sent(&request, 7, Duration::ZERO).unwrap();
     assert!(sent.additionals.is_empty());
     let sent = handle.sent(&with_edns(request, false), 7, Duration::from_secs(9));
     let sent = sent.unwrap();
-    let opt = sent.opt().unwrap();
-    assert_eq!(opt.ttl, 0, "OPT의 TTL 칸은 줄어드는 수명이 아닙니다");
-    let edns = Edns::from_record(opt).unwrap();
-    assert_eq!(edns.udp_payload, 1232);
-    assert_eq!(edns.options.len(), 1, "이웃 구간의 옵션이 남았습니다");
-    assert_eq!(edns.ede().unwrap(), (ede_code::STALE_ANSWER, "old".into()));
+    let mut reason = Edns::default();
+    reason.push_ede(ede_code::STALE_ANSWER, "old");
+    assert_eq!(sent.edns, Some(reason));
 }
 
 #[test]

@@ -112,7 +112,7 @@ pub(super) fn xfr_record_server(
         response.header.id = request.header.id;
         response.header.response = true;
         response.header.authoritative = true;
-        response.questions = request.questions;
+        response.question = request.question;
         response.answers = records;
         let wire = response.try_encode().unwrap();
         stream
@@ -147,12 +147,12 @@ pub(super) fn axfr_test_server(
             let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];
             stream.read_exact(&mut request_wire)?;
             let request = onetdns_proto::Message::parse(&request_wire).unwrap();
-            let origin = request.questions[0].name.clone();
+            let origin = request.asked().name.clone();
             let mut response = onetdns_proto::Message::default();
             response.header.id = request.header.id;
             response.header.response = true;
             response.header.authoritative = true;
-            response.questions = request.questions;
+            response.question = request.question;
             let version = onetdns_proto::Record::new(
                 onetdns_proto::Name::from_str(&format!("version.{}", origin.to_ascii_lower()))
                     .unwrap(),
@@ -208,7 +208,7 @@ pub(super) fn answer_soa(
     response.header.response = true;
     response.header.authoritative = true;
     response.answers.push(Record::new(
-        query.questions[0].name.clone(),
+        query.asked().name.clone(),
         300,
         RData::soa(Soa {
             mname: onetdns_proto::Name::from_str("ns.secondary.test").unwrap(),
@@ -220,7 +220,7 @@ pub(super) fn answer_soa(
             minimum: 60,
         }),
     ));
-    response.questions = query.questions;
+    response.question = query.question;
     primary
         .send_to(&response.try_encode().unwrap(), peer)
         .unwrap();

@@ -19,11 +19,8 @@ fn ddns_update_applies_and_bumps_serial() {
     let mut up = Message::default();
     up.header.id = 0x77;
     up.header.opcode = 5;
-    up.questions = vec![onetdns_proto::Question {
-        name: Name::from_str("example.com").unwrap(),
-        qtype: RecordType::SOA,
-        qclass: DnsClass::IN,
-    }];
+    let zone = Name::from_str("example.com").unwrap();
+    up.question = Some(onetdns_proto::Question::new(zone, RecordType::SOA));
 
     up.answers.push(Record {
         name: Name::from_str("ns1.example.com").unwrap(),
@@ -74,7 +71,7 @@ fn ddns_finds_the_zone_without_case() {
     let tcp = tcp_ctx();
     let mut up = Message::default();
     up.header.opcode = 5;
-    up.questions.push(onetdns_proto::Question {
+    up.question = Some(onetdns_proto::Question {
         name: Name::from_str("EXAMPLE.Com").unwrap(),
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,
@@ -106,7 +103,7 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
     let tcp = tcp_ctx();
     let mut update = Message::default();
     update.header.opcode = 5;
-    update.questions.push(onetdns_proto::Question {
+    update.question = Some(onetdns_proto::Question {
         name: Name::from_str("example.com").unwrap(),
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,
@@ -205,7 +202,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
     let add = |name: &str, last: u8| {
         let mut up = Message::default();
         up.header.opcode = 5;
-        up.questions.push(onetdns_proto::Question {
+        up.question = Some(onetdns_proto::Question {
             name: origin.clone(),
             qtype: RecordType::SOA,
             qclass: DnsClass::IN,
@@ -420,7 +417,7 @@ fn ddns_update(records: Vec<Record>) -> Message {
 fn ddns_update_to(zone: &str, records: Vec<Record>) -> Message {
     let mut m = Message::default();
     m.header.opcode = 5;
-    m.questions.push(onetdns_proto::Question {
+    m.question = Some(onetdns_proto::Question {
         name: Name::from_str(zone).unwrap(),
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,
@@ -853,7 +850,7 @@ fn ddns_reports_a_foreign_zone_class_as_notauth() {
         60,
         RData::A(Ipv4Addr::new(10, 0, 0, 9)),
     )]);
-    foreign.questions[0].qclass = DnsClass(3);
+    foreign.question.as_mut().unwrap().qclass = DnsClass(3);
     assert_eq!(
         srv.handle(&foreign, &tcp).unwrap().header.rcode,
         9,

@@ -5,16 +5,14 @@ use onetdns_core::policy::{CnameTarget, RewriteTarget};
 use onetdns_core::Hashed;
 use onetdns_proto::{Message, Name, RecordType};
 
-use crate::cache::key::{FlightKey, NormalizedRequestKey};
+use crate::cache::key::RequestKey;
 use crate::cache::testing::{address, query, OLD};
 
-fn key_of(request: &Message) -> FlightKey {
-    NormalizedRequestKey::from_request(request)
-        .unwrap()
-        .into_owned()
+fn key_of(request: &Message) -> RequestKey {
+    RequestKey::from_request(request).unwrap()
 }
 
-fn hashed(key: &FlightKey) -> KeyRef<'_> {
+fn hashed(key: &RequestKey) -> KeyRef<'_> {
     Hashed::by(&std::hash::RandomState::new(), key.as_slice())
 }
 
@@ -55,8 +53,8 @@ fn an_entry_gives_back_what_it_was_made_of() {
     let rewrite = FilterVerdict::Rewrite(RewriteTarget::Cname(CnameTarget::Name(name)));
     let mut asked = query("made.example");
     let mut options = onetdns_proto::Edns::default();
-    options.options.push((8, vec![0, 1, 24, 0, 192, 0, 2]));
-    asked.additionals.push(options.try_to_record().unwrap());
+    options.options.push(8, &[0, 1, 24, 0, 192, 0, 2]);
+    asked.edns = Some(options);
     for request in [query("made.example"), asked] {
         let key = key_of(&request);
         for ede in [&[][..], b"four reasons"] {
@@ -82,14 +80,14 @@ fn an_entry_is_for_its_own_key_alone() {
     let with_option = |code| {
         let mut request = query("mine.example");
         let mut edns = onetdns_proto::Edns::default();
-        edns.options.push((code, vec![1, 2, 3]));
-        request.additionals.push(edns.try_to_record().unwrap());
+        edns.options.push(code, &[1, 2, 3]);
+        request.edns = Some(edns);
         request
     };
     let mut other_type = query("mine.example");
-    other_type.questions[0].qtype = RecordType::AAAA;
+    other_type.question.as_mut().unwrap().qtype = RecordType::AAAA;
     let mut other_class = query("mine.example");
-    other_class.questions[0].qclass = onetdns_proto::DnsClass(3);
+    other_class.question.as_mut().unwrap().qclass = onetdns_proto::DnsClass(3);
     let mut other_flags = query("mine.example");
     other_flags.header.checking_disabled = true;
     let asked = [
@@ -174,7 +172,7 @@ fn a_copy_has_the_client_s_id_and_spelling_and_the_ttls_that_are_left() {
         kept.copy_to([0x12, 0x34], name, age, &mut out);
         let copy = Message::parse(&out.buf).unwrap();
         assert_eq!(copy.header.id, 0x1234);
-        assert_eq!(copy.questions[0].name, asked);
+        assert_eq!(copy.asked().name, asked);
         let ttls = copy.answers.iter().chain(&copy.additionals);
         assert_eq!(ttls.map(|record| record.ttl).collect::<Vec<_>>(), left);
     }

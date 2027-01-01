@@ -24,7 +24,7 @@ fn mock_upstream_with_untrusted_ad() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
         let mut response = answer_for(request, ADDRESS);
         response.header.authentic_data = true;
-        let name = request.questions[0].name.clone();
+        let name = request.asked().name.clone();
         let signature = RData::Unknown(RecordType::RRSIG.0, vec![0; 32]);
         response.answers.push(Record::new(name, 60, signature));
         response
@@ -78,7 +78,7 @@ fn mock_upstream_ede() -> SocketAddr {
         let mut response = answer_for(request, ADDRESS);
         let mut edns = Edns::default();
         edns.push_ede(onetdns_proto::ede_code::STALE_ANSWER, "stale");
-        response.additionals.push(edns.try_to_record().unwrap());
+        response.edns = Some(edns);
         response
     })
 }
@@ -96,12 +96,10 @@ fn resolved_address_survives_client_wire_roundtrip() {
     assert!(parsed.header.recursion_available);
     assert!(parsed.header.recursion_desired);
     assert!(parsed.header.checking_disabled);
-    assert_eq!(parsed.questions.len(), 1);
-    assert!(parsed.questions[0]
-        .name
-        .eq_ignore_case(&request.questions[0].name));
-    assert_eq!(parsed.questions[0].qtype, request.questions[0].qtype);
-    assert_eq!(parsed.questions[0].qclass, request.questions[0].qclass);
+    assert!(parsed.question.is_some());
+    assert!(parsed.asked().name.eq_ignore_case(&request.asked().name));
+    assert_eq!(parsed.asked().qtype, request.asked().qtype);
+    assert_eq!(parsed.asked().qclass, request.asked().qclass);
     assert!(parsed
         .answers
         .iter()
@@ -149,16 +147,14 @@ fn client_subnet_is_echoed_only_when_the_query_carried_one() {
         let mut request = q("a.example.");
         let mut edns = onetdns_proto::Edns::default();
         if let Some(raw) = raw {
-            edns.set_client_subnet(raw);
+            edns.options.set(onetdns_proto::EDNS_CLIENT_SUBNET, &raw);
         }
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
         request
     };
     let echoed = |response: &Message| {
-        response
-            .opt()
-            .and_then(onetdns_proto::Edns::from_record)
-            .and_then(|edns| edns.client_subnet().map(<[u8]>::to_vec))
+        let subnet = response.option(onetdns_proto::EDNS_CLIENT_SUBNET);
+        subnet.map(<[u8]>::to_vec)
     };
     let using = |on: bool| {
         server("").with_features(NativeFeatures {
@@ -222,18 +218,13 @@ fn ede_passthrough_from_upstream() {
     );
 
     let mut req = q("a.example.");
-    req.additionals
-        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    req.edns = Some(onetdns_proto::Edns::default());
     let resp = srv.handle(&req, &ctx()).unwrap();
-    let opt = resp.opt().expect("EDNS 클라엔 OPT");
-    let (code, _) = onetdns_proto::Edns::from_record(opt)
-        .unwrap()
-        .ede()
-        .expect("EDE 전달");
+    let (code, _) = resp.edns.unwrap().ede().unwrap();
     assert_eq!(code, onetdns_proto::ede_code::STALE_ANSWER);
 
     let resp2 = srv.handle(&q("b.example."), &ctx()).unwrap();
-    assert!(resp2.opt().is_none(), "비EDNS 클라엔 OPT 강제 안 함");
+    assert!(resp2.edns.is_none(), "비EDNS 클라엔 OPT 강제 안 함");
 }
 
 #[test]
@@ -246,7 +237,7 @@ fn resolver_failure_carries_diagnostic_ede() {
         Base::Recurse(recursion(recursor, None))
     };
     let endless = |request: &Message| {
-        let name = request.questions[0].name.clone();
+        let name = request.asked().name.clone();
         let next = Name::from_str(&format!("x{}", name.to_ascii_lower())).unwrap();
         let mut response = base_response(request);
         response.header.authoritative = true;
@@ -256,7 +247,6 @@ fn resolver_failure_carries_diagnostic_ede() {
     };
     let unowned = |request: &Message| Some(error_resp(request, ResponseCode::NXDomain));
     let no_upstream = Forwarder::new(vec![], Duration::from_secs(1));
-    let edns = onetdns_proto::Edns::default().try_to_record().unwrap();
     for (backend, code) in [
         (recursing(unowned), Some(ede_code::NO_REACHABLE_AUTHORITY)),
         (recursing(|_| None), Some(ede_code::NETWORK_ERROR)),
@@ -269,10 +259,10 @@ fn resolver_failure_carries_diagnostic_ede() {
     ] {
         let server = server_over("", backend);
         let mut request = q("fail.");
-        request.additionals.push(edns.clone());
+        request.edns = Some(onetdns_proto::Edns::default());
         let response = server.handle(&request, &ctx()).unwrap();
         assert_eq!(response.header.rcode, ResponseCode::ServFail.0, "{code:?}");
-        let opt = response.opt().and_then(onetdns_proto::Edns::from_record);
+        let opt = response.edns.clone();
         let ede = opt.and_then(|edns| edns.ede());
         assert_eq!(ede.as_ref().map(|(code, _)| *code), code);
         if code == Some(ede_code::OTHER) {
@@ -281,7 +271,7 @@ fn resolver_failure_carries_diagnostic_ede() {
 
         let response = server.handle(&q("fail."), &ctx()).unwrap();
         assert_eq!(response.header.rcode, ResponseCode::ServFail.0, "{code:?}");
-        assert!(response.opt().is_none());
+        assert!(response.edns.is_none());
     }
     assert_eq!(
         failure_diagnosis(&ResolveFailure::Busy).2,
@@ -345,7 +335,7 @@ fn the_first_client_upstream_route_a_client_matches_takes_it() {
     impl Resolver for Gives {
         fn resolve(&self, request: &Message) -> Option<Message> {
             let mut response = base_response(request);
-            let name = request.questions.first()?.name.clone();
+            let name = request.question.as_ref()?.name.clone();
             response
                 .answers
                 .push(Record::new(name, 300, RData::A(self.0)));
@@ -439,7 +429,7 @@ fn allowed_forwards_to_upstream() {
 
 fn dns64_upstream() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
-        let question = &request.questions[0];
+        let question = request.asked();
         if question.qtype == RecordType::A {
             return answer_for(request, ADDRESS);
         }
@@ -478,7 +468,7 @@ fn dns64_synthesizes_aaaa() {
     prefix[3] = 0x9b;
     update_features(&s, |features| features.dns64_prefix = Some(prefix));
     let mut query = q("v4only.test");
-    query.questions[0].qtype = RecordType::AAAA;
+    query.question.as_mut().unwrap().qtype = RecordType::AAAA;
     let resp = s.handle(&query, &ctx()).unwrap();
 
     assert_eq!(resp.answers.len(), 1);
@@ -494,7 +484,7 @@ fn dns64_synthesizes_aaaa() {
 
 fn dual_stack_upstream() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
-        if request.questions[0].qtype == RecordType::A {
+        if request.asked().qtype == RecordType::A {
             return answer_for(request, ADDRESS);
         }
         let mut response = answer_for(request, RData::Aaaa("2001:db8::7".parse().unwrap()));
@@ -517,7 +507,7 @@ fn dns64_adds_to_a_real_address_only_when_told_and_with_one_ttl() {
     let mut prefix = [0u8; 16];
     prefix[1..4].copy_from_slice(&[0x64, 0xff, 0x9b]);
     let mut query = q("dual.test");
-    query.questions[0].qtype = RecordType::AAAA;
+    query.question.as_mut().unwrap().qtype = RecordType::AAAA;
     for (synthall, expected) in [(false, vec![300]), (true, vec![60, 60])] {
         update_features(&s, |features| {
             features.dns64_prefix = Some(prefix);
@@ -531,7 +521,7 @@ fn dns64_adds_to_a_real_address_only_when_told_and_with_one_ttl() {
 
 fn dns64_servfail_aaaa_upstream() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |request| {
-        if request.questions[0].qtype == RecordType::A {
+        if request.asked().qtype == RecordType::A {
             return answer_for(request, ADDRESS);
         }
         error_resp(request, ResponseCode::ServFail)
@@ -557,7 +547,7 @@ fn dns64_does_not_mask_servfail() {
     prefix[3] = 0x9b;
     update_features(&s, |features| features.dns64_prefix = Some(prefix));
     let mut query = q("v4only.test");
-    query.questions[0].qtype = RecordType::AAAA;
+    query.question.as_mut().unwrap().qtype = RecordType::AAAA;
     let resp = s.handle(&query, &ctx()).unwrap();
 
     assert_eq!(

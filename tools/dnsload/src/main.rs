@@ -175,12 +175,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Plan, String> {
 fn bake_queries(path: &str, edns: bool) -> Result<Vec<Vec<u8>>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("{path}를 읽지 못했습니다: {e}"))?;
-    let opt = Edns {
-        udp_payload: EDNS_PAYLOAD,
-        ..Edns::default()
-    }
-    .try_to_record()
-    .map_err(|e| format!("EDNS 레코드를 만들지 못했습니다: {e:?}"))?;
     let mut out = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -197,9 +191,10 @@ fn bake_queries(path: &str, edns: bool) -> Result<Vec<Vec<u8>>, String> {
         let name = Name::from_str(name_text)
             .map_err(|e| format!("{path}:{}: {name_text}: {e:?}", index + 1))?;
         let mut message = Message::query(0, name, qtype);
-        if edns {
-            message.additionals.push(opt.clone());
-        }
+        message.edns = edns.then(|| Edns {
+            udp_payload: EDNS_PAYLOAD,
+            ..Edns::default()
+        });
         out.push(
             message
                 .try_encode()

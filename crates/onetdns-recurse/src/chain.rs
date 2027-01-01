@@ -207,8 +207,7 @@ impl Recursor {
         let (records, signatures) = &*keys;
         let valid = onetdns_dnssec::validate_dnskey_set(records, signatures, ds, zone, now);
         let valid = valid.map_err(|_| {
-            let key = zone.canonical_key();
-            self.dnskey_cache.lock(&key).pop(&key);
+            self.dnskey_cache.pop(&zone.canonical_key());
             BOGUS
         })?;
         Ok((ZoneTrust::Secure(valid.into()), lasts))

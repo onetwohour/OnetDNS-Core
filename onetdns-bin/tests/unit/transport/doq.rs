@@ -110,18 +110,19 @@ fn doq_protocol_errors_are_recognized() {
     }
 
     let mut edns = Edns::default();
-    edns.options.push((10, vec![7; 8]));
+    edns.options.push(10, &[7; 8]);
     let mut message = Message::parse(&ok).unwrap();
-    message.additionals.push(edns.try_to_record().unwrap());
+    message.edns = Some(edns.clone());
     assert_eq!(violation(&message.try_encode().unwrap()), None);
 
-    let owner = message.questions[0].name.clone();
+    let owner = message.asked().name.clone();
     let record = Record::new(owner, 0, RData::Unknown(65_280, vec![0, 11, 0, 0]));
     message.authorities.push(record);
     assert_eq!(violation(&message.try_encode().unwrap()), None);
 
-    edns.set_tcp_keepalive(100);
-    message.additionals[0] = edns.try_to_record().unwrap();
+    edns.options
+        .set(onetdns_proto::EDNS_TCP_KEEPALIVE, &100u16.to_be_bytes());
+    message.edns = Some(edns);
     let keepalive = message.try_encode().unwrap();
     assert!(violation(&keepalive).is_some());
     for end in 12..keepalive.len() {

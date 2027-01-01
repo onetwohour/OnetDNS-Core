@@ -166,12 +166,8 @@ impl Recursor {
         let hash = self.dnskey_cache.hash(key);
         let mut cache = self.dnskey_cache.lock_hashed(hash);
         let entry = cache.get_hashed(hash, key)?;
-        let left = entry.lifetime.remaining_secs(cache_now_millis());
-        if let Some(left) = left {
-            return Some((entry.keys.clone(), left));
-        }
-        cache.pop(key);
-        None
+        let left = entry.lifetime.remaining_secs(cache_now_millis())?;
+        Some((entry.keys.clone(), left))
     }
 
     pub(crate) fn dnskey_store(&self, key: Vec<u8>, keys: Arc<KeySet>, ttl_secs: u32) {
@@ -184,7 +180,7 @@ impl Recursor {
             lifetime: TtlLifetime::new(ttl),
         };
         let bytes = key.len() + entry.footprint();
-        self.dnskey_cache.lock(&key).put_weighted(key, entry, bytes);
+        self.dnskey_cache.put(key, entry, bytes);
     }
 
     /// Only for the anchors now in use.
@@ -196,19 +192,16 @@ impl Recursor {
         let hash = self.validated_keys.hash(zone_key);
         let mut cache = self.validated_keys.lock_hashed(hash);
         let entry = cache.get_hashed(hash, zone_key)?;
-        if entry.lifetime.is_live(cache_now_millis()) && Arc::ptr_eq(&entry.anchors, anchors) {
-            return Some(entry.clone());
-        }
-        cache.pop(zone_key);
-        None
+        let trusted =
+            entry.lifetime.is_live(cache_now_millis()) && Arc::ptr_eq(&entry.anchors, anchors);
+        trusted.then(|| entry.clone())
     }
 
     pub(crate) fn learn(&self, zone: &Name, entry: ValidatedKeyEntry) -> ValidatedKeyEntry {
         if entry.lifetime.is_live(cache_now_millis()) {
             let key = zone.canonical_key();
             let bytes = key.len() + entry.footprint();
-            let mut cache = self.validated_keys.lock(&key);
-            cache.put_weighted(key, entry.clone(), bytes);
+            self.validated_keys.put(key, entry.clone(), bytes);
         }
         entry
     }

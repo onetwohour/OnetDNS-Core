@@ -160,7 +160,7 @@ impl Provider {
         let key = Zeroizing::new(box_beforenm(&raw));
         self.shared_keys
             .lock_hashed(hash)
-            .put(*client_pk, key.clone());
+            .put_hashed(hash, *client_pk, key.clone(), 0);
         key
     }
 

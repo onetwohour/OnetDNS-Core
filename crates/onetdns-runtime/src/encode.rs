@@ -44,25 +44,27 @@ fn encode_within<'w>(
     writer: &'w mut Writer,
     limit: usize,
 ) -> &'w [u8] {
-    if !encode(response, writer) || writer.buf.len() > limit {
-        encode_cut(request, response, writer, limit);
+    let longest = writer.limit();
+    writer.limit_to(limit);
+    if !encode(response, writer) {
+        encode_cut(request, response, writer);
     }
-    debug_assert!(writer.buf.len() <= limit);
+    writer.limit_to(longest);
     &writer.buf
 }
 
-fn encode_cut(request: &Message, response: &Message, writer: &mut Writer, limit: usize) {
+fn encode_cut(request: &Message, response: &Message, writer: &mut Writer) {
     let mut response = truncated(request, response);
-    if encode(&response, writer) && writer.buf.len() <= limit {
+    if encode(&response, writer) {
         return;
     }
 
-    response.additionals.clear();
-    if encode(&response, writer) && writer.buf.len() <= limit {
+    response.edns = None;
+    if encode(&response, writer) {
         return;
     }
 
-    response.questions.clear();
+    response.question = None;
     if !encode(&response, writer) {
         let encoded = encode(&encoding_failure_response(request, &response), writer);
         debug_assert!(encoded, "The fixed minimal SERVFAIL must always encode");
@@ -94,10 +96,8 @@ fn truncated(req: &Message, original: &Message) -> Message {
     m.header.checking_disabled = req.header.checking_disabled;
     m.header.rcode = original.header.rcode;
     m.header.truncated = true;
-    m.questions = req.questions.clone();
-    if let Some(opt) = original.opt() {
-        m.additionals.push(opt.clone());
-    }
+    m.question = req.question.clone();
+    m.edns = original.edns.clone();
     m
 }
 
@@ -107,8 +107,8 @@ fn encoding_failure_response(request: &Message, unencodable: &Message) -> Messag
     let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
         let qname = request
-            .questions
-            .first()
+            .question
+            .as_ref()
             .map(|question| question.name.to_ascii_lower())
             .unwrap_or_default();
         onetdns_core::error!(

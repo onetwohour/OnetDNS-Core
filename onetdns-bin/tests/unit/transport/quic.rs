@@ -551,9 +551,10 @@ fn a_peer_waiting_for_answers_is_held_to_its_room() {
 
 fn largest_query() -> Vec<u8> {
     let mut query = onetdns_proto::Message::parse(&busy_query()).unwrap();
-    let opt = onetdns_proto::Edns::default().try_to_record().unwrap();
-    query.additionals.push(opt);
-    query.pad_to(MAX_DNS_WIRE_LEN).unwrap();
+    query.edns = Some(onetdns_proto::Edns {
+        pad_to: MAX_DNS_WIRE_LEN as u16,
+        ..Default::default()
+    });
     let wire = query.try_encode().unwrap();
     assert_eq!(wire.len(), MAX_DNS_WIRE_LEN);
     wire

@@ -22,11 +22,11 @@ fn axfr_query() -> Message {
             id: 0x1234,
             ..Default::default()
         },
-        questions: vec![Question {
+        question: Some(Question {
             name: Name::from_str("example.com").unwrap(),
             qtype: RecordType(252),
             qclass: DnsClass::IN,
-        }],
+        }),
         ..Default::default()
     }
 }
@@ -141,7 +141,7 @@ fn a_signed_badtime_response_reports_the_peer_clock() {
 fn a_later_transfer_message_out_of_time_reports_when_it_was_signed() {
     let key = key();
     let mut message = axfr_query();
-    message.questions.clear();
+    message.question = None;
     let prior_mac = [7u8; 32];
     sign_subsequent(&mut message, &key, 1_700_000_000, &prior_mac).unwrap();
     let wire = message.try_encode().unwrap();

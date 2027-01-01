@@ -143,7 +143,7 @@ impl Recursor {
         let mut rtt = self.rtt.lock_hashed(hash);
         match rtt.get_mut_hashed(hash, &ip) {
             Some(old) => *old = ((u64::from(*old) * 7 + u64::from(ms)) / 8) as u32,
-            None => rtt.put(ip, ms),
+            None => rtt.put_hashed(hash, ip, ms, 0),
         }
     }
 
@@ -212,7 +212,7 @@ impl Recursor {
         }
         let mut state = InfraStat::default();
         edit(&mut state);
-        infra.put(InfraKey(key.into()), state);
+        infra.put_hashed(hash, InfraKey(key.into()), state, 0);
     }
 }
 

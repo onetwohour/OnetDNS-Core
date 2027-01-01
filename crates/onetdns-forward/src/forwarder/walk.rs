@@ -216,8 +216,8 @@ fn observe_non_final(
     let count = stat.note_non_final(class);
     if count.is_power_of_two() {
         let (qname, qtype) = response
-            .questions
-            .first()
+            .question
+            .as_ref()
             .map(|question| {
                 (
                     question.name.to_ascii_lower(),

@@ -19,9 +19,9 @@ fn query_asks_the_upstreams_in_the_config_file() {
         let mut reply = onetdns_proto::Message::default();
         reply.header.id = request.header.id;
         reply.header.response = true;
-        reply.questions = request.questions.clone();
+        reply.question = request.question.clone();
         upstream.send_to(&reply.try_encode().ok()?, from).ok()?;
-        let name = request.questions.first()?.name.to_string();
+        let name = request.question.as_ref()?.name.to_string();
         Some(name.to_ascii_lowercase())
     });
 

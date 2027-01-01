@@ -15,7 +15,7 @@ fn a_referral_with_partial_glue_uses_what_it_has() {
     const BLACKHOLE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 40);
 
     spawn_server("127.0.0.38", PORT, move |req| {
-        let q = req.questions.first().unwrap().clone();
+        let q = req.asked().clone();
         let mut m = base(req);
         let name = q.name.to_ascii_lower();
         if name.ends_with("slow.test") {
@@ -47,7 +47,7 @@ fn a_referral_with_partial_glue_uses_what_it_has() {
     });
 
     spawn_server("127.0.0.39", PORT, move |req| {
-        let q = req.questions.first().unwrap().clone();
+        let q = req.asked().clone();
         let mut m = base(req);
         m.header.authoritative = true;
         if q.name.to_ascii_lower() == "host.partial" && q.qtype == RecordType::A {
@@ -95,7 +95,7 @@ fn an_empty_non_terminal_is_passed_on_the_way_down() {
         m
     });
     spawn_server("127.0.0.84", PORT, |req| {
-        let q = req.questions.first().unwrap().clone();
+        let q = req.asked().clone();
         let mut m = base(req);
         m.header.authoritative = true;
         if q.name.to_ascii_lower() == "host.ent.test" && q.qtype == RecordType::A {
@@ -157,7 +157,7 @@ fn a_delegation_is_kept_no_longer_than_its_names_or_its_glue() {
     const SHORT: u32 = 60;
     let below = Ipv4Addr::new(127, 0, 0, 39);
     let root = spawn_server("127.0.0.38", PORT, move |req| {
-        let asked = req.questions[0].name.to_ascii_lower();
+        let asked = req.asked().name.to_ascii_lower();
         let zone = asked.rsplit('.').next().unwrap();
         let mut reply = referral(req, zone, &format!("ns.{zone}"), below);
         match zone {
@@ -248,7 +248,7 @@ fn an_answer_that_shows_its_zone_is_not_asked_for_again() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
     let root = spawn_server("127.0.0.247", PORT, move |req| {
-        let question = &req.questions[0];
+        let question = req.asked();
         let is_final = question.qtype == RecordType::A;
         seen.lock().unwrap().push(question.name.num_labels());
         let mut m = base(req);
@@ -282,7 +282,7 @@ fn qname_minimization_hides_full_name() {
 
     let seen2 = seen.clone();
     spawn_server("127.0.0.20", PORT, move |req| {
-        if let Some(q) = req.questions.first() {
+        if let Some(q) = req.question.as_ref() {
             seen2.lock().unwrap().push(q.name.to_ascii_lower());
         }
         referral(req, "com", "ns.com", com_ip)
@@ -319,9 +319,7 @@ fn a_name_missing_above_the_one_asked_ends_only_a_strict_walk() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
     let root = spawn_server("127.0.0.232", PORT, move |req| {
-        seen.lock()
-            .unwrap()
-            .push(req.questions[0].name.to_ascii_lower());
+        seen.lock().unwrap().push(req.asked().name.to_ascii_lower());
         let mut m = base(req);
         m.header.authoritative = true;
         m.header.rcode = ResponseCode::NXDomain.0;
@@ -338,11 +336,8 @@ fn a_name_missing_above_the_one_asked_ends_only_a_strict_walk() {
             .push(Record::new(Name::root(), 300, RData::soa(soa)));
         m
     });
-    let question = onetdns_proto::Question {
-        name: Name::from_str("www.gone.test").unwrap(),
-        qtype: RecordType::A,
-        qclass: DnsClass::IN,
-    };
+    let name = Name::from_str("www.gone.test").unwrap();
+    let question = onetdns_proto::Question::new(name, RecordType::A);
 
     for (strict, names) in [
         (true, &["test"][..]),
@@ -356,8 +351,8 @@ fn a_name_missing_above_the_one_asked_ends_only_a_strict_walk() {
         assert_eq!(resp.header.rcode, ResponseCode::NXDomain.0, "{strict}");
         assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), names);
         assert_eq!(
-            resp.questions,
-            [question.clone()],
+            resp.question.as_ref(),
+            Some(&question),
             "{strict}: 답에 최소화한 질문이 남았습니다"
         );
     }

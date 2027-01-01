@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use onetdns_core::test_time::wait_until;
 use onetdns_core::FilterVerdict;
-use onetdns_proto::{ede_code, Edns, Name, RData, ResponseCode};
+use onetdns_proto::{ede_code, Edns, Name, RData, Record, RecordType, ResponseCode};
 
 use crate::backend::Base;
 use crate::cache::testing::*;
@@ -55,7 +55,7 @@ fn a_failure_gets_the_stale_answer_however_long_queries_wait() {
             assert_eq!(addresses(&stale), [OLD], "{case}");
             assert_eq!(stale.header.id, 99, "{case}");
             assert_eq!(stale.answers[0].ttl, 30, "{case}");
-            let edns = Edns::from_record(stale.opt().unwrap()).unwrap();
+            let edns = stale.edns.as_ref().unwrap();
             assert_eq!(edns.ede().unwrap().0, ede_code::STALE_ANSWER, "{case}");
         }
     }
@@ -88,16 +88,14 @@ fn a_stale_answer_gives_only_its_own_reason() {
     let mut answer = address(&request, TTL, OLD);
     let mut edns = Edns::default();
     edns.push_ede(ede_code::OTHER, "the upstream said so");
-    answer.additionals.push(edns.try_to_record().unwrap());
+    answer.edns = Some(edns);
     let age = Duration::from_secs(u64::from(TTL));
     keep(&layer, &request, answer, age);
 
     let stale = layer.resolve(&request).unwrap();
-    let [opt] = &stale.additionals[..] else {
-        panic!("OPT 하나만 실어야 합니다: {:?}", stale.additionals);
-    };
-    let (reason, _) = Edns::from_record(opt).unwrap().ede().unwrap();
-    assert_eq!(reason, ede_code::STALE_ANSWER);
+    let mut only = Edns::default();
+    only.push_ede(ede_code::STALE_ANSWER, "stale answer");
+    assert_eq!(stale.edns, Some(only));
 }
 
 #[test]
@@ -304,7 +302,7 @@ fn an_alias_and_what_it_leads_to_go_stale_together() {
     let request = query("alias.example");
     let target = Name::from_str("target.example").unwrap();
     let alias = Record::new(
-        request.questions[0].name.clone(),
+        request.asked().name.clone(),
         TTL,
         RData::Cname(target.clone()),
     );

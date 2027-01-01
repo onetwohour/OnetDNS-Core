@@ -1,9 +1,11 @@
 use std::net::IpAddr;
+use std::sync::atomic::AtomicU64;
 
-use onetdns_proto::{Edns, Message, RecordType};
+use onetdns_core::log::sampled;
+use onetdns_proto::{Message, EDNS_CLIENT_SUBNET};
 
 pub struct EcsLayer {
-    option: Option<(u16, Vec<u8>)>,
+    subnet: Option<Vec<u8>>,
 }
 
 impl EcsLayer {
@@ -12,57 +14,38 @@ impl EcsLayer {
             IpAddr::V4(v4) => (1, v4.octets().to_vec(), 24),
             IpAddr::V6(v6) => (2, v6.octets().to_vec(), 56),
         };
-        let nbytes = (prefix as usize).div_ceil(8);
-        let mut data = Vec::new();
-        data.extend_from_slice(&family.to_be_bytes());
-        data.push(prefix);
-        data.push(0);
-        data.extend_from_slice(&addr[..nbytes.min(addr.len())]);
-        EcsLayer {
-            option: Some((8, data)),
-        }
+        let mut data = family.to_be_bytes().to_vec();
+        data.extend_from_slice(&[prefix, 0]);
+        data.extend_from_slice(&addr[..usize::from(prefix).div_ceil(8)]);
+        EcsLayer { subnet: Some(data) }
     }
 
     pub fn strip() -> Self {
-        EcsLayer { option: None }
+        EcsLayer { subnet: None }
     }
-}
 
-/// The client sees only SERVFAIL. Logged at powers of two.
-fn ecs_encode_failed(error: &impl std::fmt::Display) {
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
-        onetdns_core::error!(event = "ecs.edns_encode_failed", count = count, %error, "Could not build the EDNS record carrying the client subnet; failing the query");
-    }
-}
-
-impl EcsLayer {
+    /// None when the client's own options leave the subnet no room.
     pub(crate) fn with_subnet(&self, req: &Message) -> Option<Message> {
-        let mut r = req.clone();
-        let opt_index = r
-            .additionals
-            .iter()
-            .position(|record| record.rtype == RecordType::OPT);
-        if opt_index.is_none() && self.option.is_none() {
-            return Some(r);
+        static NO_ROOM: AtomicU64 = AtomicU64::new(0);
+        let mut marked = req.clone();
+        let Some(subnet) = &self.subnet else {
+            if let Some(edns) = &mut marked.edns {
+                edns.options.retain(|code| code != EDNS_CLIENT_SUBNET);
+            }
+            return Some(marked);
+        };
+        let edns = marked.edns.get_or_insert_default();
+        if edns.options.set(EDNS_CLIENT_SUBNET, subnet) {
+            return Some(marked);
         }
-        let mut edns = opt_index
-            .and_then(|index| Edns::from_record(&r.additionals[index]))
-            .unwrap_or_default();
-        edns.options.retain(|(code, _)| *code != 8);
-        if let Some(option) = &self.option {
-            edns.options.push(option.clone());
+        if let Some(count) = sampled(&NO_ROOM) {
+            onetdns_core::error!(
+                event = "ecs.no_room",
+                count = count,
+                "The query's EDNS options leave no room for the client subnet; failing the query"
+            );
         }
-        let record = edns
-            .try_to_record()
-            .map_err(|error| ecs_encode_failed(&error))
-            .ok()?;
-        match opt_index {
-            Some(index) => r.additionals[index] = record,
-            None => r.additionals.push(record),
-        }
-        Some(r)
+        None
     }
 }
 

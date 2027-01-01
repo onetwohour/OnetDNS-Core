@@ -69,11 +69,7 @@ fn answer_message(id: u16, name: Name, qtype: RecordType, answers: Vec<Record>) 
     let mut m = Message::default();
     m.header.id = id;
     m.header.response = true;
-    m.questions = vec![Question {
-        name,
-        qtype,
-        qclass: DnsClass::IN,
-    }];
+    m.question = Some(Question::new(name, qtype));
     m.answers = answers;
     m
 }

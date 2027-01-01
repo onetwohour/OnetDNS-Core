@@ -123,7 +123,7 @@ fn name(name: &str) -> Name {
 fn update_to(zone: &str, changes: Vec<Record>) -> Message {
     let mut update = Message::default();
     update.header.opcode = 5;
-    update.questions.push(Question {
+    update.question = Some(Question {
         name: name(zone),
         qtype: RecordType::SOA,
         qclass: DnsClass::IN,
@@ -421,7 +421,7 @@ fn a_panic_loses_only_the_updates_of_its_zone() {
     }
     each_zone(updates.take(), |updates| {
         for update in updates {
-            let zone = &update.request.questions[0].name;
+            let zone = &update.request.asked().name;
             assert_ne!(*zone, name("lost.test"), "lost");
             let response = update_response(&update.request, 0, None);
             update.reply.send((response, None));

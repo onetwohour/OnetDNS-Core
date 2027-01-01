@@ -9,7 +9,7 @@ use onetdns_runtime::{LaneDisposition, Now, Tag, SERVER_UDP_MAX};
 
 use crate::testing::allocations::{fewest, fresh, udp_ctx, Sent, RUN};
 
-const FORWARDED_MISS: usize = 10;
+const FORWARDED_MISS: usize = 4;
 
 #[test]
 fn a_signed_answer_of_a_zone_allocates_nothing() {
@@ -35,7 +35,7 @@ fn a_miss_allocates_as_often_as_pinned() {
             ("recursion", lane(Parity::Recurse)),
             ("forwarding", lane(Parity::Forward)),
         ],
-        [("recursion", 14), ("forwarding", FORWARDED_MISS as u64)],
+        [("recursion", 10), ("forwarding", FORWARDED_MISS as u64)],
         "늘었으면 새 할당을 없애고, 줄었으면 고정값을 낮춥니다"
     );
 }

@@ -98,7 +98,7 @@ pub struct NativeFeatures {
     /// Accepting ANY invites amplification through large answers.
     pub allow_any: bool,
     /// So the size does not reveal the content.
-    pub padding_block: usize,
+    pub padding_block: u16,
     pub tcp_keepalive_100ms: Option<u16>,
     pub ecs_in_use: bool,
     pub harden_large_queries: bool,
@@ -118,7 +118,7 @@ impl NativeFeatures {
 
     /// Refusal is not among the ways of RFC 8482. DO needs signatures, which HINFO lacks.
     pub(crate) fn minimal_any(&self, request: &Message) -> bool {
-        !self.allow_any && request.questions[0].qtype == RecordType::ANY && !request.dnssec_ok()
+        !self.allow_any && request.asked().qtype == RecordType::ANY && !request.dnssec_ok()
     }
 }
 

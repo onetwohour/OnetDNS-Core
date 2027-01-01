@@ -56,7 +56,7 @@ pub(crate) fn base(req: &Message) -> Message {
             recursion_desired: req.header.recursion_desired,
             ..Default::default()
         },
-        questions: req.questions.clone(),
+        question: req.question.clone(),
         ..Default::default()
     }
 }
@@ -115,8 +115,8 @@ pub(crate) fn spawn_authority(
     let udp = respond.clone();
     let addr = spawn_server(bind_ip, port, move |req| {
         let limit = req
-            .opt()
-            .and_then(onetdns_proto::Edns::from_record)
+            .edns
+            .clone()
             .map_or(512, |edns| usize::from(edns.udp_payload).max(512));
         let whole = udp(req);
         if whole.try_encode().unwrap().len() <= limit {
@@ -148,7 +148,7 @@ pub(crate) fn referral(req: &Message, zone: &str, ns: &str, glue: Ipv4Addr) -> M
 pub(crate) fn a_answer(req: &Message, ip: Ipv4Addr) -> Message {
     let mut m = base(req);
     m.header.authoritative = true;
-    if let Some(q) = req.questions.first() {
+    if let Some(q) = req.question.as_ref() {
         m.answers
             .push(Record::new(q.name.clone(), 300, RData::A(ip)));
     }
@@ -248,7 +248,7 @@ pub(crate) fn spawn_cohosted_zones(
     let ds_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = ds_queries.clone();
     spawn_server(&zone_ip.to_string(), port, move |req| {
-        let q = req.questions.first().unwrap().clone();
+        let q = req.asked().clone();
         let asked = q.name.to_ascii_lower();
         let mut m = base(req);
         m.header.authoritative = true;
@@ -354,7 +354,7 @@ impl SignedZone {
     }
 
     pub(crate) fn answer(&self, req: &Message) -> Message {
-        let q = &req.questions[0];
+        let q = req.asked();
         let mut m = base(req);
         let at = |owner: &Name, rtype| rrset_at(&self.records, owner, rtype);
         let below_apex = self.apex.num_labels() + 1..=q.name.num_labels();

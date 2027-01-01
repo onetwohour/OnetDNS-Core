@@ -8,7 +8,7 @@ pub(super) fn negative_soa_minimum(
     answers: &[Record],
     authorities: &[Record],
 ) -> Option<u32> {
-    let qclass = request.questions.first()?.qclass;
+    let qclass = request.question.as_ref()?.qclass;
     let terminal = onetdns_proto::alias::chain_end(request, answers)?;
     authorities
         .iter()

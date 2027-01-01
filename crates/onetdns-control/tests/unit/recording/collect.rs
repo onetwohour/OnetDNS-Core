@@ -171,12 +171,14 @@ fn the_totals_and_the_lists_count_the_same_queries_while_others_collect() {
                 stats.collect();
             }
         });
-        while !askers.iter().all(|asker| asker.is_finished()) {
+        let mut uneven = None;
+        while uneven.is_none() && !askers.iter().all(|asker| asker.is_finished()) {
             let (counted, top) = stats.counted();
             let listed: u64 = top.domains.values().sum();
-            assert_eq!(counted.total, listed);
+            uneven = (counted.total != listed).then_some((counted.total, listed));
         }
         asking.store(false, Ordering::Relaxed);
+        assert_eq!(uneven, None);
     });
     let (counted, top) = stats.counted();
     assert_eq!(counted.total, threads * 2_000);

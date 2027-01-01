@@ -80,11 +80,22 @@ fn what_a_query_keeps_of_its_replies_is_counted() {
 }
 
 #[test]
+fn a_question_and_its_options_are_counted_as_held() {
+    let mut request = Message::query(1, name("counted.example"), RecordType::A);
+    let options = &mut request.edns.get_or_insert_default().options;
+    assert!(options.push(12, &[0; 300]));
+    let wire = request.try_encode().unwrap();
+    let read = || Message::parse(&wire).unwrap();
+    let held = read().footprint() - std::mem::size_of::<Message>();
+    assert_eq!(held, kept_blocks(read));
+}
+
+#[test]
 fn an_answer_kept_until_its_zone_is_entered_is_counted() {
     let asked_ds = Arc::new(AtomicBool::new(false));
     let seen = asked_ds.clone();
     let root = udp_server(([127, 0, 0, 1], 0), move |req: &Message| {
-        let qtype = req.questions[0].qtype;
+        let qtype = req.asked().qtype;
         seen.fetch_or(qtype == RecordType::DS, Ordering::SeqCst);
         (qtype == RecordType::A).then(|| {
             let mut reply = nodata(req);
@@ -156,7 +167,7 @@ fn a_query_with_no_memory_to_wait_for_keys_in_leaves_no_wait_behind() {
     let open = Arc::new(AtomicBool::new(false));
     let gate = open.clone();
     udp_server(([127, 0, 0, 225], 5469), move |req: &Message| {
-        let for_keys = req.questions[0].qtype == RecordType::DNSKEY;
+        let for_keys = req.asked().qtype == RecordType::DNSKEY;
         let lost = for_keys && !gate.load(Ordering::SeqCst);
         (!lost).then(|| answers.test_answer(req))
     });

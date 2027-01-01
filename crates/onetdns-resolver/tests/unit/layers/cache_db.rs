@@ -91,7 +91,7 @@ fn cachedb_key_separates_contexts_secrets_and_anchors() {
 #[test]
 fn cachedb_accepts_only_matching_complete_positive_envelopes() {
     let request = query("cache.example", RecordType::A);
-    let q = request.questions[0].clone();
+    let q = request.asked().clone();
     let mut response = answer_message(
         request.header.id,
         q.name.clone(),
@@ -113,9 +113,9 @@ fn cachedb_accepts_only_matching_complete_positive_envelopes() {
     response.header.rcode = ResponseCode::NXDomain.0;
     assert!(response_not_cacheable(&request, &response));
     response.header.rcode = ResponseCode::NoError.0;
-    response.questions[0].qtype = RecordType::AAAA;
+    response.question.as_mut().unwrap().qtype = RecordType::AAAA;
     assert!(response_not_cacheable(&request, &response));
-    response.questions[0] = q;
+    response.question = Some(q);
     response.answers[0].name = Name::from_str("attacker.example").unwrap();
     assert!(response_not_cacheable(&request, &response));
 }
@@ -163,7 +163,7 @@ fn the_longest_value_seals_a_message_of_the_largest_size() {
 #[test]
 fn cachedb_rejects_future_timestamp_and_ages_each_section() {
     let request = query("cache.example", RecordType::A);
-    let q = request.questions[0].clone();
+    let q = request.asked().clone();
     let mut response = answer_message(
         request.header.id,
         q.name.clone(),
@@ -194,7 +194,7 @@ fn cachedb_rejects_future_timestamp_and_ages_each_section() {
 #[test]
 fn cachedb_max_ttl_is_an_absolute_age_cap() {
     let request = query("cache.example", RecordType::A);
-    let q = request.questions[0].clone();
+    let q = request.asked().clone();
     let response = answer_message(
         request.header.id,
         q.name.clone(),
@@ -240,8 +240,10 @@ fn peer_with_the_same_scope_serves_the_shared_answer() {
         "ctx",
         Some(anchors(vec![ds(1)])),
     );
+    let request = query("Shared.example", RecordType::A);
     let answer = reader.resolve(&request).unwrap();
     assert_eq!(first_a(&answer), Ipv4Addr::new(60, 60, 60, 60));
+    assert_eq!(answer.question, request.question);
     assert_eq!(reader_inner.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -253,7 +255,7 @@ fn forged_value_is_rejected_and_replaced() {
     let honest = cachedb_layer(inner.clone(), fake.addr, SECRET, "ctx", None);
     let key = key_of(&honest, &request);
 
-    let q = request.questions[0].clone();
+    let q = request.asked().clone();
     let forged = answer_message(
         request.header.id,
         q.name.clone(),
@@ -481,7 +483,7 @@ fn cachedb_does_not_store_an_oversized_response() {
     let request = query("large.cache.example", RecordType(65280));
     let layer = cachedb(fake.addr, SECRET, "ctx", None);
     for (bytes, kept) in [(65_500, 0), (65_000, 1)] {
-        let name = request.questions[0].name.clone();
+        let name = request.asked().name.clone();
         let data = RData::Unknown(65280, vec![0; bytes]);
         let records = vec![Record::new(name.clone(), 300, data)];
         let answer = answer_message(1, name, RecordType(65280), records);

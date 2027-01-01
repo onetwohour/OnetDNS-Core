@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::isolation::catch_request;
 use onetdns_core::memory::{queue_room, shrink, shrink_after};
 use onetdns_core::poll::Ready;
-use onetdns_proto::{Message, RecordType, Writer};
+use onetdns_proto::{Message, Writer};
 use onetdns_resolver::cache::MAX_LARGE_QUERY_BYTES;
 use onetdns_resolver::net::{aside, Aside, LaneNet};
 use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, Relay, RequestCtx, Tag};
@@ -382,10 +382,7 @@ fn keep_what_answers(
     if !transfer {
         request.authorities = Vec::new();
     }
-    request
-        .additionals
-        .retain(|record| record.rtype == RecordType::OPT);
-    shrink(&mut request.additionals);
+    request.additionals = Vec::new();
     None
 }
 

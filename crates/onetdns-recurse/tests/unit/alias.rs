@@ -78,7 +78,7 @@ fn conflicting_alias_data_is_not_accepted_as_an_answer() {
     assert!(!is_relevant_positive(&response, &qname, RecordType::A));
     assert!(!response_usable_for_iteration(
         &response,
-        &query.questions[0],
+        query.asked(),
         &zone
     ));
 
@@ -105,7 +105,7 @@ fn follows_cname_chain() {
     spawn_server("127.0.0.5", PORT, move |req| {
         let mut m = base(req);
         m.header.authoritative = true;
-        let q = req.questions.first().unwrap();
+        let q = req.asked();
         let qn = q.name.to_ascii_lower();
         if qn == "alias.test" {
             m.answers.push(Record::new(

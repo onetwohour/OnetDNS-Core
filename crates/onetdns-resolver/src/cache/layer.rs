@@ -9,7 +9,7 @@ use onetdns_runtime::Now;
 
 use super::capacity::Capacity;
 use super::handle::CacheHandle;
-use super::key::{FlightKey, KeyRef, NormalizedRequestKey};
+use super::key::{KeyRef, RequestKey};
 use super::stale::StaleRules;
 use super::store::{Asked, CacheEpoch, NativeCache, Stored, TtlBounds};
 use crate::outcome::{ResolveFailure, ResolveOutcome};
@@ -17,7 +17,7 @@ use crate::trace::Trace;
 
 pub struct CacheLayer {
     cache: CacheHandle,
-    flights: Arc<FlightTable<FlightKey, ResolveOutcome>>,
+    flights: Arc<FlightTable<RequestKey, ResolveOutcome>>,
 }
 
 impl CacheLayer {
@@ -84,10 +84,10 @@ impl CacheLayer {
         renew: impl FnOnce(Lead<'static>),
     ) -> ControlFlow<ResolveOutcome, Turn<'_>> {
         let failed = |failure| ControlFlow::Break(ResolveOutcome::Failure(failure));
-        if req.questions.is_empty() {
+        if req.question.is_none() {
             return failed(ResolveFailure::Permanent(None));
         }
-        let key = NormalizedRequestKey::from_request(req).map(|key| self.cache.hashed(key));
+        let key = RequestKey::from_request(req).map(|key| self.cache.hashed(key));
         if let Some(stored) = key
             .as_ref()
             .and_then(|key| self.stored(now, trace, key.borrowed(), req, &admit, renew))
@@ -101,7 +101,6 @@ impl CacheLayer {
         let Some(key) = key else {
             return ControlFlow::Continue(Turn::Alone);
         };
-        let key = key.map(NormalizedRequestKey::into_owned);
         let leader = match self.flights.join(key, now.instant) {
             Joined::Leader(leader) => leader,
             Joined::Follower(follower) => return ControlFlow::Continue(Turn::Follow(follower)),
@@ -163,8 +162,8 @@ impl CacheLayer {
         key: KeyRef<'_>,
         now: Instant,
         renew: impl FnOnce(Lead<'static>),
-    ) -> Follower<FlightKey, ResolveOutcome> {
-        let (renewed, leader) = self.flights.follow(key.map(FlightKey::from), now);
+    ) -> Follower<RequestKey, ResolveOutcome> {
+        let (renewed, leader) = self.flights.follow(key.map(RequestKey::from), now);
         if let Some(leader) = leader {
             let epoch = self.cache.epoch();
             renew(Lead { epoch, leader });
@@ -177,7 +176,7 @@ impl CacheLayer {
     }
 
     pub(crate) fn stale(&self, request: &Message, now: Uptime) -> Option<Message> {
-        let key = NormalizedRequestKey::from_request(request)?;
+        let key = RequestKey::from_request(request)?;
         let key = self.cache.hashed(key.as_slice());
         self.cache.cache.stale(Asked { key, request, now })
     }
@@ -202,12 +201,12 @@ impl CacheLayer {
 pub enum Turn<'a> {
     Alone,
     Lead(Lead<'a>),
-    Follow(Follower<FlightKey, ResolveOutcome>),
+    Follow(Follower<RequestKey, ResolveOutcome>),
 }
 
 pub struct Lead<'a> {
     epoch: CacheEpoch,
-    leader: FlightLeader<'a, FlightKey, ResolveOutcome>,
+    leader: FlightLeader<'a, RequestKey, ResolveOutcome>,
 }
 
 #[cfg(any(test, feature = "testing"))]

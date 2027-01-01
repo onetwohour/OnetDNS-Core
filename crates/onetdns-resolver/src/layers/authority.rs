@@ -18,7 +18,7 @@ impl AuthorityLayer {
     }
 
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         let store = self.zones();
         let response = if req.dnssec_ok() {
             store.query_signed(&q.name, q.qtype)
@@ -37,7 +37,7 @@ pub fn authority_message(req: &Message, resp: onetdns_authority::Response) -> Me
     m.header.recursion_desired = req.header.recursion_desired;
     m.header.authoritative = resp.authoritative;
     m.header.rcode = resp.rcode as u16;
-    m.questions = req.questions.clone();
+    m.question = req.question.clone();
     m.answers = resp.answers;
     m.authorities = resp.authority;
     m.additionals = resp.additional;

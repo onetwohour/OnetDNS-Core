@@ -2,7 +2,7 @@
 
 use onetdns_authority::budget::Records;
 use onetdns_dnssec::tsig::TsigKey;
-use onetdns_proto::{DnsClass, Message, Name, Question, Record, RecordType};
+use onetdns_proto::{Message, Name, Question, Record, RecordType};
 
 use super::xfr::{check_closing, xfr_exchange_prepared, PreparedXfrIo, XfrError};
 
@@ -43,13 +43,10 @@ impl AxfrSequence {
 }
 
 pub(super) fn build_axfr_query(origin: &Name) -> Message {
-    let mut query = Message::default();
-    query.questions.push(Question {
-        name: origin.clone(),
-        qtype: RecordType(252),
-        qclass: DnsClass::IN,
-    });
-    query
+    Message {
+        question: Some(Question::new(origin.clone(), RecordType(252))),
+        ..Message::default()
+    }
 }
 
 pub(super) fn axfr_fetch_prepared(

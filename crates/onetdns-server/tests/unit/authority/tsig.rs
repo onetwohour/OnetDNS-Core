@@ -2,12 +2,14 @@ use std::sync::Arc;
 
 use onetdns_core::SnapshotCell;
 use onetdns_dnssec::tsig::{self, sign_message, verify_wire_detailed, TsigKey, WireVerification};
-use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode, Writer};
+use onetdns_proto::{
+    DnsClass, Message, Name, RData, Record, RecordType, ResponseCode, Writer, EDNS_PADDING,
+};
 use onetdns_resolver::testing::q;
 use onetdns_runtime::{RequestCtx, Transport, Transport as RtTransport};
 
 use super::{unix_now, write_signed, SeenSignatures, SignatureUse};
-use crate::testing::{big_zone_store, server};
+use crate::testing::{big_zone_store, server, update_features};
 use crate::NativeServer;
 
 const AXFR: RecordType = RecordType(252);
@@ -149,13 +151,22 @@ fn a_required_tsig_refuses_unsigned_transfers() {
 #[test]
 fn every_answer_to_a_signed_request_is_signed() {
     let (srv, key) = transfer_server(true);
-    for request in [transfer(AXFR), q("ordinary.example")] {
+    let primary = Name::from_str("primary.example").unwrap();
+    let source = (primary.clone(), "127.0.0.1".parse().unwrap(), None);
+    let srv = srv.with_notify_secondaries(vec![source], Arc::default());
+    update_features(&srv, |features| features.padding_block = 128);
+    let mut notify = Message::query(8, primary, RecordType::SOA);
+    notify.header.opcode = 4;
+    for mut request in [transfer(AXFR), q("ordinary.example"), notify] {
+        let options = &mut request.edns.get_or_insert_default().options;
+        options.push(EDNS_PADDING, &[]);
         let now = onetdns_core::unix_now();
         let (request, mac) = signed(request, &key, now);
         let answer = handled(&srv, &request, RtTransport::Do53Tcp);
         assert_eq!(answer.header.rcode, ResponseCode::NoError.0);
+        assert!(answer.edns.is_some());
         let transferred = answer.answers.iter().any(|r| r.rtype == RecordType::SOA);
-        assert_eq!(transferred, request.questions[0].qtype == AXFR);
+        assert_eq!(transferred, request.asked().qtype == AXFR);
         tsig::verify_message(&answer, &key, now, Some(&mac)).expect("응답 TSIG 검증");
     }
 }
@@ -301,7 +312,7 @@ fn axfr_multi_envelope_tsig_chain_verifies() {
             panic!("{index}번째 전송 메시지의 TSIG 검증에 실패했습니다: {error:?}")
         });
         let message = Message::parse(&stripped).unwrap();
-        assert_eq!(message.questions.len(), usize::from(index == 0));
+        assert_eq!(message.question.is_some(), index == 0);
         prev = mac;
     }
 }

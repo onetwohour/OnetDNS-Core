@@ -55,7 +55,7 @@ pub fn chain_end(request: &Message, answers: &[Record]) -> Option<Name> {
 }
 
 fn walk<'a>(request: &'a Message, answers: &'a [Record]) -> Option<(Cow<'a, Name>, bool)> {
-    let question = request.questions.first()?;
+    let question = request.question.as_ref()?;
     let mut current = Cow::Borrowed(&question.name);
     for _ in 0..=MAX_ALIASES {
         let alias = next_alias(&current, question.qclass, answers).ok()?;

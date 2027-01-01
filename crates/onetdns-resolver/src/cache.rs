@@ -20,7 +20,7 @@ pub mod wire;
 pub use capacity::Capacity;
 pub(crate) use capacity::ENTRY_ALLOWANCE;
 pub use handle::{CacheHandle, CacheSlot};
-pub(crate) use key::NormalizedRequestKey;
+pub(crate) use key::RequestKey;
 pub use key::MAX_LARGE_QUERY_BYTES;
 pub(crate) use layer::Found;
 pub(crate) use layer::Lead;

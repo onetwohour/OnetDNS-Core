@@ -19,13 +19,13 @@ fn hits_never_grow_more_than_lookups_between_reads() {
         ..Tally::bare(Transport::Do53Udp, Action::Resolved)
     };
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let writer = scope.spawn(|| {
             for _ in 0..HITS {
                 shards.push(&[], &hit, false, true).unwrap();
             }
         });
         let mut last = shards.totals();
-        while last.cache_hits < HITS as u64 {
+        while !writer.is_finished() {
             let now = shards.totals();
             assert!(
                 now.cache_hits - last.cache_hits <= now.cache_lookups - last.cache_lookups,
@@ -34,6 +34,7 @@ fn hits_never_grow_more_than_lookups_between_reads() {
             last = now;
         }
     });
+    assert_eq!(shards.totals().cache_hits, HITS as u64);
 }
 
 #[test]

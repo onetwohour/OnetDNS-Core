@@ -2,7 +2,7 @@ use super::*;
 
 use onetdns_proto::{Name, RData, Record};
 
-use crate::cache::key::FlightKey;
+use crate::cache::key::RequestKey;
 use crate::cache::testing::{rec, reply, rrsig, soa};
 use crate::cache::ttl::FAILURE_CACHE_MIN_TTL;
 use crate::outcome::ResolveFailure;
@@ -12,7 +12,7 @@ fn each_answer_says_when_to_ask_for_it_again() {
     let request = Message::query(1, Name::from_str("due.example").unwrap(), RecordType::A);
     let alias = |ttl| {
         let target = RData::Cname(Name::from_str("none.example").unwrap());
-        Record::new(request.questions[0].name.clone(), ttl, target)
+        Record::new(request.asked().name.clone(), ttl, target)
     };
     let (none, name) = (Vec::new(), "due.example");
     let nxdomain = ResponseCode::NXDomain.0;
@@ -47,7 +47,7 @@ fn each_answer_says_when_to_ask_for_it_again() {
             cache.prefetch_pct = pct;
             let sections = [records.clone(), authorities.clone(), Vec::new()];
             let mut answer = reply(&request, rcode, false, sections);
-            let key = FlightKey::from_request(&request).unwrap();
+            let key = RequestKey::from_request(&request).unwrap();
             let key = cache.hashed(key.as_slice());
             let asked = Asked::now(key, &request);
             cache.store(cache.epoch(), asked, &mut answer, rule, false);
@@ -90,7 +90,7 @@ impl NativeCache {
         additionals: &[Record],
         authentic: bool,
     ) {
-        let Some(key) = FlightKey::from_request(request) else {
+        let Some(key) = RequestKey::from_request(request) else {
             return;
         };
         let sections = [answers.to_vec(), authorities.to_vec(), additionals.to_vec()];
@@ -104,7 +104,7 @@ impl NativeCache {
     }
 
     fn lose(&self, request: &Message) {
-        let key = FlightKey::from_request(request).unwrap();
+        let key = RequestKey::from_request(request).unwrap();
         let lost = ResolveOutcome::Failure(ResolveFailure::TransportExhausted);
         let asked = Asked::now(self.hashed(key.as_slice()), request);
         self.fail(self.epoch(), asked, &lost);
@@ -455,7 +455,7 @@ fn an_entry_is_cleared_out_once_nothing_can_use_it() {
     );
     cache.lose(&failed);
     let ends = |cache: &NativeCache, request: &Message| {
-        let key = FlightKey::from_request(request).unwrap();
+        let key = RequestKey::from_request(request).unwrap();
         let entry = cache.find(cache.hashed(key.as_slice())).unwrap();
         let now = Uptime::now();
         u64::from(entry.age(now)) + cache.secs_of_use(&entry, now)
@@ -484,7 +484,7 @@ fn a_failure_takes_the_place_of_an_answer_only_once_it_expires() {
     let mut response = request.clone();
     response.header.response = true;
     response.answers.push(rec("stored.test", 60));
-    let key = FlightKey::from_request(&request).unwrap();
+    let key = RequestKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
     let asked = Asked::now(key, &request);
     cache.store(cache.epoch(), asked, &mut response, None, false);
@@ -502,16 +502,10 @@ fn failures_together_hold_no_more_than_the_answers_may() {
     const CAPACITY: usize = 64;
     let cache = NativeCache::with_ttls(CAPACITY, 1, [0, 1, 0, 1]);
     let request = |i: usize| {
-        let mut option = 65_001u16.to_be_bytes().to_vec();
-        option.extend_from_slice(&1_400u16.to_be_bytes());
-        option.resize(4 + 1_400, 0);
         let name = Name::from_str(&format!("n{i}.failure.test")).unwrap();
         let mut request = Message::query(1, name, RecordType::A);
-        request.additionals.push(Record::new(
-            Name::root(),
-            0,
-            RData::Unknown(RecordType::OPT.0, option),
-        ));
+        let options = &mut request.edns.get_or_insert_default().options;
+        options.push(65_001, &[0; 1_400]);
         request
     };
     let requests: Vec<Message> = (0..CAPACITY * 4).map(request).collect();
@@ -544,7 +538,7 @@ fn min_ttl_clamp() {
 fn an_answer_from_the_shared_cache_is_not_raised_to_the_minimum_again() {
     let c = NativeCache::with_ttls(16, 1, [60, 86400, 30, 60]);
     let request = Message::query(1, Name::from_str("x.test").unwrap(), RecordType::A);
-    let key = FlightKey::from_request(&request).unwrap();
+    let key = RequestKey::from_request(&request).unwrap();
     let key = c.hashed(key.as_slice());
     let positive = [vec![rec("x.test", 5)], Vec::new(), Vec::new()];
     let negative = [Vec::new(), vec![soa("test", 5, 5)], Vec::new()];
@@ -571,32 +565,25 @@ fn a_denial_lasts_no_longer_than_its_signatures() {
         ];
         let rcode = ResponseCode::NXDomain.0;
         cache.put(&request, rcode, &[], &authority, &[], false);
-        let key = FlightKey::from_request(&request).unwrap();
+        let key = RequestKey::from_request(&request).unwrap();
         let entry = cache.find(cache.hashed(key.as_slice())).unwrap();
         assert!(kept.contains(&entry.lifetime_secs()), "{signed_for}");
     }
 }
 
 #[test]
-fn a_denial_goes_out_with_its_own_cap_and_the_opt_as_it_was() {
+fn a_denial_goes_out_with_its_own_cap() {
     let cache = NativeCache::with_ttls(16, 1, [0, 600, 0, 60]);
     let name = Name::from_str("victim.example").unwrap();
     let request = Message::query(1, name, RecordType::A);
-    let edns = onetdns_proto::Edns {
-        dnssec_ok: true,
-        ..Default::default()
-    };
-    let opt = edns.try_to_record().unwrap();
     let mut response = request.clone();
     response.header.rcode = ResponseCode::NXDomain.0;
     response.authorities.push(soa("attacker.example", 300, 300));
-    response.additionals.push(opt.clone());
-    let key = FlightKey::from_request(&request).unwrap();
+    let key = RequestKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
     let asked = Asked::now(key, &request);
     cache.store(cache.epoch(), asked, &mut response, None, false);
     assert_eq!(response.authorities[0].ttl, 60);
-    assert_eq!(response.additionals[0].ttl, opt.ttl);
 }
 
 #[test]
@@ -666,7 +653,7 @@ fn a_renewal_that_could_not_be_asked_does_not_count_as_a_failure() {
     let cache = NativeCache::with_ttls(16, 1, [0, 86_400, 0, 86_400]);
     let request = Message::query(1, Name::from_str("busy.example").unwrap(), RecordType::A);
     cache.put(&request, 0, &[rec("busy.example", 300)], &[], &[], false);
-    let key = FlightKey::from_request(&request).unwrap();
+    let key = RequestKey::from_request(&request).unwrap();
     let key = cache.hashed(key.as_slice());
     let wait = |failure| {
         let asked = Asked::now(key, &request);
@@ -705,7 +692,7 @@ fn an_expired_answer_is_removed_instead_of_served() {
 
     let fresh = [rec("expired.ttl.test", 300)];
     c.put(&request, ResponseCode::NoError.0, &fresh, &[], &[], false);
-    let key = FlightKey::from_request(&request).unwrap();
+    let key = RequestKey::from_request(&request).unwrap();
     c.remove_expired(c.hashed(key.as_slice()), Uptime::now());
     assert_eq!(c.len(), 1, "그사이 새로 담긴 답을 지웠습니다");
 }

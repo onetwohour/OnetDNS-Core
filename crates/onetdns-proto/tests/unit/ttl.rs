@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use crate::name::Name;
 use crate::rdata::DnsClass;
-use crate::{RData, MAX_TTL};
+use crate::{RData, RecordType, MAX_TTL};
 
 fn a(name: &str, ttl: u32, last: u8) -> Record {
     Record::new(
@@ -64,17 +64,28 @@ fn the_ceiling_rule_runs_before_the_rrset_rule() {
 }
 
 #[test]
-fn the_opt_pseudo_record_is_left_alone() {
-    let flags = 0x8000_0000u32;
-    let mut records = vec![Record {
-        name: Name::root(),
-        rtype: RecordType::OPT,
-        class: DnsClass(1232),
-        ttl: flags,
-        rdata: RData::Unknown(RecordType::OPT.0, Vec::new()),
-    }];
-    normalize_ttls(&mut records);
-    assert_eq!(records[0].ttl, flags);
+fn an_rrset_in_pieces_leaves_with_one_ttl_however_many_lie_between() {
+    for (between, first, last) in [
+        (1, 900, 100),
+        (2, 100, 900),
+        (63, 900, 100),
+        (64, 100, 900),
+        (300, 900, 100),
+    ] {
+        let other = |n: usize| a(&format!("n{n}.example.com"), 500, 1);
+        let mut records = vec![
+            a("WWW.Example.com", first, 10),
+            a("www.example.com", first, 11),
+        ];
+        records.extend((0..between).map(other));
+        records.push(a("wwW.eXample.com", last, 12));
+        let mut expected = records.clone();
+        for at in [0, 1, between + 2] {
+            expected[at].ttl = 100;
+        }
+        normalize_ttls(&mut records);
+        assert_eq!(records, expected, "{between}");
+    }
 }
 
 #[test]

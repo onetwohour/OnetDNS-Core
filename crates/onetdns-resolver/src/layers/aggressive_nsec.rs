@@ -102,7 +102,7 @@ impl AggressiveNsecLayer {
             &response.authorities,
             &response.additionals,
         )?;
-        let qclass = response.questions.first()?.qclass;
+        let qclass = response.question.as_ref()?.qclass;
         let mut soa_records = response
             .authorities
             .iter()
@@ -157,7 +157,7 @@ impl AggressiveNsecLayer {
             return None;
         }
         let denied_name = onetdns_proto::alias::chain_end(response, &response.answers)?;
-        let qtype = response.questions.first()?.qtype;
+        let qtype = response.question.as_ref()?.qtype;
         let nsec: Vec<Record> = eligible
             .iter()
             .filter(|record| record.rtype == RecordType::NSEC)
@@ -240,7 +240,7 @@ impl AggressiveNsecLayer {
     }
 
     pub(crate) fn answer(&self, request: &Message) -> Option<Message> {
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         let qname = &question.name;
         let qtype = question.qtype;
         let now = Uptime::now();

@@ -176,18 +176,9 @@ impl Name {
         if !self.wire.iter().any(|byte| byte.is_ascii_uppercase()) {
             return Cow::Borrowed(self);
         }
-        Cow::Owned(self.with_case(|_| false))
-    }
-
-    pub fn with_case(&self, upper: impl Fn(usize) -> bool) -> Self {
-        let octets = self.wire.iter().enumerate();
-        let cased = octets.map(|(at, octet)| match upper(at) {
-            true => octet.to_ascii_uppercase(),
-            false => octet.to_ascii_lowercase(),
-        });
-        Self {
-            wire: cased.collect(),
-        }
+        Cow::Owned(Self {
+            wire: self.wire.iter().map(u8::to_ascii_lowercase).collect(),
+        })
     }
 
     pub fn suffix(&self, n: usize) -> Name {

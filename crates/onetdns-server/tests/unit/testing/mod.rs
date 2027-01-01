@@ -388,7 +388,7 @@ pub struct ShapedAnswer;
 
 impl Resolver for ShapedAnswer {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        let q = request.questions.first()?;
+        let q = request.question.as_ref()?;
         let mut response = base_response(request);
         match q.name.to_ascii_lower().as_str() {
             "nodata.example" => response.authorities.push(Record::new(
@@ -534,7 +534,7 @@ pub struct FixedAnswer;
 impl Resolver for FixedAnswer {
     fn resolve(&self, request: &Message) -> Option<Message> {
         let mut response = base_response(request);
-        let name = request.questions.first().unwrap().name.clone();
+        let name = request.asked().name.clone();
         response
             .answers
             .push(Record::new(name, 300, RData::A(Ipv4Addr::new(1, 2, 3, 4))));

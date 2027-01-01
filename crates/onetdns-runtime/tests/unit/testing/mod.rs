@@ -160,7 +160,7 @@ impl EchoA {
     fn answer(&self, request: &Message) -> Option<Message> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let mut response = response_to(request);
-        let name = request.questions.first()?.name.clone();
+        let name = request.question.as_ref()?.name.clone();
         let address = RData::A(Ipv4Addr::new(1, 2, 3, 4));
         response.answers.push(Record::new(name, 300, address));
         Some(response)

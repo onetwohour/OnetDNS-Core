@@ -129,6 +129,13 @@ impl Writer {
         self.error.as_ref()
     }
 
+    pub(crate) fn check(&self) -> Result<(), ProtoError> {
+        match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
     fn reserve_append(&mut self, additional: usize) -> bool {
         if self.error.is_some() {
             return false;

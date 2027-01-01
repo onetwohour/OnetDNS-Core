@@ -14,22 +14,21 @@ fn acl_denied_query_carries_prohibited_ede() {
     )
     .behind(IpAcl::new(vec![], vec![], false));
     let ede_of = |resp: &Message| -> Option<u16> {
-        resp.opt()
-            .and_then(onetdns_proto::Edns::from_record)
+        resp.edns
+            .clone()
             .and_then(|e| e.ede())
             .map(|(code, _)| code)
     };
 
     let mut req = q("denied.example.");
-    req.additionals
-        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    req.edns = Some(onetdns_proto::Edns::default());
     let resp = srv.handle(&req, &ctx()).unwrap();
     assert_eq!(resp.header.rcode, ResponseCode::Refused.0);
     assert_eq!(ede_of(&resp), Some(onetdns_proto::ede_code::PROHIBITED));
 
     let resp2 = srv.handle(&q("denied.example."), &ctx()).unwrap();
     assert_eq!(resp2.header.rcode, ResponseCode::Refused.0);
-    assert!(resp2.opt().is_none());
+    assert!(resp2.edns.is_none());
 }
 
 #[test]
@@ -112,11 +111,8 @@ fn acl_drop_answers_nothing_even_to_allowed_clients() {
     let mut update = Message::default();
     update.header.id = 0x77;
     update.header.opcode = 5;
-    update.questions = vec![onetdns_proto::Question {
-        name: Name::from_str("example.com").unwrap(),
-        qtype: RecordType::SOA,
-        qclass: DnsClass::IN,
-    }];
+    let zone = Name::from_str("example.com").unwrap();
+    update.question = Some(onetdns_proto::Question::new(zone, RecordType::SOA));
     assert!(
         s.handle(&update, &ctx()).is_none(),
         "버린 클라이언트의 UPDATE 에 답했습니다"
@@ -235,11 +231,8 @@ fn acl_unlisted_drop_answers_nothing_outside_the_allow_list() {
     let mut update = Message::default();
     update.header.id = 0x78;
     update.header.opcode = 5;
-    update.questions = vec![onetdns_proto::Question {
-        name: Name::from_str("example.com").unwrap(),
-        qtype: RecordType::SOA,
-        qclass: DnsClass::IN,
-    }];
+    let zone = Name::from_str("example.com").unwrap();
+    update.question = Some(onetdns_proto::Question::new(zone, RecordType::SOA));
     assert!(
         s.handle(&update, &ctx()).is_none(),
         "규칙에 없는 클라이언트의 UPDATE 에 답했습니다"
@@ -280,11 +273,10 @@ fn a_refusal_names_the_rule_whatever_the_opcode() {
         for opcode in [0, 4, 5] {
             let mut request = q("example.com.");
             request.header.opcode = opcode;
-            request.questions[0].qtype = RecordType::SOA;
-            let edns = onetdns_proto::Edns::default().try_to_record().unwrap();
-            request.additionals.push(edns);
+            request.question.as_mut().unwrap().qtype = RecordType::SOA;
+            request.edns = Some(onetdns_proto::Edns::default());
             let answer = server.handle(&request, &ctx()).unwrap();
-            let edns = answer.opt().and_then(onetdns_proto::Edns::from_record);
+            let edns = answer.edns.clone();
             let (_, text) = edns.unwrap().ede().unwrap();
             assert_eq!(text, expected, "{opcode}");
         }
@@ -419,9 +411,8 @@ fn a_trusted_relay_names_the_device_it_forwards_for() {
     let naming = |mac: &[u8]| {
         let mut query = q("x.test");
         let mut edns = Edns::default();
-        edns.options
-            .push((onetdns_proto::EDNS_CLIENT_MAC, mac.to_vec()));
-        query.additionals.push(edns.try_to_record().unwrap());
+        edns.options.push(onetdns_proto::EDNS_CLIENT_MAC, mac);
+        query.edns = Some(edns);
         query
     };
     let denied = naming(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]);
@@ -492,12 +483,11 @@ fn a_policy_decides_before_the_filter_and_says_why() {
         let server = server("||listed.test^");
         decide(&server, action);
         let mut request = q("listed.test.");
-        let edns = onetdns_proto::Edns::default().try_to_record().unwrap();
-        request.additionals.push(edns);
+        request.edns = Some(onetdns_proto::Edns::default());
         let answer = server.handle(&request, &ctx()).unwrap();
         let ede = answer
-            .opt()
-            .and_then(onetdns_proto::Edns::from_record)
+            .edns
+            .clone()
             .and_then(|edns| edns.ede())
             .map(|(code, _)| code);
         assert_eq!((answer.header.rcode, ede), (rcode.0, code));

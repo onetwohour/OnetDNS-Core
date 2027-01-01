@@ -375,7 +375,7 @@ impl Backend {
                 routes,
                 forward,
                 recurse,
-            } => match routes.route_for(&req.questions.first()?.name) {
+            } => match routes.route_for(&req.question.as_ref()?.name) {
                 Route::Forward => Way::Forward(forward.load()),
                 Route::Recurse => Way::Recurse(recurse),
             },

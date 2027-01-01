@@ -232,12 +232,12 @@ impl ForwardValidateLayer {
         below: impl AsyncFn(&Message) -> ResolveOutcome,
     ) -> ResolveOutcome {
         let honor_cd = request.header.checking_disabled && !self.policy.ignore_cd;
-        if honor_cd || request.questions.len() != 1 {
+        if honor_cd || request.question.is_none() {
             return below(request).await;
         }
         let mut upstream = request.clone();
         upstream.header.checking_disabled = true;
-        set_dnssec_ok(&mut upstream);
+        upstream.edns.get_or_insert_default().dnssec_ok = true;
 
         let (response, rule) = match below(&upstream).await.into_answer() {
             Ok(answer) => answer,
@@ -270,7 +270,7 @@ impl ForwardValidateLayer {
             // An error carries nothing to validate and passes without AD.
             Verdict::Insecure
         };
-        let qname = &request.questions[0].name;
+        let qname = &request.asked().name;
         match verdict {
             Verdict::Secure {
                 answers,
@@ -278,14 +278,7 @@ impl ForwardValidateLayer {
             } => {
                 let sentinel = self.sentinel(request);
                 if sentinel == Some(true) {
-                    response.answers.clear();
-                    response.authorities.clear();
-                    response
-                        .additionals
-                        .retain(|record| record.rtype == RecordType::OPT);
-                    response.header.rcode = ResponseCode::ServFail.0;
-                    response.header.authentic_data = false;
-                    return Ok(response);
+                    return Ok(crate::answer::error_resp(request, ResponseCode::ServFail));
                 }
                 response.answers = answers;
                 response.authorities = authorities;
@@ -325,7 +318,7 @@ impl ForwardValidateLayer {
 
     /// RFC 8509. None for a query that is not a root key sentinel.
     fn sentinel(&self, request: &Message) -> Option<bool> {
-        let question = request.questions.first()?;
+        let question = request.question.as_ref()?;
         if !self.policy.root_key_sentinel
             || (question.qtype != RecordType::A && question.qtype != RecordType::AAAA)
         {
@@ -418,7 +411,7 @@ impl ForwardValidateLayer {
 impl<B: AsyncFn(&Message) -> ResolveOutcome> Validation<'_, B> {
     /// NXDOMAIN counts only for the name the aliases end at.
     async fn verdict_for(&mut self, response: &Message) -> Verdict {
-        let Some(question) = response.questions.first() else {
+        let Some(question) = response.question.as_ref() else {
             return Verdict::BOGUS;
         };
         if question.qtype == RecordType::RRSIG {
@@ -880,11 +873,10 @@ impl<B: AsyncFn(&Message) -> ResolveOutcome> Validation<'_, B> {
         self.budget.queries = left;
         let mut query = Message::query(self.layer.query_id(), name.clone(), qtype);
         query.header.checking_disabled = true;
-        let edns = Edns {
+        query.edns = Some(Edns {
             dnssec_ok: true,
             ..Edns::default()
-        };
-        query.additionals.push(edns.try_to_record().ok()?);
+        });
         let response = (self.below)(&query).await.into_response()?;
         if response.header.rcode != ResponseCode::NoError.0
             && response.header.rcode != ResponseCode::NXDomain.0
@@ -897,40 +889,7 @@ impl<B: AsyncFn(&Message) -> ResolveOutcome> Validation<'_, B> {
 
 /// RFC 6840.
 fn asks_for_ad(request: &Message) -> bool {
-    request.header.authentic_data
-        || request
-            .additionals
-            .iter()
-            .filter(|record| record.rtype == RecordType::OPT)
-            .filter_map(Edns::from_record)
-            .any(|edns| edns.dnssec_ok)
-}
-
-pub(crate) fn set_dnssec_ok(request: &mut Message) {
-    if let Some(existing) = request
-        .additionals
-        .iter()
-        .position(|record| record.rtype == RecordType::OPT)
-    {
-        if let Some(mut edns) = Edns::from_record(&request.additionals[existing]) {
-            if edns.dnssec_ok {
-                return;
-            }
-            edns.dnssec_ok = true;
-            if let Ok(record) = edns.try_to_record() {
-                request.additionals[existing] = record;
-            }
-            return;
-        }
-        request.additionals.remove(existing);
-    }
-    let edns = Edns {
-        dnssec_ok: true,
-        ..Edns::default()
-    };
-    if let Ok(record) = edns.try_to_record() {
-        request.additionals.push(record);
-    }
+    request.header.authentic_data || request.dnssec_ok()
 }
 
 fn section_records(section: &[Record], name: &Name, rtype: RecordType) -> Vec<Record> {

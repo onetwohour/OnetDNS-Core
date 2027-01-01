@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use onetdns_core::{FilterVerdict, Hashed, MutexExt, Uptime};
 use onetdns_proto::{Message, Writer, EMPTY_OPT_LEN};
 
-use super::key::{KeyRef, NormalizedRequestKey};
+use super::key::{KeyRef, RequestKey};
 use super::store::{Asked, CacheEpoch, NativeCache};
 use super::table::Found;
 use super::wire::{count_additional, push_opt, ScannedEdns, ScannedQuery};
@@ -110,11 +110,11 @@ impl CacheHandle {
             return false;
         };
         let id = reply.header.id.to_be_bytes();
-        let name = reply.questions[0].name.as_uncompressed_wire();
+        let name = reply.asked().name.as_uncompressed_wire();
         entry.copy_to(id, name, ticket.age, out);
         out.buf[2..4].copy_from_slice(&reply.header.flags().to_be_bytes());
-        if let Some(opt) = reply.opt() {
-            opt.encode(out);
+        if let Some(edns) = &reply.edns {
+            edns.encode(edns.udp_payload, reply.header.rcode, out);
             count_additional(&mut out.buf);
         }
         entry.vouch(filter_tag);
@@ -123,7 +123,7 @@ impl CacheHandle {
 
     pub fn keep_local(&self, request: &Message, mut answer: Message) -> ResolveOutcome {
         retarget(&mut answer, request);
-        let ticket = NormalizedRequestKey::from_request(request)
+        let ticket = RequestKey::from_request(request)
             .filter(|_| self.positive)
             .and_then(|key| self.cache.keep_local(self.hashed(key.as_slice()), &answer));
         match ticket {

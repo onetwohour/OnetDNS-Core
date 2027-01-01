@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::memory::queue_room;
 use onetdns_core::poll::{handle, Handle, Poller, Ready};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, Udp, UdpSockets};
@@ -55,6 +56,7 @@ pub struct ForwardReactor<'a> {
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     late: Vec<usize>,
+    spares: Vec<Spare>,
     asking: HashedMap<(), usize>,
     hasher: RandomState,
     timers: Timers,
@@ -84,9 +86,7 @@ struct Wanted<'a> {
 
 impl<'a> Wanted<'a> {
     fn of(request: &'a Message) -> Option<Self> {
-        let [question] = &request.questions[..] else {
-            return None;
-        };
+        let question = request.question.as_ref()?;
         let header = &request.header;
         let flags = [
             header.recursion_desired,
@@ -111,28 +111,37 @@ impl<'a> Wanted<'a> {
 }
 
 enum Slot {
-    Query(Box<Exchange>),
+    Query(Place),
     Relay(Box<Relay>),
 }
 
+type Place = Box<Option<Exchange>>;
+
+#[derive(Default)]
+struct Spare {
+    place: Place,
+    wire: Vec<u8>,
+    attempts: Vec<Attempt>,
+}
+
 impl Slot {
-    fn query(self) -> Option<Box<Exchange>> {
+    fn query(self) -> Option<Place> {
         match self {
-            Slot::Query(exchange) => Some(exchange),
+            Slot::Query(place) => Some(place),
             Slot::Relay(_) => None,
         }
     }
 
     fn as_query(&self) -> Option<&Exchange> {
         match self {
-            Slot::Query(exchange) => Some(exchange),
+            Slot::Query(place) => Option::as_ref(place),
             Slot::Relay(_) => None,
         }
     }
 
     fn as_query_mut(&mut self) -> Option<&mut Exchange> {
         match self {
-            Slot::Query(exchange) => Some(exchange),
+            Slot::Query(place) => Option::as_mut(place),
             Slot::Relay(_) => None,
         }
     }
@@ -190,6 +199,7 @@ impl<'a> ForwardReactor<'a> {
             slots: Vec::new(),
             free: Vec::new(),
             late: Vec::new(),
+            spares: Vec::new(),
             asking: HashedMap::default(),
             hasher: RandomState::new(),
             timers: Timers::default(),
@@ -233,7 +243,7 @@ impl<'a> ForwardReactor<'a> {
         })
     }
 
-    fn fit_spares(&mut self, forwarder: &Forwarder) {
+    fn fit_sockets(&mut self, forwarder: &Forwarder) {
         let in_use = self.live().saturating_mul(forwarder.sockets());
         self.sockets.udp.fit(in_use);
     }
@@ -265,12 +275,18 @@ impl<'a> ForwardReactor<'a> {
         if !self.makes_room(forwarder.sockets()) {
             return Submit::Full;
         }
-        let Ok(query) = UpstreamQuery::of(request) else {
+        let Spare {
+            mut place,
+            wire,
+            mut attempts,
+        } = self.spares.pop().unwrap_or_default();
+        let Ok(query) = UpstreamQuery::of(request, wire) else {
             return Submit::Rejected;
         };
+        attempts.reserve_exact(forwarder.batch());
         let slot = self.slot();
-        self.fit_spares(forwarder);
-        let mut exchange = Exchange {
+        self.fit_sockets(forwarder);
+        let exchange = place.insert(Exchange {
             ask: Ask {
                 forwarder: forwarder.clone(),
                 question: wanted.question.clone(),
@@ -284,11 +300,11 @@ impl<'a> ForwardReactor<'a> {
                 first: token,
                 joined: Vec::new(),
             }),
-            attempts: Vec::with_capacity(forwarder.batch()),
-        };
+            attempts,
+        });
         let asked = exchange.ask_next(&mut self.sockets, now);
         let wake_by = asked.then(|| exchange.wake_by());
-        self.slots[slot] = Some(Slot::Query(Box::new(exchange)));
+        self.slots[slot] = Some(Slot::Query(place));
         if let Some(wake_by) = wake_by {
             self.asking.insert(hash, slot);
             self.timers.arm(slot, wake_by);
@@ -345,6 +361,7 @@ impl<'a> ForwardReactor<'a> {
 
     /// An event may be stale; reads never block, so that costs one empty read.
     pub fn advance(&mut self, ready: &[Ready], now: Instant) {
+        let busiest = self.live();
         for event in ready {
             let slot = event.tag as usize;
             if event.tag == KEYS {
@@ -372,8 +389,12 @@ impl<'a> ForwardReactor<'a> {
             }
             self.sockets.links.settle(now);
             if !self.sockets.links.has_woken() {
-                return;
+                break;
             }
+        }
+        if let Some(room) = queue_room(busiest, self.spares.capacity()) {
+            self.spares.truncate(room);
+            self.spares.shrink_to(room);
         }
     }
 
@@ -401,7 +422,6 @@ impl<'a> ForwardReactor<'a> {
 
     fn drive(&mut self, slot: usize, socket: Option<Handle>, now: Instant) {
         let exchange = match self.slots.get_mut(slot) {
-            Some(Some(Slot::Query(exchange))) => exchange,
             Some(Some(Slot::Relay(relay))) => {
                 if let Some(result) = relay.advance(&mut self.sockets.links, now) {
                     self.done.push(Completion::Relayed(relay.token, result));
@@ -410,7 +430,11 @@ impl<'a> ForwardReactor<'a> {
                 }
                 return;
             }
-            _ => return,
+            Some(Some(query)) => query.as_query_mut(),
+            _ => None,
+        };
+        let Some(exchange) = exchange else {
+            return;
         };
         let mut position = 0;
         while position < exchange.attempts.len() {
@@ -457,7 +481,10 @@ impl<'a> ForwardReactor<'a> {
     }
 
     fn finish(&mut self, slot: usize, answer: Option<(Message, usize)>) {
-        let Some(mut exchange) = self.slots[slot].take().and_then(Slot::query) else {
+        let Some(mut place) = self.slots[slot].take().and_then(Slot::query) else {
+            return;
+        };
+        let Some(exchange) = &mut *place else {
             return;
         };
         if let Some(waiting) = exchange.waiting.take() {
@@ -468,17 +495,24 @@ impl<'a> ForwardReactor<'a> {
             }
             let outcome = answer.map_or_else(|| waiting.walk.finish(), Ok);
             self.deliver(waiting.first, &waiting.joined, outcome);
-            self.close_beaten(&mut exchange);
+            self.close_beaten(exchange);
         } else {
             self.late.retain(|&late| late != slot);
         }
-        if exchange.attempts.is_empty() {
-            self.free.push(slot);
-            self.fit_spares(&exchange.ask.forwarder);
-        } else {
+        if !exchange.attempts.is_empty() {
             self.late.push(slot);
             self.timers.arm(slot, exchange.wake_by());
-            self.slots[slot] = Some(Slot::Query(exchange));
+            self.slots[slot] = Some(Slot::Query(place));
+            return;
+        }
+        self.free.push(slot);
+        if let Some(Exchange { ask, attempts, .. }) = place.take() {
+            self.fit_sockets(&ask.forwarder);
+            self.spares.push(Spare {
+                place,
+                wire: ask.query.into_room(),
+                attempts,
+            });
         }
     }
 
@@ -495,6 +529,7 @@ impl<'a> ForwardReactor<'a> {
         for slot in self.late.drain(..) {
             self.free.push(slot);
             let late = self.slots[slot].take().and_then(Slot::query);
+            let late = late.and_then(|place| *place);
             for attempt in late.into_iter().flat_map(|late| late.attempts) {
                 attempt.close(&mut self.sockets);
             }

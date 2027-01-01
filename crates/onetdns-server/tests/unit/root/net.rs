@@ -147,7 +147,7 @@ fn a_long_query_keeps_no_more_than_the_room_it_took() {
     long.authorities = long.answers.clone();
     long.additionals = vec![root; 1_900];
     let mut signed = long.clone();
-    signed.questions[0].name = Name::from_str("signed.example").unwrap();
+    signed.question.as_mut().unwrap().name = Name::from_str("signed.example").unwrap();
     let now = onetdns_core::unix_now();
     onetdns_dnssec::tsig::sign_message(&mut signed, &key, now, None).unwrap();
     let tcp = RequestCtx {
@@ -174,7 +174,7 @@ fn a_long_query_keeps_no_more_than_the_room_it_took() {
 fn a_query_that_waited_renews_the_answer_it_then_meets() {
     fn say(request: &Message) -> Option<Message> {
         let mut answer = address(request, 300, NEW);
-        if request.questions[0].qtype == RecordType::AAAA {
+        if request.asked().qtype == RecordType::AAAA {
             answer.answers.clear();
         }
         Some(answer)
@@ -186,7 +186,7 @@ fn a_query_that_waited_renews_the_answer_it_then_meets() {
     let poller = Poller::new().unwrap();
     let mut lane = TestLane::new(&server, &poller);
     let mut both = request.clone();
-    both.questions[0].qtype = RecordType::AAAA;
+    both.question.as_mut().unwrap().qtype = RecordType::AAAA;
     assert_eq!(lane.submit(&both), LaneDisposition::Submitted);
     lane.run_until(|_| cache.remaining_secs(&request) > Some(100));
 }
@@ -325,7 +325,7 @@ fn a_lane_sleeps_until_the_flight_of_another_thread_lands() {
             panic!("레인이 답하지 않았습니다");
         };
         assert_eq!(answer.header.id, 7);
-        assert_eq!(answer.questions[0].name.to_string(), "OK.example.");
+        assert_eq!(answer.asked().name.to_string(), "OK.example.");
         assert_eq!(answer.answers.len(), 1);
         let blocking = caller.join().unwrap().unwrap();
         assert_eq!(blocking.answers.len(), 1);

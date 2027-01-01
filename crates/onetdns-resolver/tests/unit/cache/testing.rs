@@ -7,7 +7,7 @@ use onetdns_core::Uptime;
 use onetdns_proto::{Message, Name, RData, Record, RecordType, ResponseCode, Soa};
 
 use super::handle::CacheHandle;
-use super::key::{FlightKey, KeyRef, NormalizedRequestKey};
+use super::key::{KeyRef, RequestKey};
 use super::layer::CacheLayer;
 use super::store::{Asked, CacheEpoch};
 use crate::backend::Base;
@@ -123,7 +123,7 @@ pub fn no_answer(_: &Message) -> Option<Message> {
 }
 
 pub fn address(request: &Message, ttl: u32, address: Ipv4Addr) -> Message {
-    let name = request.questions[0].name.clone();
+    let name = request.asked().name.clone();
     let answer = Record::new(name, ttl, RData::A(address));
     let sections = [vec![answer], Vec::new(), Vec::new()];
     reply(request, ResponseCode::NoError.0, false, sections)
@@ -178,7 +178,7 @@ impl CacheHandle {
         request: &Message,
         outcome: ResolveOutcome,
     ) -> ResolveOutcome {
-        let key = FlightKey::from_request(request).unwrap();
+        let key = RequestKey::from_request(request).unwrap();
         let asked = Asked::now(self.hashed(key.as_slice()), request);
         self.settle(epoch, asked, outcome, false)
     }
@@ -188,7 +188,7 @@ impl CacheHandle {
     }
 
     pub fn remaining_secs(&self, request: &Message) -> Option<u32> {
-        let key = NormalizedRequestKey::from_request(request)?;
+        let key = RequestKey::from_request(request)?;
         let entry = self.cache.find(self.hashed(key.as_slice()))?;
         entry.lifetime_secs().checked_sub(entry.age(Uptime::now()))
     }

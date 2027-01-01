@@ -945,8 +945,8 @@ fn hot_applied_zones_are_notified() {
         };
         if request.header.opcode == 4
             && request
-                .questions
-                .first()
+                .question
+                .as_ref()
                 .is_some_and(|question| question.name.to_ascii_lower() == "added.test")
         {
             break;
@@ -998,17 +998,15 @@ fn hot_applied_chain_keys_reach_the_response_features() {
             onetdns_proto::RecordType::A,
         );
         let mut edns = onetdns_proto::Edns::default();
-        edns.set_client_subnet(subnet.clone());
-        query.additionals.push(edns.try_to_record().unwrap());
+        edns.options.set(onetdns_proto::EDNS_CLIENT_SUBNET, &subnet);
+        query.edns = Some(edns);
         client.send_to(&query.try_encode().unwrap(), dns).unwrap();
         let mut reply = [0u8; 512];
         let (len, _) = client.recv_from(&mut reply).unwrap();
         let response = onetdns_proto::Message::parse(&reply[..len]).unwrap();
         assert_eq!(response.header.id, id);
-        response
-            .opt()
-            .and_then(onetdns_proto::Edns::from_record)
-            .and_then(|edns| edns.client_subnet().map(<[u8]>::to_vec))
+        let subnet = response.option(onetdns_proto::EDNS_CLIENT_SUBNET);
+        subnet.map(<[u8]>::to_vec)
     };
     assert_eq!(
         echoed(1),

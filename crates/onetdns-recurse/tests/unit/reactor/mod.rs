@@ -53,7 +53,7 @@ fn glueless(req: &Message, zone: &str, servers: &[impl AsRef<str>]) -> Message {
 }
 
 fn asked(req: &Message) -> String {
-    req.questions[0].name.to_ascii_lower()
+    req.asked().name.to_ascii_lower()
 }
 
 fn recursor(roots: Vec<SocketAddr>, timeout: Duration) -> Recursor {
@@ -470,7 +470,7 @@ fn name_servers_are_looked_up_until_one_has_an_address() {
         if qname.ends_with("example") {
             return glueless(req, "example", &servers);
         }
-        match req.questions[0].qtype {
+        match req.asked().qtype {
             RecordType::A if servers.last() == Some(&qname) => {
                 a_answer(req, Ipv4Addr::new(127, 0, 0, 2))
             }
@@ -564,7 +564,7 @@ fn serve_holding_keys(
         let mut handed_over = HashSet::new();
         while let Ok((n, from)) = socket.recv_from(&mut buf) {
             let req = Message::parse(&buf[..n]).unwrap();
-            if req.questions[0].qtype == RecordType::DNSKEY {
+            if req.asked().qtype == RecordType::DNSKEY {
                 if handed_over.insert((req.header.id, from)) {
                     let _ = held.send((req, from));
                 }
@@ -767,8 +767,8 @@ fn a_server_asked_only_for_the_ds_is_not_the_one_that_answered() {
     let zones = Arc::new(zones);
     let servers = [("127.0.0.242", false), ("127.0.0.243", true)].map(|(ip, for_ds)| {
         let zones = zones.clone();
-        spawn_authority(ip, PORT, move |req| match req.questions[0].qtype {
-            RecordType::DNSKEY if req.questions[0].name.is_root() => zones.root_answer(req),
+        spawn_authority(ip, PORT, move |req| match req.asked().qtype {
+            RecordType::DNSKEY if req.asked().name.is_root() => zones.root_answer(req),
             qtype if for_ds != (qtype == RecordType::DS) => {
                 let mut m = base(req);
                 m.header.rcode = ResponseCode::Refused.0;

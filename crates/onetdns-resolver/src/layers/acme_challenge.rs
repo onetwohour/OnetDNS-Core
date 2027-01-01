@@ -32,7 +32,7 @@ impl AcmeChallengeLayer {
     }
 
     pub(crate) fn answer(&self, req: &Message) -> Option<Message> {
-        let q = req.questions.first()?;
+        let q = req.question.as_ref()?;
         if !Self::takes(q.name.as_uncompressed_wire(), q.qtype) {
             return None;
         }

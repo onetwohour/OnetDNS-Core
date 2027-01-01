@@ -8,7 +8,7 @@ use onetdns_core::test_threads::spawn;
 use onetdns_core::{test_alloc, Uptime};
 
 use crate::cache::entry::{Content, Kind};
-use crate::cache::key::{FlightKey, NormalizedRequestKey};
+use crate::cache::key::RequestKey;
 use crate::cache::marks::Marks;
 use crate::cache::testing::{address, query, OLD};
 use crate::cache::ENTRY_ALLOWANCE;
@@ -69,11 +69,9 @@ fn always(_: &Entry) -> u64 {
     u64::MAX
 }
 
-fn key(index: usize) -> FlightKey {
+fn key(index: usize) -> RequestKey {
     let request = query(&format!("key-{index}.table.test"));
-    NormalizedRequestKey::from_request(&request)
-        .unwrap()
-        .into_owned()
+    RequestKey::from_request(&request).unwrap()
 }
 
 /// Told apart by how long it lasts.
@@ -244,7 +242,7 @@ fn every_key_the_order_holds_stays_findable_through_evictions() {
     let table = Table::new(16, 1, ENTRY_ALLOWANCE);
     // Miri runs thousands of times slower; once the table is full, most steps still evict.
     let steps = if cfg!(miri) { 100 } else { 4_000 };
-    let keys: Vec<FlightKey> = (0..64).map(key).collect();
+    let keys: Vec<RequestKey> = (0..64).map(key).collect();
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     for step in 0..steps {
         state = state
@@ -594,9 +592,7 @@ fn an_empty_table_is_built_once() {
 #[test]
 fn no_entry_weighs_less_than_the_least_one() {
     let root = query(".");
-    let key = NormalizedRequestKey::from_request(&root)
-        .unwrap()
-        .into_owned();
+    let key = RequestKey::from_request(&root).unwrap();
     let table = Table::new(1, 1, ENTRY_ALLOWANCE);
     let key = table.hashed(key.as_slice());
     let bare = entry(key, &[0; HEADER_LEN], 1).unwrap();

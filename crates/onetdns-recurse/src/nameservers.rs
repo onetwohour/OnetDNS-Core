@@ -138,21 +138,9 @@ impl Recursor {
         let key = &key[..len];
         let hash = self.ns_addr_cache.hash(key);
         let mut cache = self.ns_addr_cache.lock_hashed(hash);
-        let now = cache_now_millis();
-        match cache.get_hashed(hash, key) {
-            Some(entry) if entry.lifetime.is_live(now) => {
-                let remaining = entry
-                    .lifetime
-                    .remaining_secs(now)
-                    .expect("A live TTL must have time remaining");
-                Some((entry.addrs.to_vec(), remaining))
-            }
-            Some(_) => {
-                cache.pop(key);
-                None
-            }
-            None => None,
-        }
+        let entry = cache.get_hashed(hash, key)?;
+        let left = entry.lifetime.remaining_secs(cache_now_millis())?;
+        Some((entry.addrs.to_vec(), left))
     }
 
     /// Another name's address would let one name server send queries anywhere.
@@ -204,20 +192,15 @@ impl Recursor {
             lifetime: TtlLifetime::new(ttl),
         };
         let bytes = key.len() + entry.footprint();
-        self.ns_addr_cache
-            .lock(&key)
-            .put_weighted(key, entry, bytes);
+        self.ns_addr_cache.put(key, entry, bytes);
     }
 
     pub(crate) fn cached_delegation(&self, zone_key: &[u8]) -> Option<Vec<SocketAddr>> {
         let hash = self.deleg_cache.hash(zone_key);
         let mut cache = self.deleg_cache.lock_hashed(hash);
         let entry = cache.get_hashed(hash, zone_key)?;
-        if entry.lifetime.is_live(cache_now_millis()) {
-            return Some(entry.servers.to_vec());
-        }
-        cache.pop(zone_key);
-        None
+        let is_live = entry.lifetime.is_live(cache_now_millis());
+        is_live.then(|| entry.servers.to_vec())
     }
 
     pub(crate) fn deleg_store(&self, zone: &Name, servers: &[SocketAddr], ttl_secs: u32) {
@@ -234,7 +217,7 @@ impl Recursor {
             lifetime: TtlLifetime::new(ttl),
         };
         let bytes = key.len() + entry.footprint();
-        self.deleg_cache.lock(&key).put_weighted(key, entry, bytes);
+        self.deleg_cache.put(key, entry, bytes);
     }
 
     /// Or each later query would start with the servers that failed.
@@ -257,7 +240,7 @@ impl Recursor {
     pub(crate) fn deleg_evict(&self, zone: &Name) {
         let mut key = [0; 255];
         if let Some(key) = zone.canonical_key_into(&mut key) {
-            self.deleg_cache.lock(key).pop(key);
+            self.deleg_cache.pop(key);
         }
     }
 }

@@ -167,7 +167,7 @@ fn a_replaced_forwarder_answers_what_it_was_asked() {
         .iter()
         .map(|answer| {
             (
-                answer.questions[0].name.to_ascii_lower(),
+                answer.asked().name.to_ascii_lower(),
                 &answer.answers[0].rdata,
             )
         })

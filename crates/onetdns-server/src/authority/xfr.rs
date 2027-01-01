@@ -34,7 +34,7 @@ impl NativeServer {
         let authority = self.zones.settings.load();
         let features = self.features.load();
         let recursion_available = features.recursion_available(request.header.opcode);
-        let question = &request.questions[0];
+        let question = request.asked();
         let (qname, qtype) = (&question.name, question.qtype);
         let record = |action| log.rec(client, action, Some(qname), Some(qtype));
 
@@ -198,15 +198,13 @@ impl Transfer {
         out: &mut Writer,
         emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> bool {
-        let question = &request.questions[0];
+        let question = request.asked();
         let mut header = base_response(request).header;
         header.authoritative = true;
         header.recursion_available = self.reply.recursion_available;
         let mut opt = Writer::new();
         if let Some(edns) = &self.reply.edns {
-            edns.try_to_record()
-                .expect("Response EDNS limited internally can always be encoded")
-                .encode(&mut opt);
+            edns.encode(edns.udp_payload, header.rcode, &mut opt);
         }
         let mut opt = opt.buf;
         let signature = match self.reply.tsig {

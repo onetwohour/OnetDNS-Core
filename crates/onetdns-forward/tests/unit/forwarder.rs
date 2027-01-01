@@ -28,6 +28,29 @@ impl Forwarder {
 }
 
 #[test]
+fn the_longest_query_without_options_fits_the_room_that_stays() {
+    let label = "a".repeat(63);
+    let name = [&label[..], &label, &label, &"a".repeat(61)].join(".");
+    let mut longest = query(&name);
+    longest.edns = Some(onetdns_proto::Edns::default());
+    let written = UpstreamQuery::of(&longest, Vec::new()).unwrap();
+    let (len, room) = (written.wire.len(), written.into_room());
+    assert_eq!((room.len(), room.capacity()), (0, len));
+    let held = room.as_ptr();
+    let again = UpstreamQuery::of(&longest, room).unwrap().into_room();
+    assert_eq!((again.as_ptr(), again.capacity()), (held, len));
+
+    longest
+        .edns
+        .as_mut()
+        .unwrap()
+        .options
+        .push(65_001, &[0; 99]);
+    let long = UpstreamQuery::of(&longest, again).unwrap();
+    assert_eq!(long.into_room().capacity(), len);
+}
+
+#[test]
 fn malformed_in_memory_query_is_never_sent_as_servfail_wire() {
     let server = SocketAddr::from(([127, 0, 0, 1], 9));
     let mut request = query("malformed.example");
@@ -163,7 +186,7 @@ fn mock_udp_cname_only() -> SocketAddr {
     udp_server(([127, 0, 0, 1], 0), |req| {
         let mut response = answer_for(req, Ipv4Addr::UNSPECIFIED);
         let target = RData::Cname(Name::from_str("target.example").unwrap());
-        response.answers = vec![Record::new(req.questions[0].name.clone(), 60, target)];
+        response.answers = vec![Record::new(req.asked().name.clone(), 60, target)];
         response
     })
 }
@@ -212,7 +235,7 @@ fn tcp_fallback_on_truncation() {
         tc.header.id = req.header.id;
         tc.header.response = true;
         tc.header.truncated = true;
-        tc.questions = req.questions.clone();
+        tc.question = req.question.clone();
         tc.try_encode().unwrap()
     });
     resolve_through_tcp_fallback(addr);
@@ -247,7 +270,7 @@ fn the_upstream_is_told_our_udp_size_and_not_the_clients() {
             udp_payload: client,
             ..Default::default()
         };
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
         fwd.resolve(&request).unwrap();
         let sent = seen.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(sent, Some(1232), "client {client}");

@@ -241,9 +241,7 @@ pub(crate) fn sanitize_terminal_response(
             rtype => apex_soa(rtype),
         }
     });
-    response
-        .additionals
-        .retain(|record| record.rtype == RecordType::OPT);
+    response.additionals.clear();
 }
 
 #[cfg(test)]

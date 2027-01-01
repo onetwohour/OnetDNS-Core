@@ -19,15 +19,11 @@ fn response() -> Message {
         300,
         RData::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
     ));
-    message.additionals.push(
-        Edns {
-            udp_payload: 1232,
-            dnssec_ok: true,
-            ..Default::default()
-        }
-        .try_to_record()
-        .unwrap(),
-    );
+    message.edns = Some(Edns {
+        udp_payload: 1232,
+        dnssec_ok: true,
+        ..Default::default()
+    });
     message
 }
 
@@ -75,8 +71,10 @@ fn main() {
         RecordType::A,
     );
     let mut edns = Edns::default();
-    edns.options = (0..4096).map(|code| (code, Vec::new())).collect();
-    option_heavy.additionals.push(edns.try_to_record().unwrap());
+    for code in 0..4096 {
+        edns.options.push(code, &[]);
+    }
+    option_heavy.edns = Some(edns);
     let option_heavy_wire = option_heavy.try_encode().unwrap();
     let parse_iterations = 5_000usize;
     let started = Instant::now();

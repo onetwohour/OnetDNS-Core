@@ -44,7 +44,7 @@ impl Signed {
         let mut edns = Edns::default();
         edns.udp_payload = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD;
         edns.dnssec_ok = true;
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
         request
     }
 

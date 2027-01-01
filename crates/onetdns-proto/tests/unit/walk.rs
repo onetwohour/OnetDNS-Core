@@ -19,7 +19,7 @@ fn answer() -> Message {
             RData::A("192.0.2.1".parse().unwrap()),
         ),
     ];
-    message.additionals = vec![Edns::default().try_to_record().unwrap()];
+    message.edns = Some(Edns::default());
     message
 }
 
@@ -29,7 +29,7 @@ fn walking_finds_what_parsing_finds() {
     let wire = message.try_encode().unwrap();
     let parsed = Message::parse(&wire).unwrap();
     let mut pos = skip_questions(&wire).unwrap();
-    for record in parsed.answers.iter().chain(&parsed.additionals) {
+    for record in &parsed.answers {
         let mut owner = Reader::new(&wire);
         owner.pos = pos;
         let mut space = [0; MAX_NAME_LEN];
@@ -43,14 +43,15 @@ fn walking_finds_what_parsing_finds() {
         assert!(walked.rdata.as_ptr_range().end == wire[..end].as_ptr_range().end);
         pos = end;
     }
-    assert_eq!(pos, wire.len());
+    let (opt, end) = record_at(&wire, pos).unwrap();
+    assert_eq!((opt.rtype, end), (RecordType::OPT, wire.len()));
 }
 
 #[test]
 fn every_record_ages_and_nothing_else_changes() {
     for age in [0, 1, 59, 60, 61, 300, u32::MAX] {
         let mut message = answer();
-        message.additionals.clear();
+        message.edns = None;
         let mut wire = message.try_encode().unwrap();
         let records = skip_questions(&wire).unwrap();
         age_ttls(&mut wire[records..], age);

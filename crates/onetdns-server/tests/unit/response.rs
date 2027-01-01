@@ -22,7 +22,7 @@ fn an_answer_the_server_changed_goes_out_as_changed() {
     impl Resolver for TwoAddresses {
         fn resolve(&self, request: &Message) -> Option<Message> {
             let mut answer = base_response(request);
-            let asked = &request.questions[0];
+            let asked = request.asked();
             for address in [[10, 0, 0, 1], [9, 9, 9, 9]] {
                 let rdata = RData::A(address.into());
                 if asked.qtype == RecordType::A {
@@ -70,7 +70,7 @@ fn an_answer_the_server_changed_goes_out_as_changed() {
         let poller = Poller::new().unwrap();
         let mut lane = TestLane::new(&server, &poller);
         let mut request = q("changed.example");
-        request.questions[0].qtype = qtype;
+        request.question.as_mut().unwrap().qtype = qtype;
         for expected in expected {
             lane.submit(&request);
             lane.finish();
@@ -116,7 +116,7 @@ fn block_rcode_reflects_actual_response() {
 #[test]
 fn zero_block_ttl_is_preserved_in_synthesized_responses() {
     let request = Message::query(1, Name::from_str("blocked.example").unwrap(), RecordType::A);
-    let qname = request.questions[0].name.clone();
+    let qname = request.asked().name.clone();
 
     let address = block_resp(&request, &qname, RecordType::A, BlockResponse::ZeroIp, 0);
     assert_eq!(address.answers[0].ttl, 0);
@@ -141,7 +141,7 @@ fn zero_block_ttl_is_preserved_in_synthesized_responses() {
 #[test]
 fn policy_soa_names_the_blocked_invalid_zone() {
     let request = Message::query(1, Name::from_str("blocked.example").unwrap(), RecordType::A);
-    let qname = request.questions[0].name.clone();
+    let qname = request.asked().name.clone();
     for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
         let negative = policy_negative_resp(&request, &qname, code, 60);
         let RData::Soa(soa) = &negative.authorities[0].rdata else {
@@ -187,7 +187,7 @@ fn wire_store_does_not_leak_client_specific_cname_block() {
     impl Resolver for CloakedAnswer {
         fn resolve(&self, request: &Message) -> Option<Message> {
             let mut response = base_response(request);
-            let name = request.questions.first().unwrap().name.clone();
+            let name = request.asked().name.clone();
             let tracker = Name::from_str("tracker.evil.example").unwrap();
             response
                 .answers
@@ -332,15 +332,13 @@ fn rebind_filter_removes_private_data_from_every_dns_section() {
         60,
         RData::Aaaa("::ffff:127.0.0.1".parse().unwrap()),
     ));
-    response
-        .additionals
-        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    response.edns = Some(onetdns_proto::Edns::default());
 
     assert!(has_private_records(&response));
     strip_private_records(&mut response);
     assert!(!has_private_records(&response));
     assert_eq!(response.answers.len(), 1, "공개 MX 의미는 유지");
     assert!(response.authorities.is_empty());
-    assert_eq!(response.additionals.len(), 1, "OPT는 유지");
-    assert_eq!(response.additionals[0].rtype, RecordType::OPT);
+    assert!(response.additionals.is_empty());
+    assert_eq!(response.edns, Some(onetdns_proto::Edns::default()));
 }

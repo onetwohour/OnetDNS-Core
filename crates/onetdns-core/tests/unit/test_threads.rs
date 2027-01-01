@@ -12,12 +12,13 @@ fn a_thread_is_seen_to_sleep_each_time_it_does_and_not_once_it_ends() {
             let turn = turn.lock_recover();
             drop(changed.wait_while(turn, |turn| *turn < 2).unwrap());
         });
-        for next in 1..=2 {
+        let slept = [1, 2].map(|next| {
             let slept = waiter.sleeps();
             *turn.lock_recover() = next;
             changed.notify_one();
-            assert!(slept, "{next}번째로 잠든 것을 보지 못했습니다");
-        }
+            slept
+        });
+        assert_eq!(slept, [true; 2], "잠든 것을 보지 못했습니다");
         wait_until("스레드가 끝나지 않습니다", || {
             waiter.thread.is_finished()
         });

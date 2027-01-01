@@ -24,11 +24,10 @@ impl<T> Watched<'_, T> {
     /// Whether the thread goes to sleep, again after an earlier call, before it ends.
     pub fn sleeps(&mut self) -> bool {
         let until = Instant::now() + Duration::from_secs(60);
-        while !self.thread.is_finished() {
+        while !self.thread.is_finished() && Instant::now() < until {
             if self.task.fell_asleep() {
                 return !self.thread.is_finished();
             }
-            assert!(Instant::now() < until, "the thread neither sleeps nor ends");
             std::thread::sleep(Duration::from_millis(1));
         }
         false

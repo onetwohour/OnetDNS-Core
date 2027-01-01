@@ -1,6 +1,6 @@
 use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::wire::HEADER_LEN;
-use onetdns_proto::{DnsClass, RecordType, Writer};
+use onetdns_proto::{opt_head, DnsClass, RecordType, Writer};
 
 use super::layout::{StoredRecord, STORED_TAG_A, STORED_TAG_AAAA};
 use super::query::{Extras, Owner, Section, Sink};
@@ -45,11 +45,7 @@ impl Zone {
         let verdict = self.answer(request.name, request.key, request.qtype, extras, &mut wire);
         let mut counts = wire.counts;
         if let Some(edns) = request.edns {
-            out.push_u8(0);
-            out.push_u16(RecordType::OPT.0);
-            out.push_u16(edns.udp_payload);
-            out.push_u32(u32::from(edns.dnssec_ok) << 15);
-            out.push_u16(0);
+            out.push_array(opt_head(edns.udp_payload, edns.dnssec_ok, 0));
             counts[Section::Additional as usize] += 1;
         }
         let authoritative = if verdict.authoritative {

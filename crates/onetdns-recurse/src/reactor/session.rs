@@ -328,7 +328,8 @@ impl Session {
             return Err(ForwardError::Busy);
         }
 
-        let asked = Asked::new(r.outgoing_case(&self.plan.mname), self.plan.mtype);
+        let NextQuery { mname, mtype, .. } = &self.plan;
+        let asked = Asked::new(mname.clone(), *mtype, r.outgoing_case());
         let time_left = self.budget.deadline.saturating_duration_since(now);
         let timeout = self.per_server.min(time_left);
         let deadline = now + timeout;
@@ -473,7 +474,7 @@ impl Session {
             ..
         } = self.attempts.swap_remove(at);
         let rtt = now.saturating_duration_since(sent_at);
-        let echoed = !r.caps_for_id || asked.is_echoed_by(&reply);
+        let echoed = !r.caps_for_id || asked.is_name_echoed_by(&reply);
         if echoed && !reply.header.truncated {
             let rtt = Some(rtt);
             return self.on_reply(r, place, Answered { rung, asked, rtt }, reply, now);

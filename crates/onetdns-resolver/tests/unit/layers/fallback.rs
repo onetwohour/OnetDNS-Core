@@ -2,10 +2,10 @@ use super::*;
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_core::FilterVerdict;
+use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_forward::Forwarder;
 use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
 
@@ -15,23 +15,23 @@ use crate::layers::testing::*;
 use crate::outcome::{ResolveFailure, ResolveOutcome};
 use crate::testing::ruled;
 
-struct RecursionDesiredMock {
-    seen: std::sync::atomic::AtomicBool,
+#[derive(Default)]
+struct Asked {
+    flags: Mutex<Option<[bool; 3]>>,
 }
 
-impl RecursionDesiredMock {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            seen: std::sync::atomic::AtomicBool::new(false),
-        })
-    }
+fn flags(request: &Message) -> [bool; 3] {
+    [
+        request.header.recursion_desired,
+        request.header.checking_disabled,
+        request.dnssec_ok(),
+    ]
 }
 
-impl Resolver for RecursionDesiredMock {
+impl Resolver for Asked {
     fn resolve(&self, req: &Message) -> Option<Message> {
-        self.seen
-            .store(req.header.recursion_desired, Ordering::SeqCst);
-        let q = req.questions.first()?;
+        *self.flags.lock_recover() = Some(flags(req));
+        let q = req.question.as_ref()?;
         Some(answer_message(
             req.header.id,
             q.name.clone(),
@@ -85,22 +85,18 @@ fn fallback_on_transport_exhaustion() {
 #[test]
 fn fallback_forces_recursion_desired() {
     let primary = TransportFailureMock::new();
-    let fallback = RecursionDesiredMock::new();
+    let fallback = Arc::new(Asked::default());
     let layer = over(primary, FallbackLayer::new(fallback.clone()));
-    let mut req = query("www.example.com", RecordType::A);
+    let mut req = query("www.Example.com", RecordType::A);
     req.header.recursion_desired = false;
+    req.header.checking_disabled = true;
+    req.edns.get_or_insert_default().dnssec_ok = true;
 
     let response = layer.resolve(&req).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::NoError.0);
-    assert!(
-        fallback.seen.load(Ordering::SeqCst),
-        "configured recursive fallback must receive RD=1"
-    );
-    let got = response.questions.first().expect("fallback question");
-    let expected = req.questions.first().expect("original question");
-    assert!(got.name.eq_ignore_case(&expected.name));
-    assert_eq!(got.qtype, expected.qtype);
-    assert_eq!(got.qclass, expected.qclass);
+    assert_eq!(*fallback.flags.lock_recover(), Some([true; 3]));
+    assert!(!response.header.recursion_desired);
+    assert_eq!(response.question, req.question);
 }
 
 #[test]

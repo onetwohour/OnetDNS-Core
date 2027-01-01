@@ -1,44 +1,39 @@
 use super::*;
-use onetdns_proto::{DnsClass, Edns, Name, Record, EDNS_PADDING};
+use onetdns_proto::{
+    DnsClass, Edns, Name, RData, Record, RecordType, EDNS_CLIENT_SUBNET, EDNS_PADDING,
+};
 
 #[test]
 fn flight_key_normalizes_only_id_case_and_edns_padding() {
-    let mut first = Message::query(1, Name::from_str("WWW.Example").unwrap(), RecordType::A);
-    let mut first_edns = Edns {
-        dnssec_ok: true,
-        options: vec![(8, vec![0, 1, 24, 0, 192, 0, 2]), (12, vec![0; 16])],
-        ..Default::default()
+    let asked = |id, name: &str, subnet: u8, padding: Option<&[u8]>| {
+        let mut request = Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
+        let edns = request.edns.get_or_insert_default();
+        edns.dnssec_ok = true;
+        let subnet = [0, 1, 24, 0, 192, 0, subnet];
+        edns.options.push(EDNS_CLIENT_SUBNET, &subnet);
+        if let Some(padding) = padding {
+            edns.options.push(EDNS_PADDING, padding);
+        }
+        request
     };
-    first.additionals.push(first_edns.try_to_record().unwrap());
-
-    let mut same = Message::query(
-        65_535,
-        Name::from_str("www.EXAMPLE").unwrap(),
-        RecordType::A,
-    );
-    first_edns.options.pop();
-    same.additionals.push(first_edns.try_to_record().unwrap());
+    let first = asked(1, "WWW.Example", 2, Some(&[0; 16]));
+    let same = asked(65_535, "www.EXAMPLE", 2, None);
     assert_eq!(
-        FlightKey::from_request(&first),
-        FlightKey::from_request(&same)
+        RequestKey::from_request(&first),
+        RequestKey::from_request(&same)
     );
 
-    let mut different_ecs = same.clone();
-    different_ecs.additionals.clear();
-    first_edns.options[0].1[6] = 3;
-    different_ecs
-        .additionals
-        .push(first_edns.try_to_record().unwrap());
+    let different_ecs = asked(65_535, "www.EXAMPLE", 3, None);
     assert_ne!(
-        FlightKey::from_request(&same),
-        FlightKey::from_request(&different_ecs)
+        RequestKey::from_request(&same),
+        RequestKey::from_request(&different_ecs)
     );
 
     let mut different_flags = same.clone();
     different_flags.header.checking_disabled = true;
     assert_ne!(
-        FlightKey::from_request(&same),
-        FlightKey::from_request(&different_flags)
+        RequestKey::from_request(&same),
+        RequestKey::from_request(&different_flags)
     );
 }
 
@@ -53,44 +48,48 @@ fn a_key_takes_the_heap_only_past_the_inline_room() {
     );
     let long = Message::query(2, Name::from_str(&long_name).unwrap(), RecordType::AAAA);
 
-    let short_key = NormalizedRequestKey::from_request(&short).unwrap();
-    assert!(matches!(&short_key, NormalizedRequestKey::Inline { .. }));
-    let long_key = NormalizedRequestKey::from_request(&long).unwrap();
+    let short_key = RequestKey::from_request(&short).unwrap();
+    assert!(matches!(&short_key, RequestKey::Inline { .. }));
+    let long_key = RequestKey::from_request(&long).unwrap();
     assert!(long_key.as_slice().len() > INLINE_REQUEST_KEY_CAPACITY);
-    assert!(matches!(&long_key, NormalizedRequestKey::Heap(_)));
+    assert!(matches!(&long_key, RequestKey::Heap(_)));
 
-    for (request, normalized) in [(&short, short_key), (&long, long_key)] {
-        let owned = FlightKey::from_request(request).unwrap();
-        assert_eq!(owned.as_slice(), normalized.as_slice());
+    for key in [short_key, long_key] {
+        assert_eq!(RequestKey::from(key.as_slice()), key);
     }
+    let fullest = RequestKey::from(&[0; INLINE_REQUEST_KEY_CAPACITY][..]);
+    assert!(matches!(fullest, RequestKey::Inline { .. }));
 }
 
 #[test]
-fn flight_key_rejects_multiple_or_malformed_opt() {
-    let mut multiple = Message::query(1, Name::from_str("opt.example").unwrap(), RecordType::A);
-    multiple
-        .additionals
-        .push(Edns::default().try_to_record().unwrap());
-    multiple
-        .additionals
-        .push(Edns::default().try_to_record().unwrap());
-    assert!(FlightKey::from_request(&multiple).is_none());
+fn options_that_read_alike_without_their_lengths_have_keys_of_their_own() {
+    let key = |options: &[(u16, &[u8])]| {
+        let mut request = Message::query(1, Name::root(), RecordType::A);
+        let held = &mut request.edns.get_or_insert_default().options;
+        for (code, data) in options {
+            assert!(held.push(*code, data));
+        }
+        RequestKey::from_request(&request).unwrap()
+    };
+    assert_ne!(key(&[(8, &[0, 9, 0, 0])]), key(&[(8, &[]), (9, &[])]));
+}
 
-    let mut malformed = Message::query(2, Name::from_str("opt.example").unwrap(), RecordType::A);
-    malformed.additionals.push(Record::new(
-        Name::root(),
-        0,
-        RData::Unknown(RecordType::OPT.0, vec![0, 8, 0, 4, 1]),
-    ));
-    assert!(FlightKey::from_request(&malformed).is_none());
-
-    let mut other = Message::query(3, Name::from_str("opt.example").unwrap(), RecordType::A);
-    other.additionals.push(Record::new(
-        Name::root(),
-        0,
-        RData::Unknown(RecordType::OPT.0 + 1, Vec::new()),
-    ));
-    assert!(FlightKey::from_request(&other).is_none());
+#[test]
+fn a_query_with_a_record_of_its_own_has_no_key() {
+    let name = Name::from_str("record.example").unwrap();
+    let plain = Message::query(1, name.clone(), RecordType::A);
+    assert!(RequestKey::from_request(&plain).is_some());
+    let sections: [fn(&mut Message) -> &mut Vec<Record>; 3] = [
+        |request| &mut request.answers,
+        |request| &mut request.authorities,
+        |request| &mut request.additionals,
+    ];
+    for section in sections {
+        let mut request = plain.clone();
+        let record = Record::new(name.clone(), 0, RData::A([192, 0, 2, 1].into()));
+        section(&mut request).push(record);
+        assert!(RequestKey::from_request(&request).is_none());
+    }
 }
 
 #[test]
@@ -101,34 +100,32 @@ fn wire_and_structured_cache_keys_agree() {
     cases.push(("평문", Message::query(1, name.clone(), RecordType::A)));
 
     let mut plain_edns = Message::query(2, name.clone(), RecordType::A);
-    plain_edns
-        .additionals
-        .push(Edns::default().try_to_record().unwrap());
+    plain_edns.edns = Some(Edns::default());
     cases.push(("옵션 없는 EDNS", plain_edns));
 
     let mut do_edns = Message::query(3, name.clone(), RecordType::AAAA);
     let mut edns = Edns::default();
     edns.dnssec_ok = true;
-    do_edns.additionals.push(edns.try_to_record().unwrap());
+    do_edns.edns = Some(edns);
     cases.push(("DO를 켠 EDNS", do_edns));
 
     let mut big = Message::query(4, name.clone(), RecordType::A);
     let mut edns = Edns::default();
     edns.udp_payload = 4096;
-    big.additionals.push(edns.try_to_record().unwrap());
+    big.edns = Some(edns);
     cases.push(("다른 UDP 크기", big));
 
     let mut padded = Message::query(5, name, RecordType::A);
     let mut edns = Edns::default();
-    edns.options.push((EDNS_PADDING, vec![0; 8]));
-    padded.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(EDNS_PADDING, &[0; 8]);
+    padded.edns = Some(edns);
     cases.push(("패딩만 담긴 EDNS", padded));
 
     for (label, request) in cases {
         let packet = request.try_encode().unwrap();
         let scanned = crate::cache::wire::scan_query(&packet)
             .unwrap_or_else(|| panic!("{label}: 무할당 경로가 이 질의를 읽지 못했습니다"));
-        let structured = FlightKey::from_request(&request)
+        let structured = RequestKey::from_request(&request)
             .unwrap_or_else(|| panic!("{label}: 구조화 키를 만들지 못했습니다"));
         assert_eq!(
             scanned.key(),
@@ -148,10 +145,10 @@ fn a_key_leaves_out_the_udp_size_and_refuses_an_unknown_edns_version() {
             version,
             ..Edns::default()
         };
-        request.additionals.push(edns.try_to_record().unwrap());
+        request.edns = Some(edns);
         let packet = request.try_encode().unwrap();
         let scanned = crate::cache::wire::scan_query(&packet).map(|scan| scan.key().to_vec());
-        let structured = FlightKey::from_request(&request).map(|key| key.as_slice().to_vec());
+        let structured = RequestKey::from_request(&request).map(|key| key.as_slice().to_vec());
         assert_eq!(scanned, structured, "{udp_payload}, {version}");
         structured
     };
@@ -173,9 +170,9 @@ fn a_query_that_may_get_another_answer_has_another_key() {
                 dnssec_ok,
                 ..Edns::default()
             };
-            request.additionals.push(edns.try_to_record().unwrap());
+            request.edns = Some(edns);
         }
-        FlightKey::from_request(&request).unwrap().normalized_wire
+        RequestKey::from_request(&request).unwrap()
     };
     let mut keys = std::collections::HashSet::new();
     for flags in 0..8 {
@@ -189,22 +186,26 @@ fn a_query_that_may_get_another_answer_has_another_key() {
     }
 }
 
-fn plain_query(packet: &[u8]) -> Option<(Message, FlightKey)> {
+fn plain_query(packet: &[u8]) -> Option<(Message, RequestKey)> {
     let request = Message::parse(packet).ok()?;
+    let mut encoded = request.try_encode().ok()?;
+    if let Some(edns) = &request.edns {
+        let unkept_flags = encoded.len() - edns.options.as_bytes().len() - 4;
+        let kept = unkept_flags..unkept_flags + 2;
+        encoded[kept.clone()].copy_from_slice(packet.get(kept)?);
+    }
     // A compressed name, a byte after the message or a set Z bit changes the encoding.
-    if request.try_encode().ok()? != packet {
+    if encoded != packet {
         return None;
     }
-    let key = FlightKey::from_request(&request)?;
-    let question = &request.questions[0];
-    let padded_at_most = request
-        .additionals
-        .iter()
-        .flat_map(Edns::options_in)
+    let key = RequestKey::from_request(&request)?;
+    let question = request.asked();
+    let padded_at_most = (request.edns.iter())
+        .flat_map(|edns| edns.options.iter())
         .all(|(code, _)| code == EDNS_PADDING);
-    let plain = question.qclass == DnsClass::IN
+    let plain = padded_at_most
+        && question.qclass == DnsClass::IN
         && !matches!(question.qtype.0, 0 | 41 | 250..=255)
-        && padded_at_most
         && key.as_slice().len() <= INLINE_REQUEST_KEY_CAPACITY;
     plain.then_some((request, key))
 }
@@ -217,8 +218,8 @@ fn the_wire_scanner_accepts_the_plain_queries_and_reads_them_as_the_parser_does(
         .unwrap();
     let mut padded = Message::query(2, name, RecordType::AAAA);
     let mut edns = Edns::default();
-    edns.options.push((EDNS_PADDING, vec![0; 4]));
-    padded.additionals.push(edns.try_to_record().unwrap());
+    edns.options.push(EDNS_PADDING, &[0; 4]);
+    padded.edns = Some(edns);
     let padded = padded.try_encode().unwrap();
 
     let mut accepted = 0;
@@ -230,7 +231,7 @@ fn the_wire_scanner_accepts_the_plain_queries_and_reads_them_as_the_parser_does(
             return;
         };
         accepted += 1;
-        let question = &request.questions[0];
+        let question = request.asked();
         assert_eq!(scanned.key(), key.as_slice(), "{packet:02x?}");
         assert_eq!(scanned.id, request.header.id.to_be_bytes());
         assert_eq!(scanned.qname(), question.name.as_uncompressed_wire());
@@ -246,9 +247,7 @@ fn the_wire_scanner_accepts_the_plain_queries_and_reads_them_as_the_parser_does(
                 .edns
                 .map(|edns| (edns.udp_payload, edns.dnssec_ok, edns.has_options)),
             request
-                .additionals
-                .first()
-                .and_then(Edns::from_record)
+                .edns
                 .map(|edns| (edns.udp_payload, edns.dnssec_ok, !edns.options.is_empty())),
             "{packet:02x?}"
         );

@@ -123,6 +123,20 @@ impl<K: Hash + Eq, V> Sharded<BoundedMap<K, V>> {
         }
         self
     }
+
+    pub fn put(&self, key: K, val: V, bytes: usize) {
+        let hash = self.hash(&key);
+        self.lock_hashed(hash).put_hashed(hash, key, val, bytes);
+    }
+
+    pub fn pop<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = self.hash(key);
+        self.lock_hashed(hash).pop_hashed(hash, key)
+    }
 }
 
 impl<T> Sharded<T> {

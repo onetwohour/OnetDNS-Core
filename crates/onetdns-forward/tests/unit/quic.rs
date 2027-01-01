@@ -412,7 +412,7 @@ fn an_answer_to_another_question_closes_the_connection() {
     for (protocol, protocol_error) in [(Protocol::Doq, 0x2), (DOH3, 0x101)] {
         let upstream = serve(protocol, |asked, _| {
             let mut other = asked.clone();
-            other.questions = query("other.test").questions;
+            other.question = query("other.test").question;
             Act::Answer(answer_for(&other, ADDRESS))
         });
         let result = lane_to(protocol, &upstream).resolve(&query("asked.test"));

@@ -146,9 +146,9 @@ fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
 fn a_server_that_refuses_minimized_names_is_asked_for_the_whole_one() {
     const PORT: u16 = 5447;
     let root = serve(194, PORT, |req| {
-        let name = req.questions[0].name.to_ascii_lower();
+        let name = req.asked().name.to_ascii_lower();
         match name.rsplit('.').next().unwrap() {
-            _ if req.questions[0].qtype == RecordType::A => a_answer(req, TARGET),
+            _ if req.asked().qtype == RecordType::A => a_answer(req, TARGET),
             "refused" => answering(ResponseCode::Refused)(req),
             "missing" => answering(ResponseCode::NXDomain)(req),
             "upward" => referral(req, ".", "ns.test", loopback(193)),
@@ -466,7 +466,7 @@ fn datagrams_that_do_not_answer_the_query_are_dropped() {
         |m| m.header.id ^= 1,
         |m| m.header.response = false,
         |m| m.header.opcode = 4,
-        |m| m.questions[0].name = name("other"),
+        |m| m.question.as_mut().unwrap().name = name("other"),
     ];
     let [server, stranger] =
         [(); 2].map(|()| onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());

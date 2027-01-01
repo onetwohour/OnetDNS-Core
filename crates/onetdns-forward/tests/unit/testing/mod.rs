@@ -182,8 +182,8 @@ pub(crate) fn answer_for(req: &Message, ip: Ipv4Addr) -> Message {
     m.header.id = req.header.id;
     m.header.response = true;
     m.header.recursion_available = true;
-    m.questions = req.questions.clone();
-    if let Some(q) = req.questions.first() {
+    m.question = req.question.clone();
+    if let Some(q) = req.question.as_ref() {
         m.answers
             .push(Record::new(q.name.clone(), 60, RData::A(ip)));
     }
