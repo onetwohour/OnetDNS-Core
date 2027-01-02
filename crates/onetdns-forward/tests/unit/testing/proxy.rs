@@ -4,6 +4,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, Tc
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use super::reactor::Gated;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Open,
@@ -133,7 +135,20 @@ fn serve(
     relay(client, upstream)
 }
 
-pub(crate) fn relay(client: TcpStream, upstream: TcpStream) -> io::Result<()> {
+pub(crate) fn behind_a_gate(to: SocketAddr, gated: Gated) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for client in listener.incoming().map_while(Result::ok) {
+            gated.wait();
+            let upstream = TcpStream::connect(to).unwrap();
+            thread::spawn(move || relay(client, upstream));
+        }
+    });
+    addr
+}
+
+fn relay(client: TcpStream, upstream: TcpStream) -> io::Result<()> {
     let mut client_read = client.try_clone()?;
     let mut upstream_write = upstream.try_clone()?;
     let forward = thread::spawn(move || {

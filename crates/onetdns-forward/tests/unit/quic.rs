@@ -5,7 +5,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::test_time::WAIT;
-use onetdns_proto::RData;
+use onetdns_proto::{RData, QUERY_PADDING_BLOCK};
 
 use crate::connect::outgoing_bind;
 use crate::forwarder::Forwarder;
@@ -41,11 +41,15 @@ fn answer_all(query: &Message, _: &Arrival) -> Act {
 }
 
 fn lane_to(protocol: Protocol, upstream: &QuicUpstream) -> Lane {
+    lane_within(TIMEOUT, protocol, upstream)
+}
+
+fn lane_within(limit: Duration, protocol: Protocol, upstream: &QuicUpstream) -> Lane {
     let server = match protocol {
         Protocol::Doq => Upstream::doq(upstream.addr, "dns.test"),
         Protocol::Http3(_) => Upstream::doh3(upstream.addr, "dns.test", "/dns-query"),
     };
-    let forwarder = Forwarder::with_upstreams(vec![server], TIMEOUT);
+    let forwarder = Forwarder::with_upstreams(vec![server], limit);
     forwarder.with_trust(upstream.trust.clone()).on_a_lane()
 }
 
@@ -75,9 +79,9 @@ fn send(conn: &mut QuicConn, now: Instant) -> (u64, Message) {
     (sent.unwrap(), request)
 }
 
-fn wait(conn: &QuicConn, until: Instant) {
+fn wait(conn: &QuicConn, now: Instant, until: Instant) {
     let by = conn.wake_by().map_or(until, |at| at.min(until));
-    let left = by.saturating_duration_since(Instant::now());
+    let left = by.saturating_duration_since(now);
     match conn.checking() {
         Some(check) => poll::readable(check, left).unwrap(),
         None => poll::readable(conn.socket(), left).unwrap(),
@@ -89,15 +93,20 @@ fn take_answer(
     (stream, request): (u64, Message),
     clock: impl Fn() -> Instant,
 ) -> Result<Message, ForwardError> {
-    let limit = Instant::now() + TIMEOUT;
+    let limit = clock() + TIMEOUT;
     loop {
         if let Some(answer) = conn.poll_answer(stream, &request, clock()) {
             return answer.map_err(|lost| lost.error)?;
         }
         let name = conn.client.protocol().name();
-        assert!(Instant::now() < limit, "{name}: 답이 오지 않았습니다");
-        wait(conn, limit);
+        assert!(clock() < limit, "{name}: 답이 오지 않았습니다");
+        wait(conn, clock(), limit);
     }
+}
+
+fn running_from(now: Instant) -> impl Fn() -> Instant {
+    let began = Instant::now();
+    move || now + began.elapsed()
 }
 
 fn answer_on(conn: &mut QuicConn, asked: (u64, Message), clock: impl Fn() -> Instant) -> Message {
@@ -106,9 +115,45 @@ fn answer_on(conn: &mut QuicConn, asked: (u64, Message), clock: impl Fn() -> Ins
 
 fn lose(conn: &QuicConn) -> UdpSocket {
     let elsewhere = udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
     let addr = elsewhere.local_addr().unwrap();
     conn.socket().connect(addr).unwrap();
     elsewhere
+}
+
+fn lost_queries(elsewhere: &UdpSocket) -> usize {
+    let mut datagram = [0; 1_500];
+    let lost = std::iter::from_fn(|| elsewhere.recv(&mut datagram).ok());
+    lost.filter(|len| *len > usize::from(QUERY_PADDING_BLOCK))
+        .count()
+}
+
+fn meet(conn: &mut QuicConn) {
+    conn.flush(Instant::now()).unwrap();
+    while !conn.client.conn().is_handshake_confirmed() {
+        wait(conn, Instant::now(), Instant::now() + TIMEOUT);
+        conn.drive(Instant::now(), |_, _| {}).unwrap();
+    }
+}
+
+fn pass(conn: &mut QuicConn, mut now: Instant, until: Instant) {
+    while now < until {
+        let due = conn.wake_by().unwrap();
+        assert!(due > now, "지난 시한이 남았습니다");
+        now = due.min(until);
+        conn.drive(now, |_, _| {}).unwrap();
+    }
+}
+
+fn ask_while_cut_off(conn: &mut QuicConn, upstream: &QuicUpstream) {
+    let elsewhere = lose(conn);
+    let now = Instant::now();
+    let asked = send(conn, now);
+    pass(conn, now, now + Duration::from_secs(5));
+    drop(elsewhere);
+    conn.socket().connect(upstream.addr).unwrap();
+    let now = conn.wake_by().unwrap();
+    answer_on(conn, asked, running_from(now));
 }
 
 fn connections(upstream: &QuicUpstream) -> usize {
@@ -144,13 +189,17 @@ fn a_query_lost_twice_on_the_way_is_answered_on_its_connection() {
         let mut conn = connect(protocol, &upstream);
         ask(&mut conn).unwrap();
         let elsewhere = lose(&conn);
-        let asked = send(&mut conn, Instant::now());
-        let probe = conn.wake_by().unwrap();
-        conn.drive(probe, |_, _| {}).unwrap();
+        let mut now = Instant::now();
+        let asked = send(&mut conn, now);
+        let mut lost = lost_queries(&elsewhere);
+        while lost < 2 {
+            now = conn.wake_by().unwrap();
+            conn.drive(now, |_, _| {}).unwrap();
+            lost += lost_queries(&elsewhere);
+        }
         drop(elsewhere);
         conn.socket().connect(upstream.addr).unwrap();
-        let second_probe = conn.wake_by().unwrap();
-        answer_on(&mut conn, asked, || second_probe);
+        answer_on(&mut conn, asked, running_from(now));
     }
 }
 
@@ -159,18 +208,50 @@ fn a_handshake_is_tried_until_it_gets_through() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
         let mut conn = connect(protocol, &upstream);
-        let elsewhere = lose(&conn);
-        let started = Instant::now();
-        let asked = send(&mut conn, started);
-        let mut now = started;
-        while now < started + Duration::from_secs(5) {
-            now = conn.wake_by().unwrap();
-            conn.drive(now, |_, _| {}).unwrap();
-        }
-        drop(elsewhere);
-        conn.socket().connect(upstream.addr).unwrap();
-        now = conn.wake_by().unwrap();
-        answer_on(&mut conn, asked, || now);
+        ask_while_cut_off(&mut conn, &upstream);
+    }
+}
+
+#[test]
+fn a_connection_sends_no_ping_before_the_handshake_is_done() {
+    for protocol in PROTOCOLS {
+        let upstream = serve(protocol, answer_all);
+        let mut conn = connect(protocol, &upstream);
+        let _elsewhere = lose(&conn);
+        let now = Instant::now();
+        send(&mut conn, now);
+        pass(&mut conn, now, now + Duration::from_secs(5));
+        assert_eq!(conn.pings, (0, 0), "{}", protocol.name());
+    }
+}
+
+#[test]
+fn a_server_quiet_for_three_ptos_is_gone() {
+    for protocol in PROTOCOLS {
+        let upstream = serve(protocol, answer_all);
+        let mut conn = connect(protocol, &upstream);
+        ask(&mut conn).unwrap();
+        let _elsewhere = lose(&conn);
+        let now = Instant::now();
+        conn.drive(now, |_, _| {}).unwrap();
+        send(&mut conn, now);
+        let quic = conn.client.conn();
+        let quiet = Duration::from_millis(quic.last_activity_ms() + 3 * quic.base_pto_ms());
+        let gone = conn.created + quiet;
+        pass(&mut conn, now, gone - Duration::from_millis(1));
+        let result = conn.drive(gone, |_, _| {});
+        assert!(result.is_err(), "{}", protocol.name());
+    }
+}
+
+#[test]
+fn a_connection_that_never_answered_outlasts_a_silence() {
+    for protocol in PROTOCOLS {
+        let upstream = serve(protocol, answer_all);
+        let mut conn = connect(protocol, &upstream);
+        meet(&mut conn);
+        ask_while_cut_off(&mut conn, &upstream);
+        assert_eq!(connections(&upstream), 1, "{}", protocol.name());
     }
 }
 
@@ -191,16 +272,22 @@ fn a_kept_connection_whose_server_went_away_gives_way_to_a_new_one() {
 }
 
 #[test]
-fn a_query_a_new_connection_loses_fails_early_and_is_not_asked_again() {
+fn a_server_gone_before_any_answer_has_until_the_deadline() {
     for protocol in PROTOCOLS {
-        let upstream = serve(protocol, |_, _| Act::Vanish);
-        let lane = lane_to(protocol, &upstream);
+        let upstream = serve(protocol, |query, arrival| match arrival.connection {
+            1 => Act::Vanish,
+            _ => answer_all(query, arrival),
+        });
+        let lane = lane_within(EARLY, protocol, &upstream);
+        let tick = Duration::from_millis(1);
         let result = lane.resolve_by(&query("gone.test"), |reactor| {
             reactor.wait_for(ForwardReactor::is_settled);
-            reactor.pass(EARLY)
+            assert_eq!(reactor.pass(EARLY - tick), 0);
+            reactor.pass(tick)
         });
-        assert!(result.is_err(), "{result:?}");
-        assert_eq!(connections(&upstream), 1, "{}", protocol.name());
+        assert!(matches!(result, Err(ForwardError::Timeout)), "{result:?}");
+        lane.resolve(&query("next.test")).unwrap();
+        assert_eq!(connections(&upstream), 2, "{}", protocol.name());
     }
 }
 
@@ -230,13 +317,12 @@ fn a_slow_answer_arrives_on_the_connection_that_asked() {
 #[test]
 fn a_client_that_slept_asks_the_server_before_giving_it_up() {
     for protocol in PROTOCOLS {
-        let upstream = serve(protocol, |_, _| Act::Vanish);
+        let upstream = serve(protocol, |query, _| {
+            Act::AnswerAndVanish(answer_for(query, ADDRESS))
+        });
         let mut conn = connect(protocol, &upstream);
+        ask(&mut conn).unwrap();
         send(&mut conn, Instant::now());
-        while !conn.client.conn().is_handshake_confirmed() {
-            wait(&conn, Instant::now() + TIMEOUT);
-            conn.drive(Instant::now(), |_, _| {}).unwrap();
-        }
         let mut now = Instant::now() + Duration::from_secs(10);
         let mut chances = 0;
         while conn.drive(now, |_, _| {}).is_ok() {
@@ -269,17 +355,14 @@ fn a_connection_put_aside_owes_its_server_no_acknowledgment() {
     for protocol in PROTOCOLS {
         let upstream = serve(protocol, answer_all);
         let mut conn = connect(protocol, &upstream);
-        ask(&mut conn).unwrap();
-        ask(&mut conn).unwrap();
-        let soon = Instant::now() + Duration::from_secs(1);
-        let owes = |conn: &QuicConn| conn.wake_by().is_some_and(|at| at < soon);
-        assert!(
-            owes(&conn),
-            "{}: 답의 ACK 를 미루지 않았습니다",
-            protocol.name()
-        );
+        let soon = Instant::now() + TIMEOUT / 2;
+        let wakes_soon = |conn: &QuicConn| conn.wake_by().is_some_and(|at| at < soon);
+        while !(conn.answered && conn.is_acknowledged() && wakes_soon(&conn)) {
+            assert!(Instant::now() < soon, "답의 ACK 를 미루지 않았습니다");
+            ask(&mut conn).unwrap();
+        }
         assert!(conn.rest(Instant::now()));
-        assert!(!owes(&conn), "{}", protocol.name());
+        assert!(!wakes_soon(&conn), "{}", protocol.name());
     }
 }
 
@@ -385,6 +468,7 @@ fn a_connection_starts_over_with_its_own_clock_and_pings() {
     let now = Instant::now();
     conn.reconnect(bind, upstream.addr, config(), now).unwrap();
     assert_eq!((conn.clock(now), conn.pings), (0, (0, 0)));
+    assert!(!conn.answered);
     assert_eq!(told(&upstream), (doq::NO_ERROR, None));
     ask(&mut conn).unwrap();
     assert_eq!(connections(&upstream), 2);

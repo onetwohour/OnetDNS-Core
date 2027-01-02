@@ -1,3 +1,4 @@
+mod amplification;
 mod cid;
 mod close;
 mod error;
@@ -37,7 +38,7 @@ use keys::KeyUpdate;
 use limits::{normalize_local_transport_params, StreamWindows};
 use queue::FrameQueue;
 use ranges::StreamRanges;
-use recovery::INITIAL_WINDOW;
+use recovery::{INITIAL_RTT_MS, INITIAL_WINDOW};
 use sending::SendStreams;
 use spaces::{Spaces, INITIAL};
 use streams::{RecvWindow, StreamRecv};
@@ -173,14 +174,17 @@ impl Connection {
         }
         let mut tp = normalize_local_transport_params(tp);
         tp.initial_source_connection_id = Some(scid);
-        let remembered = cfg
-            .session
-            .as_ref()
-            .and_then(|session| TransportParams::decode(&session.server_transport_params));
+        let session = cfg.session.as_ref();
+        let last_rtt = session.and_then(|session| session.rtt_ms);
+        let remembered =
+            session.and_then(|session| TransportParams::decode(&session.server_transport_params));
         let tls = Handshake::client(cfg, Some(tp.encode())).map_err(QuicError::Tls)?;
         let mut conn = Self::new(Role::Client, scid, &tp);
         conn.client_window = tp.initial_max_data;
         conn.tls = Some(Box::new(tls));
+        if let Some(rtt) = last_rtt {
+            conn.start_from_rtt(rtt);
+        }
         // What a server allowed before holds until its parameters come, for 0-RTT.
         if let Some(remembered) = remembered {
             conn.take_peer_limits(&remembered);
@@ -241,8 +245,8 @@ impl Connection {
             sent_since_receive: false,
             peer_ack_delay_exponent: DEFAULT_ACK_DELAY_EXPONENT,
             peer_max_ack_delay_ms: DEFAULT_MAX_ACK_DELAY_MS,
-            srtt_ms: 333,
-            rttvar_ms: 166,
+            srtt_ms: INITIAL_RTT_MS,
+            rttvar_ms: INITIAL_RTT_MS / 2,
             first_rtt_sample_ms: None,
             min_rtt_ms: u64::MAX,
             latest_rtt_ms: 0,

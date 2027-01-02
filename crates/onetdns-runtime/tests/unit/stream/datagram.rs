@@ -58,6 +58,19 @@ fn a_datagram_reaches_the_connection_it_names() {
 }
 
 #[test]
+fn a_connection_is_reached_by_either_route_of_a_datagram() {
+    let (letters, listener) = serve_letters();
+    let client = Correspondent::of(listener.addr(), 1);
+    client.send(b'f', b"!");
+    assert_eq!([client.hears(), client.hears()], ["first", "!"]);
+    client.send(b'f', b"?");
+    assert_eq!(client.hears(), "?");
+    client.with_route(1u64.reverse_bits()).send(b'd', b"+");
+    assert_eq!(client.hears(), "+");
+    assert_eq!(letters.0.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn the_service_decides_about_a_datagram_of_no_connection() {
     let (letters, listener) = serve_letters();
     let client = Correspondent::of(listener.addr(), 1);
@@ -65,7 +78,7 @@ fn the_service_decides_about_a_datagram_of_no_connection() {
         client.socket.send(unanswered).unwrap();
     }
     client.send(b'?', b"");
-    assert_eq!(client.hears(), "who");
+    assert_eq!(client.hears(), "who, asks 0");
     assert!(letters.0.opened.lock().unwrap().is_empty());
 }
 
@@ -242,13 +255,18 @@ fn an_answer_does_not_wait_for_the_handshake_of_another() {
     let clients = [1, 2, 3].map(|route| Correspondent::opened(listener.addr(), route));
     let (pass, passes) = mpsc::sync_channel(0);
     *letters.0.passes.lock().unwrap() = Some(passes);
+    let release = || {
+        wait_until("연결이 차례를 기다리지 않습니다", || {
+            pass.try_send(()).is_ok()
+        })
+    };
     clients[0].send(b'd', b"pp");
-    pass.send(()).unwrap();
+    release();
     clients[1].send(b'd', b"hp");
     clients[2].send(b'd', b"!");
-    pass.send(()).unwrap();
+    release();
     assert_eq!(clients[2].hears(), "!");
-    pass.send(()).unwrap();
+    release();
     assert_eq!(clients[1].hears(), "shaken");
 }
 
@@ -337,6 +355,24 @@ mod limit {
         assert!(!unused.is_connected());
         assert!(used.is_connected() && new.is_connected());
         assert!(error_count("letters", "connection_limit") > limited);
+    }
+
+    #[test]
+    fn a_service_hears_that_a_new_connection_would_replace_another() {
+        let streams = with_room(0, || CONNECTION_BYTES);
+        let listener = streams.listen_udp(sockets::<1>(), Letters::default());
+        let listener = listener.unwrap();
+        let [first, second] = [1, 2].map(|route| Correspondent::of(listener.addr(), route));
+        first.send(b'f', b"!");
+        assert_eq!([first.hears(), first.hears()], ["first", "!"]);
+        second.send(b'f', b"!");
+        assert_eq!(second.hears(), "full");
+        assert!(first.is_connected());
+        first.send(b'd', b"e");
+        wait_until("닫힌 연결의 자리가 비지 않았습니다", || {
+            second.send(b'f', b"!");
+            second.hears() == "first"
+        });
     }
 
     #[test]
@@ -484,6 +520,12 @@ fn listeners_with_few_sockets_share_the_loops() {
         .flat_map(|listener| listener.sockets().unwrap())
         .map(|socket| socket.local_addr().unwrap())
         .collect();
+    let asked = addrs.iter().map(|addr| {
+        let stranger = Correspondent::of(*addr, 9);
+        stranger.send(b'?', b"");
+        stranger.hears()
+    });
+    assert!(asked.eq(["who, asks 0", "who, asks 1", "who, asks 0"]));
     for (route, addr) in (1..).zip(&addrs) {
         Correspondent::opened(*addr, route);
     }

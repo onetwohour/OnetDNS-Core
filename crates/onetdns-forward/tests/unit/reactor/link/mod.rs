@@ -5,7 +5,7 @@ mod sharing;
 
 use super::*;
 
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -20,9 +20,9 @@ use onetdns_tls::TrustStore;
 use crate::deadline::INITIAL_RTO;
 use crate::forwarder::{Forwarder, Strategy};
 use crate::reactor::{Completion, ForwardReactor, Submit, Token};
-use crate::testing::proxy::relay;
+use crate::testing::proxy::behind_a_gate;
 use crate::testing::quic::{quic_upstream, slow_upstream, Act};
-use crate::testing::reactor::{answer, forwarder, gate, Answered, Gated, TestReactor};
+use crate::testing::reactor::{answer, forwarder, gate, Answered, TestReactor};
 use crate::testing::tls::{
     doh_upstream, dot_upstream, stream_refusing_doh_upstream, DohReply, Script, TlsUpstream,
 };
@@ -294,21 +294,22 @@ fn a_slow_answer_arrives_on_the_link_that_asked() {
 }
 
 #[test]
-fn a_server_gone_after_acknowledging_fails_its_query_early() {
-    let upstream = quic_upstream(b"doq", "dns.test", |_, _| Act::Vanish);
-    let forwarder = encrypted_forwarder(
-        Upstream::doq(upstream.addr, "dns.test"),
-        &upstream.trust,
-        Duration::from_secs(4),
-    );
+fn a_link_whose_server_acknowledges_outlives_its_first_query() {
+    let address = Ipv4Addr::new(10, 0, 1, 11);
+    let answers = Arc::new(AtomicBool::new(false));
+    let upstream = slow_upstream(b"doq", address, answers.clone());
+    let timeout = Duration::from_secs(4);
+    let doq = Upstream::doq(upstream.addr, "dns.test");
+    let forwarder = encrypted_forwarder(doq, &upstream.trust, timeout);
     let mut reactor = TestReactor::new();
-    reactor.submit(&forwarder, &query("gone.test"), 1);
-    reactor.wait_for(ForwardReactor::is_settled);
-    reactor.pass(Duration::from_secs(2));
-    assert!(
-        matches!(reactor.done.as_slice(), [Completion::Fail(1, _)]),
-        "사라진 서버를 데드라인까지 기다렸습니다"
-    );
+    reactor.submit(&forwarder, &query("slow.test"), 1);
+    reactor.pass_settled(timeout);
+    let done = reactor.finish(1);
+    assert!(matches!(done.as_slice(), [Completion::Fail(1, _)]));
+    answers.store(true, Ordering::Relaxed);
+    reactor.submit(&forwarder, &query("next.test"), 2);
+    assert_eq!(reactor.answers(1), [(2, Some(address), 0)]);
+    assert_eq!(upstream.connections.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -755,19 +756,6 @@ fn queries_wait_for_the_check_of_a_quic_server() {
     }
 }
 
-fn behind_a_gate(to: SocketAddr, gated: Gated) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for client in listener.incoming().map_while(Result::ok) {
-            gated.wait();
-            let upstream = TcpStream::connect(to).unwrap();
-            std::thread::spawn(move || relay(client, upstream));
-        }
-    });
-    addr
-}
-
 #[test]
 fn a_query_goes_out_on_the_connection_an_earlier_one_gave_up_on() {
     let address = Ipv4Addr::new(10, 0, 2, 9);
@@ -793,6 +781,48 @@ fn a_query_goes_out_on_the_connection_an_earlier_one_gave_up_on() {
     gate.open();
     assert_eq!(reactor.answers(1), [(2, Some(address), 0)]);
     assert_eq!(upstream.accepts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_query_that_joined_late_outlives_a_connection_that_never_opens() {
+    let address = Ipv4Addr::new(10, 0, 2, 13);
+    let upstream = dot_upstream(address, Script::Each);
+    let (gate, gated) = gate();
+    let dot = Upstream::dot(behind_a_gate(upstream.addr, gated), "dns.test");
+    let timeout = Duration::from_secs(2);
+    let forwarder = encrypted_forwarder(dot, &upstream.trust, timeout);
+    let mut reactor = TestReactor::new();
+    reactor.submit(&forwarder, &query("first.test"), 1);
+    reactor.pass(timeout / 2);
+    reactor.submit(&forwarder, &query("late.test"), 2);
+    reactor.pass(timeout / 2);
+    let failed = reactor.finish(1);
+    assert!(matches!(
+        failed[..],
+        [Completion::Fail(1, ForwardError::Timeout)]
+    ));
+    drop(gate);
+    assert_eq!(reactor.answers(1), [(2, Some(address), 0)]);
+}
+
+#[test]
+fn only_a_query_on_a_connection_that_never_opened_counts_as_unsent() {
+    let refused = || ForwardError::Io("Connection refused".into());
+    for (error, reached, unsent) in [
+        (ForwardError::Timeout, Reached::Nothing, true),
+        (ForwardError::Timeout, Reached::Host, true),
+        (ForwardError::Timeout, Reached::Service, false),
+        (refused(), Reached::Nothing, false),
+    ] {
+        let case = format!("{error:?}, {reached:?}");
+        let answered = false;
+        let lost = Lost::from(LinkLost {
+            error,
+            reached,
+            answered,
+        });
+        assert_eq!(lost.asks_again(false), unsent, "{case}");
+    }
 }
 
 #[test]

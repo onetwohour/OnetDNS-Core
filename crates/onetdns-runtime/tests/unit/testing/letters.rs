@@ -43,41 +43,47 @@ impl DatagramService for Letters {
         self.0.ignoring.load(Ordering::SeqCst)
     }
 
-    fn route(&self, datagram: &[u8]) -> Option<Route> {
+    fn routes(&self, datagram: &[u8], _: SocketAddr) -> [Option<Route>; 2] {
         assert_ne!(datagram.first(), Some(&b'!'), "crafted datagram");
-        let route = datagram.get(1..9)?;
-        Some(Route::from_be_bytes(route.try_into().unwrap()))
+        let route = datagram.get(1..9);
+        let route = route.map(|route| Route::from_be_bytes(route.try_into().unwrap()));
+        [route, route.map(Route::reverse_bits)]
     }
 
     fn greet(
         &self,
         socket: usize,
         datagram: &[u8],
-        _: SocketAddr,
+        client: SocketAddr,
+        full: bool,
         reply: &mut Vec<u8>,
     ) -> Greeting {
-        match (datagram.first(), self.route(datagram)) {
-            (Some(b'?'), _) => {
-                reply.extend_from_slice(b"who");
-                Greeting::Reply
+        let [route, first] = self.routes(datagram, client);
+        let (route, ticket) = match datagram.first() {
+            Some(b'?') => {
+                reply.extend_from_slice(format!("who, asks {socket}").as_bytes());
+                return Greeting::Reply;
             }
-            (Some(b'o'), Some(route)) => Greeting::Open {
-                route,
-                ticket: vec![socket as u8],
-            },
-            _ => Greeting::Ignore,
-        }
+            Some(b'f') if full => {
+                reply.extend_from_slice(b"full");
+                return Greeting::Reply;
+            }
+            Some(b'f') => (first, b"first".to_vec()),
+            Some(b'o') => (route, Vec::new()),
+            _ => (None, Vec::new()),
+        };
+        route.map_or(Greeting::Ignore, |route| Greeting::Open { route, ticket })
     }
 
     fn open(
         &self,
+        socket: usize,
         _: Route,
         ticket: Vec<u8>,
         client: SocketAddr,
         room: usize,
         now: Instant,
     ) -> Box<dyn DatagramSession> {
-        let socket = usize::from(ticket[0]);
         let opened = (socket, std::thread::current().id());
         self.0.opened.lock().unwrap().push(opened);
         self.0.rooms.lock().unwrap().push(room);
@@ -85,7 +91,7 @@ impl DatagramService for Letters {
             post: self.0.clone(),
             client,
             pending: Vec::new(),
-            out: VecDeque::new(),
+            out: VecDeque::from_iter((!ticket.is_empty()).then_some(ticket)),
             due: Some(now + Duration::from_secs(30)),
             closed: false,
             delivered: true,
@@ -243,6 +249,13 @@ impl Correspondent {
         socket.connect(server).unwrap();
         Self {
             socket,
+            route: route.to_be_bytes(),
+        }
+    }
+
+    pub(crate) fn with_route(&self, route: Route) -> Self {
+        Self {
+            socket: self.socket.try_clone().unwrap(),
             route: route.to_be_bytes(),
         }
     }

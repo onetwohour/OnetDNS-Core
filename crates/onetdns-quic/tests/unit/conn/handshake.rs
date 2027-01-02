@@ -9,8 +9,8 @@ use crate::conn::error::CRYPTO_BUFFER_EXCEEDED;
 use crate::conn::recovery::ack_ranges;
 use crate::conn::spaces::{APP, HANDSHAKE, INITIAL};
 use crate::conn::testing::{
-    cid, client_cfg, encode_frames, established_doq_pair, forge_packet, packet_kinds,
-    preferred_address, pump, sent_frames, sent_packets, server_cfg,
+    cid, client_cfg, datagrams, deliver, encode_frames, established_doq_pair, forge_packet,
+    packet_kinds, preferred_address, pump, sent_frames, sent_packets, server_cfg,
 };
 use crate::packet::ptype;
 use crate::sizes::{MAX_RETRY_TOKEN, MIN_INITIAL_DATAGRAM};
@@ -641,6 +641,22 @@ fn a_client_skips_its_own_early_data_sent_back_to_it() {
 }
 
 #[test]
+fn a_client_sends_lost_early_data_again_with_its_hello() {
+    let (mut client, mut server) = early_pair(true);
+    let query = b"\x00\x00 QUERY".to_vec();
+    client.send_dns_message(0, &query).unwrap();
+    let hello = datagrams(&mut client);
+    client.on_timeout(client.next_timeout_ms().unwrap());
+    let again = datagrams(&mut client);
+    assert_eq!(again.len(), hello.len());
+    let due = client.next_timeout_ms().unwrap();
+    assert!(due > client.now_ms, "지난 시한이 남았습니다: {due}");
+    deliver(&again, &mut server);
+    assert!(!server.is_handshake_complete());
+    assert_eq!(server.take_stream_requests(), [(0, query)]);
+}
+
+#[test]
 fn frames_queued_as_early_data_all_reach_the_server() {
     for accepts in [true, false] {
         let (mut client, mut server) = early_pair(accepts);
@@ -1025,6 +1041,50 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
         server.take_stream_requests().is_empty(),
         "같은 질의가 두 번 전달됐습니다"
     );
+}
+
+#[test]
+fn a_resumed_connection_starts_from_the_rtt_of_the_last_one() {
+    let res = onetdns_tls::ServerResumption::secure_default();
+    let connect = |session| {
+        Connection::new_client(
+            ClientConfig {
+                session,
+                ..client_cfg(vec![b"doq".to_vec()])
+            },
+            b"INITDCID",
+            b"CLIENTID",
+            TransportParams::server_defaults(),
+        )
+        .unwrap()
+    };
+    let first_probe = |session| {
+        let mut client = connect(session);
+        client.flush();
+        client.next_timeout_ms().unwrap()
+    };
+
+    let mut client = connect(None);
+    let mut server = Connection::new_server(
+        server_cfg_resumable(&res),
+        b"SERVERID",
+        TransportParams::server_defaults(),
+    );
+    while let Some(datagram) = client.take_datagram() {
+        server.recv_copy(&datagram).unwrap();
+    }
+    client.set_now(80);
+    pump(&mut client, &mut server);
+    let mut session = client.take_new_session().unwrap();
+    let rtt = client.srtt_ms();
+    assert!((60..=80).contains(&rtt), "왕복 시간을 {rtt} ms 로 쟀습니다");
+    assert_eq!(session.rtt_ms, Some(rtt));
+    assert_eq!(first_probe(Some(session.clone())), rtt + 4 * (rtt / 2));
+
+    session.rtt_ms = Some(10_000);
+    let without_an_rtt = 333 + 4 * (333 / 2);
+    assert_eq!(first_probe(Some(session)), without_an_rtt);
+    assert_eq!(first_probe(None), without_an_rtt);
 }
 
 #[test]

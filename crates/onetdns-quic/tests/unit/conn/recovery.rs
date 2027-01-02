@@ -1,7 +1,9 @@
 use super::*;
 use crate::conn::queue::StreamRange;
 use crate::conn::testing::{
-    client_cfg, deliver_query, established_doq_pair, keyed_server, pump, server_cfg,
+    client_cfg, datagrams, deliver, deliver_query, doq_client, doq_server, encode_frames,
+    established_doq_pair, forge_packet, keyed_server, pump, sent_frames, sent_packets, server_cfg,
+    stopped_at_the_limit, StoppedAtTheLimit,
 };
 use crate::frame;
 use crate::params::{TransportParams, DEFAULT_MAX_ACK_DELAY_MS};
@@ -255,16 +257,20 @@ fn ack_delay_is_removed_without_going_below_minimum_rtt() {
 }
 
 #[test]
-fn only_the_ack_delay_the_peer_may_take_comes_off_the_rtt() {
+fn an_ack_delay_comes_off_the_rtt_up_to_the_peers_limit_once_confirmed() {
     let cases = [
-        (APP, 0, 0),
-        (APP, 10_000, 80),
-        (APP, 10_124, 80),
-        (APP, 1 << 40, 100),
-        (HANDSHAKE, 10_000, 0),
+        (true, APP, 0, 0),
+        (true, APP, 10_000, 80),
+        (true, APP, 10_124, 80),
+        (true, APP, 1 << 40, 100),
+        (false, INITIAL, 25_000, 200),
+        (false, HANDSHAKE, 25_000, 200),
+        (false, APP, 25_000, 200),
+        (false, HANDSHAKE, 1 << 40, 0),
     ];
-    for (space, reported, taken_off) in cases {
+    for (confirmed, space, reported, taken_off) in cases {
         let mut conn = keyed_server();
+        conn.handshake_confirmed = confirmed;
         conn.peer_ack_delay_exponent = 3;
         conn.peer_max_ack_delay_ms = 100;
         conn.update_rtt(1, 0);
@@ -810,6 +816,273 @@ fn the_application_pto_waits_for_the_handshake_to_be_confirmed() {
     assert_eq!(conn.next_timeout_ms(), conn.idle_deadline_ms());
     conn.handshake_confirmed = true;
     assert_eq!(conn.next_timeout_ms(), Some(conn.base_pto_ms()));
+}
+
+fn client_whose_hello_arrived() -> (Connection, Connection) {
+    let (mut client, mut server) = (doq_client(), doq_server());
+    deliver(&datagrams(&mut client), &mut server);
+    (client, server)
+}
+
+fn acknowledge(server: &mut Connection, space: usize, client: &mut Connection) {
+    let largest = client.spaces[space].next_pn - 1;
+    let ack = Frame::Ack {
+        largest,
+        delay: 0,
+        first_range: largest,
+        ranges: Vec::new(),
+    };
+    let datagram = forge_packet(server, space, &encode_frames(&[ack]));
+    client.recv_copy(&datagram).unwrap();
+}
+
+fn time_out(conn: &mut Connection, times: u32) {
+    for _ in 0..times {
+        conn.on_timeout(conn.next_timeout_ms().unwrap());
+        conn.flush();
+    }
+}
+
+fn probe(client: &mut Connection) -> (usize, Vec<Frame>) {
+    let pto = client.space_pto_ms(INITIAL) << client.pto_count;
+    let due = client.last_activity_ms + pto;
+    assert_eq!(client.next_timeout_ms(), Some(due));
+    client.on_timeout(due - 1);
+    assert!(client.take_datagram().is_none());
+    client.on_timeout(due);
+    let datagram = client.take_datagram().expect("탐침을 보내지 않았습니다");
+    let mut packets = sent_packets(client, &datagram);
+    assert_eq!(packets.len(), 1);
+    packets.remove(0)
+}
+
+#[test]
+fn a_client_probes_a_server_that_may_wait_for_it() {
+    let (mut client, mut server) = client_whose_hello_arrived();
+    client.set_now(70);
+    acknowledge(&mut server, INITIAL, &mut client);
+    assert!(client.spaces[INITIAL].sent.is_empty());
+    let (space, frames) = probe(&mut client);
+    assert_eq!((space, frames.last()), (INITIAL, Some(&Frame::Ping)));
+
+    let StoppedAtTheLimit {
+        mut client, flight, ..
+    } = stopped_at_the_limit();
+    client.set_now(70);
+    deliver(&flight, &mut client);
+    client.flush();
+    assert!(client.spaces[HANDSHAKE].sent.is_empty() && !client.is_handshake_complete());
+    let (space, frames) = probe(&mut client);
+    assert_eq!((space, frames.last()), (HANDSHAKE, Some(&Frame::Ping)));
+}
+
+#[test]
+fn a_probe_repeats_the_ack_that_shortens_the_rtt_the_peer_starts_from() {
+    for (rtt, repeated) in [(10, true), (83, true), (84, false), (200, false)] {
+        let (mut client, mut server) = client_whose_hello_arrived();
+        client.set_now(rtt);
+        acknowledge(&mut server, INITIAL, &mut client);
+        client.flush();
+        let (_, mut frames) = probe(&mut client);
+        assert_eq!(frames.pop(), Some(Frame::Ping));
+        let ack = Frame::Ack {
+            largest: 0,
+            delay: (client.now_ms - rtt - 1) * 1000 / 8,
+            first_range: 0,
+            ranges: Vec::new(),
+        };
+        let expected = if repeated { vec![ack] } else { Vec::new() };
+        assert_eq!(frames, expected, "왕복 {rtt} ms");
+    }
+}
+
+#[test]
+fn a_client_that_has_received_nothing_owes_no_ack() {
+    let (mut client, mut server) = (doq_client(), doq_server());
+    client.start_from_rtt(10);
+    let hello = datagrams(&mut client);
+    time_out(&mut client, 1);
+    deliver(&hello, &mut server);
+    acknowledge(&mut server, INITIAL, &mut client);
+    assert!(client.take_datagram().is_none());
+}
+
+#[test]
+fn a_client_proves_its_address_as_soon_as_it_can() {
+    let (mut client, mut server) = client_whose_hello_arrived();
+    for (space, frame) in handshake_data(&mut server) {
+        if space == INITIAL {
+            let packet = forge_packet(&mut server, INITIAL, &encode_frames(&[frame]));
+            client.recv_copy(&packet).unwrap();
+        }
+    }
+    client.flush();
+    assert!(client.in_flight(INITIAL) && !client.in_flight(HANDSHAKE));
+    client.on_timeout(client.next_timeout_ms().unwrap());
+    deliver(&datagrams(&mut client), &mut server);
+    assert!(server.is_address_validated());
+}
+
+#[test]
+fn a_client_backs_off_until_the_server_validated_its_address() {
+    let (mut client, mut server) = client_whose_hello_arrived();
+    time_out(&mut client, 2);
+    acknowledge(&mut server, INITIAL, &mut client);
+    assert_eq!(client.pto_count, 2);
+
+    deliver(&datagrams(&mut server), &mut client);
+    client.flush();
+    assert!(client.is_handshake_complete() && !client.is_handshake_confirmed());
+    assert_eq!(client.pto_count, 0);
+    time_out(&mut client, 2);
+    assert_eq!(client.pto_count, 2);
+    acknowledge(&mut server, HANDSHAKE, &mut client);
+    assert_eq!(client.pto_count, 0);
+    assert_eq!(client.next_timeout_ms(), client.idle_deadline_ms());
+}
+
+fn handshake_data(server: &mut Connection) -> Vec<(usize, Frame)> {
+    let sent = datagrams(server);
+    let packets = sent
+        .iter()
+        .flat_map(|datagram| sent_packets(server, datagram));
+    packets
+        .flat_map(|(space, frames)| frames.into_iter().map(move |frame| (space, frame)))
+        .filter(|(_, frame)| matches!(frame, Frame::Crypto { .. }))
+        .collect()
+}
+
+#[test]
+fn a_repeated_hello_brings_a_lost_answer_again_once() {
+    let (mut client, mut server) = client_whose_hello_arrived();
+    let lost = handshake_data(&mut server);
+    assert!(lost.iter().any(|(space, _)| *space == HANDSHAKE));
+    let pto = server.space_pto_ms(INITIAL);
+    let mut repeat = |now| {
+        client.on_timeout(client.next_timeout_ms().unwrap());
+        server.set_now(now);
+        deliver(&datagrams(&mut client), &mut server);
+        (handshake_data(&mut server), server.next_timeout_ms())
+    };
+    assert_eq!(repeat(30), (lost, Some(30 + pto)));
+    assert_eq!(repeat(90), (Vec::new(), Some(30 + pto)));
+}
+
+#[test]
+fn a_ping_ahead_of_the_answer_leaves_it_to_be_sent_again() {
+    let (mut client, mut server) = (doq_client(), doq_server());
+    let hello = datagrams(&mut client);
+    let ping = forge_packet(&mut client, INITIAL, &encode_frames(&[Frame::Ping]));
+    deliver(&[ping], &mut server);
+    deliver(&hello, &mut server);
+    let lost = handshake_data(&mut server);
+    client.on_timeout(client.next_timeout_ms().unwrap());
+    deliver(&datagrams(&mut client), &mut server);
+    assert_eq!(handshake_data(&mut server), lost);
+}
+
+#[test]
+fn a_client_waiting_for_the_rest_of_an_answer_brings_it_again_once() {
+    let (mut client, mut server) = client_whose_hello_arrived();
+    let flight = datagrams(&mut server);
+    deliver(&flight[..1], &mut client);
+    client.flush();
+    let mut wait = |server: &mut Connection| {
+        client.on_timeout(client.next_timeout_ms().unwrap());
+        deliver(&datagrams(&mut client), server);
+    };
+    wait(&mut server);
+    let rest = datagrams(&mut server);
+    wait(&mut server);
+    assert_eq!(handshake_data(&mut server), []);
+    deliver(&rest, &mut client);
+    assert!(client.is_handshake_complete());
+}
+
+fn answers_lost_by(server: &mut Connection, client: &mut Connection) {
+    for stream in [0, 4, 8] {
+        client.send_dns_message(stream, b"\x00\x00 QUERY").unwrap();
+    }
+    deliver(&datagrams(client), server);
+    assert_eq!(server.take_stream_requests().len(), 3);
+    for stream in [0, 4, 8] {
+        server.send_dns_message(stream, &[0x5a; 1_000]).unwrap();
+    }
+    server.flush();
+}
+
+fn sent_data(server: &mut Connection) -> Vec<(u64, usize)> {
+    let sent = datagrams(server);
+    let frames = sent
+        .iter()
+        .flat_map(|datagram| sent_frames(server, datagram));
+    frames
+        .filter_map(|frame| match frame {
+            Frame::Stream { id, data, .. } => Some((id, data.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_repeated_query_brings_lost_answers_again() {
+    let (mut client, mut server) = established_doq_pair();
+    answers_lost_by(&mut server, &mut client);
+    client.on_timeout(client.next_timeout_ms().unwrap());
+    let repeated = datagrams(&mut client);
+    deliver(&repeated, &mut server);
+    let again = datagrams(&mut server);
+    assert_eq!(again.len(), usize::from(PROBE_PACKETS));
+    deliver(&again, &mut client);
+    let answers = client.take_readable();
+    assert!(answers
+        .iter()
+        .any(|(id, data, end)| (*id, data.len(), *end) == (0, 1_002, true)));
+}
+
+#[test]
+fn a_repeated_answer_brings_no_query_again() {
+    let (mut client, mut server) = established_doq_pair();
+    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    deliver(&datagrams(&mut client), &mut server);
+    server.send_dns_message(0, b"\x00\x00 ANSWER").unwrap();
+    deliver(&datagrams(&mut server), &mut client);
+    assert_eq!(client.take_readable().len(), 1);
+    client.send_dns_message(4, b"\x00\x00 QUERY").unwrap();
+    client.flush();
+    server.on_timeout(server.next_timeout_ms().unwrap());
+    let repeated = datagrams(&mut server);
+    assert!(repeated
+        .iter()
+        .flat_map(|datagram| sent_frames(&server, datagram))
+        .any(|frame| matches!(frame, Frame::Stream { id: 0, .. })));
+    deliver(&repeated, &mut client);
+    assert_eq!(sent_data(&mut client), []);
+}
+
+#[test]
+fn a_repeated_query_brings_no_more_than_the_window_allows() {
+    let (mut client, mut server) = established_doq_pair();
+    answers_lost_by(&mut server, &mut client);
+    server.cwnd = server.bytes_in_flight;
+    client.on_timeout(client.next_timeout_ms().unwrap());
+    deliver(&datagrams(&mut client), &mut server);
+    assert_eq!(sent_data(&mut server), []);
+}
+
+#[test]
+fn a_client_sends_a_lost_query_again_with_its_handshake() {
+    let (mut client, mut server) = client_whose_hello_arrived();
+    deliver(&datagrams(&mut server), &mut client);
+    let query = b"\x00\x00 QUERY".to_vec();
+    client.send_dns_message(0, &query).unwrap();
+    client.flush();
+    client.on_timeout(client.next_timeout_ms().unwrap());
+    let probe = datagrams(&mut client);
+    assert_eq!(probe.len(), 1);
+    deliver(&probe, &mut server);
+    assert!(server.is_handshake_complete());
+    assert_eq!(server.take_stream_requests(), [(0, query)]);
 }
 
 #[test]

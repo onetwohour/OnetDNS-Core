@@ -3,6 +3,7 @@ use std::sync::Arc;
 use onetdns_tls::aead::TAG_LEN;
 use onetdns_tls::{handshake, Handshake, Level, Output, ServerConfig, TlsError};
 
+use super::amplification::AmplificationCredit;
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
 use super::keys::level_space;
@@ -28,6 +29,8 @@ pub(super) struct Opening {
     pub(super) retry_scid: Option<Cid>,
     pub(super) retry_token: Vec<u8>,
     pub(super) hello: Vec<u8>,
+    pub(super) amplification_credit: Option<AmplificationCredit>,
+    pub(super) answers_again: bool,
     took_peer_params: bool,
     pub(super) early_keys: Option<PacketKeys>,
     pub(super) early_frames: FrameQueue,
@@ -36,7 +39,10 @@ pub(super) struct Opening {
 
 impl Opening {
     pub(super) fn of_server(cfg: Arc<ServerConfig>, tp: TransportParams) -> Self {
+        let retried = tp.retry_source_connection_id.is_some();
         Self {
+            amplification_credit: (!retried).then(AmplificationCredit::default),
+            answers_again: true,
             server: Some((cfg, tp)),
             ..Self::default()
         }
@@ -292,6 +298,7 @@ impl Connection {
             if end > state.crypto_in.received() {
                 return Err(QuicError::Frame);
             }
+            self.on_client_probe();
             return Ok(());
         }
         if space == current && self.tls.is_none() {
@@ -396,7 +403,9 @@ impl Connection {
     }
 
     pub fn take_new_session(&mut self) -> Option<onetdns_tls::TlsSession> {
-        self.tls.as_mut()?.take_session()
+        let mut session = self.tls.as_mut()?.take_session()?;
+        session.rtt_ms = Some(self.srtt_ms);
+        Some(session)
     }
 
     pub fn verified_chain(&self) -> &[onetdns_tls::X509] {

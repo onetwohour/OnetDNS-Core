@@ -97,6 +97,7 @@ fn obfuscated_age_wraps() {
         max_early_data: 0,
         alpn: None,
         server_transport_params: vec![],
+        rtt_ms: None,
         obtained_at_ms: 1000,
     };
 
@@ -117,6 +118,7 @@ fn ticket_freshness_never_exceeds_seven_days() {
         max_early_data: 0,
         alpn: None,
         server_transport_params: Vec::new(),
+        rtt_ms: None,
         obtained_at_ms: 1_000,
     };
     assert!(session.is_fresh(1_000 + 604_799_000));

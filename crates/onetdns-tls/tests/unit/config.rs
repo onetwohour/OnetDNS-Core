@@ -55,6 +55,7 @@ fn invalid_wire_configuration_is_rejected_before_handshake() {
         max_early_data: 0,
         alpn: Some(b"h2".to_vec()),
         server_transport_params: Vec::new(),
+        rtt_ms: None,
         obtained_at_ms: 0,
     });
     assert!(!client_config_wire_is_valid(&cfg));

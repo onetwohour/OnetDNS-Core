@@ -6,8 +6,8 @@ use crate::conn::limits::ACK_DELAY_MS;
 use crate::conn::queue::StreamRange;
 use crate::conn::recovery::ack_ranges;
 use crate::conn::testing::{
-    client_after_longest_retry, client_cfg, established_doq_pair, keyed_server, packet_kinds, pump,
-    sent_frames, server_cfg,
+    client_after_longest_retry, client_cfg, datagrams, deliver, doq_client, doq_server,
+    established_doq_pair, keyed_server, packet_kinds, pump, sent_frames, server_cfg,
 };
 use crate::doq::stream_bytes;
 use crate::frame;
@@ -169,47 +169,18 @@ fn a_server_answers_with_initial_and_handshake_packets_in_one_datagram() {
 }
 
 #[test]
-fn initial_datagram_is_padded_when_one_rtt_data_is_ready() {
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID",
-        TransportParams::server_defaults(),
-    );
-    let mut client = Connection::new_client(
-        client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID",
-        b"CLIENTID",
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
-    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
-    while let Some(dg) = client.take_datagram() {
-        server.recv_copy(&dg).unwrap();
-    }
-    while let Some(dg) = server.take_datagram() {
-        client.recv_copy(&dg).unwrap();
-    }
-    let answer: Vec<Vec<u8>> = std::iter::from_fn(|| client.take_datagram()).collect();
-    let kinds: Vec<Vec<&str>> = answer.iter().map(|dg| packet_kinds(dg)).collect();
-    assert!(
-        kinds.iter().flatten().any(|kind| *kind == "Initial")
-            && kinds.iter().flatten().any(|kind| *kind == "1-RTT"),
-        "Initial 과 1-RTT 를 함께 보내지 않아 이 테스트가 재려던 것을 측정하지 못했습니다: {kinds:?}"
-    );
-    for (dg, kinds) in answer.iter().zip(&kinds) {
-        if kinds.contains(&"Initial") {
-            assert!(
-                dg.len() >= MIN_INITIAL_DATAGRAM && !kinds.contains(&"1-RTT"),
-                "Initial 을 담은 {}바이트 데이터그램: {kinds:?}",
-                dg.len()
-            );
-        }
-    }
-
-    for dg in &answer {
-        server.recv_copy(dg).unwrap();
-    }
-    assert!(server.is_handshake_complete());
+fn a_client_asks_in_the_datagram_that_ends_its_handshake() {
+    let (mut client, mut server) = (doq_client(), doq_server());
+    deliver(&datagrams(&mut client), &mut server);
+    deliver(&datagrams(&mut server), &mut client);
+    let query = b"\x00\x00 QUERY".to_vec();
+    client.send_dns_message(0, &query).unwrap();
+    let flight = datagrams(&mut client);
+    assert_eq!(flight.len(), 1);
+    assert_eq!(flight[0].len(), MIN_INITIAL_DATAGRAM);
+    assert_eq!(packet_kinds(&flight[0]), ["Initial", "Handshake", "1-RTT"]);
+    deliver(&flight, &mut server);
+    assert_eq!(server.take_stream_requests(), [(0, query)]);
 }
 
 #[test]

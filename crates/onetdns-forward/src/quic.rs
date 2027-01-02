@@ -19,6 +19,9 @@ use crate::{validate_response, ForwardError, Lost};
 /// A flood cannot hold the caller; poll reports the socket again while more waits.
 const READS_PER_PUMP: usize = 64;
 
+/// A server quiet for three PTOs, the least RFC 9000 allows for an idle timeout, is gone.
+const PINGS: u32 = 2;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
     Doq,
@@ -177,6 +180,7 @@ pub(crate) struct QuicConn {
     out: Vec<u8>,
     client: Client,
     created: Instant,
+    answered: bool,
     /// Read through `unanswered_pings`, which knows of what came since.
     pings: (u32, u64),
     clearance: Clearance,
@@ -203,6 +207,7 @@ impl QuicConn {
             out: Vec::new(),
             client: Client::new(protocol, cfg)?,
             created: now,
+            answered: false,
             pings: (0, 0),
             clearance,
         })
@@ -220,6 +225,7 @@ impl QuicConn {
         aim(&self.sock, addr)?;
         self.client = Client::new(self.client.protocol(), cfg)?;
         self.created = now;
+        self.answered = false;
         self.pings = (0, 0);
         Ok(())
     }
@@ -320,7 +326,7 @@ impl QuicConn {
     pub(crate) fn drive(
         &mut self,
         now: Instant,
-        arrived: impl FnMut(u64, Reply),
+        mut arrived: impl FnMut(u64, Reply),
     ) -> Result<(), ForwardError> {
         if self.checking().is_some() && !self.cleared()? {
             return Ok(());
@@ -330,11 +336,15 @@ impl QuicConn {
         if !self.handshaking() && !self.is_up() && (read.is_err() || !self.cleared()?) {
             return read;
         }
-        self.client.replies(arrived);
+        self.client.replies(|stream, reply| {
+            self.answered = true;
+            arrived(stream, reply);
+        });
         read?;
-        if let Some(error) = self.down(self.clock(now)) {
+        if let Some(error) = self.down(now) {
             return Err(error);
         }
+        self.ping_when_due(self.clock(now));
         self.flush(now)
     }
 
@@ -377,39 +387,41 @@ impl QuicConn {
             .inspect_err(|_| conn.reject_peer_certificate("Certificate revocation check failed"))
     }
 
-    fn down(&mut self, clock: u64) -> Option<ForwardError> {
+    fn down(&self, now: Instant) -> Option<ForwardError> {
         let name = self.client.protocol().name();
         let why = match self.client.conn().close_detail() {
             Some(detail) if !self.handshaking() => format!("{name} connection closed: {detail}"),
             Some(detail) => format!("QUIC handshake failed: {detail}"),
-            None if self.server_gone(clock) => format!("No response on the {name} connection"),
+            None if self.answered && self.is_silent(now) => {
+                format!("No response on the {name} connection")
+            }
             None => return None,
         };
         Some(ForwardError::Io(why))
     }
 
-    /// Gone after three PTOs, the least RFC 9000 allows for an idle timeout.
-    fn server_gone(&mut self, clock: u64) -> bool {
-        if self.check_due().is_none_or(|due| clock < due) {
-            return false;
+    pub(crate) fn is_silent(&self, now: Instant) -> bool {
+        self.unanswered_pings() == PINGS && self.ack_due() <= self.clock(now)
+    }
+
+    fn ping_when_due(&mut self, clock: u64) {
+        if self.check_due().is_some_and(|due| due <= clock) {
+            self.pings = (self.unanswered_pings() + 1, clock);
+            self.client.conn_mut().ping();
         }
-        let unanswered = self.unanswered_pings();
-        if unanswered == 2 {
-            return true;
-        }
-        self.client.conn_mut().ping();
-        self.pings = (unanswered + 1, clock);
-        false
     }
 
     fn check_due(&self) -> Option<u64> {
-        if !(self.is_up() && self.client.awaits_answer()) {
-            return None;
-        }
+        let waits = self.is_up() && self.client.awaits_answer();
+        let decides = self.answered || self.unanswered_pings() < PINGS;
+        (waits && decides).then(|| self.ack_due())
+    }
+
+    fn ack_due(&self) -> u64 {
         let conn = self.client.conn();
         let (_, pinged) = self.pings;
         let from = conn.last_activity_ms().max(pinged);
-        Some(from.saturating_add(conn.base_pto_ms()))
+        from.saturating_add(conn.base_pto_ms())
     }
 
     fn unanswered_pings(&self) -> u32 {

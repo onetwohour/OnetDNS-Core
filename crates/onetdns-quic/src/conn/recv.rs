@@ -43,6 +43,9 @@ impl Connection {
             }
             return Ok(());
         }
+        if let Some(credit) = self.amplification_credit() {
+            credit.earn(dg.len());
+        }
         let received = self.recv_packets(dg);
         if let Err(error) = &received {
             self.close_on_error(error.transport_code(), error);
@@ -187,6 +190,7 @@ impl Connection {
                 Frame::Padding(_) | Frame::Ack { .. } | Frame::ConnectionClose { .. }
             );
             match frame {
+                Frame::Ping if space != APP => self.on_client_probe(),
                 Frame::Padding(_) | Frame::Ping | Frame::PathResponse(_) => {}
                 Frame::Ack {
                     largest,

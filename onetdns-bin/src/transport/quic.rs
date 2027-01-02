@@ -1,13 +1,15 @@
 use std::fmt::Display;
+use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::CONNECTION_BYTES;
+use onetdns_core::places::{Place, Places};
 use onetdns_core::SnapshotCell;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_quic::params::TransportParams;
-use onetdns_quic::reset::{ResetKey, TOKEN_LEN};
+use onetdns_quic::reset::ResetKey;
 use onetdns_quic::retry::{parse_initial_header, RetryKey};
 use onetdns_quic::{packet, Cid, ClosePeriod, Connection, QuicError};
 use onetdns_runtime::stream::{
@@ -22,6 +24,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Short header packets do not carry it.
 const CID_LEN: usize = size_of::<Route>();
+
+/// As many hellos as a loop answers in a round trip, which is what a Retry costs.
+const UNVALIDATED_PER_SOCKET: usize = 64;
+
+static UNVALIDATED: Places = Places::new();
 
 pub(super) trait ServerConn: 'static {
     const STREAM_BYTES: usize;
@@ -90,6 +97,8 @@ pub(super) struct QuicService<P> {
     tls: Arc<SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     transport: TransportParams,
+    first_routes: RandomState,
+    unvalidated: &'static Places,
     retry: RetryKey,
     resets: Vec<ResetKey>,
     /// Where the clock of the connections and the Retry tokens starts.
@@ -112,6 +121,8 @@ impl<P: Protocol> QuicService<P> {
             tls,
             handler,
             transport,
+            first_routes: RandomState::new(),
+            unvalidated: &UNVALIDATED,
             retry: RetryKey::generate(),
             resets: (0..sockets).map(|at| reset.for_socket(at)).collect(),
             epoch: Instant::now(),
@@ -122,12 +133,15 @@ impl<P: Protocol> QuicService<P> {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// With Retry, so state is made only for a client that has proved its address.
+    fn first_route(&self, client: SocketAddr, dcid: &[u8]) -> Route {
+        self.first_routes.hash_one((client, dcid))
+    }
+
     fn greet_initial(
         &self,
-        socket: usize,
         datagram: &[u8],
         client: SocketAddr,
+        full: bool,
         reply: &mut Vec<u8>,
     ) -> Greeting {
         if datagram.len() < onetdns_quic::MIN_INITIAL_DATAGRAM {
@@ -138,29 +152,27 @@ impl<P: Protocol> QuicService<P> {
         let Some(header) = parse_initial_header(datagram) else {
             return Greeting::Ignore;
         };
-        let now = self.now_ms();
-        if header.token.is_empty() {
-            let mut cid = [0; CID_LEN];
-            // Unpredictable, as the client proves its address by sending it back.
-            onetdns_tls::sys::fill_random(&mut cid);
-            let retry = &self.retry;
-            retry.write_retry(reply, &header, client.ip(), &cid, now);
-            return Greeting::Reply;
-        }
+        let (retry, now) = (&self.retry, self.now_ms());
         let oldest = now.saturating_sub(self.transport.max_idle_timeout);
-        let valid = self
-            .retry
-            .validate(header.token, client.ip(), header.dcid, oldest);
-        let (Some(original), Ok(cid)) = (valid, <[u8; CID_LEN]>::try_from(header.dcid)) else {
-            record::<P>("retry_token", client, "invalid or expired retry token");
-            return Greeting::Ignore;
-        };
-        let mut ticket = self.resets[socket].token(&cid).to_vec();
-        ticket.extend_from_slice(&original);
-        Greeting::Open {
-            route: Route::from_ne_bytes(cid),
-            ticket,
+        let original = retry.validate(header.token, client.ip(), header.dcid, oldest);
+        if let (Some(original), Ok(cid)) = (original, header.dcid.try_into()) {
+            return Greeting::Open {
+                route: Route::from_ne_bytes(cid),
+                ticket: original.to_vec(),
+            };
         }
+        let most = UNVALIDATED_PER_SOCKET * self.resets.len();
+        if !full && self.unvalidated.left(most) > 0 {
+            return Greeting::Open {
+                route: self.first_route(client, header.dcid),
+                ticket: Vec::new(),
+            };
+        }
+        let mut cid = [0; CID_LEN];
+        // Unpredictable, as the client proves its address by sending it back.
+        onetdns_tls::sys::fill_random(&mut cid);
+        retry.write_retry(reply, &header, client.ip(), &cid, now);
+        Greeting::Reply
     }
 }
 
@@ -177,9 +189,13 @@ impl<P: Protocol> DatagramService for QuicService<P> {
         self.handler.drops_source(source)
     }
 
-    fn route(&self, datagram: &[u8]) -> Option<Route> {
-        let cid = packet::destination_connection_id(datagram, CID_LEN)?;
-        cid.try_into().ok().map(Route::from_ne_bytes)
+    fn routes(&self, datagram: &[u8], client: SocketAddr) -> [Option<Route>; 2] {
+        let Some(cid) = packet::destination_connection_id(datagram, CID_LEN) else {
+            return [None; 2];
+        };
+        let ours = cid.try_into().ok().map(Route::from_ne_bytes);
+        let initial = packet::is_initial_packet(datagram);
+        [ours, initial.then(|| self.first_route(client, cid))]
     }
 
     fn greet(
@@ -187,10 +203,11 @@ impl<P: Protocol> DatagramService for QuicService<P> {
         socket: usize,
         datagram: &[u8],
         client: SocketAddr,
+        full: bool,
         reply: &mut Vec<u8>,
     ) -> Greeting {
         if packet::is_initial_packet(datagram) {
-            return self.greet_initial(socket, datagram, client, reply);
+            return self.greet_initial(datagram, client, full, reply);
         }
         let Some(cid) = packet::destination_connection_id(datagram, CID_LEN) else {
             let detail = "missing destination connection id";
@@ -209,6 +226,7 @@ impl<P: Protocol> DatagramService for QuicService<P> {
 
     fn open(
         &self,
+        socket: usize,
         route: Route,
         ticket: Vec<u8>,
         client: SocketAddr,
@@ -219,14 +237,18 @@ impl<P: Protocol> DatagramService for QuicService<P> {
         let largest = Largest::default();
         let room = room + QuicSession::<P>::SPARE;
         let streams = largest.streams::<P::Conn>(room).max(1);
-        let (token, original) = ticket.split_at(TOKEN_LEN);
+        let original = Cid::new(&ticket).filter(|original| !original.is_empty());
         let transport = TransportParams {
             initial_max_streams_bidi: streams,
             initial_max_data: largest.data::<P::Conn>(streams, 0),
-            original_destination_connection_id: Cid::new(original),
-            retry_source_connection_id: Cid::new(&cid),
-            stateless_reset_token: token.try_into().ok(),
+            original_destination_connection_id: original,
+            retry_source_connection_id: original.and_then(|_| Cid::new(&cid)),
+            stateless_reset_token: Some(self.resets[socket].token(&cid)),
             ..self.transport.clone()
+        };
+        let unvalidated = match original {
+            Some(_) => None,
+            None => self.unvalidated.take(usize::MAX),
         };
         let tls = self.tls.load().as_arc().clone();
         let mut quic = Connection::new_server(tls, &cid, transport);
@@ -237,6 +259,7 @@ impl<P: Protocol> DatagramService for QuicService<P> {
             client,
             epoch: self.epoch,
             largest,
+            unvalidated,
         })
     }
 }
@@ -292,6 +315,7 @@ struct QuicSession<P: Protocol> {
     client: SocketAddr,
     epoch: Instant,
     largest: Largest,
+    unvalidated: Option<Place<'static>>,
 }
 
 impl<P: Protocol> QuicSession<P> {
@@ -312,6 +336,9 @@ impl<P: Protocol> QuicSession<P> {
     fn go_on(&mut self, queries: &mut Queries<'_>) -> Next {
         let next = self.ask(queries);
         self.retire(queries.now());
+        if matches!(&self.state, State::Open(conn) if conn.quic().is_address_validated()) {
+            self.unvalidated = None;
+        }
         next
     }
 

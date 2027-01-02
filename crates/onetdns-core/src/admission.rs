@@ -92,6 +92,10 @@ impl ConnectionLimiter {
         })
     }
 
+    pub fn is_full(&self) -> bool {
+        self.places.room() < Socket::Shared.bytes()
+    }
+
     fn take_socket(&self) -> bool {
         let limit = (self.max_sockets)();
         let one_more = |open: usize| (open < limit).then_some(open + 1);

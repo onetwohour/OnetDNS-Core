@@ -1,6 +1,7 @@
 use onetdns_tls::aead::TAG_LEN;
 use onetdns_tls::TlsError;
 
+use super::amplification::AmplificationCredit;
 use super::error::{QuicError, APPLICATION_ERROR};
 use super::spaces::{APP, HANDSHAKE, INITIAL};
 use super::{Connection, Role};
@@ -21,21 +22,18 @@ pub struct ClosePeriod {
     owed: bool,
     until_ms: u64,
     received: u64,
-    received_bytes: u64,
-    resent_bytes: u64,
+    credit: AmplificationCredit,
 }
 
 impl ClosePeriod {
-    /// RFC 9000: at powers of two, and at most three times the bytes received.
     pub fn answer(&mut self, len: usize) {
         let Some(datagram) = &self.datagram else {
             return;
         };
         self.received = self.received.saturating_add(1);
-        self.received_bytes = self.received_bytes.saturating_add(len as u64);
-        let resent = self.resent_bytes.saturating_add(datagram.len() as u64);
-        if self.received.is_power_of_two() && resent <= self.received_bytes.saturating_mul(3) {
-            self.resent_bytes = resent;
+        self.credit.earn(len);
+        if self.received.is_power_of_two() && self.credit.covers(datagram.len()) {
+            self.credit.spend(datagram.len());
             self.owed = true;
         }
     }
@@ -204,7 +202,8 @@ impl Connection {
             return;
         }
         let datagram = self.build_close_datagram(&in_app, &in_handshake);
-        self.enter_close_period(Cause::Local, (!datagram.is_empty()).then_some(datagram));
+        let sent = !datagram.is_empty() && self.may_send(datagram.len());
+        self.enter_close_period(Cause::Local, sent.then_some(datagram));
     }
 
     /// RFC 9000 forbids sending in this period.
@@ -219,8 +218,7 @@ impl Connection {
             datagram,
             until_ms: self.close_period_end(),
             received: 0,
-            received_bytes: 0,
-            resent_bytes: 0,
+            credit: AmplificationCredit::default(),
         };
         self.closed = Some(Box::new(Closed {
             cause,

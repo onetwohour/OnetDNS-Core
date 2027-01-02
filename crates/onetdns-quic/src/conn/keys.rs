@@ -190,6 +190,7 @@ impl Connection {
         if self.role == Role::Server && handshake.is_some_and(|state| state.largest_recv.is_some())
         {
             self.discard_space(INITIAL);
+            self.validate_address();
         }
         if self.handshake_confirmed {
             self.discard_space(INITIAL);

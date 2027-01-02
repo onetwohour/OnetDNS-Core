@@ -26,6 +26,7 @@ pub struct TlsSession {
     pub alpn: Option<Vec<u8>>,
 
     pub server_transport_params: Vec<u8>,
+    pub rtt_ms: Option<u64>,
 
     pub obtained_at_ms: u64,
 }
@@ -108,6 +109,7 @@ impl ClientResumption {
             ticket: ticket.ticket,
             alpn: alpn.map(<[u8]>::to_vec),
             server_transport_params: server_transport_params.to_vec(),
+            rtt_ms: None,
             obtained_at_ms,
         })
     }

@@ -12,12 +12,21 @@ use crate::conn::{Connection, QuicError};
 use crate::frame::{self, Frame};
 use crate::packet::{self, ptype, Header};
 use crate::params::TransportParams;
-use crate::sizes::MAX_RETRY_TOKEN;
+use crate::sizes::{MAX_DATAGRAM, MAX_RETRY_TOKEN};
 use crate::testing::{build_retry, parse_frames, protect};
 
 pub(super) fn server_cfg(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {
+    server_cfg_with_chain(alpn, |_| 1)
+}
+
+fn server_cfg_with_chain(
+    alpn: Vec<Vec<u8>>,
+    certificates: impl FnOnce(usize) -> usize,
+) -> Arc<ServerConfig> {
     let ck = rcgen::generate_simple_self_signed(vec!["dns.example".to_string()]).unwrap();
-    let identity = Identity::from_pkcs8(vec![ck.cert.der().to_vec()], &ck.key_pair.serialize_der());
+    let certificate = ck.cert.der().to_vec();
+    let chain = vec![certificate.clone(); certificates(certificate.len())];
+    let identity = Identity::from_pkcs8(chain, &ck.key_pair.serialize_der());
     Arc::new(ServerConfig::new(identity.unwrap()).with_alpn(alpn))
 }
 
@@ -72,6 +81,58 @@ impl Connection {
 
     pub(crate) fn flush(&mut self) {
         while self.take_datagram().is_some() {}
+    }
+}
+
+pub(super) fn doq_client() -> Connection {
+    Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID",
+        b"CLIENTID",
+        TransportParams::server_defaults(),
+    )
+    .unwrap()
+}
+
+pub(super) fn doq_server() -> Connection {
+    serving(server_cfg(vec![b"doq".to_vec()]))
+}
+
+fn serving(cfg: Arc<ServerConfig>) -> Connection {
+    Connection::new_server(cfg, b"SERVERID", TransportParams::server_defaults())
+}
+
+pub(super) fn datagrams(sender: &mut Connection) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| sender.take_datagram()).collect()
+}
+
+pub(super) fn deliver(datagrams: &[Vec<u8>], receiver: &mut Connection) {
+    for datagram in datagrams {
+        receiver.recv_copy(datagram).unwrap();
+    }
+}
+
+pub(super) struct StoppedAtTheLimit {
+    pub(super) client: Connection,
+    pub(super) server: Connection,
+    pub(super) hello: Vec<Vec<u8>>,
+    pub(super) flight: Vec<Vec<u8>>,
+}
+
+pub(super) fn stopped_at_the_limit() -> StoppedAtTheLimit {
+    let mut client = doq_client();
+    let hello = datagrams(&mut client);
+    let several_times_the_limit = |len| 4 * 3 * hello.len() * MAX_DATAGRAM / len;
+    let cfg = server_cfg_with_chain(vec![b"doq".to_vec()], several_times_the_limit);
+    let mut server = serving(cfg);
+    deliver(&hello, &mut server);
+    let flight = datagrams(&mut server);
+    assert!(!server.is_address_validated());
+    StoppedAtTheLimit {
+        client,
+        server,
+        hello,
+        flight,
     }
 }
 
@@ -246,29 +307,15 @@ pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
 }
 
 pub(super) fn keyed_server() -> Connection {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID",
-        TransportParams::server_defaults(),
-    );
+    let mut conn = doq_server();
     install_application_keys(&mut conn, &[7; 32]);
     conn.peer_cids.in_use.cid = cid(b"CLIENTID");
+    conn.validate_address();
     conn
 }
 
 pub(crate) fn established_doq_pair() -> (Connection, Connection) {
-    let mut server = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID",
-        TransportParams::server_defaults(),
-    );
-    let mut client = Connection::new_client(
-        client_cfg(vec![b"doq".to_vec()]),
-        b"INITDCID",
-        b"CLIENTID",
-        TransportParams::server_defaults(),
-    )
-    .unwrap();
+    let (mut client, mut server) = (doq_client(), doq_server());
     pump(&mut client, &mut server);
     assert!(client.is_handshake_confirmed() && server.is_handshake_complete());
     (client, server)
@@ -276,13 +323,9 @@ pub(crate) fn established_doq_pair() -> (Connection, Connection) {
 
 pub(super) fn deliver_query(client: &mut Connection, server: &mut Connection, stream: u64) {
     client.send_dns_message(stream, b"\x00\x00 QUERY").unwrap();
-    while let Some(dg) = client.take_datagram() {
-        server.recv_copy(&dg).unwrap();
-    }
+    deliver(&datagrams(client), server);
     assert_eq!(server.take_stream_requests().len(), 1);
-    while let Some(dg) = server.take_datagram() {
-        client.recv_copy(&dg).unwrap();
-    }
+    deliver(&datagrams(server), client);
 }
 
 /// 8 bytes, as the peer reads short headers with that length.

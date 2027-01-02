@@ -342,6 +342,7 @@ impl Connection {
         data: Vec<u8>,
     ) -> Result<(), QuicError> {
         if self.recv_stream_ended(id) {
+            self.on_client_probe();
             return Ok(());
         }
         self.check_recv_stream(id)?;

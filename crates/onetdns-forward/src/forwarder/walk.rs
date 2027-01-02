@@ -230,16 +230,11 @@ fn observe_non_final(
         RespClass::Retryable | RespClass::Final => &stat.retryable,
     };
     if let Some(count) = sampled(counter) {
-        let (qname, qtype) = response
-            .question
-            .as_ref()
-            .map(|question| {
-                (
-                    question.name.to_ascii_lower(),
-                    format!("{:?}", question.qtype),
-                )
-            })
-            .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
+        let question = response.question.as_ref();
+        let (qname, qtype) = question.map_or_else(
+            || ("-".to_string(), "-".into()),
+            |question| (question.name.to_ascii_lower(), question.qtype.text()),
+        );
         onetdns_core::warn!(event = "forward.upstream_response_anomaly",
             upstream = %upstream.key(),
             response_class = ?class,

@@ -435,11 +435,9 @@ impl<'a> Loop<'a> {
         client: SocketAddr,
         engine: &mut Engine<'a>,
     ) {
-        let service = &endpoint.service;
-        let route = catch_request(|| service.route(datagram)).ok().flatten();
-        let slot = route.and_then(|route| self.routes.get(&route).copied());
-        let known = slot.and_then(|slot| self.slots[slot as usize].connection.as_deref());
-        let known = known.filter(|connection| connection.is_from(&endpoint.outlet.listener));
+        let (service, listener) = (&endpoint.service, &endpoint.outlet.listener);
+        let routes = catch_request(|| service.routes(datagram, client)).unwrap_or_default();
+        let known = (routes.into_iter().flatten()).find_map(|route| self.routed(route, listener));
         let known = known.map(|connection| (connection.tag(), connection.is_with(client)));
         if service.ignores(client.ip()) {
             if let Some((tag, true)) = known {
@@ -451,7 +449,6 @@ impl<'a> Loop<'a> {
             Some((tag, true)) => tag,
             Some((_, false)) => {
                 let detail = "datagram for a connection from another address";
-                let listener = &endpoint.outlet.listener;
                 listener.record("connection_migration", Some(client), detail);
                 return;
             }
@@ -466,6 +463,12 @@ impl<'a> Loop<'a> {
         });
     }
 
+    fn routed(&self, route: Route, listener: &Arc<Listener>) -> Option<&Connection> {
+        let slot = *self.routes.get(&route)?;
+        let connection = self.slots[slot as usize].connection.as_deref()?;
+        connection.is_from(listener).then_some(connection)
+    }
+
     fn greet(
         &mut self,
         endpoint: &Rc<Endpoint>,
@@ -476,8 +479,9 @@ impl<'a> Loop<'a> {
         if listener.is_stopped() {
             return None;
         }
+        let (socket, full) = (endpoint.at, self.cx.connections.is_full());
         let reply = self.cx.outgoing.next(&endpoint.outlet);
-        let greeting = catch_request(|| service.greet(endpoint.at, datagram, client, reply));
+        let greeting = catch_request(|| service.greet(socket, datagram, client, full, reply));
         let (route, ticket) = match greeting {
             Ok(Greeting::Open { route, ticket }) => (route, ticket),
             Ok(Greeting::Reply) => {
@@ -493,7 +497,8 @@ impl<'a> Loop<'a> {
         let (place, _) = self.find_place(listener, client, Socket::Shared)?;
         let share = self.cx.connections.share();
         let (room, now) = (share.room(), self.cx.now.instant);
-        let session = catch_request(|| service.open(route, ticket, client, room, now)).ok()?;
+        let opened = catch_request(|| service.open(socket, route, ticket, client, room, now));
+        let session = opened.ok()?;
         let udp = Udp {
             session,
             endpoint: endpoint.clone(),

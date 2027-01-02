@@ -14,18 +14,20 @@ pub trait DatagramService: Send + Sync + 'static {
 
     fn ignores(&self, source: IpAddr) -> bool;
 
-    fn route(&self, datagram: &[u8]) -> Option<Route>;
+    fn routes(&self, datagram: &[u8], client: SocketAddr) -> [Option<Route>; 2];
 
     fn greet(
         &self,
         socket: usize,
         datagram: &[u8],
         client: SocketAddr,
+        full: bool,
         reply: &mut Vec<u8>,
     ) -> Greeting;
 
     fn open(
         &self,
+        socket: usize,
         route: Route,
         ticket: Vec<u8>,
         client: SocketAddr,

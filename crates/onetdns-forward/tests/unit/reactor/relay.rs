@@ -11,6 +11,7 @@ use onetdns_core::MutexExt;
 use onetdns_http2::AppResponse;
 
 use crate::reactor::{Completion, Submit};
+use crate::testing::proxy::behind_a_gate;
 use crate::testing::reactor::{gate, TestReactor};
 use crate::testing::relay::{relays, reversed, target, Target, LIMIT};
 
@@ -239,6 +240,24 @@ fn a_target_is_timed_from_the_start_of_its_relay() {
     assert_eq!(relayed(reactor.finish(1)), [(1, message(b"cba"))]);
     let stat = to.stat.report(String::new(), String::new());
     assert_eq!(stat.ewma_ms, (LIMIT / 2).as_secs_f64() * 1e3);
+}
+
+#[test]
+fn a_request_that_joined_late_outlives_a_connection_that_never_opens() {
+    for media in [ObliviousMedia::Odoh, ObliviousMedia::Ohttp] {
+        let target = target(move |_, message, _| reversed(media, message));
+        let (gate, gated) = gate();
+        let (to, addr) = (target.relays(media), behind_a_gate(target.addr, gated));
+        let mut reactor = TestReactor::new();
+        reactor.relay(&request(&to, addr, b"abc", LIMIT), 1);
+        reactor.pass(LIMIT / 2);
+        reactor.relay(&request(&to, addr, b"def", LIMIT), 2);
+        reactor.pass(LIMIT / 2);
+        let timed_out = Err(RelayError::ConnectionTimeout);
+        assert_eq!(relayed(reactor.finish(1)), [(1, timed_out)]);
+        drop(gate);
+        assert_eq!(relayed(reactor.finish(1)), [(2, message(b"fed"))]);
+    }
 }
 
 #[test]

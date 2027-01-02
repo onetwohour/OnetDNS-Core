@@ -58,7 +58,7 @@ impl Connection {
         let Some(state) = self.spaces.get_mut(space) else {
             return dg.abandon(start);
         };
-        state.append_ack(dg.buf, 0, FRAMES_END);
+        state.append_ack(dg.buf, self.now_ms, FRAMES_END);
         if has_frames {
             append_queued_frames(
                 &mut state.rtx,
@@ -103,17 +103,13 @@ impl Connection {
             return false;
         }
         let start = dg.buf.len();
-        if dg.padded {
-            return dg.abandon(start);
-        }
         let header = self.one_rtt_header();
         let Some(packet) = dg.begin(&header, self.spaces.app.next_pn) else {
             return dg.abandon(start);
         };
         let mut ack_eliciting = false;
         let state = &mut self.spaces.app;
-        let delay = state.ack_delay(self.now_ms);
-        state.append_ack(dg.buf, delay, FRAMES_END);
+        state.append_ack(dg.buf, self.now_ms, FRAMES_END);
         if has_frames {
             append_queued_frames(
                 &mut state.rtx,
@@ -135,12 +131,15 @@ impl Connection {
                 );
             }
             self.append_stream_frames(dg.buf, &mut ack_eliciting, FRAMES_END);
-            let padded = dg.buf.len() + self.data_padding();
-            dg.buf.resize(padded.min(FRAMES_END), 0);
         }
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
         }
+        let padded = match dg.padded {
+            true => FRAMES_END,
+            false => FRAMES_END.min(dg.buf.len() + self.data_padding()),
+        };
+        dg.buf.resize(padded, 0);
         self.seal_one_rtt(dg.buf, &packet);
         dg.ended = true;
         if ack_eliciting && !window_open {
@@ -251,7 +250,7 @@ impl Connection {
             return period.is_some_and(|period| period.next_datagram(out));
         }
         // The answer to a held hello also acknowledges it.
-        if self.has_hello() {
+        if self.has_hello() || !self.may_send(MAX_DATAGRAM) {
             return false;
         }
         self.refill_burst_credit();
@@ -280,6 +279,9 @@ impl Connection {
         // Receivers drop the padding: its fixed bit is 0, so it is not a packet.
         if dg.padded && dg.buf.len() < MIN_INITIAL_DATAGRAM {
             dg.buf.resize(MIN_INITIAL_DATAGRAM, 0);
+        }
+        if let Some(credit) = self.amplification_credit() {
+            credit.spend(dg.buf.len());
         }
         true
     }
@@ -318,7 +320,6 @@ const WIDEST_LENGTH_FIELD: usize = varint::len(MAX_DATAGRAM as u64);
 
 struct Datagram<'a> {
     buf: &'a mut Vec<u8>,
-    /// No short header packet may join it.
     padded: bool,
     /// A short header packet has no length and reads to the datagram's end.
     ended: bool,

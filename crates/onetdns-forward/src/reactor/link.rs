@@ -393,11 +393,15 @@ impl Link {
         }
     }
 
-    fn time_out(&mut self, stream: u64, woken: &mut Vec<usize>) {
+    fn time_out(&mut self, stream: u64, now: Instant, woken: &mut Vec<usize>) {
         self.note_connect_failure(&ForwardError::Timeout);
         let sent = self.streams.get(&stream).map(|stream| stream.sent);
-        let judged = matches!(self.conn, Ok(Conn::Stream(_))) && self.is_up();
-        if judged && sent.is_some_and(|sent| self.heard <= sent) {
+        let silent = match &self.conn {
+            Ok(Conn::Quic(quic)) => quic.is_silent(now),
+            Ok(Conn::Stream(_)) => self.is_up() && sent.is_some_and(|sent| self.heard <= sent),
+            Err(_) => false,
+        };
+        if silent {
             self.fail_as_silent(woken);
         }
     }
@@ -560,9 +564,9 @@ impl<'a> Links<'a> {
         Some(taken)
     }
 
-    fn time_out(&mut self, link: usize, stream: u64) -> LinkLost {
+    fn time_out(&mut self, link: usize, stream: u64, now: Instant) -> LinkLost {
         let link = self.touch(link).map(|(link, woken)| {
-            link.time_out(stream, woken);
+            link.time_out(stream, now, woken);
             &*link
         });
         LinkLost {
@@ -723,6 +727,16 @@ struct LinkLost {
     answered: bool,
 }
 
+impl From<LinkLost> for Lost {
+    fn from(lost: LinkLost) -> Self {
+        let never_opened = lost.reached != Reached::Service;
+        match lost.error {
+            ForwardError::Timeout if never_opened => Lost::unprocessed(ForwardError::Timeout),
+            error => error.into(),
+        }
+    }
+}
+
 pub struct LinkTry {
     link: usize,
     stream: Option<u64>,
@@ -784,9 +798,9 @@ impl LinkTry {
             if now < deadline {
                 return None;
             }
-            let lost = links.time_out(self.link, stream);
+            let lost = links.time_out(self.link, stream, now);
             self.reached = lost.reached;
-            return Some(Err(lost.error.into()));
+            return Some(Err(lost.into()));
         };
         self.stream = None;
         Some(taken.map_err(|lost| {
@@ -795,7 +809,7 @@ impl LinkTry {
                 (self.reused, self.retried) = (true, false);
             }
             self.reached = lost.reached;
-            lost.error.into()
+            lost.into()
         }))
     }
 

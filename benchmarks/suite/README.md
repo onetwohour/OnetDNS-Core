@@ -116,6 +116,9 @@ TCP·DoT·DoH 구간은 dnsload가 다루지 않으므로 dnsperf가 보낸다. 
 깨우는 비용이 들어 있다. 모든 엔진에 같으므로 엔진끼리는 비교할 수 있지만, dnsload가 보낸 구간과는
 비교하지 않는다.
 
+`hit-newconn`의 TCP·DoT·DoH에서는 dnsperf가 연결을 다시 여는 속도가 처리량과 지연을 정한다. 연결 하나로
+차례로 물어도 질의마다 약 100 ms가 걸린다. 이 구간에서는 질의당 CPU 시간만 비교한다.
+
 dnsperf는 소켓에 `TCP_NODELAY`를 켜지 않는다. DoH에서 `WINDOW_UPDATE`를 보낸 직후의 질의는 Nagle
 알고리즘 때문에 엔진의 지연 ACK(40 ms)를 기다린다. 그래서 DoH의 p99.9에는 엔진과 무관하게 이 기다림이
 나오고, 답이 커서 `WINDOW_UPDATE`가 잦은 `hit-padded`에서는 p99에도 나온다.

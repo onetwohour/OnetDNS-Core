@@ -39,6 +39,7 @@ struct Link<P: Protocol> {
     lane: Arc<Taking>,
     next: Next,
     start: Instant,
+    full: bool,
     memory: usize,
     asked: u32,
     answered: u32,
@@ -84,6 +85,7 @@ impl<P: Protocol> Link<P> {
             queries: TestQueries::new(lane.clone()),
             lane,
             next: Next::Input,
+            full: false,
             memory,
             asked: 0,
             answered: 0,
@@ -128,21 +130,26 @@ impl<P: Protocol> Link<P> {
     }
 
     fn arrive(&mut self, datagram: &mut [u8]) {
-        let route = self.service.route(datagram);
-        if let Some((_, session)) = self.session.as_mut().filter(|open| route == Some(open.0)) {
+        let routes = self
+            .service
+            .routes(datagram, PEER)
+            .map(|route| route.unwrap_or(0));
+        let known = self.session.as_mut();
+        if let Some((_, session)) = known.filter(|(route, _)| routes.contains(route)) {
             let queries = &mut self.queries;
             self.next = queries.with(|queries| session.receive(datagram, queries));
             return;
         }
         let mut reply = Vec::new();
-        match self.service.greet(SOCKET, datagram, PEER, &mut reply) {
+        let (service, full) = (&self.service, self.full);
+        match service.greet(SOCKET, datagram, PEER, full, &mut reply) {
             Greeting::Ignore => {}
             Greeting::Reply => {
                 let _ = self.client.recv_datagram(&mut reply);
             }
             Greeting::Open { route, ticket } => {
                 let (room, now) = (self.room(), self.queries.now());
-                let session = self.service.open(route, ticket, PEER, room, now);
+                let session = service.open(SOCKET, route, ticket, PEER, room, now);
                 self.session = Some((route, session));
                 self.arrive(datagram);
             }
@@ -309,15 +316,104 @@ fn first_datagram(client: &mut Connection) -> Vec<u8> {
 }
 
 #[test]
-fn an_initial_below_the_minimum_gets_no_retry() {
+fn each_datagram_of_a_hello_leads_to_one_connection() {
+    let service = doq_service(&ResetKey::derive(b"private key"));
+    let mut client = doq_client();
+    let hello = [(); 2].map(|()| first_datagram(&mut client));
+    let opened = |datagram: &[u8], client| {
+        let greeting = service.greet(SOCKET, datagram, client, false, &mut Vec::new());
+        match greeting {
+            Greeting::Open { route, .. } => route,
+            Greeting::Reply | Greeting::Ignore => panic!("연결을 열지 않았습니다"),
+        }
+    };
+    let route = opened(&hello[0], PEER);
+    for datagram in &hello {
+        assert_eq!(opened(datagram, PEER), route);
+        assert!(service.routes(datagram, PEER).contains(&Some(route)));
+    }
+
+    let elsewhere = SocketAddr::from(([192, 0, 2, 2], PEER.port()));
+    let mut another = hello[0].clone();
+    let id = another.windows(8).position(|bytes| bytes == b"SERVERID");
+    another[id.unwrap()] = b'C';
+    for (datagram, client) in [(&hello[0], elsewhere), (&another, PEER)] {
+        assert_ne!(opened(datagram, client), route);
+        assert!(!service.routes(datagram, client).contains(&Some(route)));
+    }
+}
+
+#[test]
+fn a_client_proves_its_address_first_only_when_too_many_have_not() {
+    static UNVALIDATED: Places = Places::new();
+    let limit = UNVALIDATED_PER_SOCKET * (SOCKET + 1);
+    for (full, others, retried) in [
+        (false, limit - 1, false),
+        (false, limit, true),
+        (true, 0, true),
+    ] {
+        let others: Vec<_> = (0..others).map(|_| UNVALIDATED.take(usize::MAX)).collect();
+        let mut service = doq_service(&ResetKey::derive(b"private key"));
+        service.unvalidated = &UNVALIDATED;
+        let mut link = Link::new(service, doq_client(), taking(false), PLENTY);
+        link.full = full;
+        link.send();
+        assert_eq!(link.session.is_none(), retried);
+        let mut link = link.met();
+        assert_eq!(UNVALIDATED.held(), others.len());
+        link.ask(&busy_query(), 1);
+        link.exchange();
+        assert_eq!(link.answers(), [(0, busy_query())]);
+    }
+}
+
+#[test]
+fn a_connection_is_counted_until_the_client_proves_its_address() {
+    static UNVALIDATED: Places = Places::new();
+    for alpn in [b"doq", b"dot"] {
+        let mut service = doq_service(&ResetKey::derive(b"private key"));
+        service.unvalidated = &UNVALIDATED;
+        let client = quic_client(alpn, b"CLIENTID", client_config());
+        let mut link = Link::new(service, client, taking(false), PLENTY);
+        link.exchange();
+        assert_eq!(UNVALIDATED.held(), 1);
+        link.exchange();
+        let accepted = link.close_seen().is_none();
+        assert_eq!(accepted, alpn == b"doq");
+        assert_eq!(UNVALIDATED.held(), usize::from(!accepted));
+        link.session = None;
+        assert_eq!(UNVALIDATED.held(), 0);
+    }
+}
+
+#[test]
+fn an_initial_below_the_minimum_gets_no_answer() {
     let service = doq_service(&ResetKey::derive(b"private key"));
     let initial = first_datagram(&mut doq_client());
     let small = &initial[..onetdns_quic::MIN_INITIAL_DATAGRAM - 1];
-    let mut reply = Vec::new();
-    let greeting = service.greet(0, small, PEER, &mut reply);
-    assert!(matches!(greeting, Greeting::Ignore) && reply.is_empty());
-    let greeting = service.greet(0, &initial, PEER, &mut reply);
-    assert!(matches!(greeting, Greeting::Reply) && !reply.is_empty());
+    for full in [false, true] {
+        let mut reply = Vec::new();
+        let greeting = service.greet(0, small, PEER, full, &mut reply);
+        assert!(matches!(greeting, Greeting::Ignore) && reply.is_empty());
+        let greeting = service.greet(0, &initial, PEER, full, &mut reply);
+        assert_eq!(matches!(greeting, Greeting::Open { .. }), !full);
+        assert_eq!(matches!(greeting, Greeting::Reply), full);
+        assert_eq!(reply.is_empty(), !full);
+    }
+}
+
+#[test]
+fn a_retry_gives_an_id_no_one_can_foretell() {
+    let service = doq_service(&ResetKey::derive(b"private key"));
+    let [one, another] = [(); 2].map(|()| {
+        let (mut client, mut retry) = (doq_client(), Vec::new());
+        service.greet(0, &first_datagram(&mut client), PEER, true, &mut retry);
+        client.recv_datagram(&mut retry).unwrap();
+        let initial = first_datagram(&mut client);
+        let given = packet::destination_connection_id(&initial, CID_LEN);
+        given.unwrap().to_vec()
+    });
+    assert_ne!(one, another);
 }
 
 #[test]
@@ -325,22 +421,28 @@ fn a_retry_token_lasts_as_long_as_an_idle_connection() {
     let mut service = doq_service(&ResetKey::derive(b"private key"));
     let mut client = doq_client();
     let mut retry = Vec::new();
-    service.greet(0, &first_datagram(&mut client), PEER, &mut retry);
+    service.greet(0, &first_datagram(&mut client), PEER, true, &mut retry);
     client.recv_datagram(&mut retry).unwrap();
     let with_token = first_datagram(&mut client);
 
     let issued = service.epoch;
     let millisecond = Duration::from_millis(1);
     let another = SocketAddr::from(([192, 0, 2, 2], PEER.port()));
-    for (age, client, opens) in [
-        (IDLE_TIMEOUT - Duration::from_secs(1), PEER, true),
-        (IDLE_TIMEOUT + millisecond, PEER, false),
-        (Duration::ZERO, another, false),
+    let (proven, as_without_one) = ([Some(true); 2], [None, Some(false)]);
+    for (age, client, expected) in [
+        (IDLE_TIMEOUT - Duration::from_secs(1), PEER, proven),
+        (IDLE_TIMEOUT + millisecond, PEER, as_without_one),
+        (Duration::ZERO, another, as_without_one),
     ] {
         service.epoch = issued.checked_sub(age).unwrap();
-        let greeting = service.greet(0, &with_token, client, &mut Vec::new());
-        let opened = matches!(greeting, Greeting::Open { .. });
-        assert_eq!(opened, opens, "{age:?} 지난 토큰을 {client} 가 냈습니다");
+        let opened = [true, false].map(|full| {
+            match service.greet(0, &with_token, client, full, &mut Vec::new()) {
+                Greeting::Open { ticket, .. } => Some(!ticket.is_empty()),
+                Greeting::Reply => None,
+                Greeting::Ignore => panic!("{age:?} 지난 토큰을 {client} 가 내자 버렸습니다"),
+            }
+        });
+        assert_eq!(opened, expected, "{age:?} 지난 토큰을 {client} 가 냈습니다");
     }
 }
 
@@ -367,7 +469,7 @@ fn only_a_short_header_draws_a_reset() {
         (datagram.clone(), short)
     }) {
         let mut reply = Vec::new();
-        let greeting = service.greet(SOCKET, &handshake, PEER, &mut reply);
+        let greeting = service.greet(SOCKET, &handshake, PEER, false, &mut reply);
         assert_eq!(matches!(greeting, Greeting::Reply), short);
         assert_eq!(!reply.is_empty(), short);
     }

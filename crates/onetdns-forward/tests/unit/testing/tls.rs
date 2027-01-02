@@ -353,6 +353,7 @@ pub(crate) fn ticket(byte: u8, len: usize) -> TlsSession {
         max_early_data: 0,
         alpn: None,
         server_transport_params: Vec::new(),
+        rtt_ms: None,
         obtained_at_ms: onetdns_core::unix_now_ms(),
     }
 }

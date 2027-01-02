@@ -87,6 +87,10 @@ impl SpaceState {
         self.ack_by_ms = 0;
     }
 
+    pub(super) fn repeat_ack(&mut self, since_ms: u64) {
+        self.ack_pending |= self.largest_recv.is_some() && self.largest_recv_ms >= since_ms;
+    }
+
     /// Never more than it was, or the peer would take its round trip for shorter than it is.
     pub(super) fn ack_delay(&self, now_ms: u64) -> u64 {
         let waited = now_ms.saturating_sub(self.largest_recv_ms + 1);
@@ -118,11 +122,11 @@ impl SpaceState {
         })
     }
 
-    pub(super) fn append_ack(&mut self, buf: &mut Vec<u8>, delay: u64, limit: usize) {
+    pub(super) fn append_ack(&mut self, buf: &mut Vec<u8>, now_ms: u64, limit: usize) {
         if !self.ack_pending {
             return;
         }
-        if let Some(ack) = self.ack(delay) {
+        if let Some(ack) = self.ack(self.ack_delay(now_ms)) {
             if buf.len() + frame::encoded_len(&ack) > limit {
                 return;
             }

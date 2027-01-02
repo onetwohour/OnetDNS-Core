@@ -124,6 +124,7 @@ pub(super) fn resumable_pair(
         max_early_data: state.max_early_data,
         alpn: state.alpn.clone(),
         server_transport_params: b"stp".to_vec(),
+        rtt_ms: None,
         obtained_at_ms: now,
     };
     (server_config().with_resumption(resumption), session)

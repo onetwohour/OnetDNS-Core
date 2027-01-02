@@ -2,9 +2,12 @@ use super::close::{ClosePeriod, Closed};
 use super::error::QuicError;
 use super::queue::{OutFrame, SentPackets};
 use super::spaces::{APP, HANDSHAKE, INITIAL};
-use super::Connection;
+use super::{Connection, Role};
 use crate::frame::Frame;
 use crate::sizes::MAX_DATAGRAM;
+
+/// RFC 9002.
+pub(super) const INITIAL_RTT_MS: u64 = 333;
 
 /// RFC 9002 allows two.
 const PROBE_PACKETS: u8 = 2;
@@ -19,6 +22,11 @@ const MINIMUM_WINDOW: u64 = 2 * MAX_DATAGRAM as u64;
 const PERSISTENT_CONGESTION_PTOS: u64 = 3;
 
 impl Connection {
+    pub(super) fn start_from_rtt(&mut self, rtt_ms: u64) {
+        self.srtt_ms = rtt_ms.min(INITIAL_RTT_MS);
+        self.rttvar_ms = self.srtt_ms / 2;
+    }
+
     pub(super) fn track_sent(&mut self, space: usize, pn: u64, ack_eliciting: bool, size: u64) {
         let Some(state) = self.spaces.get_mut(space) else {
             return;
@@ -99,15 +107,16 @@ impl Connection {
         let burst_limited = self.burst_credit == 0 && self.has_unsent();
         self.leave_flight(acked_bytes);
         if let Some(t) = newly_largest_time {
-            let ack_delay_ms = if space == APP {
-                let delay_us = delay.saturating_mul(1 << self.peer_ack_delay_exponent);
-                (delay_us / 1000).min(self.peer_max_ack_delay_ms)
-            } else {
-                0
+            let delay_ms = delay.saturating_mul(1 << self.peer_ack_delay_exponent) / 1000;
+            let longest = match self.handshake_confirmed {
+                true => self.peer_max_ack_delay_ms,
+                false => u64::MAX,
             };
-            self.update_rtt(now.saturating_sub(t), ack_delay_ms);
+            self.update_rtt(now.saturating_sub(t), delay_ms.min(longest));
         }
-        self.pto_count = 0;
+        if self.peer_validated_address() {
+            self.pto_count = 0;
+        }
         if congestion_acked_bytes > 0 {
             self.on_cc_ack(congestion_acked_bytes, prior_in_flight, burst_limited);
         }
@@ -183,35 +192,71 @@ impl Connection {
         }
     }
 
-    /// RFC 9002: before confirmation the peer may lack keys for these packets.
-    fn pto_armed(&self, space: usize) -> bool {
+    fn in_flight(&self, space: usize) -> bool {
         let state = self.spaces.get(space);
-        (space != APP || self.handshake_confirmed)
-            && state.is_some_and(|state| !state.sent.is_empty())
+        state.is_some_and(|state| !state.sent.is_empty())
+    }
+
+    fn peer_validated_address(&self) -> bool {
+        let handshake = self.spaces.get(HANDSHAKE);
+        self.role == Role::Server || handshake.is_none_or(|state| state.largest_acked.is_some())
+    }
+
+    fn anti_deadlock_space(&self) -> Option<usize> {
+        if self.peer_validated_address() {
+            return None;
+        }
+        let keys = self.spaces.get(HANDSHAKE)?.send_keys.as_ref();
+        Some(keys.map_or(INITIAL, |_| HANDSHAKE))
+    }
+
+    fn needs_probe(&self, space: usize) -> bool {
+        self.in_flight(space) || self.anti_deadlock_space() == Some(space)
+    }
+
+    /// RFC 9002: before confirmation the peer may lack keys for application packets.
+    fn pto_armed(&self, space: usize) -> bool {
+        (space != APP || self.handshake_confirmed) && self.needs_probe(space)
     }
 
     fn pto_deadline(&self) -> Option<u64> {
+        if !self.may_send(MAX_DATAGRAM) {
+            return None;
+        }
         let backoff = 1u64.checked_shl(self.pto_count).unwrap_or(u64::MAX);
         [INITIAL, HANDSHAKE, APP]
             .into_iter()
             .filter(|&space| self.pto_armed(space))
             .filter_map(|space| {
-                let sent = self.spaces.get(space)?.last_ack_eliciting_ms;
-                Some(sent.saturating_add(self.space_pto_ms(space).saturating_mul(backoff)))
+                let state = self.spaces.get(space)?;
+                let since = if state.sent.is_empty() {
+                    self.last_activity_ms
+                } else {
+                    state.last_ack_eliciting_ms
+                };
+                Some(since.saturating_add(self.space_pto_ms(space).saturating_mul(backoff)))
             })
             .min()
     }
 
     /// As many as the probes carry: only the oldest packet would rotate one per PTO.
     fn queue_probe(&mut self, space: usize) {
+        // An ACK repeated later would give the peer a longer RTT than the one it starts from.
+        let ack_since = (self.now_ms + self.srtt_ms).saturating_sub(INITIAL_RTT_MS);
+        let early = space == APP && self.can_send_early();
         let streams = &self.send_streams;
         let Some(state) = self.spaces.get_mut(space) else {
             return;
         };
+        state.repeat_ack(ack_since);
+        let queue = match &mut self.opening {
+            Some(opening) if early => &mut opening.early_frames,
+            _ => &mut state.rtx,
+        };
         let mut budget = usize::from(PROBE_PACKETS) * MAX_DATAGRAM;
         let mut requeued = false;
         state.sent.requeue_oldest(
-            &mut state.rtx,
+            queue,
             |size| {
                 let size = usize::try_from(size).unwrap_or(usize::MAX);
                 if requeued && size > budget {
@@ -226,8 +271,8 @@ impl Connection {
                 OutFrame::Frame(_) => true,
             },
         );
-        if state.rtx.is_empty() {
-            state.rtx.push(Frame::Ping);
+        if queue.is_empty() {
+            queue.push(Frame::Ping);
         }
     }
 
@@ -261,16 +306,33 @@ impl Connection {
         if now_ms < deadline {
             return true;
         }
-        // RFC 9002: every space that awaits acknowledgment.
+        self.probe();
+        self.probes = PROBE_PACKETS;
+        // The idle timeout ends probing a peer that is gone.
+        self.pto_count = self.pto_count.saturating_add(1);
+        true
+    }
+
+    /// RFC 9002: every space with data in flight, as the peer may lack the keys of one.
+    fn probe(&mut self) {
         for space in [INITIAL, HANDSHAKE, APP] {
-            if self.pto_armed(space) {
+            if self.needs_probe(space) {
                 self.queue_probe(space);
             }
         }
-        // The idle timeout ends probing a peer that is gone.
-        self.pto_count = self.pto_count.saturating_add(1);
-        self.probes = PROBE_PACKETS;
-        true
+    }
+
+    pub(super) fn on_client_probe(&mut self) {
+        if self.role == Role::Client || self.bytes_in_flight == 0 {
+            return;
+        }
+        let again = match &mut self.opening {
+            Some(opening) => std::mem::take(&mut opening.answers_again),
+            None => self.spaces.app.rtx.is_empty(),
+        };
+        if again {
+            self.probe();
+        }
     }
 
     pub fn next_timeout_ms(&self) -> Option<u64> {

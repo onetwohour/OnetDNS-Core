@@ -36,6 +36,20 @@ fn a_connection_refused_for_memory_keeps_no_descriptor() {
 }
 
 #[test]
+fn a_limiter_is_full_once_no_connection_fits() {
+    let room_for_two: [fn() -> usize; 2] = [|| 2 * CONNECTION_BYTES, || 3 * CONNECTION_BYTES - 1];
+    for memory in room_for_two {
+        let limiter = Arc::new(ConnectionLimiter::new(|| 0, memory));
+        let _first = limiter.try_acquire(Socket::Shared).unwrap();
+        assert!(!limiter.is_full());
+        let second = limiter.try_acquire(Socket::Shared).unwrap();
+        assert!(limiter.is_full());
+        drop(second);
+        assert!(!limiter.is_full());
+    }
+}
+
+#[test]
 fn a_place_passed_on_takes_or_returns_a_descriptor() {
     let limiter = Arc::new(ConnectionLimiter::new(|| 1, || 3 * CONNECTION_BYTES));
     let own = limiter.try_acquire(Socket::Own).unwrap();

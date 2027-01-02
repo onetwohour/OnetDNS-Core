@@ -140,6 +140,8 @@ fn why_an_upstream_failed_is_logged_at_powers_of_two() {
         }
     }
     assert_eq!(logged.len(), 9, "{logged:?}");
+    let asked = |line: &&String| line.contains("qname=a.example qtype=A ");
+    assert_eq!(logged.iter().filter(asked).count(), 6, "{logged:?}");
 }
 
 #[test]
