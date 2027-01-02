@@ -181,7 +181,7 @@ impl Relay {
 fn wait_for_answers(handed: &Receiver<Query>, shared: &Shared, started: &Sender<io::Result<()>>) {
     let mut woken = Watch::default();
     let poller = Poller::new().and_then(|poller| {
-        woken.follow(&poller, shared.waker.socket(), Interest::Read, WAITER)?;
+        woken.follow(&poller, &shared.waker, Interest::Read, WAITER)?;
         Ok(poller)
     });
     let mut table = match poller {

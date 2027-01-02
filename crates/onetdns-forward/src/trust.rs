@@ -1,7 +1,7 @@
-use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use onetdns_core::poll::{pipe, Pipe};
+use onetdns_core::isolation::catch_request;
+use onetdns_core::poll::Waker;
 use onetdns_core::MutexExt;
 use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TrustStore, X509};
 
@@ -153,30 +153,38 @@ impl RevocationCheck {
     }
 
     /// On a thread of its own, as the check may wait on the network.
-    fn start(self, verified_chain: &[X509], host: Arc<str>) -> Result<Checking, ForwardError> {
-        let (done, running) = pipe()?;
-        let (tell, verdict) = sync_channel(1);
-        let chain = verified_chain.to_vec();
+    fn start(self, verified_chain: &[X509], host: Arc<str>) -> Result<Arc<Check>, ForwardError> {
+        let check = Arc::new(Check {
+            verdict: OnceLock::new(),
+            ended: Waker::new()?,
+        });
+        let (chain, started) = (verified_chain.to_vec(), check.clone());
         std::thread::Builder::new()
             .name("revocation-check".into())
             .spawn(move || {
-                let _ = tell.send(self.run(&chain, &host));
-                drop(running);
+                let verdict = catch_request(|| self.run(&chain, &host));
+                let stopped = |_| refused("The certificate revocation check stopped");
+                let _ = started.verdict.set(verdict.unwrap_or_else(stopped));
+                started.ended.wake();
             })?;
-        Ok(Checking { done, verdict })
+        Ok(check)
     }
+}
+
+fn refused<T>(why: &str) -> Result<T, ForwardError> {
+    Err(ForwardError::Certificate(why.into()))
 }
 
 pub(crate) enum Clearance {
     Owed(RevocationCheck, Arc<str>),
-    Checking(Checking),
+    Checking(Arc<Check>),
     Given,
     Refused,
 }
 
-pub(crate) struct Checking {
-    done: Pipe,
-    verdict: Receiver<Result<(), ForwardError>>,
+pub(crate) struct Check {
+    verdict: OnceLock<Result<(), ForwardError>>,
+    ended: Waker,
 }
 
 impl Clearance {
@@ -186,17 +194,17 @@ impl Clearance {
         resumed: bool,
         verified_chain: &[X509],
     ) -> Result<bool, ForwardError> {
-        let refused = |why: &str| Err(ForwardError::Certificate(why.into()));
         *self = match std::mem::replace(self, Clearance::Refused) {
             Clearance::Owed(check, host) if !resumed => {
                 Clearance::Checking(check.start(verified_chain, host)?)
             }
-            Clearance::Checking(checking) => match checking.verdict.try_recv() {
-                Ok(verdict) => verdict.map(|()| Clearance::Given)?,
-                Err(TryRecvError::Empty) => Clearance::Checking(checking),
-                Err(TryRecvError::Disconnected) => {
-                    return refused("The certificate revocation check stopped");
+            Clearance::Checking(check) => match check.verdict.get() {
+                Some(verdict) => {
+                    // Its thread may keep it open, and so ready, a little longer.
+                    check.ended.clear();
+                    verdict.clone().map(|()| Clearance::Given)?
                 }
+                None => Clearance::Checking(check),
             },
             Clearance::Owed(..) | Clearance::Given => Clearance::Given,
             Clearance::Refused => return refused("The server's certificate was refused"),
@@ -208,9 +216,9 @@ impl Clearance {
         matches!(self, Clearance::Given)
     }
 
-    pub(crate) fn checking(&self) -> Option<&Pipe> {
+    pub(crate) fn checking(&self) -> Option<&Waker> {
         match self {
-            Clearance::Checking(checking) => Some(&checking.done),
+            Clearance::Checking(check) => Some(&check.ended),
             _ => None,
         }
     }

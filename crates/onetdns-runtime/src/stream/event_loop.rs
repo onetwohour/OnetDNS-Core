@@ -69,7 +69,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
     };
     let mut woken = Watch::default();
     let poller = Poller::new().and_then(|poller| {
-        woken.follow(&poller, inbox.waker.socket(), Interest::Read, INBOX)?;
+        woken.follow(&poller, &inbox.waker, Interest::Read, INBOX)?;
         Ok(poller)
     });
     let poller = match poller {

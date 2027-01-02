@@ -1,7 +1,7 @@
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Interest, Pipe};
+use onetdns_core::poll::{Interest, Pollable, Waker};
 use onetdns_http2::{H2Connection, H2Error, Payload};
 use onetdns_tls::{ClientConfig, TlsSession};
 
@@ -79,7 +79,7 @@ impl StreamConn {
         !self.stream.is_up()
     }
 
-    pub(super) fn checking(&self) -> Option<&Pipe> {
+    pub(super) fn checking(&self) -> Option<&Waker> {
         self.clearance.checking()
     }
 
@@ -125,7 +125,7 @@ impl StreamConn {
         self.stream.socket()
     }
 
-    pub(super) fn polled(&self) -> (&dyn AsSocket, Interest) {
+    pub(super) fn polled(&self) -> (&dyn Pollable, Interest) {
         self.stream.polled()
     }
 

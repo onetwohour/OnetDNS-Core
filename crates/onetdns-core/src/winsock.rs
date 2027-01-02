@@ -12,8 +12,10 @@ pub(crate) const TCP_NODELAY: i32 = 1;
 pub(crate) const SOL_SOCKET: i32 = 0xffff;
 pub(crate) const SO_RANDOMIZE_PORT: i32 = 0x3005;
 pub(crate) const SO_RCVBUF: i32 = 0x1002;
+pub(crate) const SO_CONNECT_TIME: i32 = 0x700c;
 
 const SO_LINGER: i32 = 0x0080;
+const SIO_BASE_HANDLE: u32 = 0x4800_0022;
 const AF_INET: i32 = 2;
 const AF_INET6: i32 = 23;
 const INVALID_SOCKET: usize = usize::MAX;
@@ -174,16 +176,27 @@ pub(crate) fn listen(socket: usize, backlog: i32) -> io::Result<()> {
 
 /// For control codes that take a 4-byte input and return nothing.
 pub(crate) fn ioctl(socket: usize, code: u32, value: u32) -> io::Result<()> {
-    let mut returned: u32 = 0;
-    // SAFETY: a live socket, a 4-byte input and a length slot that outlive the call.
+    control(socket, code, &value.to_ne_bytes(), &mut [])
+}
+
+/// The socket below any layered provider, the only one that the driver knows.
+pub(crate) fn base(socket: usize) -> io::Result<usize> {
+    let mut base = [0; std::mem::size_of::<usize>()];
+    control(socket, SIO_BASE_HANDLE, &[], &mut base)?;
+    Ok(usize::from_ne_bytes(base))
+}
+
+fn control(socket: usize, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<()> {
+    let mut returned = 0;
+    // SAFETY: both slices and the length slot outlive the call, which is not overlapped.
     let rc = unsafe {
         WSAIoctl(
             socket,
             code,
-            (&value as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-            core::ptr::null_mut(),
-            0,
+            input.as_ptr().cast(),
+            input.len() as u32,
+            output.as_mut_ptr().cast(),
+            output.len() as u32,
             &mut returned,
             core::ptr::null_mut(),
             core::ptr::null_mut(),

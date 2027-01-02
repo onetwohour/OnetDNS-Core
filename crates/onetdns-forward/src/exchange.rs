@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::instant_after;
 use onetdns_core::places::{Place, Places, Room};
-use onetdns_core::poll::{self, handle, AsSocket, Handle, Interest, Poller, Watch};
+use onetdns_core::poll::{self, handle, Handle, Interest, Pollable, Poller, Watch};
 use onetdns_core::quota::EXCHANGES;
 use onetdns_core::upstream::IdleSockets;
 use onetdns_proto::Message;
@@ -128,7 +128,7 @@ impl Conn {
         }
     }
 
-    fn polled(&self) -> (&dyn AsSocket, Interest) {
+    fn polled(&self) -> (&dyn Pollable, Interest) {
         match self {
             Conn::Stream(stream) => stream.polled(),
             Conn::Doq { conn, .. } => (conn.socket(), Interest::Read),

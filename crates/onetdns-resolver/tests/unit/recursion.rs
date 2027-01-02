@@ -74,9 +74,10 @@ fn every_root_is_asked_at_once() {
 
 #[test]
 fn an_address_from_a_root_shows_what_is_intercepted() {
+    let silent = root(None, forged);
     let udp_only = root(Some(forged), referral);
     assert_eq!(
-        check(vec![udp_only], WAIT),
+        check(vec![silent, udp_only], WAIT),
         Some(Port53::UdpIntercepted(udp_only))
     );
     let both = root(Some(forged), forged);
@@ -116,11 +117,16 @@ fn roots_silent_over_udp_are_asked_over_tcp_in_turn() {
 fn a_stop_ends_the_check() {
     let check = RootCheck {
         roots: vec![root(None, referral)],
-        timeout: Duration::from_secs(60),
+        timeout: 2 * WAIT,
         shutdown: Arc::default(),
     };
     check.shutdown.raise();
+    let started = Instant::now();
     assert_eq!(check.run(), None);
+    assert!(
+        started.elapsed() < WAIT,
+        "멈추라는 신호가 대기를 끝내지 않았다"
+    );
 }
 
 #[test]

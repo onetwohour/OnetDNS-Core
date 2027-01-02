@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use onetdns_core::signal::Signal;
 use onetdns_core::IpNet;
@@ -14,6 +15,7 @@ impl Server {
         _writable: bool,
         _write_allow: Vec<IpNet>,
         _allow_overwrite: bool,
+        _stop: Arc<Signal>,
     ) -> std::io::Result<Self> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -21,7 +23,7 @@ impl Server {
         ))
     }
 
-    pub fn run(&self, _shutdown: &Signal) {
+    pub fn run(&self) {
         match *self {}
     }
 }

@@ -2,24 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::poll::{handle, Interest, Poller, Ready, Watch};
+use crate::poll::{handle, Interest, Poller, Watch};
+use crate::test_sockets::ready_within;
 use crate::test_time::WAIT;
 
 const TAG: u32 = 7;
 
-fn watched(mailbox: &Mailbox) -> (Poller, Watch) {
+fn watched(mailbox: &Mailbox<u64>) -> (Poller, Watch) {
     let poller = Poller::new().unwrap();
     let mut watch = Watch::default();
     watch
-        .follow(&poller, mailbox.socket(), Interest::Read, TAG)
+        .follow(&poller, mailbox.waker(), Interest::Read, TAG)
         .unwrap();
     (poller, watch)
-}
-
-fn events(poller: &Poller, timeout: Duration) -> Vec<Ready> {
-    let mut ready = Vec::new();
-    poller.wait(&mut ready, Some(timeout)).unwrap();
-    ready
 }
 
 #[test]
@@ -34,16 +29,16 @@ fn a_ticket_from_another_thread_wakes_the_poller() {
     .join()
     .unwrap();
 
-    let woken = events(&poller, WAIT);
+    let woken = ready_within(&poller, WAIT);
     assert_eq!(woken.len(), 1);
     assert_eq!(
         (woken[0].socket, woken[0].tag),
-        (handle(mailbox.socket()), TAG)
+        (handle(mailbox.waker()), TAG)
     );
     let mut tickets = Vec::new();
     mailbox.collect(&mut tickets);
     assert_eq!(tickets, [1, 2]);
-    let _ = watch.end(&poller, mailbox.socket());
+    let _ = watch.end(&poller, mailbox.waker());
 }
 
 #[test]
@@ -53,7 +48,7 @@ fn a_collected_mailbox_gives_up_what_a_burst_took() {
         mailbox.post(ticket);
     }
     mailbox.collect(&mut Vec::new());
-    assert!(mailbox.tickets.lock_recover().capacity() < 100);
+    assert!(mailbox.posted.lock_recover().capacity() < 100);
 }
 
 #[test]
@@ -63,13 +58,13 @@ fn a_collected_mailbox_sleeps_until_the_next_ticket() {
     let mut tickets = Vec::new();
     for ticket in 0..3 {
         mailbox.post(ticket);
-        assert_eq!(events(&poller, WAIT).len(), 1);
+        assert_eq!(ready_within(&poller, WAIT).len(), 1);
         mailbox.collect(&mut tickets);
         assert!(
-            events(&poller, Duration::ZERO).is_empty(),
+            ready_within(&poller, Duration::ZERO).is_empty(),
             "비운 우편함이 폴러를 계속 깨웁니다"
         );
     }
     assert_eq!(tickets, [0, 1, 2]);
-    let _ = watch.end(&poller, mailbox.socket());
+    let _ = watch.end(&poller, mailbox.waker());
 }

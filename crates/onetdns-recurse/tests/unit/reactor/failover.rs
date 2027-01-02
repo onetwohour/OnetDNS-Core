@@ -1,7 +1,7 @@
 use std::net::Ipv6Addr;
 use std::sync::Mutex;
 
-use onetdns_core::poll::{AsSocket, Interest, PollSet};
+use onetdns_core::poll::{any_ready, readable, Interest, Pollable};
 
 use super::*;
 use crate::exchange::UNKNOWN_SERVER_PATIENCE;
@@ -150,11 +150,10 @@ fn preferred_ip6_server_and_ip4_server() -> ([UdpSocket; 2], Recursor) {
 }
 
 fn next_query(servers: &[UdpSocket]) -> (usize, Message, SocketAddr) {
-    let mut poll = PollSet::default();
-    let sockets = servers.iter().map(|server| server as &dyn AsSocket);
-    poll.wait(sockets.map(|socket| (socket, Interest::Read)), AMPLE)
-        .unwrap();
-    let to = (0..servers.len()).find(|&at| poll.ready(at));
+    let sockets = servers.iter().map(|server| server as &dyn Pollable);
+    any_ready(sockets.map(|socket| (socket, Interest::Read)), AMPLE).unwrap();
+    let is_asked = |server| readable(server, Duration::ZERO).unwrap();
+    let to = servers.iter().position(|server| is_asked(server));
     let to = to.expect("질의가 오지 않았습니다");
     let mut buf = [0; 512];
     let (n, from) = servers[to].recv_from(&mut buf).unwrap();
@@ -917,10 +916,7 @@ fn a_referral_read_past_the_deadline_is_not_followed() {
     let poller = Poller::new().unwrap();
     let mut reactor = Reactor::new(&poller);
     start(&mut reactor, &recursor, "www.zone.test");
-    let mut ready = Vec::new();
-    poller
-        .wait(&mut ready, Some(Duration::from_secs(10)))
-        .unwrap();
+    let ready = ready_within(&poller, WAIT);
     assert!(!ready.is_empty(), "루트의 답이 오지 않았습니다");
     reactor.advance(&recursor, &ready, Instant::now() + AMPLE);
     assert!(matches!(

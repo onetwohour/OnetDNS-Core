@@ -854,32 +854,42 @@ fn a_server_that_never_shakes_hands_does_not_keep_its_connection() {
 
 #[test]
 fn a_dot_certificate_the_revocation_check_rejects_fails_the_query_and_tells_the_server() {
-    let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"dot");
-    let forwarder = encrypted_forwarder(
-        Upstream::dot(addr, "dns.test"),
-        &trust,
-        Duration::from_secs(5),
-    );
-    crate::trust::set_revocation_hook(Box::new(|_, _| Err("폐기됨".to_string())));
-    let mut reactor = TestReactor::new();
-    reactor.submit(&forwarder, &query("revoked.test"), 1);
-    let done = reactor.finish(1);
-    crate::trust::clear_revocation_hook();
-    assert!(
-        matches!(done.as_slice(), [Completion::Fail(1, _)]),
-        "폐기 확인이 거부한 서버의 답을 받아들였습니다"
-    );
-    let read = reads
-        .recv_timeout(WAIT)
-        .expect("서버가 핸드셰이크를 마치지 못했습니다");
-    assert_eq!(
-        read,
-        Err(onetdns_tls::TlsError::PeerAlert {
-            level: 2,
-            description: 46
-        }),
-        "certificate_unknown 치명 경고가 아닙니다"
-    );
+    type Check = fn(&[onetdns_tls::X509], &str) -> Result<(), String>;
+    let checks: [Check; 2] = [
+        |_, _| Err("폐기됨".to_string()),
+        |_, _| panic!("끝나지 못한 폐기 확인"),
+    ];
+    for check in checks {
+        let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"dot");
+        let forwarder = encrypted_forwarder(
+            Upstream::dot(addr, "dns.test"),
+            &trust,
+            Duration::from_secs(5),
+        );
+        crate::trust::set_revocation_hook(Box::new(check));
+        let mut reactor = TestReactor::new();
+        reactor.submit(&forwarder, &query("revoked.test"), 1);
+        let done = reactor.finish(1);
+        crate::trust::clear_revocation_hook();
+        assert!(
+            matches!(
+                done.as_slice(),
+                [Completion::Fail(1, ForwardError::Certificate(_))]
+            ),
+            "폐기 확인이 통과시키지 않은 서버를 거부하지 않았습니다"
+        );
+        let read = reads
+            .recv_timeout(WAIT)
+            .expect("서버가 핸드셰이크를 마치지 못했습니다");
+        assert_eq!(
+            read,
+            Err(onetdns_tls::TlsError::PeerAlert {
+                level: 2,
+                description: 46
+            }),
+            "certificate_unknown 치명 경고가 아닙니다"
+        );
+    }
 }
 
 #[test]

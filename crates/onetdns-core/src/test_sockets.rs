@@ -7,11 +7,11 @@ use std::sync::LazyLock;
 
 #[cfg(unix)]
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_proto::{Message, RData, Record};
 
-use crate::poll::{any_ready, AsSocket, Interest, Waker};
+use crate::poll::{readable, Poller, Ready, Waker};
 use crate::upstream;
 
 /// Outlasts a password check in a debug build on a busy machine.
@@ -22,16 +22,27 @@ pub fn deadline_connect(addr: impl ToSocketAddrs) -> TcpStream {
 }
 
 pub fn deadline_accept(listener: &TcpListener) -> TcpStream {
-    let waiting = crate::poll::readable(listener, DEADLINE).expect("waiting for the test peer");
+    let waiting = readable(listener, DEADLINE).expect("waiting for the test peer");
     assert!(waiting, "the test peer did not connect");
     arm(listener.accept().expect("accepting the test peer").0)
 }
 
 pub fn woken(waker: &Waker, within: Duration) -> bool {
-    let watched = [(waker.socket() as &dyn AsSocket, Interest::Read)];
-    let woken = any_ready(watched, within).expect("waiting on the waker");
+    let woken = readable(waker, within).expect("waiting on the waker");
     waker.clear();
     woken
+}
+
+pub fn ready_within(poller: &Poller, within: Duration) -> Vec<Ready> {
+    let (mut ready, until) = (Vec::new(), Instant::now() + within);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let waited = poller.wait(&mut ready, Some(left));
+        waited.expect("waiting on the poller");
+        if !ready.is_empty() || left.is_zero() {
+            return ready;
+        }
+    }
 }
 
 pub fn answer_once(response: &'static [u8]) -> SocketAddr {
@@ -119,6 +130,24 @@ pub fn refusing_port() -> RefusingPort {
     RefusingPort {
         addr: end.local_addr().unwrap(),
         _connection: [end, listener.accept().unwrap().0],
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn silent_port() -> (SocketAddr, impl Sized) {
+    #[cfg(windows)]
+    {
+        let port = refusing_port();
+        (port.addr, port)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // SAFETY: a live socket and no pointers.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let addr = listener.local_addr().unwrap();
+        (addr, (TcpStream::connect(addr).unwrap(), listener))
     }
 }
 

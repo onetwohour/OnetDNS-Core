@@ -191,7 +191,7 @@ impl Prober {
     fn new(waker: Arc<Waker>) -> io::Result<Self> {
         let poller = Poller::new()?;
         let mut woken = Watch::default();
-        woken.follow(&poller, waker.socket(), Interest::Read, WAITER)?;
+        woken.follow(&poller, &*waker, Interest::Read, WAITER)?;
         Ok(Self {
             waker,
             _woken: woken,

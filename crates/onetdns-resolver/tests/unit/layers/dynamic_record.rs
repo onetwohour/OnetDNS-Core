@@ -129,11 +129,21 @@ fn probing(target: SocketAddr) -> Over<DynamicRecordLayer> {
     layer(Mock::new(7, 0), &[record]).unwrap()
 }
 
+fn round(layer: &DynamicRecordLayer) -> Round {
+    Round {
+        probes: Arc::clone(probes(layer)),
+        at: uptime_ns(),
+    }
+}
+
+fn last(layer: &DynamicRecordLayer) -> u64 {
+    probes(layer).addresses[0].last.load(Ordering::Relaxed)
+}
+
 fn first_result(layer: &Over<DynamicRecordLayer>) -> u64 {
     answered(layer);
-    let last = || probes(layer).addresses[0].last.load(Ordering::Relaxed);
-    onetdns_core::test_time::wait_until("탐침 결과가 오지 않았다", || last() != 0);
-    last()
+    onetdns_core::test_time::wait_until("탐침 결과가 오지 않았다", || last(layer) != 0);
+    last(layer)
 }
 
 #[test]
@@ -183,29 +193,70 @@ fn skips_without_a_socket() {
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let layer = probing(listener.local_addr().unwrap());
-    let round = || Round {
-        probes: Arc::clone(probes(&layer)),
-        at: uptime_ns(),
-    };
+    let mut prober = Prober::new().unwrap();
     onetdns_core::test_sockets::lower_descriptor_limit();
     let held: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
     let refused = std::fs::File::open("/dev/null").unwrap_err();
     assert_eq!(refused.raw_os_error(), Some(libc::EMFILE), "{refused}");
-    let mut connecting = Vec::new();
-    start(round(), &mut connecting);
-    assert!(connecting.is_empty());
+    prober.start(round(&layer), Instant::now());
+    assert!(prober.connecting.is_empty());
     assert_eq!(
-        probes(&layer).addresses[0].last.load(Ordering::Relaxed),
+        last(&layer),
         0,
         "소켓이 모자라 탐침하지 못한 주소를 죽었다고 봤다"
     );
     drop(held);
-    start(round(), &mut connecting);
+    prober.start(round(&layer), Instant::now());
     assert_eq!(
-        connecting.len(),
+        prober.connecting.len(),
         1,
         "서술자가 돌아온 뒤에도 탐침을 시작하지 않았다"
     );
+}
+
+#[test]
+fn every_round_goes_to_one_thread() {
+    let [first, second] = [(); 2].map(|()| Prober::running().unwrap());
+    assert!(Arc::ptr_eq(&first, &second));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_round_starts_while_another_still_connects() {
+    let (silent, _held) = onetdns_core::test_sockets::silent_port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (slow, quick) = (probing(silent), probing(listener.local_addr().unwrap()));
+    let mut prober = Prober::new().unwrap();
+    let now = Instant::now();
+    prober.start(round(&slow), now);
+    prober.rounds.post(round(&quick));
+    let deadline = now + onetdns_core::test_time::WAIT;
+    while last(&quick) == 0 {
+        let left = onetdns_core::tcp::time_left(deadline).expect("새 탐침을 시작하지 않았다");
+        let ready = onetdns_core::test_sockets::ready_within(&prober.poller, left);
+        prober.turn(&ready, now);
+    }
+    assert_ne!(last(&quick) & UP, 0);
+    assert_eq!(last(&slow), 0, "먼저 시작한 연결이 끝나기를 기다렸다");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn an_address_that_does_not_answer_is_down_once_its_own_time_is_up() {
+    let (silent, _held) = onetdns_core::test_sockets::silent_port();
+    let (gone, layer) = (probing(silent), probing(silent));
+    let mut prober = Prober::new().unwrap();
+    let first = Instant::now();
+    prober.start(round(&gone), first);
+    assert!(prober.connecting.remove(0).is_some());
+    let second = first + Duration::from_secs(1);
+    prober.start(round(&layer), second);
+    for (started, is_over) in [(first, false), (second, true)] {
+        prober.turn(&[], started + PROBE_TIMEOUT);
+        assert_eq!(last(&layer) != 0, is_over);
+        assert_eq!(prober.connecting.is_empty(), is_over);
+    }
+    assert_eq!(last(&layer) & UP, 0);
 }
 
 #[test]

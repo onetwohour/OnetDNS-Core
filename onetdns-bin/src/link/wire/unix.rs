@@ -3,7 +3,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-use onetdns_core::poll::AsSocket;
+use onetdns_core::poll::Pollable;
 use onetdns_core::signal::{wait_readable, Signal};
 
 use super::SocketType;
@@ -22,11 +22,11 @@ const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 const SEND_FLAGS: libc::c_int = 0;
 
 pub(crate) fn wait(signals: &[&Signal], streams: &[&Stream], time: Duration) {
-    let sockets: Vec<_> = streams
+    let sources: Vec<_> = streams
         .iter()
-        .map(|stream| *stream as &dyn AsSocket)
+        .map(|stream| *stream as &dyn Pollable)
         .collect();
-    wait_readable(signals, &sockets, time);
+    wait_readable(signals, &sources, time);
 }
 
 pub(super) fn write_frame(stream: &Stream, bytes: &[u8], passed: &[Passed]) -> io::Result<()> {

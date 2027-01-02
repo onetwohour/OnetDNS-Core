@@ -1,42 +1,42 @@
 use std::io;
 use std::sync::Mutex;
 
-use super::{AsSocket, Waker};
+use super::Waker;
 use crate::memory::shrink;
 use crate::MutexExt;
 
-pub struct Mailbox {
+pub struct Mailbox<T> {
     waker: Waker,
-    tickets: Mutex<Vec<u64>>,
+    posted: Mutex<Vec<T>>,
 }
 
-impl Mailbox {
+impl<T> Mailbox<T> {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             waker: Waker::new()?,
-            tickets: Mutex::default(),
+            posted: Mutex::default(),
         })
     }
 
-    pub fn socket(&self) -> &impl AsSocket {
-        self.waker.socket()
+    pub fn waker(&self) -> &Waker {
+        &self.waker
     }
 
-    pub fn post(&self, ticket: u64) {
-        let mut tickets = self.tickets.lock_recover();
-        tickets.push(ticket);
-        let first = tickets.len() == 1;
-        drop(tickets);
+    pub fn post(&self, item: T) {
+        let mut posted = self.posted.lock_recover();
+        posted.push(item);
+        let first = posted.len() == 1;
+        drop(posted);
         if first {
             self.waker.wake();
         }
     }
 
-    pub fn collect(&self, into: &mut Vec<u64>) {
+    pub fn collect(&self, into: &mut Vec<T>) {
         self.waker.clear();
-        let mut tickets = self.tickets.lock_recover();
-        into.append(&mut tickets);
-        shrink(&mut tickets);
+        let mut posted = self.posted.lock_recover();
+        into.append(&mut posted);
+        shrink(&mut posted);
     }
 }
 

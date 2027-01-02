@@ -1,8 +1,8 @@
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::{handle, AsSocket, Interest, Ready, EVENTS};
+use super::{handle, poll_millis, Interest, Pollable, Ready, EVENTS, MAX_WATCHED};
 use crate::posix::check;
 
 /// On Linux a socket stays watched while a duplicate of it is open.
@@ -14,11 +14,11 @@ impl Poller {
     /// `QuotaExceeded` when the host has no room to watch another socket.
     pub fn add(
         &self,
-        socket: &(impl AsSocket + ?Sized),
+        source: &(impl Pollable + ?Sized),
         interest: Interest,
         tag: u32,
     ) -> io::Result<()> {
-        self.enter(handle(socket), interest, tag)
+        self.enter(handle(source), interest, tag)
             .map_err(|error| match error.kind() {
                 ErrorKind::StorageFull | ErrorKind::OutOfMemory => {
                     io::Error::new(ErrorKind::QuotaExceeded, error)
@@ -73,7 +73,7 @@ impl Poller {
     pub fn wait(&self, ready: &mut Vec<Ready>, timeout: Option<Duration>) -> io::Result<()> {
         ready.clear();
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
-        let millis = timeout.map_or(-1, super::poll_millis);
+        let millis = timeout.map_or(-1, poll_millis);
         // SAFETY: the call writes at most `EVENTS` entries to `events`, which outlives it.
         let count = taken(unsafe {
             libc::epoll_wait(
@@ -185,6 +185,41 @@ fn taken(count: libc::c_int) -> io::Result<usize> {
     })
 }
 
+pub fn any_ready<'a>(
+    sources: impl IntoIterator<Item = (&'a dyn Pollable, Interest)>,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let mut entries = [libc::pollfd {
+        fd: 0,
+        events: 0,
+        revents: 0,
+    }; MAX_WATCHED];
+    let mut count = 0;
+    for (source, interest) in sources {
+        let entry = entries.get_mut(count).ok_or(ErrorKind::InvalidInput)?;
+        entry.fd = handle(source);
+        entry.events = match interest {
+            Interest::Read => libc::POLLIN,
+            Interest::Write => libc::POLLOUT,
+        };
+        count += 1;
+    }
+    let started = Instant::now();
+    let mut millis = poll_millis(timeout);
+    loop {
+        // SAFETY: the first `count` entries are borrowed for the whole call.
+        let ready = unsafe { libc::poll(entries.as_mut_ptr(), count as libc::nfds_t, millis) };
+        if ready >= 0 {
+            return Ok(ready > 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+        millis = poll_millis(timeout.saturating_sub(started.elapsed()));
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Watch(Option<(RawFd, Interest, u32)>);
 
@@ -193,24 +228,24 @@ impl Watch {
     pub fn follow(
         &mut self,
         poller: &Poller,
-        socket: &(impl AsSocket + ?Sized),
+        source: &(impl Pollable + ?Sized),
         interest: Interest,
         tag: u32,
     ) -> io::Result<()> {
-        let fd = handle(socket);
+        let fd = handle(source);
         match self.0 {
             Some(watched) if watched == (fd, interest, tag) => return Ok(()),
             Some((watched, from, _)) if watched == fd => poller.change(fd, from, interest, tag)?,
-            _ => poller.add(socket, interest, tag)?,
+            _ => poller.add(source, interest, tag)?,
         }
         self.0 = Some((fd, interest, tag));
         Ok(())
     }
 
     /// The caller passes the socket to show that it is still open.
-    pub fn end(&mut self, poller: &Poller, socket: &(impl AsSocket + ?Sized)) -> io::Result<()> {
+    pub fn end(&mut self, poller: &Poller, source: &(impl Pollable + ?Sized)) -> io::Result<()> {
         match self.0.take() {
-            Some((_, interest, _)) => poller.remove(handle(socket), interest),
+            Some((_, interest, _)) => poller.remove(handle(source), interest),
             None => Ok(()),
         }
     }

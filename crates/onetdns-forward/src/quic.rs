@@ -245,7 +245,7 @@ impl QuicConn {
     }
 
     /// The socket stays unread meanwhile: the next packet out would carry the queries.
-    pub(crate) fn checking(&self) -> Option<&poll::Pipe> {
+    pub(crate) fn checking(&self) -> Option<&poll::Waker> {
         self.clearance.checking()
     }
 

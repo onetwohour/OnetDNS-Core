@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{
-    AsRawHandle, AsRawSocket, BorrowedHandle, FromRawHandle, FromRawSocket, OwnedHandle,
+    AsHandle, AsRawHandle, AsRawSocket, BorrowedHandle, FromRawHandle, FromRawSocket, OwnedHandle,
     OwnedSocket, RawHandle, RawSocket,
 };
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use onetdns_core::listen::ACCEPT_RETRY;
-use onetdns_core::poll::{self, AsSocket};
-use onetdns_core::signal::{any_raised, Signal};
+use onetdns_core::poll::Waker;
+use onetdns_core::signal::Signal;
 
 use super::SocketType;
 use crate::link::LinkError;
@@ -54,7 +54,6 @@ mod win32 {
     pub const SO_TYPE: i32 = 0x1008;
     pub const SOCK_STREAM: i32 = 1;
     pub const SOCK_DGRAM: i32 = 2;
-    pub const FD_READ: i32 = 0x01;
     pub const WAIT_FAILED: u32 = u32::MAX;
 
     #[repr(C)]
@@ -86,12 +85,6 @@ mod win32 {
             disposition: u32,
             flags: u32,
             template: *mut c_void,
-        ) -> *mut c_void;
-        pub fn CreateEventW(
-            security: *mut c_void,
-            manual_reset: i32,
-            initial_state: i32,
-            name: *const u16,
         ) -> *mut c_void;
         pub fn ReadFile(
             file: *mut c_void,
@@ -154,11 +147,6 @@ mod win32 {
             name: i32,
             value: *mut i8,
             length: *mut i32,
-        ) -> i32;
-        pub fn WSAEventSelect(
-            socket: std::os::windows::io::RawSocket,
-            event: *mut c_void,
-            network_events: i32,
         ) -> i32;
         pub fn WSAGetLastError() -> i32;
     }
@@ -279,7 +267,7 @@ impl Pipe {
         timeout: u64,
         start: impl FnOnce(*mut win32::OVERLAPPED) -> i32,
     ) -> io::Result<usize> {
-        let event = event()?;
+        let event = Waker::new()?;
         let mut overlapped = overlapped(&event);
         if start(&raw mut overlapped) == 0 {
             let error = io::Error::last_os_error();
@@ -323,36 +311,26 @@ impl Pipe {
     }
 }
 
-fn event() -> io::Result<OwnedHandle> {
-    // SAFETY: Creates an unnamed manual-reset event; the result is checked before use.
-    let event = unsafe { win32::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-    if event.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: A new handle that nothing else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(event.cast()) })
-}
-
-fn overlapped(event: &OwnedHandle) -> win32::OVERLAPPED {
+fn overlapped(event: &Waker) -> win32::OVERLAPPED {
     win32::OVERLAPPED {
         Internal: 0,
         InternalHigh: 0,
         Offset: 0,
         OffsetHigh: 0,
-        hEvent: event.as_raw_handle().cast(),
+        hEvent: event.as_handle().as_raw_handle().cast(),
     }
 }
 
 /// A pending read of no bytes, which ends once the pipe has some or its other end closes.
 struct Arrival<'p> {
     pipe: &'p Pipe,
-    event: OwnedHandle,
+    event: Waker,
     overlapped: Box<win32::OVERLAPPED>,
 }
 
 impl<'p> Arrival<'p> {
     fn watch(pipe: &'p Pipe) -> io::Result<Option<Self>> {
-        let event = event()?;
+        let event = Waker::new()?;
         let mut overlapped = Box::new(overlapped(&event));
         // SAFETY: Writes no bytes, and the drop keeps `overlapped` until a pending read has ended.
         let ended = unsafe {
@@ -390,35 +368,10 @@ impl Drop for Arrival<'_> {
     }
 }
 
-struct Selected(RawSocket);
-
-impl Selected {
-    fn new(socket: &dyn AsSocket, event: &OwnedHandle) -> io::Result<Self> {
-        let socket = poll::handle(socket);
-        // SAFETY: The caller keeps both open until this is dropped.
-        match unsafe { win32::WSAEventSelect(socket, event.as_raw_handle().cast(), win32::FD_READ) }
-        {
-            0 => Ok(Self(socket)),
-            // SAFETY: Reads this thread's last Winsock error.
-            _ => Err(io::Error::from_raw_os_error(unsafe {
-                win32::WSAGetLastError()
-            })),
-        }
-    }
-}
-
-impl Drop for Selected {
-    fn drop(&mut self) {
-        // SAFETY: Ends the association made above.
-        unsafe { win32::WSAEventSelect(self.0, std::ptr::null_mut(), 0) };
-    }
-}
-
 pub(crate) fn wait(signals: &[&Signal], streams: &[&Stream], time: Duration) {
     wait_for(signals, streams, &[], time);
 }
 
-/// Windows ties a signal to one such wait at a time.
 pub(crate) fn wait_for(
     signals: &[&Signal],
     streams: &[&Stream],
@@ -436,24 +389,17 @@ fn wait_once(
     handles: &[BorrowedHandle<'_>],
     time: Duration,
 ) -> io::Result<()> {
-    let raised = event()?;
-    let selected = signals
-        .iter()
-        .map(|signal| Selected::new(signal.socket()?, &raised));
-    let _selected = selected.collect::<io::Result<Vec<_>>>()?;
+    let raised = signals.iter().map(|signal| signal.waker());
+    let raised = raised.collect::<io::Result<Vec<_>>>()?;
     let arrivals = streams.iter().map(|pipe| Arrival::watch(pipe));
     let Some(arrivals) = arrivals.collect::<io::Result<Option<Vec<_>>>>()? else {
         return Ok(());
     };
-    if any_raised(signals) {
-        return Ok(());
-    }
-    let events = arrivals.iter().map(|arrival| arrival.event.as_raw_handle());
-    let handles = handles.iter().map(AsRawHandle::as_raw_handle);
-    let every: Vec<*mut c_void> = std::iter::once(raised.as_raw_handle())
-        .chain(events)
-        .chain(handles)
-        .map(RawHandle::cast)
+    let arrived = arrivals.iter().map(|arrival| &arrival.event);
+    let events = raised.into_iter().chain(arrived).map(Waker::as_handle);
+    let every: Vec<*mut c_void> = events
+        .chain(handles.iter().copied())
+        .map(|handle| handle.as_raw_handle().cast())
         .collect();
     let time = u32::try_from(time.as_nanos().div_ceil(1_000_000)).unwrap_or(win32::INFINITE);
     // SAFETY: The count is that of `every`, whose handles stay open for the whole call.

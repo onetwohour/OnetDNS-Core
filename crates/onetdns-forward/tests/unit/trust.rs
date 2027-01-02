@@ -1,7 +1,9 @@
 use super::*;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use onetdns_core::poll::readable;
+use onetdns_core::test_time::WAIT;
 
 use crate::testing::tls::ticket;
 
@@ -9,6 +11,30 @@ thread_local! {
     /// One a thread, so that one a test installs does not reach the tests beside it.
     pub(super) static POLICY: onetdns_core::SnapshotCell<Policy> =
         onetdns_core::SnapshotCell::from_pointee(UNSET);
+}
+
+#[test]
+fn a_server_passes_only_once_its_check_ends() {
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let hook: RevocationHook = Arc::new(move |_, _| {
+        let _ = held.lock_recover().recv();
+        Ok(())
+    });
+    let mut clearance = Clearance::Owed(RevocationCheck(Some(hook)), "dns.test".into());
+    for _ in 0..3 {
+        let settled = clearance.settle(false, &[]);
+        assert_eq!(settled, Ok(false), "확인이 끝나기 전에 통과시켰습니다");
+    }
+    let Clearance::Checking(check) = &clearance else {
+        panic!("확인을 시작하지 않았습니다");
+    };
+    let check = check.clone();
+    drop(release);
+    assert!(readable(&check.ended, WAIT).unwrap());
+    assert_eq!(clearance.settle(false, &[]), Ok(true));
+    let still = readable(&check.ended, Duration::ZERO).unwrap();
+    assert!(!still, "끝난 확인이 계속 깨웁니다");
 }
 
 #[test]

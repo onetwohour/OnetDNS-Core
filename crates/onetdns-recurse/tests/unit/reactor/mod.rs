@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::quota::EXCHANGE_HEAP;
-use onetdns_core::test_time::wait_until;
+use onetdns_core::test_sockets::ready_within;
+use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_proto::alias::{answers_question, MAX_ALIASES};
 use onetdns_proto::{RData, ResponseCode};
@@ -125,9 +126,8 @@ fn pass_to(reactor: &mut Reactor, r: &Recursor, at: Instant) {
 }
 
 fn answers_at(reactor: &mut Reactor, r: &Recursor, now: Instant, within: Duration) -> bool {
-    let mut ready = Vec::new();
     while reactor.done.is_empty() {
-        reactor.udp.poller.wait(&mut ready, Some(within)).unwrap();
+        let ready = ready_within(reactor.udp.poller, within);
         if ready.is_empty() {
             return false;
         }
@@ -710,11 +710,8 @@ fn a_key_fetch_serves_the_queries_that_still_have_time() {
     submit(&mut reactor, 0, started);
     let later = started + TIMEOUT / 2;
     submit(&mut reactor, 1, later);
-    let mut ready = Vec::new();
     while waiting_for_keys(&reactor) < hosts.len() {
-        poller
-            .wait(&mut ready, Some(Duration::from_secs(10)))
-            .unwrap();
+        let ready = ready_within(&poller, WAIT);
         assert!(!ready.is_empty(), "서버의 답이 오지 않았습니다");
         reactor.advance(&recursor, &ready, later);
     }
@@ -735,9 +732,7 @@ fn a_key_fetch_serves_the_queries_that_still_have_time() {
     let (req, from) = keys_asked.recv_timeout(AMPLE).unwrap();
     let keys = zones.test_answer(&req).try_encode().unwrap();
     server.send_to(&keys, from).unwrap();
-    poller
-        .wait(&mut ready, Some(Duration::from_secs(10)))
-        .unwrap();
+    let ready = ready_within(&poller, WAIT);
     reactor.advance(&recursor, &ready, started + TIMEOUT);
     let [Completion {
         leader: 1,

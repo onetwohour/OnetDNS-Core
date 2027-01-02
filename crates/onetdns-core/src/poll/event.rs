@@ -1,8 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::FromRawFd;
-
-use super::AsSocket;
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd};
 
 pub struct Waker(File);
 
@@ -15,10 +13,6 @@ impl Waker {
         Ok(Self(unsafe { File::from_raw_fd(fd) }))
     }
 
-    pub fn socket(&self) -> &impl AsSocket {
-        &self.0
-    }
-
     /// Only writes, so a signal handler may call it.
     pub fn wake(&self) {
         let _ = (&self.0).write(&1u64.to_ne_bytes());
@@ -26,5 +20,11 @@ impl Waker {
 
     pub fn clear(&self) {
         let _ = (&self.0).read(&mut [0; 8]);
+    }
+}
+
+impl AsFd for Waker {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
     }
 }

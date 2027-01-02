@@ -15,7 +15,7 @@ pub(super) const KEYS: u32 = LINK | (LINK - 1);
 
 pub(super) struct Keys<'a> {
     poller: &'a Poller,
-    landed: Option<(Arc<Mailbox>, Watch)>,
+    landed: Option<(Arc<Mailbox<u64>>, Watch)>,
     renewals: Vec<Renewal>,
 }
 
@@ -50,13 +50,13 @@ impl<'a> Keys<'a> {
         Ok((wait, comes))
     }
 
-    fn mailbox(&mut self) -> std::io::Result<Arc<Mailbox>> {
+    fn mailbox(&mut self) -> std::io::Result<Arc<Mailbox<u64>>> {
         if let Some((mailbox, _)) = &self.landed {
             return Ok(mailbox.clone());
         }
         let mailbox = Arc::new(Mailbox::new()?);
         let mut watch = Watch::default();
-        watch.follow(self.poller, mailbox.socket(), Interest::Read, KEYS)?;
+        watch.follow(self.poller, mailbox.waker(), Interest::Read, KEYS)?;
         self.landed = Some((mailbox.clone(), watch));
         Ok(mailbox)
     }

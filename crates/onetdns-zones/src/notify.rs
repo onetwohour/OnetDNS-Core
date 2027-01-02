@@ -2,7 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Interest, PollSet, Waker};
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::poll::{any_ready, Interest, Pollable, Waker};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::INITIAL_TIMEOUT;
 use onetdns_core::MutexExt;
@@ -563,7 +564,6 @@ fn spawn_notify_worker(
         .spawn(move || {
             let mut outbox = Outbox::default();
             let mut sockets = NotifySockets::default();
-            let mut waiting = PollSet::default();
             let mut wait_failures = 0u64;
             while !shutdown.is_raised() {
                 let jobs = {
@@ -576,24 +576,21 @@ fn spawn_notify_worker(
                 let timeout = outbox.next_due().map_or(Duration::MAX, |due| {
                     due.saturating_duration_since(Instant::now())
                 });
-                let Ok(stop) = shutdown.socket() else {
+                let Ok(stop) = shutdown.waker() else {
                     continue;
                 };
-                let open = sockets.open().map(|socket| socket as &dyn AsSocket);
-                let watched = [waker.socket() as &dyn AsSocket, stop]
-                    .into_iter()
-                    .chain(open)
-                    .map(|socket| (socket, Interest::Read));
-                match waiting.wait(watched, timeout) {
-                    Ok(()) if waiting.ready(0) => waker.clear(),
-                    Ok(()) => {}
-                    Err(error) => {
-                        wait_failures += 1;
-                        if wait_failures.is_power_of_two() {
-                            onetdns_core::warn!(event = "authority.notify_wait_failed", %error, failures = wait_failures, "Could not wait on the DNS NOTIFY sockets; checking them on a timer instead");
-                        }
+                let wakers = [&*waker, stop].map(|waker| waker as &dyn Pollable);
+                let open = sockets.open().map(|socket| socket as &dyn Pollable);
+                let watched = wakers.into_iter().chain(open);
+                let waited = any_ready(watched.map(|source| (source, Interest::Read)), timeout);
+                if let Err(error) = waited {
+                    wait_failures += 1;
+                    if wait_failures.is_power_of_two() {
+                        onetdns_core::warn!(event = "authority.notify_wait_failed", %error, failures = wait_failures, "Could not wait on the DNS NOTIFY sockets; checking them on a timer instead");
                     }
+                    std::thread::sleep(timeout.min(ACCEPT_RETRY));
                 }
+                waker.clear();
             }
         })?;
     Ok((sender, thread))

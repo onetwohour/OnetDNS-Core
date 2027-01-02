@@ -64,7 +64,7 @@ mod system {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::Duration;
 
-    use onetdns_core::poll::{self, AsSocket, Interest};
+    use onetdns_core::poll::{self, Interest, Pollable};
     use onetdns_core::signal::Signal;
 
     use super::{netlink, Neighbors, Table};
@@ -109,8 +109,8 @@ mod system {
                 if stop.is_raised() {
                     return Ok(true);
                 }
-                let watched: [&dyn AsSocket; 2] = [stop.socket()?, &self.0];
-                let watched = watched.map(|socket| (socket, Interest::Read));
+                let watched: [&dyn Pollable; 2] = [stop.waker()?, &self.0];
+                let watched = watched.map(|source| (source, Interest::Read));
                 poll::any_ready(watched, Duration::MAX)?;
             }
         }

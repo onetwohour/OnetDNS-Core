@@ -111,7 +111,7 @@ impl Renewal {
 
 pub struct LaneNet<'p> {
     state: RefCell<State<'p>>,
-    mail: OnceCell<(Arc<Mailbox>, Watch)>,
+    mail: OnceCell<(Arc<Mailbox<u64>>, Watch)>,
     blocking: &'p Arc<Pool<Closures>>,
     renewals: RefCell<Vec<Renewal>>,
     pub out: RefCell<Writer>,
@@ -595,12 +595,12 @@ impl<'p> LaneNet<'p> {
         }
     }
 
-    fn mailbox(&self) -> Option<&Arc<Mailbox>> {
+    fn mailbox(&self) -> Option<&Arc<Mailbox<u64>>> {
         if self.mail.get().is_none() {
             let mailbox = Mailbox::new().ok()?;
             let mut watch = Watch::default();
             watch
-                .follow(self.poller(), mailbox.socket(), Interest::Read, MAIL)
+                .follow(self.poller(), mailbox.waker(), Interest::Read, MAIL)
                 .ok()?;
             let _ = self.mail.set((Arc::new(mailbox), watch));
         }
@@ -682,7 +682,7 @@ impl<'p> LaneNet<'p> {
 /// Dropped unsent, it ends the wait without an answer.
 pub struct Reply<T> {
     answer: Arc<Mutex<Option<T>>>,
-    mailbox: Arc<Mailbox>,
+    mailbox: Arc<Mailbox<u64>>,
     ticket: u64,
 }
 

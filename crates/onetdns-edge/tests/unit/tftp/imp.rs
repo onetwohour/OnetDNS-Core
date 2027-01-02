@@ -1,8 +1,13 @@
 use super::*;
+use onetdns_core::poll::readable;
 use onetdns_core::tcp::{INITIAL_TIMEOUT, SUSPECT_AFTER};
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::test_time::WAIT;
+use onetdns_core::test_time::{wait_until, WAIT};
+use onetdns_core::MutexExt;
 use std::io::{Read, Write};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+use std::time::Duration;
 
 #[test]
 fn parse_rrq_and_wrq() {
@@ -54,11 +59,11 @@ struct Running {
 }
 
 impl Running {
-    fn reads(&self) -> &Disk {
+    fn reads(&self) -> &Disk<Done> {
         &self.server.reads
     }
 
-    fn uploads(&self) -> &Disk {
+    fn uploads(&self) -> &Disk<Done> {
         self.server.uploads.as_ref().unwrap()
     }
 }
@@ -66,25 +71,33 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.raise();
-        if let Some(thread) = self.thread.take() {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if !std::thread::panicking() {
+            wait_until(
+                "멈추라는 신호에 서버가 끝나지 않았다",
+                || thread.is_finished(),
+            );
             thread.join().unwrap();
         }
     }
 }
 
 fn writable(server: &mut Server) {
-    server.uploads = Some(Disk::start("tftp-upload", server.waker.clone()).unwrap());
+    server.uploads = Some(Disk::start("tftp-upload", server.reports.clone()).unwrap());
 }
 
 fn serve(root: &Path, configure: impl FnOnce(&mut Server)) -> Running {
     let listen = "127.0.0.1:0".parse().unwrap();
-    let mut server = Server::open(root, listen, Vec::new(), false, Vec::new(), false).unwrap();
+    let (none, stop) = (Vec::new, Arc::<Signal>::default());
+    let opened = Server::open(root, listen, none(), false, none(), false, stop.clone());
+    let mut server = opened.unwrap();
     configure(&mut server);
     let server = Arc::new(server);
     let addr = server.sock.local_addr().unwrap();
-    let stop = Arc::new(Signal::default());
-    let (serving, running) = (server.clone(), stop.clone());
-    let thread = std::thread::spawn(move || serving.run(&running));
+    let serving = server.clone();
+    let thread = std::thread::spawn(move || serving.run());
     Running {
         addr,
         server,
@@ -300,6 +313,46 @@ fn transfers_share_the_server_thread_while_they_fit() {
         let (op, number, data, _) = receive_past(client, 1).unwrap();
         assert_eq!((op, number, data.len()), (OP_DATA, 2, 100));
     }
+}
+
+#[test]
+fn a_request_gets_the_slot_a_transfer_leaves_at_that_moment() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static GATE: Mutex<()> = Mutex::new(());
+    let root = ScratchDir::new();
+    std::fs::write(root.join("boot.bin"), [9u8; 100]).unwrap();
+    let running = serve(&root, |server| {
+        server.reads.left = || {
+            if ASKED.fetch_add(1, Ordering::Relaxed) == 1 {
+                drop(GATE.lock_recover());
+            }
+            1
+        };
+    });
+    let ask = |client: &UdpSocket, name| {
+        let asked = client.send_to(&request(OP_RRQ, name), running.addr);
+        asked.unwrap();
+    };
+    let [leaving, early, late] = [(); 3].map(|()| peer());
+    let gate = GATE.lock_recover();
+    let release = running.reads().hold();
+    ask(&leaving, "gone.bin");
+    ask(&early, "boot.bin");
+    wait_until("둘째 요청을 보지 않았다", || {
+        ASKED.load(Ordering::Relaxed) == 2
+    });
+    drop(release);
+    assert!(readable(running.server.reports.waker(), WAIT).unwrap());
+    ask(&late, "boot.bin");
+    assert!(readable(&running.server.sock, WAIT).unwrap());
+    drop(gate);
+    assert_eq!(header(&early), Some((OP_ERROR, 0)));
+    assert_eq!(header(&leaving), Some((OP_ERROR, 1)));
+    assert_eq!(
+        header(&late),
+        Some((OP_DATA, 1)),
+        "방금 끝난 전송의 자리를 주지 않았다"
+    );
 }
 
 #[test]

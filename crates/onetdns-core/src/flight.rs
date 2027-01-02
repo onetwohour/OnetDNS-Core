@@ -51,7 +51,7 @@ struct Flight<K, V> {
 
 struct State<V> {
     result: Option<V>,
-    notify: Vec<(Arc<Mailbox>, u64)>,
+    notify: Vec<(Arc<Mailbox<u64>>, u64)>,
 }
 
 impl<K, V> Flight<K, V> {
@@ -217,7 +217,7 @@ impl<K, V> Follower<K, V> {
     }
 
     /// False once it has landed; no ticket comes then.
-    pub fn notify(&self, mailbox: &Arc<Mailbox>, ticket: u64) -> bool {
+    pub fn notify(&self, mailbox: &Arc<Mailbox<u64>>, ticket: u64) -> bool {
         let mut state = self.flight.state.lock_recover();
         let flying = state.result.is_none();
         if flying {

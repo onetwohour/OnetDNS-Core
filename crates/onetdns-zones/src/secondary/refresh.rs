@@ -684,8 +684,8 @@ impl Refresh {
     fn watch(&mut self, shutdown: &Signal) -> std::io::Result<()> {
         let [woken, stopped] = &mut self.watches;
         let read = Interest::Read;
-        woken.follow(&self.poller, self.waker.socket(), read, WOKEN)?;
-        stopped.follow(&self.poller, shutdown.socket()?, read, STOPPED)?;
+        woken.follow(&self.poller, &*self.waker, read, WOKEN)?;
+        stopped.follow(&self.poller, shutdown.waker()?, read, STOPPED)?;
         self.prober.watch(&self.poller, SOA_ANSWERS)
     }
 

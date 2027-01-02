@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::poll::{any_ready, AsSocket, Interest};
+use crate::poll::{any_ready, Interest, Pollable};
 use crate::signal::Signal;
 
 /// A client connecting just before the stop sends its query within it.
@@ -39,10 +39,9 @@ pub fn connect_done(stream: &TcpStream) -> io::Result<bool> {
     if let Some(error) = stream.take_error()? {
         return Err(error);
     }
-    match stream.peer_addr() {
-        Ok(_) => Ok(true),
+    match sys::is_connected(stream) {
         Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
-        Err(error) => Err(error),
+        connected => connected,
     }
 }
 
@@ -104,6 +103,10 @@ mod sys {
         }
     }
 
+    pub(super) fn is_connected(stream: &TcpStream) -> io::Result<bool> {
+        stream.peer_addr().map(|_| true)
+    }
+
     pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
         posix::reset_on_close(stream)
     }
@@ -131,6 +134,13 @@ mod sys {
             Err(error) if error.raw_os_error() != Some(WSAEWOULDBLOCK) => Err(error),
             _ => Ok(stream),
         }
+    }
+
+    /// Windows gives the peer's address while the connect is still under way.
+    pub(super) fn is_connected(stream: &TcpStream) -> io::Result<bool> {
+        let socket = stream.as_raw_socket() as usize;
+        let seconds = winsock::get_option(socket, winsock::SOL_SOCKET, winsock::SO_CONNECT_TIME)?;
+        Ok(seconds != u32::MAX)
     }
 
     pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
@@ -224,9 +234,9 @@ impl<S: Borrow<TcpStream>> DeadlineTcp<S> {
     }
 
     fn wait(&self, interest: Interest) -> io::Result<()> {
-        let stream = (self.stream.borrow() as &dyn AsSocket, interest);
+        let stream = (self.stream.borrow() as &dyn Pollable, interest);
         let stop = match &self.stop {
-            Some(stop) => Some((stop.socket()?, Interest::Read)),
+            Some(stop) => Some((stop.waker()? as &dyn Pollable, Interest::Read)),
             None => None,
         };
         let silent = self

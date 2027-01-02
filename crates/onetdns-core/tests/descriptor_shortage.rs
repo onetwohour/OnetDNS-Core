@@ -3,29 +3,11 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
 
 use onetdns_core::admission::{ConnectionLimiter, Socket};
-use onetdns_core::listen::ACCEPT_RETRY;
-use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
 use onetdns_core::test_sockets::{alone, every_upstream_place};
-use onetdns_core::test_time::WAIT;
 use onetdns_core::udp::descriptor_limit;
 use onetdns_core::upstream;
-
-#[test]
-fn a_wait_the_os_refuses_pauses_and_every_socket_is_tried() {
-    let _alone = alone();
-    let socket = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let watched = (&socket as &dyn AsSocket, Interest::Read);
-    // poll refuses more sockets than the process may open.
-    let too_many = std::iter::repeat_n(watched, descriptor_limit() + 1);
-    let mut poll = PacedPoll::default();
-    let started = Instant::now();
-    assert!(poll.wait(too_many, 2 * WAIT).is_err());
-    assert!((ACCEPT_RETRY..WAIT).contains(&started.elapsed()));
-    assert!(poll.ready(0));
-}
 
 #[test]
 fn connections_and_upstream_sockets_leave_descriptors_for_the_rest() {

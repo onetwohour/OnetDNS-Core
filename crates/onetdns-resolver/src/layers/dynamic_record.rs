@@ -1,12 +1,17 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use onetdns_config::WhenDown;
-use onetdns_core::poll::{AsSocket, Interest, PacedPoll};
-use onetdns_core::{upstream, MutexExt};
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::log::sampled;
+use onetdns_core::poll::{Interest, Mailbox, Poller, Ready, Watch, WAITER};
+use onetdns_core::slab::Slab;
+use onetdns_core::timers::Timers;
+use onetdns_core::{tcp, upstream, MutexExt};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key};
@@ -168,11 +173,17 @@ impl Probes {
         {
             return;
         }
-        if let Some(prober) = prober() {
-            let _ = prober.send(Round {
+        match Prober::running() {
+            Ok(rounds) => rounds.post(Round {
                 probes: Arc::clone(self),
                 at: now,
-            });
+            }),
+            Err(error) => {
+                static FAILED: AtomicU64 = AtomicU64::new(0);
+                if let Some(count) = sampled(&FAILED) {
+                    onetdns_core::warn!(event = "dynamic_records.probe_worker_start_failed", count = count, %error, "Could not start the health check thread for dynamic records; their addresses keep their last result");
+                }
+            }
         }
     }
 
@@ -227,110 +238,134 @@ struct Round {
 }
 
 struct Connecting {
+    _watch: Watch,
+    socket: TcpStream,
     probes: Arc<Probes>,
     index: usize,
     round: u64,
-    socket: TcpStream,
     until: Instant,
 }
 
-impl Connecting {
-    fn result(&self, ready: bool, now: Instant) -> Option<bool> {
-        if ready {
-            match onetdns_core::tcp::connect_done(&self.socket) {
-                Ok(true) => return Some(true),
-                Ok(false) => {}
-                Err(_) => return Some(false),
-            }
-        }
-        (now >= self.until).then_some(false)
-    }
+struct Prober {
+    rounds: Arc<Mailbox<Round>>,
+    _posted: Watch,
+    poller: Poller,
+    connecting: Slab<Connecting>,
+    timers: Timers,
 }
 
-fn prober() -> Option<&'static mpsc::Sender<Round>> {
-    static ROUNDS: OnceLock<Option<mpsc::Sender<Round>>> = OnceLock::new();
-    ROUNDS
-        .get_or_init(|| {
-            let (rounds, waiting) = mpsc::channel();
-            match std::thread::Builder::new()
-                .name("onetdns-health-probe".into())
-                .spawn(move || probe(&waiting))
-            {
-                Ok(_) => Some(rounds),
-                Err(error) => {
-                    onetdns_core::warn!(event = "dynamic_records.probe_worker_start_failed", %error, "Could not start the health check thread for dynamic records; their addresses are answered as if up");
-                    None
-                }
-            }
+impl Prober {
+    fn running() -> io::Result<Arc<Mailbox<Round>>> {
+        static RUNNING: Mutex<Weak<Mailbox<Round>>> = Mutex::new(Weak::new());
+        let mut running = RUNNING.lock_recover();
+        if let Some(rounds) = running.upgrade() {
+            return Ok(rounds);
+        }
+        let prober = Self::new()?;
+        let rounds = prober.rounds.clone();
+        std::thread::Builder::new()
+            .name("onetdns-health-probe".into())
+            .spawn(move || prober.run())?;
+        *running = Arc::downgrade(&rounds);
+        Ok(rounds)
+    }
+
+    fn new() -> io::Result<Self> {
+        let (rounds, poller) = (Arc::new(Mailbox::new()?), Poller::new()?);
+        let mut posted = Watch::default();
+        posted.follow(&poller, rounds.waker(), Interest::Read, WAITER)?;
+        Ok(Self {
+            rounds,
+            _posted: posted,
+            poller,
+            connecting: Slab::default(),
+            timers: Timers::default(),
         })
-        .as_ref()
-}
-
-fn probe(rounds: &mpsc::Receiver<Round>) {
-    let mut connecting = Vec::new();
-    let mut poll = PacedPoll::default();
-    loop {
-        if connecting.is_empty() {
-            let Ok(round) = rounds.recv() else {
-                return;
-            };
-            start(round, &mut connecting);
-        }
-        for round in rounds.try_iter() {
-            start(round, &mut connecting);
-        }
-        let Some(until) = connecting.iter().map(|connect| connect.until).min() else {
-            continue;
-        };
-        let sockets = connecting
-            .iter()
-            .map(|connect| (&connect.socket as &dyn AsSocket, Interest::Write));
-        if let Err(error) = poll.wait(sockets, until.saturating_duration_since(Instant::now())) {
-            onetdns_core::debug!(event = "dynamic_records.probe_wait_failed", %error, "Could not wait on the health check connections; checking each once their time is up");
-        }
-        let now = Instant::now();
-        let mut position = 0;
-        connecting.retain(|connect| {
-            let ready = poll.ready(position);
-            position += 1;
-            let Some(up) = connect.result(ready, now) else {
-                return true;
-            };
-            connect.probes.settle(connect.index, up, connect.round);
-            false
-        });
     }
-}
 
-/// These take no upstream place, as the configuration bounds them.
-fn start(round: Round, connecting: &mut Vec<Connecting>) {
-    let until = Instant::now() + PROBE_TIMEOUT;
-    let mut skipped = 0usize;
-    for (index, probe) in round.probes.addresses.iter().enumerate() {
-        let any = if probe.target.is_ipv4() {
-            IpAddr::from(Ipv4Addr::UNSPECIFIED)
-        } else {
-            IpAddr::from(Ipv6Addr::UNSPECIFIED)
-        };
-        match onetdns_core::tcp::start_connect(probe.target, (any, 0).into()) {
-            Ok(socket) => connecting.push(Connecting {
-                probes: Arc::clone(&round.probes),
-                index,
-                round: round.at,
-                socket,
-                until,
-            }),
-            Err(error) if upstream::host_out_of_sockets(&error) => skipped += 1,
-            Err(_) => round.probes.settle(index, false, round.at),
+    fn run(mut self) {
+        let mut ready = Vec::new();
+        loop {
+            let due = self.timers.next_due();
+            let left = due.map(|at| at.saturating_duration_since(Instant::now()));
+            if let Err(error) = self.poller.wait(&mut ready, left) {
+                onetdns_core::debug!(event = "dynamic_records.probe_wait_failed", %error, "Could not wait on the health check connections; checking each once their time is up");
+                std::thread::sleep(ACCEPT_RETRY);
+            }
+            self.turn(&ready, Instant::now());
         }
     }
-    if skipped > 0 {
-        onetdns_core::warn!(
-            event = "dynamic_records.probe_skipped",
-            name = %round.probes.name,
-            skipped,
-            "The host had no socket for some health checks; those addresses keep their last result"
-        );
+
+    fn turn(&mut self, ready: &[Ready], now: Instant) {
+        for event in ready {
+            if event.tag == WAITER {
+                let mut rounds = Vec::new();
+                self.rounds.collect(&mut rounds);
+                rounds.into_iter().for_each(|round| self.start(round, now));
+            } else {
+                self.check(event.tag as usize, now);
+            }
+        }
+        while let Some(slot) = self.timers.due(now) {
+            self.check(slot, now);
+        }
+    }
+
+    /// These take no upstream place, as the configuration bounds them.
+    fn start(&mut self, round: Round, now: Instant) {
+        let until = now + PROBE_TIMEOUT;
+        let mut skipped = 0usize;
+        for (index, probe) in round.probes.addresses.iter().enumerate() {
+            let any = if probe.target.is_ipv4() {
+                IpAddr::from(Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::from(Ipv6Addr::UNSPECIFIED)
+            };
+            let (slot, mut watch) = (self.connecting.vacant(), Watch::default());
+            let mut follow = |socket: &TcpStream| {
+                let followed = watch.follow(&self.poller, socket, Interest::Write, slot as u32);
+                followed.is_ok()
+            };
+            match tcp::start_connect(probe.target, (any, 0).into()) {
+                Ok(socket) if follow(&socket) => {
+                    self.connecting.insert(Connecting {
+                        _watch: watch,
+                        socket,
+                        probes: Arc::clone(&round.probes),
+                        index,
+                        round: round.at,
+                        until,
+                    });
+                    self.timers.arm(slot, until);
+                }
+                Err(error) if !upstream::host_out_of_sockets(&error) => {
+                    round.probes.settle(index, false, round.at);
+                }
+                _ => skipped += 1,
+            }
+        }
+        if skipped > 0 {
+            onetdns_core::warn!(
+                event = "dynamic_records.probe_skipped",
+                name = %round.probes.name,
+                skipped,
+                "The host had no socket for some health checks; those addresses keep their last result"
+            );
+        }
+    }
+
+    fn check(&mut self, slot: usize, now: Instant) {
+        let Some(Connecting { socket, until, .. }) = self.connecting.get_mut(slot) else {
+            return;
+        };
+        let done = tcp::connect_done(socket);
+        if matches!(done, Ok(false)) && now < *until {
+            return self.timers.arm(slot, *until);
+        }
+        if let Some(ended) = self.connecting.remove(slot) {
+            let up = matches!(done, Ok(true));
+            ended.probes.settle(ended.index, up, ended.round);
+        }
     }
 }
 

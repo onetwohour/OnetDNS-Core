@@ -1,19 +1,17 @@
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use super::*;
 use crate::test_threads::{spawn, Watched};
+use crate::test_time::WAIT;
 
 const LONG: Duration = Duration::from_secs(60);
 
 #[test]
 fn a_signal_ends_the_waits_before_and_after_it_is_raised() {
-    let waits: [fn(&Signal) -> bool; 3] = [
+    let waits: [fn(&Signal) -> bool; 2] = [
         |signal| signal.sleep(LONG),
-        |signal| {
-            wait_any(&[&Signal::default(), signal]);
-            signal.is_raised()
-        },
-        |signal| any_ready([(signal.socket().unwrap(), Interest::Read)], LONG).unwrap(),
+        |signal| crate::poll::readable(signal.waker().unwrap(), LONG).unwrap(),
     ];
     let started = Instant::now();
     let signal = &Signal::default();
@@ -36,18 +34,32 @@ fn a_signal_ends_the_waits_before_and_after_it_is_raised() {
 }
 
 #[test]
+fn any_of_its_signals_ends_a_wait_without_a_limit() {
+    let signals: Arc<[Signal; 2]> = Arc::default();
+    let (waited, (tell, told)) = (signals.clone(), mpsc::channel());
+    std::thread::spawn(move || {
+        wait_any(&waited.each_ref());
+        tell.send(waited[1].is_raised())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    signals[1].raise();
+    assert_eq!(told.recv_timeout(WAIT), Ok(true));
+    wait_any(&signals.each_ref());
+}
+
+#[test]
 fn a_wait_for_a_socket_ends_when_it_or_the_signal_is_ready() {
     let signal = Signal::default();
     let quiet = Waker::new().unwrap();
     let loud = Waker::new().unwrap();
     loud.wake();
     let started = Instant::now();
-    signal.wait_readable(loud.socket(), LONG);
+    signal.wait_readable(&loud, LONG);
     let time = Duration::from_millis(100);
-    signal.wait_readable(quiet.socket(), time);
+    signal.wait_readable(&quiet, time);
     assert!(started.elapsed() >= time / 2, "기다리지 않았습니다");
     signal.raise();
-    signal.wait_readable(quiet.socket(), LONG);
+    signal.wait_readable(&quiet, LONG);
     assert!(started.elapsed() < LONG);
 }
 

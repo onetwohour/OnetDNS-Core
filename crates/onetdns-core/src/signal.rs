@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::listen::ACCEPT_RETRY;
-use crate::poll::{any_ready, AsSocket, Interest, Waker};
+use crate::poll::{any_ready, Interest, Pollable, Waker};
 use crate::Uptime;
 
 /// Waits do not count time suspended, so the clock is read this often.
@@ -32,9 +32,8 @@ impl Signal {
     }
 
     /// An error comes after a pause, so a loop may go on at once.
-    pub fn socket(&self) -> io::Result<&dyn AsSocket> {
-        let waker = self.waker.get().map_or_else(|| self.open(), Ok)?;
-        Ok(waker.socket())
+    pub fn waker(&self) -> io::Result<&Waker> {
+        self.waker.get().map_or_else(|| self.open(), Ok)
     }
 
     fn open(&self) -> io::Result<&Waker> {
@@ -51,8 +50,8 @@ impl Signal {
         sleep(time, &[self])
     }
 
-    pub fn wait_readable(&self, socket: &dyn AsSocket, time: Duration) {
-        wait_readable(&[self], &[socket], time);
+    pub fn wait_readable(&self, source: &dyn Pollable, time: Duration) {
+        wait_readable(&[self], &[source], time);
     }
 }
 
@@ -77,9 +76,9 @@ pub fn wait_any(signals: &[&Signal]) {
 }
 
 /// May end early.
-pub fn wait_readable(signals: &[&Signal], sockets: &[&dyn AsSocket], time: Duration) {
+pub fn wait_readable(signals: &[&Signal], sources: &[&dyn Pollable], time: Duration) {
     if !any_raised(signals) {
-        wait_once(signals, sockets, time);
+        wait_once(signals, sources, time);
     }
 }
 
@@ -88,15 +87,15 @@ pub fn any_raised(signals: &[&Signal]) -> bool {
 }
 
 /// Ends early, after a pause, when the system refuses the wait.
-fn wait_once(signals: &[&Signal], sockets: &[&dyn AsSocket], time: Duration) {
-    if signals.iter().any(|signal| signal.socket().is_err()) {
+fn wait_once(signals: &[&Signal], sources: &[&dyn Pollable], time: Duration) {
+    if signals.iter().any(|signal| signal.waker().is_err()) {
         return;
     }
     let wakers = signals.iter().filter_map(|signal| signal.waker.get());
     let watched = wakers
-        .map(|waker| waker.socket() as &dyn AsSocket)
-        .chain(sockets.iter().copied())
-        .map(|socket| (socket, Interest::Read));
+        .map(|waker| waker as &dyn Pollable)
+        .chain(sources.iter().copied())
+        .map(|source| (source, Interest::Read));
     if any_ready(watched, time).is_err() {
         std::thread::sleep(time.min(ACCEPT_RETRY));
     }

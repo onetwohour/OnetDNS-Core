@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Interest};
+use onetdns_core::poll::{Interest, Pollable};
 use onetdns_core::{tcp, upstream};
 use onetdns_tls::{
     ClientConfig, RecordReader, TlsConnection, TlsError, TlsHandshake, MAX_FRAGMENT,
@@ -107,7 +107,7 @@ impl Stream {
     }
 
     /// Nothing is read while bytes wait, or a server could have answers queued without end.
-    pub(crate) fn polled(&self) -> (&dyn AsSocket, Interest) {
+    pub(crate) fn polled(&self) -> (&dyn Pollable, Interest) {
         let writes = self.is_connecting() || !self.out.is_empty();
         let interest = if writes {
             Interest::Write

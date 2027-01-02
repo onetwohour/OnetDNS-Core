@@ -43,6 +43,7 @@ pub mod rsa;
 pub mod secret;
 pub mod sharded;
 pub mod signal;
+pub mod slab;
 pub mod snapshot;
 pub mod state_line;
 #[cfg(unix)]

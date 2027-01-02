@@ -1,23 +1,19 @@
 use std::io::{self, Read, Write};
-
-use super::{pipe, AsSocket, Pipe};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 
 /// A stream too full to take a wake has others to deliver.
 pub struct Waker {
-    reader: Pipe,
-    writer: Pipe,
+    reader: UnixStream,
+    writer: UnixStream,
 }
 
 impl Waker {
     pub fn new() -> io::Result<Self> {
-        let (reader, writer) = pipe()?;
+        let (reader, writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
         writer.set_nonblocking(true)?;
         Ok(Self { reader, writer })
-    }
-
-    pub fn socket(&self) -> &impl AsSocket {
-        &self.reader
     }
 
     /// Only writes, so a signal handler may call it.
@@ -31,5 +27,11 @@ impl Waker {
             .read(&mut wakes)
             .is_ok_and(|read| read == wakes.len())
         {}
+    }
+}
+
+impl AsFd for Waker {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.reader.as_fd()
     }
 }

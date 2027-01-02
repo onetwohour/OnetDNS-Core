@@ -789,9 +789,10 @@ fn start_tftp(cfg: &Config, root: &str, stop: Arc<Signal>) -> std::io::Result<Jo
         cfg.tftp_writable,
         cfg.tftp_write_allow.clone(),
         cfg.tftp_allow_overwrite,
+        stop,
     )?;
     let thread = std::thread::Builder::new().name("tftp".into());
-    thread.spawn(move || server.run(&stop))
+    thread.spawn(move || server.run())
 }
 
 fn start_edge_service(

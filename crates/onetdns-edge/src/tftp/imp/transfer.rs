@@ -4,11 +4,11 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
 use onetdns_core::log::sampled;
+use onetdns_core::poll::Watch;
 use onetdns_core::tcp::{INITIAL_TIMEOUT, SUSPECT_AFTER};
 use onetdns_core::upstream::Socket;
 
@@ -25,11 +25,13 @@ static READ_ABORTED: AtomicU64 = AtomicU64::new(0);
 static RECEIVE_FAILED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct Transfer<'s> {
-    pub(super) sock: Socket<UdpSocket>,
+    _watch: Watch,
+    sock: Socket<UdpSocket>,
     client: SocketAddr,
     name: String,
     op: Op,
-    disk: &'s Disk,
+    disk: &'s Disk<Done>,
+    slot: usize,
     stage: Stage,
     packet: [u8; 4 + BLOCK],
     len: usize,
@@ -39,9 +41,8 @@ pub(super) struct Transfer<'s> {
 }
 
 enum Stage {
-    /// Keeps its slot until the job is done, so the transfer limit bounds the queued jobs too.
+    /// Keeps its slot until its job is reported, so the transfer limit bounds the queued jobs too.
     Waiting {
-        job: Receiver<Done>,
         abandoned: bool,
     },
     Sending(File),
@@ -50,7 +51,7 @@ enum Stage {
     Closing,
 }
 
-enum Done {
+pub(super) enum Done {
     Opened(io::Result<File>),
     Read {
         file: File,
@@ -64,51 +65,24 @@ enum Done {
 }
 
 impl<'s> Transfer<'s> {
-    pub(super) fn send_file(
-        sock: Socket<UdpSocket>,
-        client: SocketAddr,
-        name: String,
-        root: Arc<RootHandle>,
-        disk: &'s Disk,
-    ) -> Self {
-        let file = name.clone();
-        let opened = disk.run(move || Done::Opened(root.open_read(&file)));
-        Self::new(sock, client, name, Op::Read, disk, opened)
-    }
-
-    pub(super) fn receive_file(
-        sock: Socket<UdpSocket>,
-        client: SocketAddr,
-        name: String,
-        root: Arc<RootHandle>,
-        allow_overwrite: bool,
-        disk: &'s Disk,
-    ) -> Self {
-        let file = name.clone();
-        let created =
-            disk.run(move || Done::Created(TempUpload::create(root, &file, allow_overwrite)));
-        Self::new(sock, client, name, Op::Write, disk, created)
-    }
-
-    fn new(
-        sock: Socket<UdpSocket>,
+    pub(super) fn new(
+        (watch, sock): (Watch, Socket<UdpSocket>),
         client: SocketAddr,
         name: String,
         op: Op,
-        disk: &'s Disk,
-        job: Receiver<Done>,
+        disk: &'s Disk<Done>,
+        slot: usize,
     ) -> Self {
         disk.enter();
         Transfer {
+            _watch: watch,
             sock,
             client,
             name,
             op,
             disk,
-            stage: Stage::Waiting {
-                job,
-                abandoned: false,
-            },
+            slot,
+            stage: Stage::Waiting { abandoned: false },
             packet: [0; 4 + BLOCK],
             len: 0,
             sends: 0,
@@ -117,19 +91,19 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    pub(super) fn step(&mut self, ready: bool, buf: &mut [u8], now: Instant) -> bool {
-        // Packets from anywhere else are not for this transfer.
-        let received = if ready {
-            self.sock.recv_from(buf).ok()
-        } else {
-            None
-        };
-        if let Some((len, from)) = received {
-            if from == self.client && !self.answer(&buf[..len], now) {
-                return false;
-            }
+    pub(super) fn open(&mut self, root: Arc<RootHandle>, allow_overwrite: bool) {
+        let (op, name) = (self.op, self.name.clone());
+        self.wait(move || match op {
+            Op::Read => Done::Opened(root.open_read(&name)),
+            Op::Write => Done::Created(TempUpload::create(root, &name, allow_overwrite)),
+        });
+    }
+
+    pub(super) fn receive(&mut self, buf: &mut [u8], now: Instant) -> bool {
+        match self.sock.recv_from(buf) {
+            Ok((len, from)) if from == self.client => self.answer(&buf[..len], now),
+            _ => true,
         }
-        self.settle(now) && (self.due.is_none_or(|due| now < due) || self.expire(now))
     }
 
     fn answer(&mut self, packet: &[u8], now: Instant) -> bool {
@@ -139,7 +113,7 @@ impl<'s> Transfer<'s> {
         let op = u16::from_be_bytes([*op0, *op1]);
         let number = u16::from_be_bytes([*number0, *number1]);
         match &mut self.stage {
-            Stage::Waiting { abandoned, .. } => {
+            Stage::Waiting { abandoned } => {
                 *abandoned |= op == OP_ERROR;
                 true
             }
@@ -226,23 +200,11 @@ impl<'s> Transfer<'s> {
         })
     }
 
-    fn settle(&mut self, now: Instant) -> bool {
-        let Stage::Waiting { job, abandoned } = &self.stage else {
-            return true;
+    pub(super) fn resume(&mut self, done: Option<Done>, now: Instant) -> bool {
+        let Some(done) = done else {
+            return self.refuse(0, "Server error", &"the TFTP disk thread has stopped");
         };
-        match job.try_recv() {
-            Ok(done) => {
-                let abandoned = *abandoned;
-                self.resume(done, abandoned, now)
-            }
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => {
-                self.refuse(0, "Server error", &"the TFTP disk thread has stopped")
-            }
-        }
-    }
-
-    fn resume(&mut self, done: Done, abandoned: bool, now: Instant) -> bool {
+        let abandoned = matches!(self.stage, Stage::Waiting { abandoned: true });
         match done {
             Done::Created(Ok(upload)) | Done::Wrote(Ok(upload)) if abandoned => {
                 self.discard(upload)
@@ -293,7 +255,10 @@ impl<'s> Transfer<'s> {
         }
     }
 
-    fn expire(&mut self, now: Instant) -> bool {
+    pub(super) fn expire(&mut self, now: Instant) -> bool {
+        if self.due.is_none_or(|due| now < due) {
+            return true;
+        }
         match self.stage {
             Stage::Waiting { .. } => true,
             Stage::Closing => false,
@@ -369,11 +334,8 @@ impl<'s> Transfer<'s> {
     }
 
     fn wait(&mut self, work: impl FnOnce() -> Done + Send + 'static) -> bool {
-        let job = self.disk.run(work);
-        self.stage = Stage::Waiting {
-            job,
-            abandoned: false,
-        };
+        self.disk.run(self.slot, work);
+        self.stage = Stage::Waiting { abandoned: false };
         self.due = None;
         true
     }

@@ -21,11 +21,9 @@ const LONG: Duration = Duration::from_secs(30);
 
 #[test]
 fn a_wait_ends_with_what_arrives_the_signal_the_handle_or_the_time() {
-    use std::os::windows::io::AsHandle;
-
     let (ours, theirs) = pair().unwrap();
     let (stop, other) = (Signal::default(), Signal::default());
-    let ended = event().unwrap();
+    let ended = Waker::new().unwrap();
     let handles = [ended.as_handle()];
     let began = std::time::Instant::now();
 
@@ -46,6 +44,8 @@ fn a_wait_ends_with_what_arrives_the_signal_the_handle_or_the_time() {
     wait(&[], &[&ours], LONG);
     let mut buf = [0u8; 4];
     assert_eq!(ours.read(&mut buf).unwrap(), 2, "기다리다 읽어 버렸습니다");
+    later(&|| ended.wake());
+    ended.clear();
     later(&|| stop.raise());
     wait(&[&stop], &[], LONG);
     drop(theirs);
@@ -56,8 +56,6 @@ fn a_wait_ends_with_what_arrives_the_signal_the_handle_or_the_time() {
 
 #[test]
 fn a_wait_ends_with_a_process() {
-    use std::os::windows::io::AsHandle;
-
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--list", "--exact", "no test has this name"])
         .stdout(std::process::Stdio::null())

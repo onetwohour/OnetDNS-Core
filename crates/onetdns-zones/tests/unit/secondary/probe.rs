@@ -383,8 +383,7 @@ fn the_prober_asks_to_be_woken_only_for_work_it_has() {
         let port = prober.ipv4.as_ref().unwrap().local_addr().unwrap().port();
         late.send_to(b"late", ("127.0.0.1", port)).unwrap();
         prober.watch(&poller, [1, 2]).unwrap();
-        let mut ready = Vec::new();
-        poller.wait(&mut ready, Some(wait)).unwrap();
+        let ready = onetdns_core::test_sockets::ready_within(&poller, wait);
         ready.iter().map(|ready| ready.tag).collect::<Vec<_>>()
     };
     let (now, soon) = (Instant::now(), Duration::from_millis(50));

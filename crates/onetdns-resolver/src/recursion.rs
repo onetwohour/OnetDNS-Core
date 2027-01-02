@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
-use onetdns_core::poll::{AsSocket, Interest, PollSet};
+use onetdns_core::poll::{Interest, Poller, Watch, WAITER};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::time_left;
 use onetdns_core::udp;
@@ -133,37 +133,37 @@ impl RootCheck {
 
     fn first_udp_answer(&self, probe: &Message) -> Option<(SocketAddr, bool)> {
         let wire = probe.try_encode().ok()?;
-        let asked: Vec<_> = self
-            .roots
-            .iter()
-            .filter_map(|root| {
-                let socket = udp::connect(*root).ok()?;
-                socket.set_nonblocking(true).ok()?;
-                socket.send(&wire).ok()?;
-                Some((*root, socket))
-            })
-            .collect();
-        if asked.is_empty() {
+        let poller = Poller::new().ok()?;
+        let mut stopped = Watch::default();
+        let stop = self.shutdown.waker().ok()?;
+        stopped.follow(&poller, stop, Interest::Read, WAITER).ok()?;
+        let ask = |(tag, &root)| {
+            let mut watch = Watch::default();
+            let socket = udp::connect(root).ok()?;
+            socket.set_nonblocking(true).ok()?;
+            watch.follow(&poller, &socket, Interest::Read, tag).ok()?;
+            socket.send(&wire).ok()?;
+            Some((watch, socket))
+        };
+        let asked: Vec<_> = (0..).zip(&self.roots).map(ask).collect();
+        if asked.iter().all(Option::is_none) {
             return None;
         }
         let deadline = Instant::now() + self.timeout;
-        let mut poll = PollSet::default();
+        let mut ready = Vec::new();
         while let Ok(left) = time_left(deadline) {
-            let sockets = asked.iter().map(|(_, socket)| socket as &dyn AsSocket);
-            let sockets = sockets.chain([self.shutdown.socket().ok()?]);
-            poll.wait(sockets.map(|socket| (socket, Interest::Read)), left)
-                .ok()?;
+            poller.wait(&mut ready, Some(left)).ok()?;
             if self.shutdown.is_raised() {
                 return None;
             }
-            for (index, (root, socket)) in asked.iter().enumerate() {
-                if !poll.ready(index) {
+            for at in ready.iter().map(|event| event.tag as usize) {
+                let Some(Some((_, socket))) = asked.get(at) else {
                     continue;
-                }
+                };
                 let answer = udp::receive(socket, |wire, _| Message::parse(wire).ok());
                 let answer = answer.ok().flatten();
                 if let Some(answer) = answer.filter(|answer| answer.header.id == probe.header.id) {
-                    return Some((*root, is_forged_root_answer(&answer)));
+                    return Some((self.roots[at], is_forged_root_answer(&answer)));
                 }
             }
         }

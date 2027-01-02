@@ -2,6 +2,7 @@ use super::*;
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::poll::readable;
 use onetdns_core::test_sockets::woken;
 use onetdns_core::test_time::{wait_until, WAIT};
 use onetdns_core::MutexExt;
@@ -30,6 +31,9 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     };
     let shutdown = Arc::<Signal>::default();
     let (sender, worker) = spawn_notify_worker(vec![target], RESENDS, shutdown.clone()).unwrap();
+    wait_until("작업이 기다리지 않습니다", || {
+        sender.queue.lock_recover().waker.is_some()
+    });
     let origin = onetdns_proto::Name::from_str("notify.test").unwrap();
     sender.enqueue(&origin, 7);
 
@@ -39,8 +43,12 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     assert_eq!(first.header.opcode, 4);
     assert!(!first.header.response);
     wait_until(
-        "작업은 다음 일을 기다릴 때 자기를 깨울 Waker 를 남겨야 합니다",
-        || sender.queue.lock_recover().waker.is_some(),
+        "작업은 다음 일을 기다릴 때 자기를 깨울 Waker 를 비워서 남겨야 합니다",
+        || {
+            let queue = sender.queue.lock_recover();
+            let waker = queue.waker.as_deref();
+            waker.is_some_and(|waker| !readable(waker, Duration::ZERO).unwrap())
+        },
     );
 
     let mut wrong = onetdns_proto::Message::default();
@@ -152,12 +160,16 @@ fn a_signed_badtime_refusal_ends_the_notification() {
     )
     .unwrap();
     let shutdown = Arc::<Signal>::default();
+    let only_an_answer_wakes = NotifyRetryPolicy {
+        initial: 2 * WAIT,
+        ..RESENDS
+    };
     let (sender, worker) = spawn_notify_worker(
         vec![NotifyRuntimeTarget {
             address: receiver.local_addr().unwrap(),
             tsig_key: Some(Arc::new(key.clone())),
         }],
-        RESENDS,
+        only_an_answer_wakes,
         shutdown.clone(),
     )
     .unwrap();

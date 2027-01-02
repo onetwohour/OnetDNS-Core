@@ -2,6 +2,7 @@ use super::*;
 use std::time::Duration;
 
 use crate::poll::Ready;
+use crate::test_sockets::ready_within;
 use crate::test_time::WAIT;
 
 /// Where a socket can change its port.
@@ -16,16 +17,10 @@ fn asks(server: &UdpSocket, udp: &Udp) -> SocketAddr {
     server.recv_from(&mut [0; 8]).unwrap().1
 }
 
-fn waited(poller: &Poller, timeout: Duration) -> Vec<Ready> {
-    let mut ready = Vec::new();
-    poller.wait(&mut ready, Some(timeout)).unwrap();
-    ready
-}
-
 fn answered(server: &UdpSocket, udp: &Udp, poller: &Poller, tag: u32) {
     server.send_to(b"a", asks(server, udp)).unwrap();
     let socket = handle(&**udp);
-    assert_eq!(waited(poller, WAIT), [Ready { socket, tag }]);
+    assert_eq!(ready_within(poller, WAIT), [Ready { socket, tag }]);
 }
 
 fn spares(sockets: &UdpSockets<'_>) -> [usize; 2] {
@@ -77,10 +72,10 @@ fn a_spare_with_something_to_read_wakes_one_wait() {
     let kept = handle(&*quiet);
     sockets.close(late);
     sockets.close(quiet);
-    for event in waited(&poller, Duration::ZERO) {
+    for event in ready_within(&poller, Duration::ZERO) {
         sockets.close_spare(event.socket);
     }
-    assert_eq!(waited(&poller, Duration::ZERO), []);
+    assert_eq!(ready_within(&poller, Duration::ZERO), []);
     let left = sockets.spares[0].iter().map(|udp| handle(&**udp));
     let expected = KEEPS_SPARES.then_some(kept);
     assert_eq!(left.collect::<Vec<_>>(), Vec::from_iter(expected));

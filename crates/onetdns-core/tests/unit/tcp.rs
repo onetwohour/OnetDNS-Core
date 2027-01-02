@@ -11,7 +11,7 @@ fn assert_connects_without_waiting(listener: TcpListener) {
         SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     let mut stream = start_connect(listener.local_addr().unwrap(), any).unwrap();
-    let connecting = (&stream as &dyn AsSocket, Interest::Write);
+    let connecting = (&stream as &dyn Pollable, Interest::Write);
     assert!(any_ready([connecting], WAIT).unwrap());
     assert!(connect_done(&stream).unwrap(), "연결이 끝나지 않았습니다");
     let read = stream.read(&mut [0u8; 1]);
@@ -124,6 +124,14 @@ fn a_signal_does_not_fail_a_read() {
     crate::test_sockets::interrupt(&reader, wait * 20);
     let error = reader.join().unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_connect_under_way_is_not_done() {
+    let (silent, _held) = crate::test_sockets::silent_port();
+    let stream = start_connect(silent, ANY).unwrap();
+    assert!(!connect_done(&stream).unwrap());
 }
 
 #[test]

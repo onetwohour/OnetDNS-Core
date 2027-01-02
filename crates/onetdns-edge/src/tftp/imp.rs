@@ -3,18 +3,25 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use onetdns_core::listen::ACCEPT_RETRY;
 use onetdns_core::log::sampled;
-use onetdns_core::poll::{AsSocket, Interest, PacedPoll, Waker};
+use onetdns_core::poll::{Interest, Mailbox, Pollable, Poller, Watch, WAITER};
 use onetdns_core::signal::Signal;
+use onetdns_core::slab::Slab;
+use onetdns_core::timers::Timers;
 use onetdns_core::{upstream, IpNet};
 
 mod disk;
 mod transfer;
 
-use disk::Disk;
-use transfer::Transfer;
+use disk::{Disk, Report};
+use transfer::{Done, Transfer};
+
+const REQUESTS: u32 = WAITER;
+const REPORTS: u32 = WAITER | 1;
+const STOPPED: u32 = WAITER | 2;
 
 const OP_RRQ: u16 = 1;
 const OP_WRQ: u16 = 2;
@@ -381,10 +388,32 @@ pub struct Server {
     read_allow: Vec<IpNet>,
     write_allow: Vec<IpNet>,
     allow_overwrite: bool,
-    reads: Disk,
+    reads: Disk<Done>,
     /// Apart from `reads`, so a slow upload holds up no boot.
-    uploads: Option<Disk>,
-    waker: Arc<Waker>,
+    uploads: Option<Disk<Done>>,
+    reports: Arc<Mailbox<Report<Done>>>,
+    stop: Arc<Signal>,
+    poller: Poller,
+    _watches: [Watch; 3],
+}
+
+#[derive(Default)]
+struct Active<'s> {
+    transfers: Slab<Transfer<'s>>,
+    timers: Timers,
+}
+
+impl<'s> Active<'s> {
+    fn step(&mut self, slot: usize, step: impl FnOnce(&mut Transfer<'s>) -> bool) {
+        let Some(transfer) = self.transfers.get_mut(slot) else {
+            return;
+        };
+        if !step(transfer) {
+            self.transfers.remove(slot);
+        } else if let Some(due) = transfer.due {
+            self.timers.arm(slot, due);
+        }
+    }
 }
 
 impl Server {
@@ -395,14 +424,24 @@ impl Server {
         writable: bool,
         write_allow: Vec<IpNet>,
         allow_overwrite: bool,
+        stop: Arc<Signal>,
     ) -> std::io::Result<Self> {
         let root = Arc::new(RootHandle::open(root)?);
         let sock = onetdns_core::listen::udp(listen)?;
         sock.set_nonblocking(true)?;
-        let waker = Arc::new(Waker::new()?);
-        let reads = Disk::start("tftp-read", waker.clone())?;
+        let (reports, poller) = (Arc::new(Mailbox::new()?), Poller::new()?);
+        let sources: [(&dyn Pollable, u32); 3] = [
+            (&sock, REQUESTS),
+            (reports.waker(), REPORTS),
+            (stop.waker()?, STOPPED),
+        ];
+        let mut watches: [Watch; 3] = Default::default();
+        for (watch, (source, tag)) in watches.iter_mut().zip(sources) {
+            watch.follow(&poller, source, Interest::Read, tag)?;
+        }
+        let reads = Disk::start("tftp-read", reports.clone())?;
         let uploads = writable
-            .then(|| Disk::start("tftp-upload", waker.clone()))
+            .then(|| Disk::start("tftp-upload", reports.clone()))
             .transpose()?;
         Ok(Server {
             root,
@@ -413,57 +452,49 @@ impl Server {
             allow_overwrite,
             reads,
             uploads,
-            waker,
+            reports,
+            stop,
+            poller,
+            _watches: watches,
         })
     }
 
-    pub fn run(&self, shutdown: &Signal) {
-        let mut transfers: Vec<Transfer<'_>> = Vec::new();
-        let mut poll = PacedPoll::default();
+    pub fn run(&self) {
+        let mut active = Active::default();
+        let (mut ready, mut reports) = (Vec::new(), Vec::new());
         // RFC 2347 keeps a request within 512 bytes.
         let mut buf = [0u8; 4 + BLOCK];
-        while !shutdown.is_raised() {
-            let Ok(stopped) = shutdown.socket() else {
-                continue;
-            };
-            let now = Instant::now();
-            let wait = transfers
-                .iter()
-                .filter_map(|transfer| transfer.due)
-                .map(|due| due.saturating_duration_since(now))
-                .min()
-                .unwrap_or(Duration::MAX);
-            let watched: [&dyn AsSocket; 3] = [&self.sock, self.waker.socket(), stopped];
-            let transfer_sockets = transfers
-                .iter()
-                .map(|transfer| &*transfer.sock as &dyn AsSocket);
-            let sockets = watched
-                .into_iter()
-                .chain(transfer_sockets)
-                .map(|sock| (sock, Interest::Read));
-            if let Err(error) = poll.wait(sockets, wait) {
+        while !self.stop.is_raised() {
+            let due = active.timers.next_due();
+            let left = due.map(|due| due.saturating_duration_since(Instant::now()));
+            if let Err(error) = self.poller.wait(&mut ready, left) {
                 static WAIT_FAILED: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&WAIT_FAILED) {
-                    onetdns_core::warn!(event = "tftp.wait_failed", count = count, %error, "Could not wait for TFTP packets; trying every socket instead");
+                    onetdns_core::warn!(event = "tftp.wait_failed", count = count, %error, "Could not wait for TFTP packets; trying again");
                 }
-            }
-            if poll.ready(1) {
-                self.waker.clear();
+                std::thread::sleep(ACCEPT_RETRY);
             }
             let now = Instant::now();
-            let mut index = watched.len();
-            transfers.retain_mut(|transfer| {
-                let ready = poll.ready(index);
-                index += 1;
-                transfer.step(ready, &mut buf, now)
-            });
-            if poll.ready(0) {
-                self.accept(&mut transfers, &mut buf);
+            for event in &ready {
+                match event.tag {
+                    REQUESTS | STOPPED => {}
+                    REPORTS => self.reports.collect(&mut reports),
+                    slot => active.step(slot as usize, |transfer| transfer.receive(&mut buf, now)),
+                }
+            }
+            for (slot, done) in reports.drain(..) {
+                active.step(slot, |transfer| transfer.resume(done, now));
+            }
+            while let Some(slot) = active.timers.due(now) {
+                active.step(slot, |transfer| transfer.expire(now));
+            }
+            if ready.iter().any(|event| event.tag == REQUESTS) {
+                self.accept(&mut active, &mut buf);
             }
         }
     }
 
-    fn accept<'s>(&'s self, transfers: &mut Vec<Transfer<'s>>, buf: &mut [u8]) {
+    fn accept<'s>(&'s self, active: &mut Active<'s>, buf: &mut [u8]) {
         let (len, client) = match self.sock.recv_from(buf) {
             Ok(received) => received,
             Err(error) => {
@@ -486,13 +517,13 @@ impl Server {
         if disk.is_some_and(|disk| !disk.has_room()) {
             static BUSY: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&BUSY) {
-                onetdns_core::warn!(event = "tftp.busy", %client, transfers = transfers.len(), count = count, "Rejected a TFTP request because there is no room for another transfer");
+                onetdns_core::warn!(event = "tftp.busy", %client, transfers = active.transfers.len(), count = count, "Rejected a TFTP request because there is no room for another transfer");
             }
             let _ = self.sock.send_to(&error_packet(0, "Server busy"), client);
             return;
         }
-        if let Some(transfer) = self.start(op, name, client) {
-            transfers.push(transfer);
+        if let Some(transfer) = self.start(op, name, client, active.transfers.vacant()) {
+            active.transfers.insert(transfer);
         }
     }
 
@@ -526,33 +557,35 @@ impl Server {
     }
 
     /// A refusal goes out from the socket of the transfer.
-    fn start(&self, op: Op, name: String, client: SocketAddr) -> Option<Transfer<'_>> {
-        let opened =
-            upstream::udp_at(self.ip).and_then(|sock| sock.set_nonblocking(true).map(|()| sock));
-        let sock = match opened {
-            Ok(sock) => sock,
+    fn start(&self, op: Op, name: String, client: SocketAddr, slot: usize) -> Option<Transfer<'_>> {
+        let opened = upstream::udp_at(self.ip).and_then(|sock| {
+            sock.set_nonblocking(true)?;
+            let mut watch = Watch::default();
+            watch.follow(&self.poller, &*sock, Interest::Read, slot as u32)?;
+            Ok((watch, sock))
+        });
+        let (watch, sock) = match opened {
+            Ok(watched) => watched,
             Err(error) => {
                 onetdns_core::warn!(event = "tftp.transfer_bind_failed", %client, %error, "Could not open a transfer socket; TFTP request not handled");
                 return None;
             }
         };
-        let root = self.root.clone();
-        match (op, &self.uploads) {
-            (Op::Read, _) => Some(Transfer::send_file(sock, client, name, root, &self.reads)),
-            (Op::Write, Some(uploads)) => {
-                let overwrite = self.allow_overwrite;
-                let transfer = Transfer::receive_file(sock, client, name, root, overwrite, uploads);
-                Some(transfer)
-            }
+        let disk = match (op, &self.uploads) {
+            (Op::Read, _) => &self.reads,
+            (Op::Write, Some(uploads)) => uploads,
             (Op::Write, None) => {
                 static WRITE_REJECTED: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&WRITE_REJECTED) {
                     onetdns_core::warn!(event = "tftp.write_rejected", %client, file = %name, count = count, "Rejected a TFTP write request because tftp_writable is off");
                 }
                 let _ = sock.send_to(&error_packet(2, "Write not permitted"), client);
-                None
+                return None;
             }
-        }
+        };
+        let mut transfer = Transfer::new((watch, sock), client, name, op, disk, slot);
+        transfer.open(self.root.clone(), self.allow_overwrite);
+        Some(transfer)
     }
 }
 

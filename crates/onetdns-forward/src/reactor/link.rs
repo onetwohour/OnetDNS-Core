@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Interest, Pipe, Poller, Watch, WAITER};
+use onetdns_core::poll::{Interest, Pollable, Poller, Waker, Watch, WAITER};
 use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{left, IdleSockets};
 use onetdns_core::{instant_after, Hashed, HashedMap};
@@ -65,7 +65,7 @@ impl Conn {
     }
 
     /// The connection's socket stays unread until then.
-    fn checking(&self) -> Option<&Pipe> {
+    fn checking(&self) -> Option<&Waker> {
         match self {
             Conn::Quic(quic) => quic.checking(),
             Conn::Stream(stream) => stream.checking(),
@@ -104,14 +104,14 @@ impl Conn {
         }
     }
 
-    fn socket(&self) -> &dyn AsSocket {
+    fn socket(&self) -> &dyn Pollable {
         match self {
             Conn::Quic(quic) => quic.socket(),
             Conn::Stream(stream) => stream.socket(),
         }
     }
 
-    fn polled(&self) -> (&dyn AsSocket, Interest) {
+    fn polled(&self) -> (&dyn Pollable, Interest) {
         match self {
             Conn::Quic(quic) => (quic.socket(), Interest::Read),
             Conn::Stream(stream) => stream.polled(),
@@ -419,6 +419,7 @@ impl Link {
         self.note_connect_failure(&error);
         woken.extend(self.streams.values().map(|stream| stream.exchange));
         self.conn = Err((error, self.reached()));
+        (self.watch, self.check) = Default::default();
     }
 
     fn note_connect_failure(&mut self, error: &ForwardError) {

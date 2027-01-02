@@ -33,7 +33,7 @@ fn connect(addr: SocketAddr, trust: &Arc<TrustStore>) -> StreamConn {
 
 fn turn(conn: &mut StreamConn) -> (bool, Vec<u64>) {
     let polled = match conn.checking() {
-        Some(check) => (check as &dyn AsSocket, Interest::Read),
+        Some(check) => (check as &dyn Pollable, Interest::Read),
         None => conn.polled(),
     };
     assert!(any_ready([polled], WAIT).unwrap());
