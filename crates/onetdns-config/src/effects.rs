@@ -232,7 +232,6 @@ static KEYS: &[KeySpec] = &[
     key!(query_timeout_secs, Hot(Forward), Shared, Lanes::OPEN),
     key!(max_inflight, Hot(Native), Shared, Lanes::OPEN),
     key!(edns_buffer_size, Hot(Native), Shared, Lanes::OPEN),
-    key!(edns_padding_block, Hot(Native), Shared, Lanes::OPEN),
     key!(edns_tcp_keepalive_secs, Hot(Native), Shared, Lanes::OPEN),
     key!(deny_any, Hot(Native), Shared, Lanes::OPEN),
     key!(minimal_responses, Hot(Chain), Shared, Lanes::OPEN),

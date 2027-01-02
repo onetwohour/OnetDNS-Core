@@ -11,7 +11,8 @@ use onetdns_runtime::{answer_limit, encode_for, observe, Handler, RequestCtx, Tr
 
 use crate::authority::{is_signed, write_signed, Transfer, TsigContext};
 use crate::edns::{
-    edns_error_resp, edns_refusal, negotiate_edns, postprocess, NOT_ALLOWED, OVER_RATE,
+    edns_error_resp, edns_refusal, negotiate_edns, parse_request, postprocess, NOT_ALLOWED,
+    OVER_RATE,
 };
 use crate::observe::{note_dropped, tap, QueryLog};
 use crate::scope::Kept;
@@ -27,7 +28,7 @@ impl Handler for NativeServer {
         out: &mut Writer,
         emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> bool {
-        let Ok(request) = Message::parse(packet) else {
+        let Ok(request) = parse_request(packet, ctx.transport) else {
             return false;
         };
         let log = QueryLog::until_sent(self.events(), received);
@@ -81,7 +82,7 @@ impl NativeServer {
         let client = under.filter.client(client);
         let finish = |reply: Option<Message>, kept: Option<Kept<'r>>| {
             let mut message = reply?;
-            postprocess(features, &mut message, request, &client);
+            postprocess(features, &mut message, request);
             Some(Reply {
                 message,
                 kept,

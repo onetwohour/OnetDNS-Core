@@ -9,6 +9,7 @@ use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::query;
 use onetdns_forward::odoh::{PublicConfig, TargetKey};
 use onetdns_http2::ODOH_MEDIA_TYPE;
+use onetdns_proto::RESPONSE_PADDING_BLOCK;
 use onetdns_quic::{doq, h3};
 use onetdns_runtime::stream::TestQueries;
 use onetdns_tls::hpke::PrivateKey;
@@ -453,6 +454,23 @@ fn doq_server_pto_retransmits_without_new_client_packets() {
         link.settle();
     }
     assert_eq!(link.answers(), [(0, busy_query())]);
+}
+
+#[test]
+fn doq_datagrams_tell_only_how_many_padding_blocks_an_answer_fills() {
+    let length_for = |answer: u16| {
+        let mut link = Link::doq(taking(true), PLENTY);
+        link.ask(&query(0, "allowed.test"), 1);
+        link.send();
+        link.answer(&vec![0; answer.into()]);
+        let sent = link.sent();
+        assert_eq!(sent.len(), 1, "답 {answer}바이트");
+        sent[0].len()
+    };
+    let one_block = length_for(1);
+    assert_eq!(length_for(RESPONSE_PADDING_BLOCK), one_block);
+    let two_blocks = one_block + doq::stream_bytes(RESPONSE_PADDING_BLOCK);
+    assert_eq!(length_for(RESPONSE_PADDING_BLOCK + 1), two_blocks);
 }
 
 #[test]

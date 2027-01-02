@@ -140,7 +140,6 @@ pub static DOMAINS: &[Domain] = &[
     d!("query_timeout_secs", [UNSET, "2"]),
     d!("max_inflight", [UNSET, "64"]),
     d!("edns_buffer_size", [UNSET, "512", "4096"]),
-    d!("edns_padding_block", [UNSET, "468"]),
     d!("edns_tcp_keepalive_secs", [UNSET, "30"]),
     d!("deny_any", [UNSET, "false"]),
     d!("minimal_responses", [UNSET, "true"]),

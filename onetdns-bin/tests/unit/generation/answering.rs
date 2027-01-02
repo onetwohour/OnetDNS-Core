@@ -96,7 +96,7 @@ fn a_setting_keeps_off_the_wire_only_the_queries_it_changes() {
             None,
         ),
         ("cookies = \"strict\"", None),
-        ("nsid = \"ns1\"\nedns_padding_block = 128", None),
+        ("nsid = \"ns1\"", None),
     ] {
         let configured = configured(set);
         for hit in [&hit, &with_options] {

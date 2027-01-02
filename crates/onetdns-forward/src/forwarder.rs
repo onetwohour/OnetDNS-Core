@@ -15,7 +15,7 @@ use crate::protocol::LinkServer;
 use crate::sealed::Sealer;
 use crate::stats::{UpstreamStat, UpstreamStatReport};
 use crate::upstream::{Transport, Upstream};
-use crate::{next_id, with_query_wire, ForwardError};
+use crate::{next_id, with_query, ForwardError};
 
 pub(crate) use walk::{account, Walk};
 
@@ -186,7 +186,7 @@ impl UpstreamQuery {
     /// Reusing the client's ID would make it predictable.
     pub(crate) fn of(request: &Message, room: Vec<u8>) -> Result<Self, ForwardError> {
         let mut wire = room;
-        with_query_wire(request, |written| wire.extend_from_slice(written))?;
+        with_query(request, |written| wire.extend_from_slice(&written.buf))?;
         let id = next_id();
         wire[0..2].copy_from_slice(&id.to_be_bytes());
         Ok(UpstreamQuery { wire, id })

@@ -87,6 +87,7 @@ pub struct Connection {
     sent_max_streams_uni: u64,
 
     send_streams: SendStreams,
+    data_block: usize,
     ended_send: StreamRanges,
     /// Bidirectional, then unidirectional. RFC 9000: a stream opens every lower one of its kind.
     opened: [u64; 2],
@@ -226,6 +227,7 @@ impl Connection {
             sent_max_streams_bidi: tp.initial_max_streams_bidi,
             sent_max_streams_uni: tp.initial_max_streams_uni,
             send_streams: SendStreams::default(),
+            data_block: 0,
             ended_send: StreamRanges::default(),
             opened: [0; 2],
             send_total: 0,

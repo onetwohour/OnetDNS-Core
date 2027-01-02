@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use onetdns_http2::server::ODOH_CONFIGS_PATH;
+use onetdns_proto::{QUERY_PADDING_BLOCK, RESPONSE_PADDING_BLOCK};
 use onetdns_tls::hpke::{
     self, HpkeError, MessageKey, PrivateKey, SenderContext, N_ENC, N_H, N_K, N_PK, N_T,
 };
@@ -22,10 +23,6 @@ const RESPONSE_LABEL: &[u8] = b"odoh response";
 
 /// max(N_N, N_K).
 const RESPONSE_NONCE_LEN: usize = 16;
-
-/// RFC 8467.
-const QUERY_PADDING_BLOCK: usize = 128;
-const RESPONSE_PADDING_BLOCK: usize = 468;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OdohError {
@@ -217,13 +214,13 @@ fn response_key(secret: Zeroizing<[u8; N_K]>, query_plaintext: &[u8], nonce: &[u
     MessageKey::derive(&salt, &*secret, b"odoh key", b"odoh nonce")
 }
 
-fn padding(dns: usize, block: usize, overhead: usize) -> Result<usize, OdohError> {
+fn padding(dns: usize, block: u16, overhead: usize) -> Result<usize, OdohError> {
     if dns == 0 {
         return Err(OdohError::Malformed);
     }
     let room = usize::from(u16::MAX) - overhead - 4;
     let spare = room.checked_sub(dns).ok_or(OdohError::TooLong)?;
-    Ok((dns.next_multiple_of(block) - dns).min(spare))
+    Ok((dns.next_multiple_of(block.into()) - dns).min(spare))
 }
 
 fn put_padded(out: &mut Vec<u8>, dns: &[u8], padding: usize) {

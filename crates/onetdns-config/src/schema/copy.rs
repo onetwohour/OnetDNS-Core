@@ -653,17 +653,6 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "本服务器声明可以接收的 UDP 应答大小。",
     },
     FieldCopy {
-        key: "edns_padding_block",
-        label_ko: "EDNS 패딩 단위",
-        label_en: "EDNS padding block size",
-        label_ja: "EDNS パディングの単位",
-        label_zh: "EDNS 填充块大小",
-        description_ko: "패딩이 붙은 암호화 DNS 질의에 답할 때 응답 길이를 이 값의 배수로 맞춥니다(0이면 끔).",
-        description_en: "Pads the response to an encrypted query that has padding to a multiple of this size (0 turns padding off).",
-        description_ja: "パディング付きの暗号化 DNS クエリへの応答を、この値の倍数の長さにそろえます（0 の場合は無効）。",
-        description_zh: "回应带填充的加密 DNS 查询时，将响应长度补齐到该值的倍数（0 表示不填充）。",
-    },
-    FieldCopy {
         key: "edns_tcp_keepalive_secs",
         label_ko: "EDNS TCP 연결 유지 시간",
         label_en: "EDNS TCP keepalive time",

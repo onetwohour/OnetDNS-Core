@@ -199,7 +199,7 @@ fn proxy_prologue(rng: &mut Rng) -> Vec<u8> {
 }
 
 const ZONE_SEED: &str = "$ORIGIN example.com.\n$TTL 3600\n@ IN SOA ns1.example.com. admin.example.com. (2024010101 7200 3600 1209600 3600)\n@ IN NS ns1.example.com.\nwww IN A 93.184.216.34\nwww IN AAAA 2606:2800:220:1:248:1893:25c8:1946\nmail IN MX 10 mail.example.com.\ntxt IN TXT \"v=spf1 -all\"\n_sip._tcp IN SRV 0 5 5060 sipserver.example.com.\n";
-const CONFIG_SEED: &str = "listen = [\"127.0.0.1:53\"]\ncache_size = 10000\nupstreams = [\"udp://1.1.1.1:53\", \"tls://8.8.8.8:853\"]\nacl_allow = [\"10.0.0.0/8\"]\nblocklist_urls = [\"https://example.com/list.txt\"]\nedns_padding_block = 128\n\n[[zones]]\norigin = \"example.com\"\nfile = \"/etc/zones/example.com\"\n";
+const CONFIG_SEED: &str = "listen = [\"127.0.0.1:53\"]\ncache_size = 10000\nupstreams = [\"udp://1.1.1.1:53\", \"tls://8.8.8.8:853\"]\nacl_allow = [\"10.0.0.0/8\"]\nblocklist_urls = [\"https://example.com/list.txt\"]\nedns_buffer_size = 1400\n\n[[zones]]\norigin = \"example.com\"\nfile = \"/etc/zones/example.com\"\n";
 
 const RULES_SEED: &str = "! Title: seed\n||ads.example.com^\n@@||ok.ads.example.com^$important\n||track.example^$dnsrewrite=NOERROR;A;127.0.0.1\n||c.example^$client=10.0.0.0/8,denyallow=a.example\n||d.example^$ctag=device_pc|user_admin\n||e.example^$dnstype=~A|AAAA,badfilter\n0.0.0.0 bad.example\n127.0.0.1 tracker.example other.example\n/^ad[0-9]+\\.example$/\n||f.example^$important,third-party\n";
 

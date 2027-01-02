@@ -110,7 +110,6 @@ fn server_of_every_option() -> (NativeServer, CacheHandle) {
         features.cookies.keeper = Some(Arc::new(keeper()));
         features.tcp_keepalive_100ms = Some(300);
         features.ecs_in_use = true;
-        features.padding_block = 128;
     });
     (server, cache)
 }
@@ -122,6 +121,10 @@ fn with_options(name: &str, options: &[(u16, &[u8])]) -> Message {
         assert!(held.push(*code, data));
     }
     request
+}
+
+fn pads(answer: &Message) -> bool {
+    answer.edns.as_ref().is_some_and(|edns| edns.pad_to > 0)
 }
 
 fn by_each_path(
@@ -202,7 +205,12 @@ fn both_paths_answer_every_option_alike_to_the_byte() {
                     let what = format!("{name} {transport:?} {options:?} {strict} {throttled}");
                     assert_eq!(wire, stored, "{what}");
                     assert_eq!(resolved, stored, "{what}");
-                    rcodes.insert(Message::parse(&wire).unwrap().header.rcode);
+                    let answer = Message::parse(&wire).unwrap();
+                    let asks = request.option(EDNS_PADDING).is_some();
+                    assert_eq!(pads(&answer), asks && transport.is_encrypted(), "{what}");
+                    let whole_blocks = wire.len() % 468 == 0;
+                    assert!(whole_blocks || !pads(&answer), "{what} {}", wire.len());
+                    rcodes.insert(answer.header.rcode);
                 }
             }
         }
@@ -243,9 +251,8 @@ fn an_answer_goes_on_the_wire_exactly_when_the_client_takes_it_whole() {
             ] {
                 let (answer, _) = answered(&request, transport, longest);
                 assert_eq!(answer.header.truncated, room < whole, "{name} {room}");
-                let pads = transport == Transport::DnsCryptUdp && room != whole;
-                let padded = answer.option(EDNS_PADDING).is_some();
-                assert_eq!(padded, pads, "{name} {transport:?} {room}");
+                let padded = transport == Transport::DnsCryptUdp && room != whole;
+                assert_eq!(pads(&answer), padded, "{name} {transport:?} {room}");
             }
         }
     }

@@ -3,18 +3,17 @@ use super::*;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use onetdns_core::poll::Poller;
 use onetdns_core::Transport;
 use onetdns_dnssec::tsig;
-use onetdns_proto::{DnsClass, RData, Record};
+use onetdns_proto::{DnsClass, RData, Record, Writer};
 use onetdns_resolver::answer::base_response;
 use onetdns_resolver::chain::Chains;
 use onetdns_resolver::testing::{q, Resolver};
-use onetdns_runtime::RequestCtx;
+use onetdns_runtime::{Now, RequestCtx};
 use onetdns_security::CookieKeeper;
 
 use crate::testing::{
-    ctx, fixed_answer_cache, server_over, shaped_server, tcp_ctx, update_features, TestLane,
+    ctx, fixed_answer_cache, server_over, shaped_server, tcp_ctx, update_features,
 };
 
 #[test]
@@ -25,6 +24,7 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
         let mut edns = Edns {
             udp_payload: 1232,
             dnssec_ok: true,
+            pad_to: u16::from(client),
             ..Default::default()
         };
         edns.options.push(EDNS_COOKIE, &[client; 8]);
@@ -32,7 +32,6 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
         let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, client];
         edns.options.push(EDNS_CLIENT_MAC, &mac);
         edns.options.push(EDNS_TCP_KEEPALIVE, &[0, 10]);
-        edns.options.push(EDNS_PADDING, &[0; 32]);
         edns.options.push(EDNS_CLIENT_SUBNET, &SUBNET);
         request.edns = Some(edns);
         request.additionals.push(Record {
@@ -71,6 +70,28 @@ fn client_hop_edns_is_stripped_before_resolver_and_semantic_options_remain() {
     signed.edns = None;
     let unsigned = for_resolver(&signed, &name);
     assert!(unsigned.additionals.is_empty() && unsigned.edns.is_none());
+}
+
+#[test]
+fn a_resolver_sees_neither_padding_nor_records_of_a_query() {
+    let mut bare = q("hop.example");
+    bare.edns = Some(Edns::default());
+    let name = bare.asked().name.clone();
+    assert!(matches!(for_resolver(&bare, &name), Cow::Borrowed(_)));
+    let asked = bare.try_encode().unwrap();
+    let record = || Record::new(Name::root(), 0, RData::A(Ipv4Addr::LOCALHOST));
+    let adds: [fn(&mut Message, Record); 4] = [
+        |query, _| query.edns.as_mut().unwrap().pad_to = 1,
+        |query, record| query.answers.push(record),
+        |query, record| query.authorities.push(record),
+        |query, record| query.additionals.push(record),
+    ];
+    for (nth, add) in adds.into_iter().enumerate() {
+        let mut query = bare.clone();
+        add(&mut query, record());
+        let passed = for_resolver(&query, &name).try_encode().unwrap();
+        assert_eq!(passed, asked, "{nth}번째로 더한 것이 남았습니다");
+    }
 }
 
 fn read_cookie(response: &Message) -> Option<Vec<u8>> {
@@ -241,30 +262,31 @@ fn only_a_tcp_or_dot_client_learns_how_long_an_idle_connection_stays() {
 #[test]
 fn a_padded_answer_grows_only_as_far_as_the_message_may() {
     let server = server_over("", fixed_answer_cache());
-    let poller = Poller::new().unwrap();
-    let mut lane = TestLane::new(&server, &poller);
-    let mut request = q("padded.example");
-    let edns = request.edns.get_or_insert_default();
-    edns.options.push(EDNS_PADDING, &[]);
-    let longest = usize::from(edns.udp_payload);
-    let packet = request.try_encode().unwrap();
     let sealed = RequestCtx {
-        transport: onetdns_runtime::Transport::DnsCryptUdp,
+        transport: RtTransport::DnsCryptUdp,
         ..ctx()
     };
-    lane.writer = onetdns_proto::Writer::with_limit(longest);
-    for (block, len) in [
-        (128, 128),
-        (1000, 1000),
-        (1233, longest),
-        (u16::MAX, longest),
+    let answered = |pad_to, longest| {
+        let mut request = q("padded.example");
+        request.edns.get_or_insert_default().pad_to = pad_to;
+        let packet = request.try_encode().unwrap();
+        let mut out = Writer::with_limit(longest);
+        server.answer_packet(&packet, &sealed, &mut out, Now::read());
+        let answer = Message::parse(&out.buf).unwrap();
+        assert_eq!(answer.answers.len(), 1, "{longest}");
+        out.buf.len()
+    };
+    let block = usize::from(RESPONSE_PADDING_BLOCK);
+    let bare = answered(0, block);
+    for (longest, len) in [
+        (usize::from(u16::MAX), block),
+        (block, block),
+        (block - 1, block - 1),
+        (bare + 4, bare + 4),
+        (bare + 3, bare),
+        (bare, bare),
     ] {
-        update_features(&server, |features| features.padding_block = block);
-        lane.submit_packet(&packet, &sealed);
-        lane.finish();
-        let sent = lane.out.sent.pop().unwrap();
-        assert_eq!(sent.answers.len(), 1, "{block}");
-        assert_eq!(sent.try_encode().unwrap().len(), len, "{block}");
+        assert_eq!(answered(1, longest), len, "{longest}");
     }
 }
 
@@ -317,6 +339,7 @@ fn an_upstream_opt_gives_way_to_this_servers_but_for_its_reasons() {
         answer.edns = Some(Edns {
             udp_payload: 4096,
             dnssec_ok: true,
+            pad_to: 1,
             options: options(sent),
             ..Edns::default()
         });
@@ -361,12 +384,7 @@ fn minimal_responses() -> NativeFeatures {
 }
 
 #[test]
-fn postprocess_minimal_responses_and_padding() {
-    let mut f = NativeFeatures {
-        padding_block: 128,
-        ..minimal_responses()
-    };
-
+fn minimal_responses_leave_only_the_answer() {
     let mut msg = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
     msg.header.response = true;
     msg.answers.push(Record::new(
@@ -382,34 +400,11 @@ fn postprocess_minimal_responses_and_padding() {
     msg.additionals.clone_from(&msg.authorities);
     msg.edns = Some(Edns::default());
 
-    let mut req = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
-    let mut e = Edns::default();
-    e.options.push(EDNS_PADDING, &[]);
-    req.edns = Some(e);
-
-    let encrypted = client(Transport::DoT);
-    postprocess(&f, &mut msg, &req, &encrypted);
+    let req = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
+    postprocess(&minimal_responses(), &mut msg, &req);
     assert!(
         msg.authorities.is_empty() && msg.additionals.is_empty(),
         "minimal-responses가 권한 섹션 제거"
-    );
-    assert_eq!(
-        msg.try_encode().unwrap().len() % 128,
-        0,
-        "padding으로 block 배수 정렬"
-    );
-
-    let mut msg2 = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
-    msg2.header.response = true;
-    msg2.edns = Some(Edns::default());
-    let plain = Message::query(9, Name::from_str("x.test").unwrap(), RecordType::A);
-    f.chains = Arc::default();
-    let before = msg2.try_encode().unwrap().len();
-    postprocess(&f, &mut msg2, &plain, &encrypted);
-    assert_eq!(
-        msg2.try_encode().unwrap().len(),
-        before,
-        "padding 미요청 시 변화 없음"
     );
 }
 
@@ -441,7 +436,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
         (RData::Ns(name("ns.y.test")), "위임의 NS"),
     ] {
         let mut alias = response(RData::Cname(name("y.test")), vec![authority]);
-        postprocess(&f, &mut alias, &request, &client(Transport::Do53Udp));
+        postprocess(&f, &mut alias, &request);
         assert_eq!(
             alias.authorities.len(),
             1,
@@ -460,7 +455,7 @@ fn minimal_responses_keep_what_the_answer_needs() {
             covering(RecordType::NS),
         ],
     );
-    postprocess(&f, &mut wildcard, &request, &client(Transport::Do53Udp));
+    postprocess(&f, &mut wildcard, &request);
     let kept: Vec<_> = wildcard.authorities.iter().map(|kept| kept.rtype).collect();
     let proof = [RecordType::NSEC, RecordType::RRSIG];
     assert_eq!(kept, proof, "와일드카드 답의 증명만 남겨야 합니다");

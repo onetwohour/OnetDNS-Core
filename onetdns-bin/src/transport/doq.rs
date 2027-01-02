@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use onetdns_proto::walk::{record_at, skip_questions};
-use onetdns_proto::{RecordType, EDNS_TCP_KEEPALIVE};
+use onetdns_proto::{RecordType, EDNS_TCP_KEEPALIVE, RESPONSE_PADDING_BLOCK};
 use onetdns_quic::{doq, Connection};
 use onetdns_runtime::stream::{refusal, Asked, Ending, Next};
 use onetdns_runtime::{RequestCtx, Transport};
@@ -20,7 +20,8 @@ impl ServerConn for DoqConn {
     const REQUEST_BYTES: usize = doq::MAX_STREAM_BYTES;
     const UNI_STREAMS: u64 = doq::PEER_UNI_STREAMS;
 
-    fn from_quic(quic: Connection) -> Self {
+    fn from_quic(mut quic: Connection) -> Self {
+        quic.pad_stream_data(doq::stream_bytes(RESPONSE_PADDING_BLOCK));
         Self {
             quic,
             waiting: None,
@@ -62,11 +63,10 @@ impl DoqConn {
     }
 
     fn reply(&mut self, stream: u64, wire: &[u8], largest: &mut Largest) {
-        if wire.is_empty() {
+        let Some(message) = doq::message(wire) else {
             let _ = self.quic.reset_stream(stream, doq::UNSPECIFIED_ERROR);
             return;
-        }
-        let message = doq::message(wire).unwrap_or_default();
+        };
         largest.answered(message.capacity());
         let _ = self.quic.send_stream_owned(stream, message, true);
     }

@@ -10,7 +10,7 @@ use onetdns_tls::TrustStore;
 use crate::connect::outgoing_bind;
 use crate::reactor::link::Conn;
 use crate::testing::tls::{dot_upstream, Script};
-use crate::testing::{query, tls_first_read_recorder};
+use crate::testing::{padded, query, tls_first_read_recorder};
 use crate::trust::{clear_revocation_hook, set_revocation_hook, tls_cache_scope};
 use crate::upstream::Upstream;
 
@@ -147,7 +147,7 @@ fn a_query_given_up_while_the_connection_is_made_never_reaches_the_server() {
     let upstream = dot_upstream(Ipv4Addr::new(10, 0, 2, 4), Script::Each);
     let server = dot(upstream.addr);
     let mut conn = connect(upstream.addr, &upstream.trust);
-    let wire = query("asked.test").try_encode().unwrap();
+    let wire = padded(&query("asked.test"));
     let mut send = || conn.send(&wire, (&server).into(), |_| false).unwrap();
     let (given_up, asked) = (send(), send());
     conn.cancel(given_up);
@@ -179,7 +179,7 @@ fn a_server_is_not_taken_for_silent_while_it_is_checked() {
 fn a_session_is_kept_only_from_a_server_that_was_checked() {
     let upstream = dot_upstream(Ipv4Addr::new(10, 0, 2, 5), Script::Each);
     let mut conn = connect(upstream.addr, &upstream.trust);
-    let wire = query("ticket.test").try_encode().unwrap();
+    let wire = padded(&query("ticket.test"));
     conn.send(&wire, (&dot(upstream.addr)).into(), |_| false)
         .unwrap();
     while turn(&mut conn).1.is_empty() {}

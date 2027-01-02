@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use onetdns_core::test_alloc;
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::test_time::WAIT;
-use onetdns_proto::{DnsClass, Edns, RecordType, ResponseCode, EDNS_PADDING};
+use onetdns_proto::{DnsClass, RecordType, ResponseCode, EDNS_CLIENT_SUBNET, EDNS_PADDING};
 
 use crate::deadline::INITIAL_RTO;
 use crate::forwarder::Strategy;
@@ -196,7 +196,18 @@ fn identical_queries_ask_upstream_once() {
     }
 }
 
-const DIFFERENCES: [(&str, fn(&mut Message)); 6] = [
+fn from_subnet(query: &mut Message, net: u8) {
+    let options = &mut query.edns.get_or_insert_default().options;
+    assert!(options.set(EDNS_CLIENT_SUBNET, &[0, 1, 24, 0, 192, 0, net]));
+}
+
+fn merging() -> Message {
+    let mut query = query("merge.test");
+    from_subnet(&mut query, 1);
+    query
+}
+
+const DIFFERENCES: [(&str, fn(&mut Message)); 9] = [
     ("이름", |request| {
         request.question.as_mut().unwrap().name = query("other.test").asked().name.clone();
     }),
@@ -207,14 +218,13 @@ const DIFFERENCES: [(&str, fn(&mut Message)); 6] = [
         request.question.as_mut().unwrap().qclass = DnsClass(3)
     }),
     ("RD", |request| request.header.recursion_desired = false),
+    ("AD", |request| request.header.authentic_data = true),
     ("CD", |request| request.header.checking_disabled = true),
     ("DO", |request| {
-        let edns = Edns {
-            dnssec_ok: true,
-            ..Edns::default()
-        };
-        request.edns = Some(edns);
+        request.edns.as_mut().unwrap().dnssec_ok = true
     }),
+    ("서브넷", |request| from_subnet(request, 2)),
+    ("옵션 없음", |request| request.edns = None),
 ];
 
 #[test]
@@ -224,13 +234,16 @@ fn only_the_same_question_is_asked_once() {
     let forwarder = forwarder(vec![upstream], Strategy::Sequential);
     let mut reactor = TestReactor::new();
     let mut submit = |request: &Message| reactor.submit(&forwarder, request, 1);
-    assert!(matches!(submit(&query("merge.test")), Submit::Accepted));
-    assert!(matches!(submit(&query("MERGE.test")), Submit::Merged));
+    assert!(matches!(submit(&merging()), Submit::Accepted));
+    let mut louder = merging();
+    louder.question = query("MERGE.test").question;
+    assert!(matches!(submit(&louder), Submit::Merged));
     for (what, change) in DIFFERENCES {
-        let mut request = query("merge.test");
+        let mut request = merging();
         change(&mut request);
         assert!(matches!(submit(&request), Submit::Accepted), "{what}");
         assert!(matches!(submit(&request), Submit::Merged), "{what}");
+        assert!(matches!(submit(&merging()), Submit::Merged), "{what}");
     }
     let mut unasked = query("merge.test");
     unasked.question = None;
@@ -244,7 +257,7 @@ fn questions_that_only_share_a_hash_are_asked_apart() {
     let forwarder = forwarder(vec![upstream], Strategy::Sequential);
     for (what, change) in DIFFERENCES {
         let mut reactor = TestReactor::new();
-        let one = query("merge.test");
+        let one = merging();
         assert!(matches!(
             reactor.submit(&forwarder, &one, 1),
             Submit::Accepted

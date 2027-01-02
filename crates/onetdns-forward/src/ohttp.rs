@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use onetdns_http2::bhttp::{self, Control, Message as Bhttp};
 use onetdns_http2::server::OHTTP_GATEWAY_PATH;
+use onetdns_proto::{QUERY_PADDING_BLOCK, RESPONSE_PADDING_BLOCK};
 use onetdns_tls::hpke::{self, HpkeError, MessageKey, PrivateKey, SenderContext, N_ENC, N_PK, N_T};
 use onetdns_tls::TrustStore;
 use zeroize::Zeroizing;
@@ -23,9 +24,6 @@ const RESPONSE_NONCE_LEN: usize = 16;
 
 /// One key, so its ID tells clients nothing.
 const KEY_ID: u8 = 0;
-
-/// RFC 8467. Padding the whole request hides the name's length.
-const REQUEST_PADDING_BLOCK: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayError {
@@ -130,7 +128,7 @@ pub struct ResponseKey {
 
 impl ResponseKey {
     pub fn seal(self, answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
-        let response = bhttp::doh_response(answer, |len| self.begin(len));
+        let response = bhttp::doh_response(answer, RESPONSE_PADDING_BLOCK, |len| self.begin(len));
         self.finish(response)
     }
 
@@ -196,7 +194,7 @@ impl KeyConfig {
         let header = header(self.key_id);
         let (enc, mut context) = hpke::setup_sender(&self.public_key, &request_info(&header))?;
         let start = |len| buffer(&[&header, &enc], len);
-        let mut sealed = request.encode(REQUEST_PADDING_BLOCK, start);
+        let mut sealed = request.encode(QUERY_PADDING_BLOCK, start);
         let tag = context.seal(b"", &mut sealed[HEADER_LEN + N_ENC..])?;
         sealed.extend_from_slice(&tag);
         Ok((sealed, PendingRequest { context, enc }))

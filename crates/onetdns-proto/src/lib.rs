@@ -15,7 +15,7 @@ pub mod wire;
 pub use edns::{
     ede_code, empty_opt, is_hop_by_hop, Edns, EdnsOptions, OptWriter, OptionReader, EDE_OPTION,
     EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET, EDNS_COOKIE, EDNS_NSID, EDNS_PADDING, EDNS_TCP_KEEPALIVE,
-    EMPTY_OPT_LEN, UNFRAGMENTED_UDP_PAYLOAD,
+    EMPTY_OPT_LEN, QUERY_PADDING_BLOCK, RESPONSE_PADDING_BLOCK, UNFRAGMENTED_UDP_PAYLOAD,
 };
 pub use labels::{write_lower_labels, Labels};
 pub use message::{Header, Message, Question, ResponseCode};

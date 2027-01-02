@@ -370,21 +370,6 @@ UDP answer size this server advertises that it can receive. UDP answers sent by 
 
 **Unit:** bytes.
 
-### `edns_padding_block`
-
-**Type:** integer  
-**Default:** `0`
-
-**TOML:**
-
-```toml
-edns_padding_block = 0
-```
-
-Pads the response to an encrypted query that has padding to a multiple of this size. Zero disables padding.
-
-**Unit:** bytes.
-
 ### `edns_tcp_keepalive_secs`
 
 **Type:** integer, or a duration such as `"30s"` or `"1d"`  

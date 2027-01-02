@@ -11,15 +11,22 @@ fn sent(message: &Message) -> Message {
     Message::parse(&message.try_encode().unwrap()).unwrap()
 }
 
+fn sent_options(query: &[u8]) -> Vec<(u16, &[u8])> {
+    let (opt, end) = record_at(query, skip_questions(query).unwrap()).unwrap();
+    assert_eq!((opt.rtype, end), (RecordType::OPT, query.len()));
+    OptionReader::new(opt.rdata).collect()
+}
+
 #[test]
 fn an_opt_record_reads_back_as_it_was_written() {
     let mut edns = Edns {
         udp_payload: 4096,
         version: 1,
         dnssec_ok: true,
+        pad_to: 1,
         ..Edns::default()
     };
-    assert!(edns.options.push(EDNS_PADDING, &[0; 3]));
+    assert!(edns.options.push(EDNS_NSID, &[0; 3]));
     assert!(edns.options.push(EDNS_CLIENT_MAC, &MAC));
     let mut message = query();
     message.header.rcode = 0x0abc;
@@ -30,6 +37,8 @@ fn an_opt_record_reads_back_as_it_was_written() {
     assert!(read.additionals.is_empty());
 
     message.edns.as_mut().unwrap().dnssec_ok = false;
+    assert_eq!(sent(&message).edns, message.edns);
+    message.edns.as_mut().unwrap().pad_to = 0;
     assert_eq!(sent(&message).edns, message.edns);
 }
 
@@ -47,22 +56,60 @@ fn only_the_dnssec_ok_flag_is_read_and_sent() {
 
 #[test]
 fn an_option_cut_anywhere_refuses_the_message() {
-    let mut message = query();
-    let mut edns = Edns::default();
-    edns.options.push(EDNS_PADDING, &[0; 3]);
-    message.edns = Some(edns);
-    let whole = message.try_encode().unwrap();
-    let options = 4 + 3;
-    let length = whole.len() - options - 2;
-    for cut in 1..options {
-        let mut wire = whole[..whole.len() - cut].to_vec();
-        wire[length..length + 2].copy_from_slice(&((options - cut) as u16).to_be_bytes());
-        assert!(Message::parse(&wire).is_err(), "{cut}");
+    for code in [EDNS_NSID, EDNS_PADDING] {
+        let mut message = query();
+        let mut edns = Edns::default();
+        edns.options.push(code, &[0; 3]);
+        message.edns = Some(edns);
+        let whole = message.try_encode().unwrap();
+        let options = 4 + 3;
+        let length = whole.len() - options - 2;
+        for cut in 1..options {
+            let mut wire = whole[..whole.len() - cut].to_vec();
+            wire[length..length + 2].copy_from_slice(&((options - cut) as u16).to_be_bytes());
+            assert!(Message::parse(&wire).is_err(), "{code} {cut}");
+        }
+        let mut empty = whole[..whole.len() - options].to_vec();
+        empty[length..].copy_from_slice(&[0, 0]);
+        assert_eq!(Message::parse(&empty).unwrap().edns, Some(Edns::default()));
     }
-    let mut empty = whole[..whole.len() - options].to_vec();
-    empty[length..].copy_from_slice(&[0, 0]);
-    let read = Message::parse(&empty).unwrap().edns.unwrap();
-    assert!(read.options.is_empty());
+}
+
+#[test]
+fn padding_that_arrives_leaves_a_mark_and_no_bytes() {
+    let zeros = [0; 300];
+    let (padding, empty) = ((EDNS_PADDING, &zeros[..]), (EDNS_PADDING, &[][..]));
+    let subnet = (EDNS_CLIENT_SUBNET, &b"net"[..]);
+    let reason = (EDE_OPTION, &b"\x00\x0fwhy"[..]);
+    let arrived = |options: &[(u16, &[u8])]| {
+        let mut message = query();
+        let edns = message.edns.insert(Edns::default());
+        for (code, data) in options {
+            assert!(edns.options.push(*code, data));
+        }
+        sent(&message).edns.unwrap()
+    };
+    let plain = arrived(&[subnet, reason]);
+    assert_eq!(plain.pad_to, 0);
+    for options in [
+        &[padding, subnet, reason][..],
+        &[subnet, padding, reason],
+        &[subnet, reason, padding],
+        &[empty, subnet, padding, padding, reason, empty],
+    ] {
+        let marked = Edns {
+            pad_to: 1,
+            ..plain.clone()
+        };
+        assert_eq!(arrived(options), marked);
+    }
+    for options in [&[padding][..], &[empty], &[padding, padding]] {
+        let marked = Edns {
+            pad_to: 1,
+            ..Edns::default()
+        };
+        assert_eq!(arrived(options), marked);
+    }
 }
 
 #[test]
@@ -132,11 +179,84 @@ fn padding_fills_the_message_up_to_the_block() {
         let wire = message.try_encode().unwrap();
         let block = usize::from(block);
         assert_eq!(wire.len(), (plain + head).next_multiple_of(block));
-        let options = Message::parse(&wire).unwrap().edns.unwrap().options;
-        assert_eq!(options.get(EDNS_CLIENT_MAC), Some(&MAC[..]));
-        let padding = options.get(EDNS_PADDING).unwrap();
-        assert_eq!(padding, vec![0; wire.len() - plain - head]);
+        let zeros = vec![0; wire.len() - plain - head];
+        let options = [(EDNS_CLIENT_MAC, &MAC[..]), (EDNS_PADDING, &zeros[..])];
+        assert_eq!(sent_options(&wire), options);
     }
+}
+
+#[test]
+fn a_query_fills_its_block_with_or_without_an_opt() {
+    let mut options = EdnsOptions::default();
+    options.push(EDNS_CLIENT_SUBNET, &[0, 1, 24, 0, 192, 0, 2]);
+    let held = Edns {
+        dnssec_ok: true,
+        options,
+        ..Edns::default()
+    };
+    let far = "b".repeat(63);
+    for len in 1..=63 {
+        let near = "a".repeat(len);
+        for (name, edns) in [
+            (format!("{near}.test"), None),
+            (format!("{near}.test"), Some(Edns::default())),
+            (format!("{near}.test"), Some(held.clone())),
+            (format!("{near}.{far}.test"), None),
+            (format!("{near}.{far}.test"), Some(held.clone())),
+        ] {
+            let mut query = query();
+            query.question.as_mut().unwrap().name = Name::from_str(&name).unwrap();
+            query.edns = edns;
+            let mut out = Writer::new();
+            query.try_encode_into(&mut out).unwrap();
+            let opt = usize::from(query.edns.is_none()) * EMPTY_OPT_LEN;
+            let least = out.buf.len() + opt + OPTION_HEAD_LEN;
+
+            out.pad_query(1400);
+
+            assert_eq!(out.buf.len(), least.next_multiple_of(128), "{name}");
+            let edns = query.edns.take().unwrap_or(Edns {
+                udp_payload: 1400,
+                ..Edns::default()
+            });
+            query.edns = Some(Edns { pad_to: 1, ..edns });
+            assert_eq!(Message::parse(&out.buf).unwrap(), query, "{name}");
+            let zeros = sent_options(&out.buf).pop().unwrap().1;
+            assert!(zeros.iter().all(|&byte| byte == 0), "{name}");
+        }
+    }
+}
+
+#[test]
+fn only_a_question_with_at_most_its_opt_is_padded() {
+    let address = crate::RData::A([192, 0, 2, 1].into());
+    let glue = Record::new(Name::from_str("glue.test").unwrap(), 60, address);
+    let signature = Record::new(Name::root(), 0, crate::RData::Unknown(250, vec![1]));
+    let untouched = |records: &[Record], edns: Option<Edns>, cut: usize| {
+        let mut message = query();
+        message.additionals = records.to_vec();
+        message.edns = edns;
+        let mut out = Writer::new();
+        message.try_encode_into(&mut out).unwrap();
+        out.buf.truncate(out.buf.len() - cut);
+        let before = out.buf.clone();
+        out.pad_query(1232);
+        assert_eq!(out.buf, before, "{records:?} {cut}");
+    };
+    for records in [
+        &[glue.clone()][..],
+        &[signature.clone()],
+        &[glue, signature],
+    ] {
+        untouched(records, None, 0);
+        untouched(records, Some(Edns::default()), 0);
+    }
+    for cut in 1..EMPTY_OPT_LEN {
+        untouched(&[], Some(Edns::default()), cut);
+    }
+    let mut empty = Writer::new();
+    empty.pad_query(1232);
+    assert!(empty.buf.is_empty());
 }
 
 #[test]

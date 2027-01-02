@@ -1,4 +1,5 @@
 use crate::rdata::RecordType;
+use crate::walk::{record_at, skip_questions};
 use crate::wire::{Reader, Writer, HEADER_LEN};
 use crate::ProtoError;
 
@@ -51,6 +52,10 @@ pub mod ede_code {
 /// No IPv6 path fragments the minimum MTU, less the IPv6 and UDP headers.
 pub const UNFRAGMENTED_UDP_PAYLOAD: u16 = 1280 - 40 - 8;
 
+/// RFC 8467.
+pub const QUERY_PADDING_BLOCK: u16 = 128;
+pub const RESPONSE_PADDING_BLOCK: u16 = 468;
+
 pub const EMPTY_OPT_LEN: usize = 11;
 
 const EXTENDED_RCODE_AT: usize = 5;
@@ -74,6 +79,20 @@ impl Writer {
     pub fn append_opt(&mut self, udp_payload: u16, dnssec_ok: bool) -> OptWriter<'_> {
         count_additional(&mut self.buf);
         OptWriter::new(self, empty_opt(udp_payload, dnssec_ok))
+    }
+
+    pub fn pad_query(&mut self, udp_payload: u16) {
+        let Some(start) = skip_questions(&self.buf) else {
+            return;
+        };
+        let opt = match record_at(&self.buf, start) {
+            None if start == self.buf.len() => self.append_opt(udp_payload, false),
+            Some((opt, end)) if opt.rtype == RecordType::OPT && end == self.buf.len() => {
+                OptWriter { w: self, start }
+            }
+            _ => return,
+        };
+        opt.finish(QUERY_PADDING_BLOCK);
     }
 }
 
@@ -138,6 +157,7 @@ pub struct Edns {
     pub udp_payload: u16,
     pub version: u8,
     pub dnssec_ok: bool,
+    /// 0 for no Padding option; one that arrived reads as 1, an empty option.
     pub pad_to: u16,
     pub options: EdnsOptions,
 }
@@ -159,12 +179,13 @@ impl Edns {
         let udp_payload = r.u16()?;
         let [extended_rcode, version, flags, _] = r.array()?;
         let len = usize::from(r.u16()?);
+        let (options, padded) = EdnsOptions::parse(r.bytes(len)?)?;
         let edns = Self {
             udp_payload,
             version,
             dnssec_ok: flags & 0x80 != 0,
-            pad_to: 0,
-            options: EdnsOptions::parse(r.bytes(len)?)?,
+            pad_to: u16::from(padded),
+            options,
         };
         Ok((edns, u16::from(extended_rcode) << 4))
     }
@@ -210,17 +231,23 @@ struct Held(Vec<u8>);
 impl EdnsOptions {
     const MAX_LEN: usize = u16::MAX as usize;
 
-    fn parse(wire: &[u8]) -> Result<Self, ProtoError> {
+    fn parse(wire: &[u8]) -> Result<(Self, bool), ProtoError> {
         let mut options = OptionReader::new(wire);
-        while options.next().is_some() {}
+        let (mut kept, mut run, mut padded) = (Vec::new(), wire, false);
+        while let Some((code, data)) = options.next() {
+            if code == EDNS_PADDING {
+                let rest = options.unread();
+                let padding = OPTION_HEAD_LEN + data.len();
+                kept.extend_from_slice(&run[..run.len() - rest.len() - padding]);
+                (run, padded) = (rest, true);
+            }
+        }
         if !options.unread().is_empty() {
             return Err(ProtoError::Message("EDNS option is truncated".into()));
         }
-        Ok(Self::holding(wire.to_vec()))
-    }
-
-    fn holding(wire: Vec<u8>) -> Self {
-        Self((!wire.is_empty()).then(|| Box::new(Held(wire))))
+        kept.extend_from_slice(run);
+        let held = (!kept.is_empty()).then(|| Box::new(Held(kept)));
+        Ok((Self(held), padded))
     }
 
     pub fn as_bytes(&self) -> &[u8] {

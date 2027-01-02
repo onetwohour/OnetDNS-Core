@@ -6,7 +6,7 @@ fn unusable_protocol_values_are_rejected() {
         "query_source = \"not-an-ip\"\n",
         "query_source = \"::1\"\n",
         "query_source_v6 = \"127.0.0.1\"\n",
-        "edns_padding_block = 70000\n",
+        "edns_buffer_size = 70000\n",
         "edns_tcp_keepalive_secs = 100000\n",
         "ecs_mode = \"send\"\n",
         "doh_path = \"\"\n",

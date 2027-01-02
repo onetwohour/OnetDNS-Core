@@ -340,14 +340,16 @@ fn doh_requests_get_the_status_the_doh_listener_would_give() {
     assert_eq!(doh_query(&hex("0140c8"), "/dns-query"), Err("400"));
 }
 
+const BLOCK: u16 = 468;
+
 fn response_to(answer: Result<(&[u8], u32), &'static str>) -> Vec<u8> {
-    doh_response(answer, Vec::with_capacity)
+    doh_response(answer, BLOCK, Vec::with_capacity)
 }
 
 #[test]
 fn doh_responses_are_padded_binary_http() {
     let bytes = response_to(Ok((b"answer", 60)));
-    assert_eq!(bytes.len(), RESPONSE_PADDING_BLOCK);
+    assert_eq!(bytes.len(), usize::from(BLOCK));
     let response = Message::decode(&bytes).unwrap();
     assert_eq!(response.control, Control::Response(200));
     assert_eq!(
@@ -357,13 +359,15 @@ fn doh_responses_are_padded_binary_http() {
     assert_eq!(*response.content, *b"answer");
 
     let long = response_to(Ok((&[1; 1000], 0)));
-    assert_eq!(long.len() % RESPONSE_PADDING_BLOCK, 0);
+    assert_eq!(long.len() % usize::from(BLOCK), 0);
 
     let refused = response_to(Err("405"));
+    assert_eq!(refused.len(), usize::from(BLOCK));
     let refused = Message::decode(&refused).unwrap();
     assert_eq!(refused.control, Control::Response(405));
     assert_eq!(refused.fields, fields(&[("allow", ALLOWED_METHODS)]));
     let too_long = response_to(Ok((&vec![0; MAX_DNS_MESSAGE + 1], 0)));
+    assert_eq!(too_long.len(), usize::from(BLOCK));
     assert_eq!(
         Message::decode(&too_long).unwrap().control,
         Control::Response(502)
@@ -383,7 +387,7 @@ fn a_doh_response_is_one_buffer_of_its_padded_length() {
 #[test]
 fn a_message_goes_on_a_buffer_that_already_holds_something() {
     let alone = response_to(Ok((b"answer", 60)));
-    let after = doh_response(Ok((b"answer", 60)), |len| {
+    let after = doh_response(Ok((b"answer", 60)), BLOCK, |len| {
         assert_eq!(len, alone.len());
         b"head".to_vec()
     });

@@ -104,4 +104,8 @@ impl Protocol {
         )
         .then_some(0)
     }
+
+    pub(crate) fn pads_queries(self) -> bool {
+        self == Protocol::Dot || self.answer_id().is_some()
+    }
 }

@@ -1,8 +1,12 @@
 use super::*;
+use onetdns_dnssec::tsig::MAX_REQUEST_TSIG_LEN;
+use onetdns_proto::rdata::Soa;
+use onetdns_proto::wire::HEADER_LEN;
 use onetdns_proto::{
-    DnsClass, Edns, Name, RData, Record, RecordType, EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET,
-    EDNS_COOKIE, EDNS_NSID, EDNS_PADDING, EDNS_TCP_KEEPALIVE,
+    DnsClass, Edns, Name, OptionReader, RData, Record, RecordType, EDNS_CLIENT_MAC,
+    EDNS_CLIENT_SUBNET, EDNS_COOKIE, EDNS_NSID, EDNS_PADDING, EDNS_TCP_KEEPALIVE,
 };
+use onetdns_security::cookie::MAX_COOKIE_LEN;
 
 use crate::cache::wire::{scan_query, KeyBuffer};
 
@@ -50,6 +54,41 @@ fn a_key_leaves_out_the_id_the_case_and_what_only_this_server_reads() {
     assert_ne!(
         RequestKey::from_request(&same),
         RequestKey::from_request(&different_flags)
+    );
+}
+
+#[test]
+fn a_query_with_everything_a_client_may_send_is_as_long_as_one_may_be() {
+    let name = |letter: &str| {
+        let label = letter.repeat(63);
+        Name::from_str(&format!("{label}.{label}.{label}.{}", letter.repeat(61))).unwrap()
+    };
+    let mut ixfr = Message::query(1, name("a"), RecordType(251));
+    let held = Soa {
+        mname: name("c"),
+        rname: name("d"),
+        serial: 1,
+        refresh: 2,
+        retry: 3,
+        expire: 4,
+        minimum: 5,
+    };
+    ixfr.authorities
+        .push(Record::new(name("b"), 0, RData::soa(held)));
+    let options = &mut ixfr.edns.insert(Edns::default()).options;
+    for (code, len) in [
+        (EDNS_NSID, 0),
+        (EDNS_COOKIE, MAX_COOKIE_LEN),
+        (EDNS_TCP_KEEPALIVE, 0),
+        (EDNS_CLIENT_SUBNET, 4 + 16),
+    ] {
+        assert!(options.push(code, &vec![0; len]));
+    }
+    let unpadded = ixfr.try_encode().unwrap().len();
+    let most_padding = 4 + usize::from(QUERY_PADDING_BLOCK) - 1;
+    assert_eq!(
+        unpadded + most_padding + MAX_REQUEST_TSIG_LEN,
+        MAX_LARGE_QUERY_BYTES
     );
 }
 
@@ -213,11 +252,26 @@ fn a_query_that_may_get_another_answer_has_another_key() {
     }
 }
 
+fn with_every_option(mut request: Message, packet: &[u8]) -> Option<(Message, usize)> {
+    let name = &request.question.as_ref()?.name;
+    let opt = HEADER_LEN + name.as_uncompressed_wire().len() + TYPE_AND_CLASS_LEN;
+    if let Some(edns) = &mut request.edns {
+        edns.pad_to = 0;
+        edns.options = EdnsOptions::default();
+        for (code, data) in OptionReader::new(packet.get(opt + EMPTY_OPT_LEN..)?) {
+            edns.options.push(code, data);
+        }
+    }
+    Some((request, opt))
+}
+
 fn plain_query(packet: &[u8]) -> Option<(Message, RequestKey)> {
     let request = Message::parse(packet).ok()?;
+    let key = RequestKey::from_request(&request);
+    let (request, opt) = with_every_option(request, packet)?;
     let mut encoded = request.try_encode().ok()?;
-    if let Some(edns) = &request.edns {
-        let unkept_flags = encoded.len() - edns.options.as_bytes().len() - 4;
+    if request.edns.is_some() {
+        let unkept_flags = opt + 7;
         let kept = unkept_flags..unkept_flags + 2;
         encoded[kept.clone()].copy_from_slice(packet.get(kept)?);
     }
@@ -225,7 +279,7 @@ fn plain_query(packet: &[u8]) -> Option<(Message, RequestKey)> {
     if encoded != packet {
         return None;
     }
-    let key = RequestKey::from_request(&request)?;
+    let key = key?;
     let question = request.asked();
     let plain = question.qclass == DnsClass::IN
         && !matches!(question.qtype.0, 0 | 41 | 250..=255)

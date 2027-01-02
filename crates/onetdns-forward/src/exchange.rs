@@ -18,7 +18,7 @@ use crate::opportunistic::{self, tickets, EncryptedRoute, Encryption};
 use crate::quic::{self, QuicConn};
 use crate::stream::Stream;
 use crate::trust::Clearance;
-use crate::{validate_response, with_query_wire, ForwardError};
+use crate::{validate_response, with_query, ForwardError, UPSTREAM_UDP_PAYLOAD};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Path {
@@ -224,8 +224,11 @@ impl ConnectionExchange {
         timeout: Duration,
         now: Instant,
     ) -> Result<Self, ForwardError> {
-        with_query_wire(request, |wire| {
-            Self::start(path, wire, request.header.id, timeout, now)
+        with_query(request, |query| {
+            if path.encryption.is_some() {
+                query.pad_query(UPSTREAM_UDP_PAYLOAD);
+            }
+            Self::start(path, &query.buf, request.header.id, timeout, now)
         })?
     }
 

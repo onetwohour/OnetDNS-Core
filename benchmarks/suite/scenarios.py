@@ -36,7 +36,10 @@ class Scenario:
     expect: frozenset[str] = frozenset({"NOERROR"})
 
 
-CONNECTED = ("tcp", "dot", "doh", "doq", "doh3")
+ENCRYPTED = ("dot", "doh", "doq", "doh3")
+CONNECTED = ("tcp", *ENCRYPTED)
+# Fills the longest hot query to the 128 bytes of RFC 8467.
+PADDING = "12:" + "00" * 72
 
 HIT, MISS, BLOCK, MIXED = "캐시 적중", "포워딩 캐시 미스", "차단", "현실형 혼합"
 RECURSION, FOOTPRINT = "재귀와 DNSSEC 검증", "메모리와 시작 시간"
@@ -50,6 +53,7 @@ SCENARIOS = (
     Scenario("hit-latency", HIT, warm="hot", rates=(HOME, OFFICE, BUSY)),
     Scenario("hit-cookie", HIT, warm="hot", options=("10:0102030405060708",)),
     Scenario("hit-stream", HIT, warm="hot", transports=CONNECTED),
+    Scenario("hit-padded", HIT, warm="hot", transports=ENCRYPTED, options=(PADDING,)),
     Scenario("hit-newconn", HIT, warm="hot", transports=CONNECTED, per_connection=True),
     Scenario("miss", MISS, queries="unique", cores=(1, 4)),
     Scenario("miss-rtt", MISS, queries="unique", rates=(OFFICE, BUSY), rtt_ms=20),

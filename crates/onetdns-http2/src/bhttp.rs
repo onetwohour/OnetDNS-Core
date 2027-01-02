@@ -7,9 +7,6 @@ use crate::server::{
 };
 use crate::{decimal, token_byte, valid_field_value, Fields, Method};
 
-/// RFC 8467. Padding the whole response hides the answer's size.
-const RESPONSE_PADDING_BLOCK: usize = 468;
-
 /// RFC 9458: the encapsulation cannot carry an interim response.
 const STATUS_EXPECTATION_FAILED: &str = "417";
 
@@ -83,7 +80,7 @@ impl<'a> Message<'a> {
         })
     }
 
-    pub fn encode(&self, block: usize, start: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
+    pub fn encode(&self, block: u16, start: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
         let fields = self.fields.iter();
         encode(&self.control, fields, &self.content, block, start)
     }
@@ -132,7 +129,7 @@ fn encode<'f>(
     control: &Control<'_>,
     fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
     content: &[u8],
-    block: usize,
+    block: u16,
     start: impl FnOnce(usize) -> Vec<u8>,
 ) -> Vec<u8> {
     let section = fields
@@ -140,7 +137,7 @@ fn encode<'f>(
         .map(|(name, value)| prefixed_len(name.len()) + prefixed_len(value.len()))
         .sum::<usize>();
     let len = control.encoded_len() + prefixed_len(section) + prefixed_len(content.len()) + 1;
-    let padded = len.next_multiple_of(block);
+    let padded = len.next_multiple_of(block.into());
     let mut out = start(padded);
     let end = out.len() + padded;
     control.encode(&mut out);
@@ -218,6 +215,7 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
 
 pub fn doh_response(
     answer: Result<(&[u8], u32), &'static str>,
+    block: u16,
     start: impl FnOnce(usize) -> Vec<u8>,
 ) -> Vec<u8> {
     match answer {
@@ -231,22 +229,22 @@ pub fn doh_response(
                 &Control::Response(200),
                 fields.into_iter(),
                 wire,
-                RESPONSE_PADDING_BLOCK,
+                block,
                 start,
             )
         }
-        Ok(_) => status_response(STATUS_BAD_GATEWAY, start),
-        Err(status) => status_response(status, start),
+        Ok(_) => status_response(STATUS_BAD_GATEWAY, block, start),
+        Err(status) => status_response(status, block, start),
     }
 }
 
-fn status_response(status: &str, start: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
+fn status_response(status: &str, block: u16, start: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
     // RFC 9110: a 405 lists the accepted methods.
     let allow = (status == STATUS_METHOD_NOT_ALLOWED)
         .then_some((&b"allow"[..], ALLOWED_METHODS.as_bytes()));
     let control = Control::Response(status.parse().unwrap_or(500));
     let fields = allow.into_iter();
-    encode(&control, fields, &[], RESPONSE_PADDING_BLOCK, start)
+    encode(&control, fields, &[], block, start)
 }
 
 struct Reader<'a> {

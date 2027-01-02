@@ -21,6 +21,7 @@ OnetDNS와 경쟁 DNS 서버를 같은 조건에서 경로, 전송, 코어 수, 
 | `hit-latency` | 캐시 적중, 100·1,000·10,000 qps | 가정, 사무실, 붐비는 공용 리졸버 부하에서의 지연 |
 | `hit-cookie` | 캐시 적중, 모든 질의에 DNS 쿠키 | BIND와 dig가 기본으로 보내는 쿠키에 답하는 비용 |
 | `hit-stream` | 캐시 적중, TCP·DoT·DoH·DoQ·DoH3, 연결 유지 | 전송 계층이 질의마다 더하는 비용 |
+| `hit-padded` | 캐시 적중, DoT·DoH·DoQ·DoH3, 모든 질의를 128바이트로 패딩 | 패딩한 질의에 468바이트의 배수로 채운 답을 보내는 비용 |
 | `hit-newconn` | 캐시 적중, TCP·DoT·DoH·DoQ·DoH3, 질의마다 새 연결 | 연결 수립과 TLS 핸드셰이크 비용 |
 | `miss` | 매번 처음 보는 이름, upstream 왕복 0 ms | 포워딩 경로 자체의 비용 |
 | `miss-rtt` | 같은 이름 집합, upstream 왕복 20 ms, 1,000·10,000 qps | 대기 중인 질의가 많을 때의 지연과 메모리 |
@@ -114,6 +115,10 @@ TCP·DoT·DoH 구간은 dnsload가 다루지 않으므로 dnsperf가 보낸다. 
 훨씬 적어서, 이 구간은 부하 발생기 CPU를 모두 쓴다. 이 구간의 질의당 CPU 시간에는 dnsperf 스레드를
 깨우는 비용이 들어 있다. 모든 엔진에 같으므로 엔진끼리는 비교할 수 있지만, dnsload가 보낸 구간과는
 비교하지 않는다.
+
+dnsperf는 소켓에 `TCP_NODELAY`를 켜지 않는다. DoH에서 `WINDOW_UPDATE`를 보낸 직후의 질의는 Nagle
+알고리즘 때문에 엔진의 지연 ACK(40 ms)를 기다린다. 그래서 DoH의 p99.9에는 엔진과 무관하게 이 기다림이
+나오고, 답이 커서 `WINDOW_UPDATE`가 잦은 `hit-padded`에서는 p99에도 나온다.
 
 ### 지표
 

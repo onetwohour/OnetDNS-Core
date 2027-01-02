@@ -216,7 +216,7 @@ pub(crate) fn quic_upstream(
                 continue;
             }
             for (stream, wire) in server.take_queries() {
-                if let Ok(query) = Message::parse(&wire) {
+                if let Some(query) = super::read_padded(&wire) {
                     queries += 1;
                     held.push((peer, stream, query));
                 }

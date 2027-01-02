@@ -16,7 +16,7 @@ use onetdns_tls::{server_handshake, TlsStream};
 
 use crate::testing::quic::{quic_upstream, Act};
 use crate::testing::tls::{dot_upstream, server_config, Script};
-use crate::testing::{answer_for, query, spawn_tcp_answerer, AfterAnswer};
+use crate::testing::{answer_for, query, read_padded, read_plain, spawn_tcp_answerer, AfterAnswer};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
@@ -50,12 +50,12 @@ fn ask(server: SocketAddr, now: Instant) -> Result<Message, ForwardError> {
     ask_over(Path::to(server, None), now)
 }
 
-fn framed_answer(stream: &mut impl Read) -> Vec<u8> {
+fn framed_answer(stream: &mut impl Read, read: fn(&[u8]) -> Option<Message>) -> Vec<u8> {
     let mut len = [0; 2];
     stream.read_exact(&mut len).unwrap();
     let mut wire = vec![0; usize::from(u16::from_be_bytes(len))];
     stream.read_exact(&mut wire).unwrap();
-    let answer = answer_for(&Message::parse(&wire).unwrap(), ANSWER);
+    let answer = answer_for(&read(&wire).unwrap(), ANSWER);
     framed(&answer.try_encode().unwrap()).unwrap()
 }
 
@@ -64,7 +64,7 @@ fn scripted(serve: impl FnOnce(TcpStream, Vec<u8>) + Send + 'static) -> SocketAd
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut stream = deadline_accept(&listener);
-        let answer = framed_answer(&mut stream);
+        let answer = framed_answer(&mut stream, read_plain);
         serve(stream, answer);
     });
     addr
@@ -80,7 +80,7 @@ fn scripted_dot(
         let mut socket = deadline_accept(&listener);
         let tls = server_handshake(&mut socket, Arc::new(config)).unwrap();
         let mut stream = TlsStream::new(tls, socket);
-        let answer = framed_answer(&mut stream);
+        let answer = framed_answer(&mut stream, read_padded);
         let (tls, socket, _) = stream.into_parts();
         serve(tls, socket, answer);
     });
@@ -172,13 +172,13 @@ fn half_an_answer_goes_with_the_connection_it_came_on() {
     let server = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut first = deadline_accept(&listener);
-        let answer = framed_answer(&mut first);
+        let answer = framed_answer(&mut first, read_plain);
         first.write_all(&answer).unwrap();
-        let answer = framed_answer(&mut first);
+        let answer = framed_answer(&mut first, read_plain);
         first.write_all(&answer[..answer.len() / 2]).unwrap();
         drop(first);
         let mut second = deadline_accept(&listener);
-        let answer = framed_answer(&mut second);
+        let answer = framed_answer(&mut second, read_plain);
         second.write_all(&answer).unwrap();
         let _ = second.read(&mut [0]);
     });

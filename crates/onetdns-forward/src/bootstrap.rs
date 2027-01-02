@@ -7,7 +7,7 @@ use onetdns_proto::Message;
 use crate::deadline::{deadline_after, INITIAL_RTO};
 use crate::exchange::ConnectionExchange;
 use crate::udp::udp_roundtrip;
-use crate::{next_id, validate_response, with_query_wire, ForwardError};
+use crate::{next_id, validate_response, with_query, ForwardError};
 
 /// Only addresses on the name's own alias chain, or the server could steer this one anywhere.
 pub fn resolve_via_bootstrap(
@@ -80,8 +80,8 @@ fn resolve_via(
 fn ask(server: SocketAddr, query: &Message, timeout: Duration) -> Result<Message, ForwardError> {
     // Opening a socket counts too, as it can take long.
     let deadline = deadline_after(timeout);
-    let answer = with_query_wire(query, |wire| {
-        udp_roundtrip(server, wire, deadline, INITIAL_RTO, |bytes| {
+    let answer = with_query(query, |written| {
+        udp_roundtrip(server, &written.buf, deadline, INITIAL_RTO, |bytes| {
             let answer = Message::parse_udp_reply(bytes, None)?;
             validate_response(query, &answer, Some(query.header.id)).ok()?;
             Some(answer)

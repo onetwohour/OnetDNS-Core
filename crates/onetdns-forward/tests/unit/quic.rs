@@ -13,7 +13,7 @@ use crate::opportunistic::{tickets, Encryption};
 use crate::reactor::ForwardReactor;
 use crate::testing::quic::{quic_upstream, slow_upstream, Act, Arrival, QuicUpstream};
 use crate::testing::reactor::Lane;
-use crate::testing::{answer_for, query};
+use crate::testing::{answer_for, padded, query};
 use crate::trust::tls_cache_scope;
 use crate::upstream::Upstream;
 
@@ -63,18 +63,16 @@ fn resume(protocol: Protocol, upstream: &QuicUpstream, session: Option<TlsSessio
 
 fn ask(conn: &mut QuicConn) -> Result<Message, ForwardError> {
     let request = query("asked.test");
-    let wire = request.try_encode().unwrap();
-    let stream = conn.send(&wire, "dns.test", "/dns-query")?;
+    let stream = conn.send(&padded(&request), "dns.test", "/dns-query")?;
     conn.flush(Instant::now())?;
     take_answer(conn, (stream, request), Instant::now)
 }
 
 fn send(conn: &mut QuicConn, now: Instant) -> (u64, Message) {
     let request = query("asked.test");
-    let wire = request.try_encode().unwrap();
-    let stream = conn.send(&wire, "dns.test", "/dns-query").unwrap();
+    let sent = conn.send(&padded(&request), "dns.test", "/dns-query");
     conn.flush(now).unwrap();
-    (stream, request)
+    (sent.unwrap(), request)
 }
 
 fn wait(conn: &QuicConn, until: Instant) {

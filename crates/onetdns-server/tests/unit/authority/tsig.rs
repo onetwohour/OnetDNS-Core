@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
+use onetdns_core::poll::Poller;
 use onetdns_core::SnapshotCell;
 use onetdns_dnssec::tsig::{self, sign_message, verify_wire_detailed, TsigKey, WireVerification};
 use onetdns_proto::{
-    DnsClass, Message, Name, RData, Record, RecordType, ResponseCode, Writer, EDNS_PADDING,
+    DnsClass, Message, Name, RData, Record, RecordType, ResponseCode, Writer,
+    RESPONSE_PADDING_BLOCK,
 };
 use onetdns_resolver::testing::q;
-use onetdns_runtime::{RequestCtx, Transport, Transport as RtTransport};
+use onetdns_runtime::{LaneDisposition, RequestCtx, Transport, Transport as RtTransport};
 
 use super::{unix_now, write_signed, SeenSignatures, SignatureUse};
-use crate::testing::{big_zone_store, server, update_features};
+use crate::edns::parse_request;
+use crate::testing::{big_zone_store, ctx, server, TestLane};
 use crate::NativeServer;
 
 const AXFR: RecordType = RecordType(252);
@@ -116,7 +119,8 @@ fn handled(server: &NativeServer, request: &Message, transport: RtTransport) -> 
         raw: Some(&raw),
         auth_identity: None,
     };
-    server.handle(request, &ctx).unwrap()
+    let request = parse_request(&raw, transport).unwrap();
+    server.handle(&request, &ctx).unwrap()
 }
 
 #[test]
@@ -154,20 +158,36 @@ fn every_answer_to_a_signed_request_is_signed() {
     let primary = Name::from_str("primary.example").unwrap();
     let source = (primary.clone(), "127.0.0.1".parse().unwrap(), None);
     let srv = srv.with_notify_secondaries(vec![source], Arc::default());
-    update_features(&srv, |features| features.padding_block = 128);
     let mut notify = Message::query(8, primary, RecordType::SOA);
     notify.header.opcode = 4;
     for mut request in [transfer(AXFR), q("ordinary.example"), notify] {
-        let options = &mut request.edns.get_or_insert_default().options;
-        options.push(EDNS_PADDING, &[]);
+        request.edns.get_or_insert_default().pad_to = 1;
         let now = onetdns_core::unix_now();
         let (request, mac) = signed(request, &key, now);
-        let answer = handled(&srv, &request, RtTransport::DoT);
+        let packet = request.try_encode().unwrap();
+        let ctx = RequestCtx {
+            transport: RtTransport::DoT,
+            raw: Some(&packet),
+            ..ctx()
+        };
+        let poller = Poller::new().unwrap();
+        let mut lane = TestLane::new(&srv, &poller);
+        let transfers = lane.submit_packet(&packet, &ctx) == LaneDisposition::Transfer;
+        if transfers {
+            srv.send_transfer(&request, &ctx, &mut |wire| {
+                lane.out.last = wire.to_vec();
+                true
+            });
+        }
+        lane.finish();
+        let (unsigned, _) =
+            tsig::verify_wire(&lane.out.last, &key, now, Some(&mac)).expect("응답 TSIG 검증");
+        assert_eq!(unsigned.len() % usize::from(RESPONSE_PADDING_BLOCK), 0);
+        let answer = Message::parse(&unsigned).unwrap();
         assert_eq!(answer.header.rcode, ResponseCode::NoError.0);
-        assert!(answer.edns.is_some());
+        assert_eq!(answer.edns.as_ref().map(|edns| edns.pad_to), Some(1));
         let transferred = answer.answers.iter().any(|r| r.rtype == RecordType::SOA);
-        assert_eq!(transferred, request.asked().qtype == AXFR);
-        tsig::verify_message(&answer, &key, now, Some(&mac)).expect("응답 TSIG 검증");
+        assert_eq!(transferred, transfers);
     }
 }
 

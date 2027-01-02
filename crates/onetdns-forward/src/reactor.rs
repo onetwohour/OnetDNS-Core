@@ -3,6 +3,7 @@ mod link;
 mod relay;
 
 use std::collections::hash_map::{Entry, RandomState};
+use std::hash::BuildHasher;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use onetdns_core::timers::Timers;
 use onetdns_core::upstream::{self, Udp, UdpSockets};
 use onetdns_core::{Hashed, HashedMap};
 use onetdns_proto::labels::MAX_NAME_LEN;
-use onetdns_proto::{Message, Question};
+use onetdns_proto::wire::HEADER_LEN;
+use onetdns_proto::{Message, Question, Writer, EMPTY_OPT_LEN};
 
 use crate::connect::outgoing_bind;
 use crate::deadline::Resend;
@@ -22,7 +24,7 @@ use crate::forwarder::{account, Forwarder, UpstreamQuery, Walk};
 use crate::reply::Reply;
 use crate::sealed::{KeyWait, Sealed};
 use crate::stats::{Late, Waited};
-use crate::{answers, ForwardError, Lost};
+use crate::{answers, ForwardError, Lost, UPSTREAM_UDP_PAYLOAD};
 use keys::{Keys, KEYS};
 use relay::Relay;
 
@@ -97,12 +99,16 @@ struct Sockets<'a> {
     udp: UdpSockets<'a>,
     links: Links<'a>,
     keys: Keys<'a>,
+    padded: Writer,
 }
 
 struct Wanted<'a> {
     question: &'a Question,
-    flags: [bool; 3],
+    flags: Flags,
+    options: &'a [u8],
 }
+
+type Flags = [bool; 4];
 
 impl<'a> Wanted<'a> {
     fn of(request: &'a Message) -> Option<Self> {
@@ -110,14 +116,20 @@ impl<'a> Wanted<'a> {
         let header = &request.header;
         let flags = [
             header.recursion_desired,
+            header.authentic_data,
             header.checking_disabled,
             request.dnssec_ok(),
         ];
-        Some(Wanted { question, flags })
+        let edns = request.edns.as_ref();
+        Some(Wanted {
+            question,
+            flags,
+            options: edns.map_or(&[], |edns| edns.options.as_bytes()),
+        })
     }
 
     fn hashed(&self, hasher: &RandomState) -> Hashed<()> {
-        const FIXED: usize = 7;
+        const FIXED: usize = 4 + size_of::<Flags>();
         let mut key = [0; FIXED + MAX_NAME_LEN];
         let (fixed, name) = key.split_at_mut(FIXED);
         let question = self.question;
@@ -126,7 +138,11 @@ impl<'a> Wanted<'a> {
         fixed[4..].copy_from_slice(&self.flags.map(u8::from));
         let name = question.name.canonical_key_into(name);
         let len = FIXED + name.expect("no name is longer").len();
-        Hashed::by_bytes(hasher, &key[..len]).map(drop)
+        let asked = Hashed::by_bytes(hasher, &key[..len]).map(drop);
+        match self.options {
+            [] => asked,
+            options => asked.salted(hasher.hash_one(options)),
+        }
     }
 }
 
@@ -183,7 +199,7 @@ struct Waiting {
 struct Ask {
     forwarder: Arc<Forwarder>,
     question: Question,
-    flags: [bool; 3],
+    flags: Flags,
     query: UpstreamQuery,
     slot: usize,
 }
@@ -227,6 +243,7 @@ impl<'a> ForwardReactor<'a> {
                 udp: UdpSockets::new(poller),
                 links: Links::new(poller),
                 keys: Keys::new(poller),
+                padded: Writer::new(),
             },
         }
     }
@@ -586,6 +603,13 @@ impl Ask {
             && self.flags == wanted.flags
             && (own.qtype, own.qclass) == (asked.qtype, asked.qclass)
             && own.name.eq_ignore_case(&asked.name)
+            && self.options() == wanted.options
+    }
+
+    fn options(&self) -> &[u8] {
+        let name = self.question.name.as_uncompressed_wire().len();
+        let before = HEADER_LEN + name + 4 + EMPTY_OPT_LEN;
+        self.query.wire.get(before..).unwrap_or_default()
     }
 
     fn destination(&self, upstream: usize) -> Destination<'_> {
@@ -651,7 +675,15 @@ impl Ask {
     ) -> Result<Io, ForwardError> {
         match route {
             Route::Link { avoid } => {
-                let (to, links) = (self.destination(upstream), &mut sockets.links);
+                let to = self.destination(upstream);
+                let Sockets { links, padded, .. } = sockets;
+                let mut packet = packet;
+                if to.server.protocol.pads_queries() {
+                    padded.clear();
+                    padded.buf.extend_from_slice(packet);
+                    padded.pad_query(UPSTREAM_UDP_PAYLOAD);
+                    packet = &padded.buf;
+                }
                 LinkTry::start(to, self.slot, packet, avoid, links, now).map(Io::Link)
             }
             Route::Udp(to) => {

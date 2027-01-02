@@ -86,12 +86,13 @@ fn a_client_round_trip_carries_the_response() {
     let (encapsulated, pending) = config.encapsulate(&request).unwrap();
     assert_eq!(encapsulated.capacity(), encapsulated.len());
     let (opened, response) = key.open_request(&encapsulated).unwrap();
-    assert_eq!(opened.len() % REQUEST_PADDING_BLOCK, 0);
+    assert_eq!(opened.len() % usize::from(QUERY_PADDING_BLOCK), 0);
     assert_eq!(Bhttp::decode(&opened), Ok(request));
 
     let response = response.seal(Ok((b"answer", 60)));
     assert_eq!(response.capacity(), response.len());
     let opened = pending.open_response(&response).unwrap();
+    assert_eq!(opened.len() % usize::from(RESPONSE_PADDING_BLOCK), 0);
     let opened = Bhttp::decode(&opened).unwrap();
     assert_eq!(opened.control, Control::Response(200));
     assert_eq!(*opened.content, *b"answer");

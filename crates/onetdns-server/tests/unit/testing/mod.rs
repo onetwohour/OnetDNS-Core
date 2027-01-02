@@ -30,6 +30,7 @@ use onetdns_zones::secondary::NotifySources;
 use onetdns_zones::{AuthoritySettings, NotifyKick};
 
 use crate::authority::asks_transfer;
+use crate::edns::parse_request;
 use crate::observe::QueryLog;
 use crate::wire::{Checked, Conditions};
 
@@ -217,7 +218,7 @@ impl NativeServer {
         out: &mut Writer,
         now: Now,
     ) {
-        let request = Message::parse(packet).unwrap();
+        let request = parse_request(packet, ctx.transport).unwrap();
         let log = QueryLog::until_sent(self.events(), now.instant);
         let reply = alone(&self.blocking, async |net| {
             let cx = Cx { net, log: &log };
@@ -296,6 +297,7 @@ pub struct TestLane<'a> {
 #[derive(Default)]
 pub struct Outbox {
     pub sent: Vec<Message>,
+    pub last: Vec<u8>,
     pub relayed: Vec<String>,
     pub silent: usize,
     pub waiting: usize,
@@ -310,6 +312,7 @@ impl LaneSink for Outbox {
 
 impl Outbox {
     fn keep(&mut self, wire: &[u8]) {
+        self.last = wire.to_vec();
         if wire.is_empty() {
             self.silent += 1;
         } else if wire.starts_with(b"HTTP/1.1 ") {

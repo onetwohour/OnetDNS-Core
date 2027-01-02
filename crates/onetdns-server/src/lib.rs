@@ -97,8 +97,6 @@ pub struct NativeFeatures {
 
     /// Accepting ANY invites amplification through large answers.
     pub allow_any: bool,
-    /// So the size does not reveal the content.
-    pub padding_block: u16,
     pub tcp_keepalive_100ms: Option<u16>,
     pub ecs_in_use: bool,
     pub harden_large_queries: bool,

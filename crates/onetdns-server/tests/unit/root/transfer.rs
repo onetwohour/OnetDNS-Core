@@ -1,7 +1,7 @@
 use super::*;
 
 use onetdns_dnssec::tsig;
-use onetdns_proto::Name;
+use onetdns_proto::{Name, Writer, RESPONSE_PADDING_BLOCK};
 
 fn with_edns(mut request: Message, version: u8) -> Message {
     let mut edns = Edns::default();
@@ -152,6 +152,36 @@ fn the_first_message_of_a_transfer_leaves_room_for_its_opt() {
     assert_eq!(transfer(left, &plain)[0], full);
     let with_opt = transfer(left, &with_edns(plain, 0));
     assert!(with_opt.iter().all(|&length| length <= 65_535));
+}
+
+#[test]
+fn a_padded_transfer_leaves_room_for_its_signature_whatever_a_message_holds() {
+    let key = tsig::TsigKey::new(
+        Name::from_str("xfr-key.test").unwrap(),
+        b"0123456789abcdef0123456789abcdef".to_vec(),
+    )
+    .unwrap();
+    let origin = Name::from_str("big.test").unwrap();
+    let srv = server("")
+        .with_xfr(big_zone_store(40), vec!["127.0.0.0/8".parse().unwrap()])
+        .with_tsig(vec![key.clone()], false);
+    for longest in 3 * RESPONSE_PADDING_BLOCK..4 * RESPONSE_PADDING_BLOCK {
+        let mut request = Message::query(longest, origin.clone(), RecordType(252));
+        request.edns.insert(Edns::default()).pad_to = 1;
+        tsig::sign_message(&mut request, &key, onetdns_core::unix_now(), None).unwrap();
+        let packet = request.try_encode().unwrap();
+        let dot = over(RtTransport::DoT, Some(&packet));
+        let mut out = Writer::with_limit(longest.into());
+        let mut sent = 0;
+        let whole = srv.transfer(&packet, &dot, Instant::now(), &mut out, &mut |_| {
+            sent += 1;
+            true
+        });
+        assert!(
+            whole && sent > 1,
+            "{longest}바이트까지 {sent}개를 보냈습니다"
+        );
+    }
 }
 
 #[test]

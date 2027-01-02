@@ -261,10 +261,10 @@ fn plaintexts_are_padded_to_the_rfc_8467_blocks() {
     let (longer, _) = config.seal_query(&[1; 100]).unwrap();
     assert_eq!(short.len(), longer.len(), "both pad to one 128-byte block");
     let (over, _) = config.seal_query(&[1; 130]).unwrap();
-    assert_eq!(over.len(), short.len() + QUERY_PADDING_BLOCK);
+    assert_eq!(over.len(), short.len() + usize::from(QUERY_PADDING_BLOCK));
 
     let added = padding(470, RESPONSE_PADDING_BLOCK, N_T).unwrap();
-    assert_eq!((470 + added) % RESPONSE_PADDING_BLOCK, 0);
+    assert_eq!((470 + added) % usize::from(RESPONSE_PADDING_BLOCK), 0);
     let mut padded = Vec::new();
     put_padded(&mut padded, &[7; 470], added);
     assert_eq!(plaintext_dns_len(&padded), Ok(470));
@@ -291,7 +291,7 @@ fn a_message_is_sealed_with_its_own_head_in_one_buffer() {
         nonce,
     );
     let plaintext = key.open(&aad, &rest[2..]).unwrap();
-    assert_eq!(plaintext.len(), 4 + RESPONSE_PADDING_BLOCK);
+    assert_eq!(plaintext.len(), 4 + usize::from(RESPONSE_PADDING_BLOCK));
     assert_eq!(plaintext[..32], [&[0, 30][..], &[2; 30]].concat());
     assert_eq!(plaintext[32..34], 438u16.to_be_bytes());
 }

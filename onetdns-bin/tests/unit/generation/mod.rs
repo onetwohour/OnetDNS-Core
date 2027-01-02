@@ -282,6 +282,8 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
                 .and_then(|exchange| exchange.run(&query))
                 .unwrap_or_else(|error| panic!("{encryption:?}: {error:?}"));
         assert!(response.header.authoritative, "{encryption:?}");
+        let padded = response.edns.as_ref().is_some_and(|edns| edns.pad_to > 0);
+        assert!(padded, "{encryption:?}");
         assert_eq!(
             response.answers.first().map(|record| &record.rdata),
             Some(&RData::A("192.0.2.10".parse().unwrap())),

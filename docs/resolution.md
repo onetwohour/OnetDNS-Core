@@ -24,6 +24,8 @@ upstream_urls = [
 
 `upstream_urls` accepts supported URL-based upstream endpoints, including encrypted transports. `upstreams` accepts IP-based DNS upstreams. The `#cloudflare-dns.com` part in these examples gives the TLS verification name when addressing a server by IP; changing it can break certificate validation. `bootstrap` is separate from the DNS server you query: it is relevant to resolving names needed to contact upstreams.
 
+Queries to DoT, DoH, DoH3 and DoQ servers are padded to a multiple of 128 bytes (RFC 8467), so their size says less about the name. The padding also asks the server to pad its answer.
+
 A DNSCrypt server is given by its `sdns://` stamp, in `upstream_urls`, `fallback_upstreams`, a client's `upstreams` or a stub zone's `servers`:
 
 ```toml

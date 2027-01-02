@@ -18,6 +18,8 @@ Incoming encrypted DNS uses `listen_dot`, `listen_doh`, `listen_doh3`, `listen_d
 
 The ports shown are conventional; each transport is enabled by setting its listener. The host firewall and any cloud network rule must permit the corresponding TCP or UDP traffic. Let in ICMP "fragmentation needed" and ICMPv6 "packet too big" as well: TCP needs them to find the path MTU, and without them connections across a path with a smaller MTU can hang.
 
+Encryption hides what a message says but not how long it is, and the length can give the name away. When a query that arrives over an encrypted transport carries the EDNS Padding option, its response is padded to a multiple of 468 bytes (RFC 8467). DoQ packets are padded in the same steps for every client. Responses over plain DNS are never padded.
+
 ## TLS certificates and hostnames
 
 DoT, DoH, DoH3 and DoQ use the TLS material configured by `tls_cert` and `tls_key`, or an appropriately configured built-in certificate mechanism. Clients must connect using a hostname covered by the certificate. A certificate with the wrong Subject Alternative Name, expired validity or incomplete trust chain can cause connection failure **before any DNS query reaches the filter**.

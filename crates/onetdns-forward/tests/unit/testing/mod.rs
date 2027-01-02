@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::test_alloc::Counting;
 use onetdns_core::test_sockets::udp_server;
-use onetdns_proto::{Message, Name, RData, Record, RecordType};
+use onetdns_proto::{Message, Name, RData, Record, RecordType, Writer, QUERY_PADDING_BLOCK};
+
+use crate::UPSTREAM_UDP_PAYLOAD;
 
 pub(crate) mod proxy;
 pub(crate) mod quic;
@@ -174,7 +176,31 @@ pub(crate) fn read_framed(stream: &mut impl Read) -> Option<Message> {
     stream.read_exact(&mut len).ok()?;
     let mut wire = vec![0; usize::from(u16::from_be_bytes(len))];
     stream.read_exact(&mut wire).ok()?;
-    Message::parse(&wire).ok()
+    read_plain(&wire)
+}
+
+fn read(wire: &[u8]) -> Option<(Message, bool)> {
+    let query = Message::parse(wire).ok()?;
+    let padded = query.edns.as_ref().is_some_and(|edns| edns.pad_to > 0);
+    Some((query, padded))
+}
+
+pub(crate) fn read_plain(wire: &[u8]) -> Option<Message> {
+    let (query, padded) = read(wire)?;
+    (!padded).then_some(query)
+}
+
+pub(crate) fn padded(query: &Message) -> Vec<u8> {
+    let mut out = Writer::new();
+    query.try_encode_into(&mut out).unwrap();
+    out.pad_query(UPSTREAM_UDP_PAYLOAD);
+    out.buf
+}
+
+pub(crate) fn read_padded(wire: &[u8]) -> Option<Message> {
+    let (query, padded) = read(wire)?;
+    let fills = wire.len() % usize::from(QUERY_PADDING_BLOCK) == 0;
+    (padded && fills).then_some(query)
 }
 
 pub(crate) fn answer_for(req: &Message, ip: Ipv4Addr) -> Message {

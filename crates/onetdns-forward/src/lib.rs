@@ -193,15 +193,15 @@ thread_local! {
     static QUERY_WRITER: RefCell<Writer> = RefCell::new(Writer::new());
 }
 
-/// `use_wire` must not encode another query this way.
-pub(crate) fn with_query_wire<R>(
+/// `use_query` must not write another query here.
+pub(crate) fn with_query<R>(
     query: &Message,
-    use_wire: impl FnOnce(&[u8]) -> R,
+    use_query: impl FnOnce(&mut Writer) -> R,
 ) -> Result<R, ForwardError> {
     QUERY_WRITER.with_borrow_mut(|w| {
         w.clear();
         match query.try_encode_query_into(w, UPSTREAM_UDP_PAYLOAD) {
-            Ok(()) => Ok(use_wire(&w.buf)),
+            Ok(()) => Ok(use_query(w)),
             Err(_) => Err(ForwardError::BadResponse),
         }
     })

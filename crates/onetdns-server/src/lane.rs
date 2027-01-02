@@ -13,6 +13,7 @@ use onetdns_resolver::net::{aside, Aside, LaneNet};
 use onetdns_runtime::{Asker, Lane, LaneDisposition, LaneSink, Now, Relay, RequestCtx, Tag};
 
 use crate::authority::{asks_transfer, is_signed};
+use crate::edns::parse_request;
 use crate::observe::{tap, QueryLog};
 use crate::relay::relay;
 use crate::wire::{Checked, Conditions};
@@ -144,7 +145,7 @@ where
             Ok(()) => return LaneDisposition::Respond,
             Err(checked) => checked,
         };
-        let mut request = match Message::parse(packet) {
+        let mut request = match parse_request(packet, ctx.transport) {
             Ok(request) => request,
             Err(error) => {
                 self.server.refuse_unreadable(packet, ctx, &error, out);

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
-use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{
+    EdnsOptions, Name, RData, Record, RecordType, ResponseCode, EDNS_COOKIE, EDNS_NSID,
+};
 
 use crate::cache::redis::testing::{Behavior, FakeRedis};
 use crate::cache::redis::{LONGEST_SHARED_VALUE, MAC_LEN, SHARED_KEY_PREFIX};
@@ -474,6 +476,44 @@ fn anchor_change_during_resolution_skips_the_store() {
     layer.redis.wait_for_writes();
     assert!(fake.keys().is_empty());
     assert_eq!(fake.commands.load(Ordering::Acquire), 1, "only the lookup");
+}
+
+#[test]
+fn a_shared_answer_keeps_the_reasons_of_its_opt_and_nothing_else() {
+    let fake = FakeRedis::start(Behavior::default());
+    let request = query("reasons.cache.example", RecordType::A);
+    let layer = cachedb(fake.addr, SECRET, "ctx", None);
+    let key = key_of(&layer, &request);
+    let with = |sent: &[(u16, &[u8])]| {
+        let mut options = EdnsOptions::default();
+        for (code, data) in sent {
+            assert!(options.push(*code, data));
+        }
+        options
+    };
+    let shared = |options| {
+        let mut answer = Mock::new(80, 0).resolve(&request).unwrap();
+        answer.edns = Some(Edns {
+            udp_payload: 4096,
+            dnssec_ok: true,
+            pad_to: 468,
+            options,
+            ..Edns::default()
+        });
+        let outcome = ResolveOutcome::Response(answer);
+        layer.keep(&layer.namespace(), &request, &outcome, Duration::ZERO);
+        layer.redis.wait_for_writes();
+        let value = fake.value(&key).unwrap();
+        layer.stored(&request, &key, &value).unwrap().edns
+    };
+    let (cookie, nsid) = ((EDNS_COOKIE, &[7; 24][..]), (EDNS_NSID, &b"ns9"[..]));
+    let (stale, blocked) = ((EDE_OPTION, &[0, 3][..]), (EDE_OPTION, &b"\0\x0frpz"[..]));
+    assert_eq!(shared(with(&[cookie, nsid])), None);
+    let kept = Edns {
+        options: with(&[stale, blocked]),
+        ..Edns::default()
+    };
+    assert_eq!(shared(with(&[cookie, stale, nsid, blocked])), Some(kept));
 }
 
 #[test]

@@ -18,7 +18,7 @@ use onetdns_resolver::chain::Chain;
 use onetdns_resolver::layers::LeaseNameScope;
 use onetdns_runtime::{answer_limit, Now, RequestCtx};
 
-use crate::edns::{padding_block, ClientOptions, Refusal, BLOCKED, OVER_RATE};
+use crate::edns::{response_padding, ClientOptions, Refusal, BLOCKED, OVER_RATE};
 use crate::observe::{
     resolved_action, scanned_query_flags, tap, wire_rcode, wire_response_flags, wire_size,
     QueryLog, RuleMatch,
@@ -372,10 +372,7 @@ impl Asking<'_, '_> {
             let push = |code, data: &[&[u8]]| opt.push(code, data);
             self.options.push_replies(features, &self.client, push);
             add(&mut opt);
-            opt.finish(match self.options.padding {
-                true => padding_block(features, &self.client),
-                false => 0,
-            });
+            opt.finish(response_padding(self.options.padding, self.ctx.transport));
         }
         !out.is_failed() && out.buf.len() <= out.limit()
     }

@@ -2,11 +2,12 @@ use std::borrow::Cow;
 
 use onetdns_core::{ClientInfo, RateDecision, RateLimiter, Transport};
 use onetdns_proto::{
-    ede_code, is_hop_by_hop, Edns, EdnsOptions, Message, Name, OptionReader, Question, RecordType,
-    ResponseCode, EDE_OPTION, EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET, EDNS_COOKIE, EDNS_NSID,
-    EDNS_PADDING, EDNS_TCP_KEEPALIVE,
+    ede_code, is_hop_by_hop, Edns, EdnsOptions, Message, Name, OptionReader, ProtoError, Question,
+    RecordType, ResponseCode, EDE_OPTION, EDNS_CLIENT_MAC, EDNS_CLIENT_SUBNET, EDNS_COOKIE,
+    EDNS_NSID, EDNS_PADDING, EDNS_TCP_KEEPALIVE, RESPONSE_PADDING_BLOCK,
 };
 use onetdns_resolver::answer::{error_resp, minimize};
+use onetdns_runtime::Transport as RtTransport;
 use onetdns_security::{Cookie, CookieKeeper};
 
 use crate::{EdnsBuffer, NativeFeatures};
@@ -102,12 +103,20 @@ impl<'a> ClientOptions<'a> {
 }
 
 /// RFC 7830 forbids it in cleartext, where it hides nothing and amplifies.
-pub(crate) fn padding_block(f: &NativeFeatures, client: &ClientInfo) -> u16 {
-    if client.transport.is_encrypted() {
-        f.padding_block
+pub(crate) fn response_padding(asked: bool, transport: RtTransport) -> u16 {
+    if asked && transport.is_encrypted() {
+        RESPONSE_PADDING_BLOCK
     } else {
         0
     }
+}
+
+pub(crate) fn parse_request(packet: &[u8], transport: RtTransport) -> Result<Message, ProtoError> {
+    let mut request = Message::parse(packet)?;
+    if let Some(edns) = &mut request.edns {
+        edns.pad_to = response_padding(edns.pad_to > 0, transport);
+    }
+    Ok(request)
 }
 
 /// RFC 7871. SCOPE is 0, since every client gets the same answer.
@@ -121,9 +130,11 @@ fn echoed_client_subnet(sent: &[u8]) -> Option<([u8; 4], &[u8])> {
 pub(super) fn for_resolver<'r>(request: &'r Message, name: &Name) -> Cow<'r, Message> {
     // Meaningless in a query; left in, they would split the cache key.
     let plain_header = !request.header.recursion_available && request.header.rcode == 0;
+    let sections = [&request.answers, &request.authorities, &request.additionals];
     if plain_header
         && request.asked().name == *name
-        && request.additionals.is_empty()
+        && sections.iter().all(|section| section.is_empty())
+        && request.edns.as_ref().is_none_or(|edns| edns.pad_to == 0)
         && !request.options().any(|(code, _)| is_hop_by_hop(code))
     {
         return Cow::Borrowed(request);
@@ -138,7 +149,11 @@ pub(super) fn for_resolver<'r>(request: &'r Message, name: &Name) -> Cow<'r, Mes
             name: name.clone(),
             ..request.asked().clone()
         }),
-        edns: request.edns.as_ref().map(|edns| Edns { options, ..*edns }),
+        edns: request.edns.as_ref().map(|edns| Edns {
+            pad_to: 0,
+            options,
+            ..*edns
+        }),
         ..Message::default()
     };
     asked.header.recursion_available = false;
@@ -166,6 +181,7 @@ pub(crate) fn base_edns(request: &Message, buffer: EdnsBuffer) -> Edns {
     Edns {
         udp_payload: buffer.0,
         dnssec_ok: request.dnssec_ok(),
+        pad_to: request.edns.as_ref().map_or(0, |edns| edns.pad_to),
         ..Edns::default()
     }
 }
@@ -197,12 +213,7 @@ pub(crate) fn edns_error_resp(
 }
 
 /// Not on a signed response, as the MAC covers RA too.
-pub(crate) fn postprocess(
-    f: &NativeFeatures,
-    msg: &mut Message,
-    request: &Message,
-    client: &ClientInfo,
-) {
+pub(crate) fn postprocess(f: &NativeFeatures, msg: &mut Message, request: &Message) {
     let last = msg.additionals.last();
     if last.is_some_and(|record| record.rtype == RecordType::TSIG) {
         return;
@@ -214,12 +225,6 @@ pub(crate) fn postprocess(
         && onetdns_proto::alias::answers_question(request, &msg.answers)
     {
         minimize(msg);
-    }
-    let block = padding_block(f, client);
-    if let (1.., Some(edns)) = (block, &mut msg.edns) {
-        if request.option(EDNS_PADDING).is_some() {
-            edns.pad_to = block;
-        }
     }
 }
 

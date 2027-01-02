@@ -135,6 +135,8 @@ impl Connection {
                 );
             }
             self.append_stream_frames(dg.buf, &mut ack_eliciting, FRAMES_END);
+            let padded = dg.buf.len() + self.data_padding();
+            dg.buf.resize(padded.min(FRAMES_END), 0);
         }
         if dg.buf.len() == packet.payload_start() {
             return dg.abandon(start);
@@ -157,6 +159,25 @@ impl Connection {
         let len = (dg.buf.len() - start) as u64;
         self.track_sent(APP, packet.pn(), ack_eliciting, len);
         true
+    }
+
+    /// RFC 9250: a packet's length then tells only how many blocks its data fills.
+    pub fn pad_stream_data(&mut self, block: usize) {
+        self.data_block = block;
+    }
+
+    fn data_padding(&self) -> usize {
+        if self.data_block == 0 {
+            return 0;
+        }
+        let (mut data, mut padding) = (0, 0);
+        for frame in self.spaces.app.sent.building() {
+            if let OutFrame::Stream(range) = frame {
+                data += range.len;
+                padding += WIDEST_LENGTH_FIELD - varint::len(range.len as u64);
+            }
+        }
+        padding + data.next_multiple_of(self.data_block) - data
     }
 
     fn build_zero_rtt_packet(&mut self, dg: &mut Datagram) -> bool {
@@ -292,6 +313,8 @@ impl Connection {
 
 /// The tag that seals the frames stays in the datagram.
 const FRAMES_END: usize = MAX_DATAGRAM - TAG_LEN;
+
+const WIDEST_LENGTH_FIELD: usize = varint::len(MAX_DATAGRAM as u64);
 
 struct Datagram<'a> {
     buf: &'a mut Vec<u8>,

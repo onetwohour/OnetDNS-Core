@@ -14,7 +14,7 @@ use onetdns_tls::{
     TlsSession, TlsStream, TrustStore,
 };
 
-use super::answer_for;
+use super::{answer_for, read_padded};
 
 pub(crate) struct TlsUpstream {
     pub(crate) addr: SocketAddr,
@@ -118,7 +118,7 @@ pub(crate) fn doh_upstream(
             ended: &ended,
         };
         let _ = TestServer::new("/dns-query", |query, _| {
-            let query = Message::parse(query).map_err(|_| "400")?;
+            let query = read_padded(query).ok_or("400")?;
             let message = match reply(&query) {
                 DohReply::Answer(message) => message,
                 DohReply::Status(status) => return Err(status),
@@ -157,7 +157,7 @@ pub(crate) fn stream_refusing_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
             return refuse_streams(&mut stream);
         }
         let _ = TestServer::new("/dns-query", |query, _| {
-            let query = Message::parse(query).map_err(|_| "400")?;
+            let query = read_padded(query).ok_or("400")?;
             Ok(Some(DohAnswer {
                 body: answer_for(&query, address).try_encode().unwrap(),
                 max_age: 0,
@@ -261,7 +261,7 @@ fn serve_dot(conn: &mut TlsConnection, stream: &mut TcpStream, ip: Ipv4Addr, scr
     let mut held = Vec::new();
     let mut answered = 0;
     while let Some(query) = read_message(conn, stream, &mut received) {
-        let Ok(query) = Message::parse(&query) else {
+        let Some(query) = read_padded(&query) else {
             return;
         };
         let answer = answer_for(&query, ip);

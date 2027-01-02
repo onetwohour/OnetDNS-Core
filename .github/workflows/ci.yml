@@ -435,6 +435,14 @@ jobs:
           kdig @127.0.0.1 -p 15854 +quic www.interop.test A +short | tee doq.out
           grep -qx "192.0.2.10" doq.out
 
+      - name: kdig — padded answers (RFC 7830)
+        run: |
+          set -e
+          for transport in "15853 +tls" "15443 +https" "15854 +quic"; do
+            kdig @127.0.0.1 -p $transport +padding www.interop.test A | tee padded.out
+            grep -q "Received 468 B" padded.out
+          done
+
       - name: dnsperf — throughput smoke
         run: |
           printf "www.interop.test A\nmail.interop.test AAAA\ninterop.test SOA\n" > queries.txt

@@ -1,5 +1,7 @@
 use super::*;
 
+use std::collections::BTreeSet;
+
 use crate::conn::limits::ACK_DELAY_MS;
 use crate::conn::queue::StreamRange;
 use crate::conn::recovery::ack_ranges;
@@ -7,6 +9,7 @@ use crate::conn::testing::{
     client_after_longest_retry, client_cfg, established_doq_pair, keyed_server, packet_kinds, pump,
     sent_frames, server_cfg,
 };
+use crate::doq::stream_bytes;
 use crate::frame;
 use crate::params::TransportParams;
 use crate::sizes::{
@@ -704,6 +707,120 @@ fn answer_datagrams_are_full_but_the_last() {
             .iter()
             .all(|&size| size == MAX_DATAGRAM),
         "덜 채운 데이터그램을 보냈습니다: {sizes:?}"
+    );
+}
+
+const DNS_BLOCK: u16 = 468;
+
+const DATA_BLOCK: usize = stream_bytes(DNS_BLOCK);
+
+fn lengths_and_padding(answers: &[u16], data_block: usize) -> Vec<(usize, usize)> {
+    let mut server = keyed_server();
+    server.take_peer_limits(&TransportParams::server_defaults());
+    server.pad_stream_data(data_block);
+    for (stream, &len) in (0..).step_by(4).zip(answers) {
+        let query = b"\x00\x01q".to_vec();
+        server.on_stream(stream, 0, true, query).unwrap();
+        server.next_stream_request().expect("질의");
+        let answer = vec![0x5a; len.into()];
+        server.send_dns_message(stream, &answer).unwrap();
+    }
+    let mut sent = Vec::new();
+    while let Some(dg) = server.take_datagram() {
+        let frames = sent_frames(&server, &dg);
+        let padding = frames.iter().map(|frame| match frame {
+            Frame::Padding(len) => *len,
+            _ => 0,
+        });
+        sent.push((dg.len(), padding.sum()));
+    }
+    sent
+}
+
+fn lengths_for(answers: &[u16]) -> Vec<usize> {
+    let sent = lengths_and_padding(answers, DATA_BLOCK);
+    sent.into_iter().map(|(len, _)| len).collect()
+}
+
+#[test]
+fn padded_datagrams_have_a_length_per_block_of_data() {
+    let one_block = lengths_for(&[1])[0];
+    let two_blocks = one_block + DATA_BLOCK;
+    for first in [1, 2, 61, 62, DNS_BLOCK - 1, DNS_BLOCK] {
+        assert_eq!(lengths_for(&[first]), [one_block], "답 {first}바이트");
+        let second = first + DATA_BLOCK as u16;
+        assert_eq!(lengths_for(&[second]), [two_blocks], "답 {second}바이트");
+    }
+    let fills_a_datagram =
+        (MAX_DATAGRAM - (one_block - DATA_BLOCK)) as u16 - stream_bytes(0) as u16;
+    let lengths: BTreeSet<usize> = (1..=2 * MAX_DATAGRAM as u16)
+        .step_by(17)
+        .chain(fills_a_datagram..=fills_a_datagram + 64)
+        .flat_map(|answer| lengths_for(&[answer]))
+        .collect();
+    assert_eq!(lengths_for(&[fills_a_datagram]), [MAX_DATAGRAM]);
+    assert_eq!(lengths_for(&[fills_a_datagram + 1]).len(), 2);
+    let offset_field = varint::len(MAX_DATAGRAM as u64);
+    let all = [
+        one_block,
+        one_block + offset_field,
+        two_blocks,
+        two_blocks + offset_field,
+        MAX_DATAGRAM,
+    ];
+    assert_eq!(lengths, BTreeSet::from(all));
+}
+
+#[test]
+fn answers_in_one_datagram_share_its_blocks() {
+    let shared = lengths_for(&[100, 100, 100]);
+    assert_eq!(shared.len(), 1);
+    for others in [[1, 1, 1], [1, 1, 298], [20, 400, 44]] {
+        assert_eq!(lengths_for(&others), shared, "답 {others:?}");
+    }
+    assert_eq!(lengths_for(&[200, 200, 200]), [shared[0] + DATA_BLOCK]);
+}
+
+#[test]
+fn answers_of_whole_blocks_get_no_padding() {
+    for answers in [&[DNS_BLOCK][..], &[DNS_BLOCK, DNS_BLOCK]] {
+        let padding: Vec<usize> = (lengths_and_padding(answers, DATA_BLOCK).into_iter())
+            .map(|(_, padding)| padding)
+            .collect();
+        assert_eq!(padding, [0], "답 {answers:?}");
+    }
+    let unpadded = lengths_and_padding(&[1], 0);
+    assert!(
+        matches!(unpadded[..], [(len, 0)] if len < DATA_BLOCK),
+        "패딩을 정하지 않은 연결이 {unpadded:?} 를 보냈습니다"
+    );
+}
+
+#[test]
+fn a_resent_answer_is_padded_again_and_an_ack_is_not() {
+    let (mut client, mut server) = established_doq_pair();
+    server.pad_stream_data(DATA_BLOCK);
+    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    server.recv_copy(&client.take_datagram().unwrap()).unwrap();
+    assert_eq!(server.take_stream_requests().len(), 1);
+    let ack = server.take_datagram().expect("ACK");
+    assert!(
+        matches!(sent_frames(&server, &ack)[..], [Frame::Ack { .. }]),
+        "ACK 에 패딩을 붙였습니다"
+    );
+    client.recv_copy(&ack).unwrap();
+
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 ANSWER").unwrap();
+    let answer = server.take_datagram().expect("답");
+    assert!(answer.len() > DATA_BLOCK);
+    server.on_timeout(1_000 + server.base_pto_ms());
+    let resent = server.take_datagram().expect("다시 보낸 답");
+    assert_eq!(resent.len(), answer.len());
+    client.recv_copy(&resent).unwrap();
+    assert_eq!(
+        client.take_stream_requests(),
+        [(0, b"\x00\x00 ANSWER".to_vec())]
     );
 }
 

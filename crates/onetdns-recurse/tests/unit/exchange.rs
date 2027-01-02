@@ -311,7 +311,7 @@ mod opportunistic_encryption {
     use onetdns_core::test_sockets::free_addr;
     use onetdns_core::test_time::wait_until;
     use onetdns_forward::OpportunisticEncryption;
-    use onetdns_proto::ResponseCode;
+    use onetdns_proto::{ResponseCode, QUERY_PADDING_BLOCK};
     use onetdns_tls::{server_handshake, Identity, ServerConfig};
 
     const ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
@@ -388,6 +388,7 @@ mod opportunistic_encryption {
                     }
                 }
                 let len = framed_len(&buf).unwrap();
+                assert_eq!((len - 2) % usize::from(QUERY_PADDING_BLOCK), 0);
                 let req = Message::parse(&buf[2..len]).unwrap();
                 buf.drain(..len);
                 asked.fetch_add(1, Ordering::SeqCst);

@@ -12,8 +12,9 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_core::test_sockets::udp_server;
 use onetdns_core::test_time::WAIT;
-use onetdns_proto::Message;
+use onetdns_proto::{Message, EDNS_CLIENT_SUBNET};
 use onetdns_tls::TrustStore;
 
 use crate::deadline::INITIAL_RTO;
@@ -411,6 +412,63 @@ fn doh_at(addr: SocketAddr) -> Upstream {
 
 fn answering_doh_upstream(address: Ipv4Addr) -> TlsUpstream {
     doh_upstream(move |query| DohReply::Answer(answer_for(query, address)))
+}
+
+fn queries_of_each_form() -> [Message; 3] {
+    let mut optioned = query("optioned.test");
+    let edns = optioned.edns.insert(Default::default());
+    edns.dnssec_ok = true;
+    edns.options
+        .push(EDNS_CLIENT_SUBNET, &[0, 1, 24, 0, 192, 0, 2]);
+    let long = format!("{}.{}.test", "a".repeat(63), "b".repeat(63));
+    [query("plain.test"), optioned, query(&long)]
+}
+
+#[test]
+fn encrypted_upstreams_get_every_query_padded() {
+    let address = Ipv4Addr::new(10, 0, 3, 2);
+    let quic = |alpn| {
+        quic_upstream(alpn, "dns.test", move |query, _| {
+            Act::Answer(answer_for(query, address))
+        })
+    };
+    let dot = dot_upstream(address, Script::Each);
+    let doh = answering_doh_upstream(address);
+    let (doq, doh3) = (quic(b"doq"), quic(b"h3"));
+    for (upstream, trust) in [
+        (dot_at(dot.addr), &dot.trust),
+        (doh_at(doh.addr), &doh.trust),
+        (doq_at(doq.addr), &doq.trust),
+        (doh3_at(doh3.addr), &doh3.trust),
+    ] {
+        let forwarder = encrypted_forwarder(upstream, trust, WAIT);
+        let mut reactor = TestReactor::new();
+        for (token, request) in (0..).zip(queries_of_each_form()) {
+            reactor.submit(&forwarder, &request, token);
+            assert_eq!(reactor.answers(1), [(token, Some(address), 0)]);
+        }
+    }
+}
+
+#[test]
+fn plain_upstreams_get_queries_as_they_are() {
+    let address = Ipv4Addr::new(10, 0, 3, 3);
+    let asked = move |query: &Message| {
+        let mut forms = queries_of_each_form().into_iter();
+        let same = forms.any(|form| (&form.question, &form.edns) == (&query.question, &query.edns));
+        same.then(|| answer_for(query, address))
+    };
+    let (tcp, _) =
+        tcp_upstream(move |_, query| asked(query).map_or(TcpReply::Silence, TcpReply::Answer));
+    let udp = udp_server(([127, 0, 0, 1], 0), asked);
+    for upstream in [Upstream::udp(udp), Upstream::tcp(tcp)] {
+        let forwarder = forwarder(vec![upstream], Strategy::Sequential);
+        let mut reactor = TestReactor::new();
+        for (token, request) in (0..).zip(queries_of_each_form()) {
+            reactor.submit(&forwarder, &request, token);
+            assert_eq!(reactor.answers(1), [(token, Some(address), 0)]);
+        }
+    }
 }
 
 #[test]

@@ -274,7 +274,6 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     let chain = over(over(Arc::new(FixedAnswer), local_only), zones);
     let server = server_over("", chain).with_features(NativeFeatures {
         nsid: Some(b"ns1".to_vec()),
-        padding_block: 128,
         ..NativeFeatures::default()
     });
 

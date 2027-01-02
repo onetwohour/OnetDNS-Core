@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
 use onetdns_core::Hashed;
-use onetdns_proto::{is_hop_by_hop, EdnsOptions, Message, EMPTY_OPT_LEN};
+use onetdns_proto::{is_hop_by_hop, EdnsOptions, Message, EMPTY_OPT_LEN, QUERY_PADDING_BLOCK};
 
 /// Anything longer carries bytes no answer depends on.
 pub const MAX_LARGE_QUERY_BYTES: usize = {
@@ -14,12 +14,11 @@ pub const MAX_LARGE_QUERY_BYTES: usize = {
     let question = NAME + TYPE_AND_CLASS_LEN;
     // An IXFR request carries the client's SOA: two names and five 32-bit fields.
     let ixfr_soa = NAME + RR + 2 * NAME + 5 * 4;
-    // RFC 8467 has clients pad to the next 128 octets.
     let options = OPTION
         + (OPTION + onetdns_security::cookie::MAX_COOKIE_LEN)
         + OPTION
         + (OPTION + 4 + 16)
-        + (OPTION + 127);
+        + (OPTION + QUERY_PADDING_BLOCK as usize - 1);
     header
         + question
         + ixfr_soa

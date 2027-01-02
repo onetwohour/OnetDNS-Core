@@ -7,7 +7,7 @@ use std::time::Duration;
 use hmac::{Hmac, Mac};
 use onetdns_core::{SecretString, Snapshot, SnapshotCell};
 use onetdns_dnssec::Ds;
-use onetdns_proto::{Message, ResponseCode};
+use onetdns_proto::{Edns, Message, ResponseCode, EDE_OPTION};
 use sha2::Sha256;
 
 use crate::anchors::TrustAnchors;
@@ -261,6 +261,15 @@ impl CacheDbLayer {
             return;
         }
         let mut stored = resp.clone();
+        // RFC 6891 forbids caching an OPT. Only its EDE is about the answer.
+        let mut options = stored.edns.take().unwrap_or_default().options;
+        options.retain(|code| code == EDE_OPTION);
+        if !options.is_empty() {
+            stored.edns = Some(Edns {
+                options,
+                ..Edns::default()
+            });
+        }
         for record in &mut stored.answers {
             record.ttl = record.ttl.clamp(self.min_ttl, self.max_ttl);
         }

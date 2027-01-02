@@ -11,7 +11,7 @@ use onetdns_filter::FilterClient;
 use onetdns_proto::rdata::WireRecord;
 use onetdns_proto::{
     walk, DnsClass, Edns, Message, Name, ProtoError, RData, Record, RecordType, ResponseCode,
-    Writer,
+    Writer, EMPTY_OPT_LEN,
 };
 use onetdns_resolver::answer::{base_response, error_resp};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
@@ -202,29 +202,28 @@ impl Transfer {
         let mut header = base_response(request).header;
         header.authoritative = true;
         header.recursion_available = self.reply.recursion_available;
-        let mut opt = Writer::new();
-        if let Some(edns) = &self.reply.edns {
-            edns.encode(edns.udp_payload, header.rcode, &mut opt);
-        }
-        let mut opt = opt.buf;
-        let signature = match self.reply.tsig {
-            Some(_) => tsig::MAX_REQUEST_TSIG_LEN,
-            None => 0,
+        let longest = out.limit();
+        let unsigned = match self.reply.tsig {
+            Some(_) => longest - tsig::MAX_REQUEST_TSIG_LEN,
+            None => longest,
         };
         let mut records = records.peekable();
         let mut mac = None;
         let mut first = true;
         while first || records.peek().is_some() {
             out.clear();
+            out.limit_to(unsigned);
             // RFC 5936: only the first message repeats the question and answers the request's OPT.
-            if std::mem::take(&mut first) {
+            let edns = if std::mem::take(&mut first) {
                 let name = question.name.as_uncompressed_wire();
                 out.begin_reply(header.id, name, question.qtype.0, question.qclass.0);
+                self.reply.edns.as_ref()
             } else {
                 out.begin_message(header.id);
-            }
-            let opt = std::mem::take(&mut opt);
-            let end = out.limit() - signature - opt.len();
+                None
+            };
+            let opt = |edns: &Edns| EMPTY_OPT_LEN + edns.options.as_bytes().len();
+            let end = unsigned - edns.map_or(0, opt);
             let mut count = 0;
             while let Some(record) =
                 records.next_if(|record| count == 0 || out.buf.len() + record.wire_bytes() <= end)
@@ -232,8 +231,11 @@ impl Transfer {
                 record.encode(out);
                 count += 1;
             }
-            out.push_bytes(&opt);
-            out.end_reply(header.flags(), [count, 0, u16::from(!opt.is_empty())]);
+            if let Some(edns) = edns {
+                edns.encode(edns.udp_payload, header.rcode, out);
+            }
+            out.end_reply(header.flags(), [count, 0, u16::from(edns.is_some())]);
+            out.limit_to(longest);
             if let Err(error) = self.reply.sign(out, &mut mac) {
                 note_too_long(&question.name, &error);
                 return false;
