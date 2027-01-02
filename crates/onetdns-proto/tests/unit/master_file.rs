@@ -121,12 +121,18 @@ fn a_string_loses_its_quotes_and_escapes() {
         (r"a\010b", Some(b"a\nb")),
         (r#"\"\\"#, Some(b"\"\\")),
         (r"\2551", Some(b"\xff1")),
+        (r"\/15", Some(b"/15")),
+        (r"\:15", Some(b":15")),
         ("\u{e9}", Some("\u{e9}".as_bytes())),
         ("\"open", None),
         ("end\\", None),
         (r"\256", None),
         (r"\12", None),
         (r"\1a", None),
+        (r"\1/5", None),
+        (r"\1:5", None),
+        (r"\12/", None),
+        (r"\12:", None),
     ] {
         assert_eq!(read(field).as_deref(), expected, "{field}");
     }

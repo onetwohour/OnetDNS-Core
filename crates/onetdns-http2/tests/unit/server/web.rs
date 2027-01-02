@@ -234,6 +234,9 @@ fn a_malformed_request_never_reaches_the_web_server() {
 #[test]
 fn web_replies_that_cannot_pass_as_they_are_become_502() {
     assert!(web_reply(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").is_none());
+    assert!(web_reply(b"HTTP/1.1 199 Interim\r\n\r\n").is_none());
+    assert!(web_reply(b"HTTP/1.1 2:0 OK\r\n\r\n").is_none());
+    assert!(web_reply(b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nab").is_none());
     assert!(web_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab").is_none());
     assert!(web_reply(b"HTTP/1.1 200 OK\r\nX-Bad: a\nb\r\n\r\n").is_none());
     assert!(web_reply(b"").is_none());

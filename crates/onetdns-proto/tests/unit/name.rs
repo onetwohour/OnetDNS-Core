@@ -449,7 +449,10 @@ fn to_ascii_lower_name_folds_case_and_shares_when_already_lower() {
         .collect();
     assert_eq!(folded.len(), 1, "소문자로 바꾼 뒤에는 키가 하나여야 합니다");
 
-    assert!(matches!(lower.to_ascii_lower_name(), Cow::Borrowed(_)));
+    let beside = Name::from_str("a@b[c.example.com").unwrap();
+    for lower in [lower, beside] {
+        assert!(matches!(lower.to_ascii_lower_name(), Cow::Borrowed(_)));
+    }
     assert!(matches!(mixed.to_ascii_lower_name(), Cow::Owned(_)));
 
     let long = Name::from_labels(vec![vec![b'A'; 63]]).unwrap();

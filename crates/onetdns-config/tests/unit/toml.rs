@@ -72,6 +72,59 @@ fn preserves_utf8_and_unicode_escape() {
 }
 
 #[test]
+fn a_unicode_escape_is_hex_digits_of_a_character() {
+    let read = |escape: &str| {
+        let value = parse(&format!("x = \"{escape}\"\n")).ok()?;
+        value.get("x")?.as_str().map(str::to_owned)
+    };
+    for (escape, character) in [
+        (r"\u0041", "A"),
+        (r"\uaE00", "글"),
+        (r"\U0001F600", "\u{1f600}"),
+    ] {
+        assert_eq!(read(escape).as_deref(), Some(character), "{escape}");
+    }
+    for refused in [
+        r"\u+041",
+        r"\u004:",
+        r"\u004G",
+        r"\u004",
+        r"\U0000041",
+        r"\uD800",
+        r"\U00110000",
+    ] {
+        assert_eq!(read(refused), None, "{refused}");
+    }
+    assert!(parse(r#"x = "\u004"#).is_err());
+}
+
+#[test]
+fn a_bare_key_ends_at_punctuation() {
+    let taken = |c: &char| {
+        let key = c.to_string();
+        parse(&format!("{key} = 1\n")).is_ok_and(|table| table.get(&key).is_some())
+    };
+    let bare: String = (0..=127).map(char::from).filter(taken).collect();
+    assert_eq!(
+        bare,
+        "-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
+}
+
+#[test]
+fn a_number_is_read_from_digits_alone() {
+    for (value, refused) in [
+        ("/1", "Unrecognized value"),
+        (":1", "Unrecognized value"),
+        ("1/", "Unexpected character '/'"),
+        ("1:", "Unexpected character ':'"),
+    ] {
+        let error = parse(&format!("x = {value}\n")).unwrap_err();
+        assert!(error.contains(refused), "{value}: {error}");
+    }
+}
+
+#[test]
 fn duplicate_keys_are_rejected() {
     assert!(parse("do_udp = true\ndo_udp = false\n").is_err());
     assert!(parse("x = { a = 1, a = 2 }\n").is_err());

@@ -136,17 +136,7 @@ impl Server {
         if !matches!(cfg.log_level.as_deref(), Some("warn" | "error")) {
             return self.wait_for("server.ready").map(|_| ());
         }
-        let mut tcp: Vec<SocketAddr> = [&cfg.listen_dot, &cfg.listen_doh, &cfg.listen_dnscrypt]
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
-        if cfg.do_tcp {
-            tcp.extend(&cfg.listen);
-        }
-        tcp.extend(cfg.control_listen);
-        let udp = cfg.listen.first().filter(|_| cfg.do_udp).copied();
-        let tftp = cfg.tftp_enable.then_some(cfg.tftp_listen);
+        let (tcp, udp) = (tcp_listeners(cfg), udp_listeners(cfg));
         let deadline = Instant::now() + READY_TIMEOUT;
         while Instant::now() < deadline {
             if !self.running() {
@@ -155,17 +145,7 @@ impl Server {
             let tcp_up = tcp
                 .iter()
                 .all(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok());
-            let udp_up = udp.is_none_or(|addr| {
-                udp_bound(
-                    addr,
-                    &query(1, "ready.probe.test", RecordType::A)
-                        .try_encode()
-                        .unwrap(),
-                )
-            });
-            // TFTP has no opcode 9: a server answers with an error and starts no transfer.
-            let tftp_up = tftp.is_none_or(|addr| udp_bound(addr, &[0, 9]));
-            if tcp_up && udp_up && tftp_up {
+            if tcp_up && udp.iter().all(|(addr, packet)| udp_bound(*addr, packet)) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -176,6 +156,37 @@ impl Server {
     pub fn running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+}
+
+fn tcp_listeners(cfg: &Config) -> Vec<SocketAddr> {
+    let encrypted = [&cfg.listen_dot, &cfg.listen_doh, &cfg.listen_dnscrypt];
+    let plain = cfg.listen.iter().filter(|_| cfg.do_tcp);
+    let all = encrypted.into_iter().flatten().chain(plain);
+    all.chain(&cfg.control_listen).copied().collect()
+}
+
+fn udp_listeners(cfg: &Config) -> Vec<(SocketAddr, Vec<u8>)> {
+    let asking = |name: &str, qtype| query(1, name, qtype).try_encode().unwrap();
+    let address = asking("ready.probe.test", RecordType::A);
+    let certificate = asking(&cfg.dnscrypt_provider_name, RecordType::TXT);
+    // RFC 9000 gives no meaning to version 0x0a0a0a0a, so the server lists its own.
+    let mut version = vec![0xc0, 0x0a, 0x0a, 0x0a, 0x0a];
+    version.resize(onetdns_quic::MIN_INITIAL_DATAGRAM, 0);
+    // TFTP has no opcode 9: a server answers with an error and starts no transfer.
+    let opcode = vec![0, 9];
+    let plain = cfg.listen.iter().filter(|_| cfg.do_udp);
+    let tftp = cfg.tftp_enable.then_some(&cfg.tftp_listen);
+    let quic = cfg.listen_doq.iter().chain(&cfg.listen_doh3);
+    plain
+        .map(|addr| (*addr, address.clone()))
+        .chain(
+            cfg.listen_dnscrypt
+                .iter()
+                .map(|addr| (*addr, certificate.clone())),
+        )
+        .chain(quic.map(|addr| (*addr, version.clone())))
+        .chain(tftp.map(|addr| (*addr, opcode)))
+        .collect()
 }
 
 impl Drop for Server {

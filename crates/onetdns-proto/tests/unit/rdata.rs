@@ -26,6 +26,13 @@ fn every_mnemonic_reads_back_as_its_own_number() {
     ] {
         assert_eq!(RecordType::from_name(text), None, "{text:?}");
     }
+    for (text, code) in [("caa", 257), ("TYPE257", 257), ("257", 257), ("0", 0)] {
+        let read = RecordType::from_name_or_number(text);
+        assert_eq!(read, Some(RecordType(code)), "{text}");
+    }
+    for text in ["", "+5", "-5", "5x", "65536", "TYPE+5", "UNKNOWN"] {
+        assert_eq!(RecordType::from_name_or_number(text), None, "{text:?}");
+    }
     assert_eq!(RecordType(54).name(), "UNKNOWN");
     assert_eq!(RecordType(54).text(), "TYPE54");
     assert_eq!(

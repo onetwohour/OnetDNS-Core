@@ -24,6 +24,21 @@ fn policy_suffixes_are_domain_names() {
 }
 
 #[test]
+fn policy_record_types_go_by_name_or_number() {
+    let load = |qtype: &str| {
+        Config::from_toml_str(&format!(
+            "[[policy]]\naction = \"block\"\nqtypes = [\"{qtype}\"]\n"
+        ))
+    };
+    for known in ["A", "https", " CAA ", "TYPE64", "257", "ANY"] {
+        assert!(load(known).is_ok(), "{known}");
+    }
+    for unknown in ["", "CAB", "TYPE", "+5", "65536"] {
+        assert!(load(unknown).is_err(), "{unknown}");
+    }
+}
+
+#[test]
 fn update_policy_rejects_fail_open_inputs() {
     let canonical = r#"
 [[tsig_keys]]

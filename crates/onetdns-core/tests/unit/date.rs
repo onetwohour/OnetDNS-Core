@@ -71,6 +71,7 @@ fn a_time_no_clock_shows_is_refused() {
         b"99991231235960",
         b"2026010100000 ",
         b"+2026010100000",
+        b"2026010100000:",
     ] {
         assert_eq!(unix_from_digits(digits), None, "{digits:?}");
     }

@@ -1,13 +1,12 @@
+use crate::from_decimal;
+
 const DAY: i64 = 86_400;
 const YEAR_10000: i64 = 253_402_300_800;
 
 pub fn unix_from_digits(text: &[u8; 14]) -> Option<i64> {
-    if !text.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let pair = |at: usize| i64::from(text[at] - b'0') * 10 + i64::from(text[at + 1] - b'0');
-    let date = (pair(0) * 100 + pair(2), pair(4), pair(6));
-    let (hour, minute, second) = (pair(8), pair(10), pair(12));
+    let pair = |at: usize| from_decimal::<i64>(&text[at..at + 2]);
+    let date = (pair(0)? * 100 + pair(2)?, pair(4)?, pair(6)?);
+    let (hour, minute, second) = (pair(8)?, pair(10)?, pair(12)?);
     let days = days_from_civil(date);
     // A leap second is second 60.
     let shown = civil_from_days(days) == date && hour < 24 && minute < 60 && second <= 60;

@@ -8,7 +8,7 @@ use onetdns_core::json::{self, Json};
 use onetdns_core::mac::{parse_mac, MacText};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::SUSPECT_AFTER;
-use onetdns_core::{ChangeError, MutexExt};
+use onetdns_core::{from_decimal, ChangeError, MutexExt};
 use onetdns_edge::dhcp;
 use onetdns_http::json_of;
 
@@ -214,7 +214,7 @@ fn binding(item: &Json) -> Result<dhcp::Binding, String> {
             .map(|value| {
                 value
                     .as_str()
-                    .and_then(|value| value.parse::<u64>().ok())
+                    .and_then(from_decimal::<u64>)
                     .ok_or_else(|| format!("{key} must be a decimal string within the u64 range"))
             })
             .transpose()

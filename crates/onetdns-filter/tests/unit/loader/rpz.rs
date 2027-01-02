@@ -271,6 +271,27 @@ rpz-nsdname CNAME .
 }
 
 #[test]
+fn a_ttl_starts_with_a_digit() {
+    let taken: String = (0..=127)
+        .map(char::from)
+        .filter(|c| is_ttl_or_class(&c.to_string()))
+        .collect();
+    assert_eq!(taken, "0123456789");
+}
+
+#[test]
+fn a_trigger_name_keeps_to_the_characters_of_a_host() {
+    let taken: String = (0..=127)
+        .map(char::from)
+        .filter(|c| hostname(&format!("a{c}b")).is_some())
+        .collect();
+    assert_eq!(
+        taken,
+        "-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
+}
+
+#[test]
 fn a_label_may_hold_a_hyphen_or_an_underscore() {
     let mut parts = EngineParts::default();
     parse_rpz_text("_ad-s.Example CNAME .\n", &mut parts);
@@ -404,6 +425,8 @@ fn rpz_ip_decoder_v4_and_v6() {
         ("128.1.2.3.4.5.6.7", None),
         ("32.256.2.1.10", None),
         ("32.+3.2.1.10", None),
+        ("+32.3.2.1.10", None),
+        ("128.+1.zz.db8.2001", None),
     ] {
         assert_eq!(rpz_ip_to_net(encoded), expected, "{encoded}");
     }

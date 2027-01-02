@@ -4,13 +4,14 @@ use std::str::FromStr;
 
 use onetdns_core::mac::parse_mac;
 use onetdns_core::IpNet;
+use onetdns_proto::RecordType;
 
 use super::authority::validate_update_policy_values;
 use crate::entries::{garr, listed_domain, LocalZoneKind, WhenDown};
 use crate::error::ConfigError;
 use crate::formats::{
-    configured_suffix, parse_hhmm, valid_client_id, valid_day, valid_qtype,
-    validate_optional_time_pair, TOKEN_IDENTITY_HINT,
+    configured_suffix, parse_hhmm, valid_client_id, valid_day, validate_optional_time_pair,
+    TOKEN_IDENTITY_HINT,
 };
 use crate::toml::Value;
 use crate::url::{valid_upstream_spec, UPSTREAM_FORMS};
@@ -195,7 +196,7 @@ fn check_policy(entry: &Entry) -> Result<(), ConfigError> {
                 "`{entry}.qtypes[{item}]` must be a DNS record type written as a string"
             )));
         };
-        if !valid_qtype(raw) {
+        if RecordType::from_name_or_number(raw.trim()).is_none() {
             return Err(ConfigError::Invalid(format!(
                 "`{entry}.qtypes[{item}]` has an unknown DNS record type: '{raw}'"
             )));

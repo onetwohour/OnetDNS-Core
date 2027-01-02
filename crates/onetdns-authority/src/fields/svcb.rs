@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use onetdns_core::{from_base64, to_base64};
+use onetdns_core::{from_base64, from_decimal, to_base64};
 use onetdns_proto::master_file::read_string;
 
 use super::push_quoted;
@@ -112,8 +112,7 @@ fn name_of(key: u16) -> Option<&'static str> {
 
 fn numbered(name: &str) -> Result<u16, String> {
     name.strip_prefix("key")
-        .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|digits| digits.parse().ok())
+        .and_then(from_decimal)
         .ok_or_else(|| format!("Invalid SVCB parameter key: {name}"))
 }
 
@@ -149,10 +148,7 @@ fn named_value(key: u16, text: Vec<u8>) -> Result<Vec<u8>, String> {
             Ok(wire)
         }
         PORT => {
-            let port: u16 = String::from_utf8(text)
-                .map_err(invalid)?
-                .parse()
-                .map_err(|_| "Invalid SVCB port")?;
+            let port: u16 = from_decimal(text).ok_or("Invalid SVCB port")?;
             Ok(port.to_be_bytes().to_vec())
         }
         IPV4HINT => addresses(&text, name, |ip: Ipv4Addr| ip.octets()),

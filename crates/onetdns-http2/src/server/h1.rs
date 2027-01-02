@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use onetdns_core::from_decimal;
+use onetdns_core::http_field::{is_field_value, is_token};
 use onetdns_core::pace::Pace;
 
 use super::headers::Content;
@@ -9,7 +11,6 @@ use super::{
     field_pairs, find_sub, AppResponse, DohCacheControl, ALLOWED_METHODS, ODOH_CONFIGS_PATH,
     OHTTP_GATEWAY_PATH, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
-use crate::decimal;
 use crate::line::Method;
 use crate::media::{Media, DNS_MEDIA_TYPE};
 use crate::text::StackStr;
@@ -162,12 +163,7 @@ impl<'a> H1Head<'a> {
         for line in lines.filter(|line| !line.is_empty()) {
             let colon = line.iter().position(|&b| b == b':')?;
             let (name, value) = (&line[..colon], trim_ows(&line[colon + 1..]));
-            if name.is_empty()
-                || !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
-                || !value
-                    .iter()
-                    .all(|&b| b == b'\t' || (b >= b' ' && b != 0x7f))
-            {
+            if !is_token(name) || !is_field_value(value) {
                 return None;
             }
             if name.eq_ignore_ascii_case(b"host") {
@@ -176,7 +172,8 @@ impl<'a> H1Head<'a> {
                 }
                 host_seen = true;
             } else if name.eq_ignore_ascii_case(b"content-length") {
-                if parsed.content_length.replace(decimal(value)?).is_some() {
+                let length = from_decimal(value)?;
+                if parsed.content_length.replace(length).is_some() {
                     return None;
                 }
             } else if name.eq_ignore_ascii_case(b"content-type") {

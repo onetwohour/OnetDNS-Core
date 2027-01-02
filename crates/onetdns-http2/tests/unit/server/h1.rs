@@ -353,7 +353,10 @@ fn heads_that_could_be_read_two_ways_are_refused() {
         ("HTTP/1.0", b"GET / HTTP/1.0\r\nHost: a"),
         ("절대 형식 대상", b"GET http://a/ HTTP/1.1\r\nHost: a"),
         ("요청 줄의 남는 토큰", b"GET / HTTP/1.1 x\r\nHost: a"),
-        ("이름과 콜론 사이의 공백", b"GET / HTTP/1.1\r\nHost : a"),
+        (
+            "이름과 콜론 사이의 공백",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 3",
+        ),
         ("값의 제어 문자", b"GET / HTTP/1.1\r\nHost: a\x7fb"),
     ];
     for (label, head) in refused {

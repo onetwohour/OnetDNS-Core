@@ -26,6 +26,18 @@ fn status_and_header_parsing() {
 }
 
 #[test]
+fn a_status_is_three_digits_from_100_to_599() {
+    let read = |code: &str| parse_status(format!("HTTP/1.1 {code} OK").as_bytes()).ok();
+    for code in 0..=999 {
+        let expected = (100..=599).contains(&code).then_some(code);
+        assert_eq!(read(&format!("{code:03}")), expected);
+    }
+    for code in ["", "20", "0200", "+20", "2x0"] {
+        assert_eq!(read(code), None, "{code:?}");
+    }
+}
+
+#[test]
 fn rejects_ambiguous_or_malformed_framing() {
     for raw in [
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".as_slice(),

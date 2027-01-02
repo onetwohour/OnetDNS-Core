@@ -1,3 +1,4 @@
+use super::needs_no_quotes;
 use crate::{parse_records, record_to_master_line};
 use onetdns_proto::{Name, RData, Record};
 
@@ -88,6 +89,13 @@ fn keys_that_do_not_rise_have_no_text() {
 }
 
 #[test]
+fn a_value_goes_bare_unless_a_character_would_end_it() {
+    let bare: Vec<u8> = (0..=255).filter(needs_no_quotes).collect();
+    let printable = b"!#$%&'*+,-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    assert_eq!(bare, printable);
+}
+
+#[test]
 fn a_named_value_out_of_form_is_refused() {
     let reads = |param: &str| parse_records(&format!("@ 60 SVCB 1 . {param}"), "rt.test").is_ok();
     assert!(reads("alpn=h2 ohttp"));
@@ -97,11 +105,12 @@ fn a_named_value_out_of_form_is_refused() {
         "alpn=h2 ohttp=x",
         "dohpath",
         "port=http",
+        "port=+53",
         "ipv4hint=2001:db8::1",
         "ech=*",
         "mandatory=what alpn=h2",
         "what=1",
-        "key+1=x",
+        "key+65000=x",
     ] {
         assert!(!reads(param), "{param}");
     }

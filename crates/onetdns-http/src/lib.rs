@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::http_field::{is_field_value, is_token};
 use onetdns_core::memory::{Budget, Holder, Share};
 use onetdns_core::signal::Signal;
 use onetdns_core::tcp::{time_left, DeadlineTcp, GIVE_UP_AFTER, SUSPECT_AFTER};
@@ -332,31 +333,6 @@ fn blocked_target(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A line break would let the caller inject headers.
-fn valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
 fn build_request(req: &Req, url: &Url) -> Result<Vec<u8>, HttpError> {
     let mut s = format!("{} {} HTTP/1.1\r\n", req.method, url.path);
     s.push_str(&format!("Host: {}\r\n", host_header(url)));
@@ -364,9 +340,8 @@ fn build_request(req: &Req, url: &Url) -> Result<Vec<u8>, HttpError> {
     s.push_str("Accept: */*\r\n");
     s.push_str("Connection: close\r\n");
     for (k, v) in &req.headers {
-        if !valid_header_name(k)
-            || v.contains('\r')
-            || v.contains('\n')
+        if !is_token(k.as_bytes())
+            || !is_field_value(v.as_bytes())
             || matches!(
                 k.to_ascii_lowercase().as_str(),
                 "host" | "content-length" | "transfer-encoding" | "connection"

@@ -107,6 +107,7 @@ fn a_request_line_outside_the_grammar_is_refused() {
         "GET * HTTP/1.1",
         "GET /a#b HTTP/1.1",
         "GET /a\tb HTTP/1.1",
+        "GET /a\u{7f}b HTTP/1.1",
         "GET /\u{e9} HTTP/1.1",
     ] {
         let text = format!("{line}\r\nHost: localhost\r\n\r\n");

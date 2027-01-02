@@ -319,12 +319,13 @@ fn doh_requests_get_the_status_the_doh_listener_would_give() {
     assert_eq!(query("POST", "/dns-query", &[DNS, DNS], b"q"), Err("400"));
     let expected = [("expect", "100-continue"), DNS, DNS];
     assert_eq!(query("POST", "/dns-query", &expected, b"q"), Err("417"));
-    assert_eq!(
-        query("POST", "/dns-query", &[DNS, ("content-length", "4")], b"q"),
-        Err("400")
-    );
-    let lengths = [DNS, ("content-length", "1"), ("content-length", "2")];
-    assert_eq!(query("POST", "/dns-query", &lengths, b"q"), Err("400"));
+    for lengths in [["4", "4"], ["+1", "1"], ["1", "2"], ["2", "1"]] {
+        let [first, second] = lengths.map(|length| ("content-length", length));
+        let refused = query("POST", "/dns-query", &[DNS, first, second], b"q");
+        assert_eq!(refused, Err("400"), "{lengths:?}");
+    }
+    let repeated = [DNS, ("content-length", "1"), ("content-length", "1")];
+    assert!(query("POST", "/dns-query", &repeated, b"q").is_ok());
     assert_eq!(query("POST", "/dns-query", &[DNS], b""), Err("400"));
     assert_eq!(query("GET", "/dns-query?dns=AAAB", &[], b"q"), Err("400"));
     assert_eq!(query("GET", "/dns-query", &[], b""), Err("400"));

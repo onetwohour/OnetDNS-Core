@@ -62,18 +62,25 @@ impl RecordType {
     }
 
     pub fn from_name(text: &str) -> Option<RecordType> {
-        let number = text
+        let numbered = text
             .get(..4)
             .filter(|prefix| prefix.eq_ignore_ascii_case("TYPE"))
-            .and_then(|_| text.get(4..))
-            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
-        if let Some(digits) = number {
-            return digits.parse().ok().map(RecordType);
-        }
-        MNEMONICS
-            .iter()
-            .find(|(_, name)| name.eq_ignore_ascii_case(text))
-            .map(|&(code, _)| RecordType(code))
+            .and_then(|_| RecordType::from_number(&text[4..]));
+        numbered.or_else(|| {
+            let mut known = MNEMONICS.iter();
+            let named = known.find(|(_, name)| name.eq_ignore_ascii_case(text));
+            named.map(|&(code, _)| RecordType(code))
+        })
+    }
+
+    /// In a zone file a number alone is a TTL.
+    pub fn from_name_or_number(text: &str) -> Option<RecordType> {
+        RecordType::from_name(text).or_else(|| RecordType::from_number(text))
+    }
+
+    fn from_number(digits: &str) -> Option<RecordType> {
+        let unsigned = Some(digits).filter(|digits| !digits.starts_with('+'));
+        unsigned?.parse().ok().map(RecordType)
     }
 
     pub fn is_data(self) -> bool {

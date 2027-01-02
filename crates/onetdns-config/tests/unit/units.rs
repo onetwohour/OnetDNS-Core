@@ -31,6 +31,8 @@ fn values_with_a_wrong_unit_are_refused() {
         ("querylog_retention_secs = \"1.5h\"", "needs a whole number"),
         ("querylog_retention_secs = \"-1d\"", "needs a whole number"),
         ("querylog_retention_secs = \"90\"", "needs a whole number"),
+        ("querylog_retention_secs = \"9/d\"", "needs a whole number"),
+        ("querylog_retention_secs = \"9:d\"", "needs a whole number"),
         ("querylog_retention_secs = \"1GiB\"", "one of s, m, h, d"),
         ("querylog_max_bytes = \"1GB\"", "one of B, KiB, MiB, GiB"),
         (

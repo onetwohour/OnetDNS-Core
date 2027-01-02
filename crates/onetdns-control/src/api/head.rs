@@ -1,3 +1,6 @@
+use onetdns_core::from_decimal;
+use onetdns_core::http_field::{is_field_value, is_token};
+
 use super::websocket::Handshake;
 use crate::api::halt::{bad_request, Halt};
 
@@ -62,7 +65,7 @@ impl Head {
             let Some((name, value)) = field.split_once(':') else {
                 return bad_request("Malformed HTTP header");
             };
-            if !http_token(name) || !http_field_value(value) {
+            if !is_token(name.as_bytes()) || !is_field_value(value.as_bytes()) {
                 return bad_request("HTTP header name or value contains a disallowed character");
             }
             head.read_field(name, value.trim_matches([' ', '\t']))?;
@@ -97,7 +100,7 @@ impl Head {
 
     fn check_request_line(&self) -> Result<(), Halt> {
         let printable = |byte: u8| byte.is_ascii_graphic() && byte != b'#';
-        if !http_token(&self.method)
+        if !is_token(self.method.as_bytes())
             || !self.target.starts_with('/')
             || !self.target.bytes().all(printable)
         {
@@ -148,12 +151,10 @@ impl Head {
             if self.content_length.is_some() {
                 return bad_request("Content-Length header sent more than once");
             }
-            match value.parse() {
-                Ok(length) if value.bytes().all(|byte| byte.is_ascii_digit()) => {
-                    self.content_length = Some(length);
-                }
-                _ => return bad_request("Invalid Content-Length header"),
-            }
+            let Some(length) = from_decimal(value) else {
+                return bad_request("Invalid Content-Length header");
+            };
+            self.content_length = Some(length);
         } else if is("content-type") {
             let content_type = value.to_ascii_lowercase();
             once(
@@ -260,20 +261,6 @@ fn prefers_respond_async(value: &str) -> bool {
 fn http_line(value: &str) -> Option<&str> {
     let value = value.strip_suffix("\r\n")?;
     (!value.bytes().any(|byte| matches!(byte, b'\r' | b'\n'))).then_some(value)
-}
-
-fn http_token(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-}
-
-/// A line break in a value would smuggle in a header.
-fn http_field_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte == b'\t' || (byte >= b' ' && byte != 0x7f))
 }
 
 #[cfg(test)]

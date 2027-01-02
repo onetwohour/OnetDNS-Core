@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use onetdns_config::Config;
+use onetdns_core::from_decimal;
 use onetdns_edge::dhcp::{hostname_key, valid_host_label, LeaseNameIndex, MAX_HOSTNAME};
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
@@ -39,14 +40,8 @@ fn ipv4_reverse(qname: &[u8]) -> Option<Ipv4Addr> {
     for octet in octets.iter_mut().rev() {
         let (&len, tail) = rest.split_first()?;
         let (digits, tail) = tail.split_at_checked(usize::from(len))?;
-        let canonical = matches!(digits, [b'0'] | [b'1'..=b'9', ..]);
-        if !canonical || digits.len() > 3 || !digits.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        let value = digits
-            .iter()
-            .fold(0u16, |value, digit| value * 10 + u16::from(digit - b'0'));
-        *octet = u8::try_from(value).ok()?;
+        let canonical = digits == b"0" || !digits.starts_with(b"0");
+        *octet = from_decimal(digits).filter(|_| canonical)?;
         rest = tail;
     }
     rest.eq_ignore_ascii_case(SUFFIX)

@@ -90,18 +90,10 @@ fn parse_authority(value: &str) -> Option<String> {
         }
         (host.to_ascii_lowercase(), port)
     };
-    match port {
-        None => Some(host),
-        Some(port) => {
-            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            match port.parse::<u16>().ok()? {
-                0 => None,
-                443 => Some(host),
-                port => Some(format!("{host}:{port}")),
-            }
-        }
+    match port.map(crate::from_decimal::<u16>) {
+        None | Some(Some(443)) => Some(host),
+        Some(None | Some(0)) => None,
+        Some(Some(port)) => Some(format!("{host}:{port}")),
     }
 }
 

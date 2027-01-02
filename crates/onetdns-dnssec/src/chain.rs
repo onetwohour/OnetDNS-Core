@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use onetdns_core::from_decimal;
 use onetdns_proto::{Name, Record, RecordType};
 
 use crate::records::{digest, ds_digest_input, Dnskey, Ds, Rrsig};
@@ -260,21 +261,13 @@ pub enum RootKeySentinel {
 impl RootKeySentinel {
     /// RFC 8509: the key tag is five digits, zero-padded.
     pub fn parse(label: &[u8]) -> Option<Self> {
-        let text = std::str::from_utf8(label).ok()?.to_ascii_lowercase();
-        let (tag, is_ta) = if let Some(rest) = text.strip_prefix("root-key-sentinel-is-ta-") {
-            (rest, true)
-        } else {
-            (text.strip_prefix("root-key-sentinel-not-ta-")?, false)
-        };
-        if tag.len() != 5 || !tag.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
+        let (asked, tag) = label.split_last_chunk::<5>()?;
+        let is = |name: &str| asked.eq_ignore_ascii_case(name.as_bytes());
+        let tag = from_decimal(tag)?;
+        if is("root-key-sentinel-is-ta-") {
+            return Some(RootKeySentinel::IsTa(tag));
         }
-        let tag = tag.parse::<u16>().ok()?;
-        Some(if is_ta {
-            RootKeySentinel::IsTa(tag)
-        } else {
-            RootKeySentinel::NotTa(tag)
-        })
+        is("root-key-sentinel-not-ta-").then_some(RootKeySentinel::NotTa(tag))
     }
 
     pub fn fails(self, anchors: &[Ds]) -> bool {

@@ -61,6 +61,33 @@ fn catalogs_only_hold_blockable_domains() {
 }
 
 #[test]
+fn a_service_is_written_in_lowercase() {
+    let taken = |service: &dyn Fn(&str) -> [String; 3]| -> String {
+        let parses = |c: &char| {
+            let [id, group, domain] = service(&c.to_string());
+            Catalog::parse(&format!(
+                "{{\"revision\":1,\"services\":[{{\"id\":\"{id}\",\"name\":\"X\",\"group\":\"{group}\",\"domains\":[\"{domain}\"]}}]}}"
+            ))
+            .is_ok()
+        };
+        (0..=127).map(char::from).filter(parses).collect()
+    };
+    let service = |id: &str, group: &str, label: &str| {
+        [id.into(), group.into(), format!("a{label}b.example")]
+    };
+    let [lowercase, digits] = ["abcdefghijklmnopqrstuvwxyz", "0123456789"];
+    assert_eq!(
+        taken(&|c| service(c, "other", "")),
+        format!("{digits}_{lowercase}")
+    );
+    assert_eq!(taken(&|c| service("x", c, "")), format!("_{lowercase}"));
+    assert_eq!(
+        taken(&|c| service("x", "other", c)),
+        format!("-.{digits}{lowercase}")
+    );
+}
+
+#[test]
 fn only_a_newer_revision_that_keeps_every_service_replaces() {
     let current = catalog(3, &["a", "b"]);
     assert_eq!(catalog(4, &["a", "b", "c"]).replaces(&current), Ok(true));

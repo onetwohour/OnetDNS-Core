@@ -1,5 +1,5 @@
 use onetdns_core::memory::Body;
-use onetdns_core::{json, ChangeError};
+use onetdns_core::{from_decimal, json, ChangeError};
 
 use super::controls::ListCounts;
 use super::halt::Halt;
@@ -33,11 +33,8 @@ impl From<ApiResponse> for Answer {
     }
 }
 
-pub(super) fn status_code(s: &str) -> u16 {
-    s.split(|c: char| !c.is_ascii_digit())
-        .next()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
+pub(super) fn status_code(status: &str) -> u16 {
+    status.get(..3).and_then(from_decimal).unwrap_or(0)
 }
 
 pub(super) fn ok_json(body: String) -> ApiResponse {

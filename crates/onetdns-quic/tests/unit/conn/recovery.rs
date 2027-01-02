@@ -1141,6 +1141,10 @@ fn negotiated_idle_timeout_closes_and_discards_pending_output() {
         conn.is_terminated(),
         "유휴 종료는 RFC 9000 대로 기다릴 기간 없이 상태를 버려야 합니다"
     );
+    assert_eq!(
+        conn.close_detail().as_deref(),
+        Some("Connection timed out with no traffic")
+    );
     assert!(conn.take_datagram().is_none());
     assert!(conn.out_frames_app.is_empty());
     assert_eq!(conn.send_streams.len(), 0);

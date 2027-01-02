@@ -245,7 +245,7 @@ impl FromStr for IpNet {
         };
         let addr: IpAddr = addr_str.parse().map_err(|_| invalid())?;
         let prefix = match prefix_str {
-            Some(p) => p.parse::<u8>().map_err(|_| invalid())?,
+            Some(p) => crate::from_decimal(p).ok_or_else(invalid)?,
             None => return Ok(IpNet::host(addr)),
         };
         IpNet::new(addr, prefix).ok_or_else(invalid)

@@ -58,12 +58,6 @@ fn zone_name(origin: &str) -> Result<Name, ChangeError> {
         .map_err(|_| ChangeError::Invalid(format!("Invalid DNS zone name: {origin}")))
 }
 
-/// A mnemonic, the RFC 3597 `TYPE` form or a plain number.
-fn record_type(text: &str) -> Option<RecordType> {
-    let text = text.trim();
-    RecordType::from_name(text).or_else(|| text.parse().ok().map(RecordType))
-}
-
 fn refused(why: &str, what: &str) -> ChangeError {
     ChangeError::Refused(format!("{why}: {what}"))
 }
@@ -281,8 +275,8 @@ impl ZoneState {
         value: Option<&str>,
     ) -> Result<(usize, ZoneApplyResult), ChangeError> {
         let name = zone_name(origin)?;
-        let wanted =
-            record_type(rtype).ok_or_else(|| format!("Unsupported DNS record type: {rtype}"))?;
+        let wanted = RecordType::from_name_or_number(rtype.trim())
+            .ok_or_else(|| format!("Unsupported DNS record type: {rtype}"))?;
         if wanted == RecordType::SOA {
             return Err(ChangeError::Refused(
                 "The SOA record cannot be deleted".to_string(),

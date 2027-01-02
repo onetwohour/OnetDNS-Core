@@ -45,12 +45,16 @@ fn lane_to(protocol: Protocol, upstream: &QuicUpstream) -> Lane {
 }
 
 fn lane_within(limit: Duration, protocol: Protocol, upstream: &QuicUpstream) -> Lane {
-    let server = match protocol {
-        Protocol::Doq => Upstream::doq(upstream.addr, "dns.test"),
-        Protocol::Http3(_) => Upstream::doh3(upstream.addr, "dns.test", "/dns-query"),
-    };
-    let forwarder = Forwarder::with_upstreams(vec![server], limit);
+    let forwarder = forwarder_to(protocol, upstream.addr, limit);
     forwarder.with_trust(upstream.trust.clone()).on_a_lane()
+}
+
+fn forwarder_to(protocol: Protocol, addr: SocketAddr, limit: Duration) -> Forwarder {
+    let server = match protocol {
+        Protocol::Doq => Upstream::doq(addr, "dns.test"),
+        Protocol::Http3(_) => Upstream::doh3(addr, "dns.test", "/dns-query"),
+    };
+    Forwarder::with_upstreams(vec![server], limit)
 }
 
 fn connect(protocol: Protocol, upstream: &QuicUpstream) -> QuicConn {
@@ -166,6 +170,31 @@ fn told(upstream: &QuicUpstream) -> (u64, Option<u64>) {
         .recv_timeout(WAIT)
         .expect("클라이언트가 종료를 알리지 않았습니다");
     (close.error_code, close.frame_type)
+}
+
+fn server_of_another_version() -> SocketAddr {
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 1500];
+        while let Ok((_, peer)) = sock.recv_from(&mut buf) {
+            let (dcid, rest) = buf[5..].split_at(1 + usize::from(buf[5]));
+            let scid = &rest[..1 + usize::from(rest[0])];
+            let refusal = [b"\xc0\0\0\0\0", scid, dcid, b"\x6b\x33\x43\xcf"];
+            let _ = sock.send_to(&refusal.concat(), peer);
+        }
+    });
+    addr
+}
+
+#[test]
+fn a_server_without_our_version_fails_a_query_at_once() {
+    for protocol in PROTOCOLS {
+        let forwarder = forwarder_to(protocol, server_of_another_version(), TIMEOUT);
+        let failed = forwarder.on_a_lane().resolve(&query("asked.test"));
+        let why = "QUIC handshake failed: Server does not support QUIC version 1";
+        assert_eq!(failed.unwrap_err(), ForwardError::Io(why.into()));
+    }
 }
 
 #[test]

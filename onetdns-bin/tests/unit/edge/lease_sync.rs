@@ -131,12 +131,16 @@ fn bindings_reach_a_peer_whole() {
 #[test]
 fn lease_sync_preserves_infinite_expiry_exactly() {
     let pool = lease_sync_pool();
-    let body = format!(
-        "{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{}\"}}",
-        u64::MAX
-    );
+    let body = |sign: &str| {
+        format!(
+            "{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{sign}{}\"}}",
+            u64::MAX
+        )
+    };
 
-    assert_eq!(apply_lease_sync(&pool, &body).unwrap(), "{\"synced\":1}");
+    assert!(apply_lease_sync(&pool, &body("+")).is_err());
+    let synced = apply_lease_sync(&pool, &body("")).unwrap();
+    assert_eq!(synced, "{\"synced\":1}");
     assert_eq!(pool.lock_recover().by_address()[0].expiry_unix, u64::MAX);
 }
 

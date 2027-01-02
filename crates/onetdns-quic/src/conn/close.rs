@@ -63,6 +63,7 @@ pub(super) enum Cause {
     Peer(PeerClose),
     Reset,
     Idle,
+    Version,
 }
 
 #[derive(Default)]
@@ -72,14 +73,6 @@ pub(super) struct Closed {
 }
 
 impl Closed {
-    /// RFC 9000 drops the state without a close.
-    pub(super) fn idle() -> Self {
-        Self {
-            cause: Cause::Idle,
-            period: None,
-        }
-    }
-
     pub(super) fn period(&self) -> Option<&ClosePeriod> {
         self.period.as_ref()
     }
@@ -95,7 +88,7 @@ impl Closed {
     pub(super) fn retained_bytes(&self) -> usize {
         let reason = match &self.cause {
             Cause::Peer(close) => close.reason.capacity(),
-            Cause::Local | Cause::Reset | Cause::Idle => 0,
+            _ => 0,
         };
         reason + self.period().map_or(0, ClosePeriod::retained_bytes)
     }
@@ -206,6 +199,14 @@ impl Connection {
         self.enter_close_period(Cause::Local, sent.then_some(datagram));
     }
 
+    pub(super) fn close_silently(&mut self, cause: Cause) {
+        self.discard_unsent_frames();
+        self.closed = Some(Box::new(Closed {
+            cause,
+            period: None,
+        }));
+    }
+
     /// RFC 9000 forbids sending in this period.
     pub(super) fn enter_draining(&mut self, cause: Cause) {
         self.enter_close_period(cause, None);
@@ -295,7 +296,7 @@ impl Connection {
     pub fn peer_close(&self) -> Option<&PeerClose> {
         match &self.closed.as_ref()?.cause {
             Cause::Peer(close) => Some(close),
-            Cause::Local | Cause::Reset | Cause::Idle => None,
+            _ => None,
         }
     }
 
@@ -314,6 +315,7 @@ impl Connection {
             ),
             Cause::Reset => "Peer sent a stateless reset".to_string(),
             Cause::Idle => "Connection timed out with no traffic".to_string(),
+            Cause::Version => "Server does not support QUIC version 1".to_string(),
             Cause::Local => match self.diagnostic {
                 Some(diagnostic) => diagnostic.to_string(),
                 None => "Closed without a reason".to_string(),

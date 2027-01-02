@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use onetdns_config::UpdateChannel;
+use onetdns_core::from_decimal;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Identifier {
@@ -37,13 +38,7 @@ pub(crate) struct Version {
 }
 
 fn number(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    if text.len() > 1 && text.starts_with('0') {
-        return None;
-    }
-    text.parse().ok()
+    from_decimal(text).filter(|_| text == "0" || !text.starts_with('0'))
 }
 
 impl Version {

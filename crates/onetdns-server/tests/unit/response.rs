@@ -75,9 +75,9 @@ fn an_answer_the_server_changed_goes_out_as_changed() {
             lane.submit(&request);
             lane.finish();
             let sent = lane.out.sent.remove(0);
-            let sent: Vec<_> = answer_ips(&sent.answers).collect();
+            let addresses: Vec<_> = answer_ips(&sent.answers).collect();
             let expected: Vec<IpAddr> = expected.iter().map(|ip| ip.parse().unwrap()).collect();
-            assert_eq!(sent, expected, "{name}");
+            assert_eq!(addresses, expected, "{name}: {sent:?}");
         }
     }
 }

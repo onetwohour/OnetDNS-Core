@@ -87,7 +87,9 @@ fn bounded_repeat() {
     assert!(m("^a{2,}$", "aaaaa"));
     assert!(!m("^a{2,}$", "a"));
     assert!(m("^ba{0}c$", "bc"));
-    assert!(m("^a{x}$", "a{x}"));
+    for literal in ["a{x}", "a{2/}", "a{2:}"] {
+        assert!(m(&format!("^{literal}$"), literal), "{literal}");
+    }
 }
 
 #[test]
@@ -107,6 +109,16 @@ fn word_class_and_boundary() {
     assert!(m("\\bads\\b", "the ads here"));
     assert!(!m("\\bads\\b", "downloads here"));
     assert!(m("\\Bads\\b", "downloads here"));
+    for inside_a_word in [r"^a\w", r"^a\B."] {
+        let words: String = (0..=127)
+            .map(char::from)
+            .filter(|c| m(inside_a_word, &format!("a{c}")))
+            .collect();
+        assert_eq!(
+            words,
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+        );
+    }
 }
 
 #[test]
@@ -207,7 +219,9 @@ fn escapes_this_engine_lacks_are_rejected_not_read_as_letters() {
     }
     assert!(m(r"^\x61ds\.", "ads.example.com"));
     assert!(m(r"[\x30-\x39]", "a1.example.com"));
-    assert!(m(r"^a\-b\/c\_d$", "a-b/c_d"));
+    for mark in r##"!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"##.chars() {
+        assert!(m(&format!(r"^\{mark}$"), &mark.to_string()), "{mark}");
+    }
 }
 
 #[test]

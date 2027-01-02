@@ -8,6 +8,9 @@ fn backup_names_do_not_collide_after_sanitizing_adapter_names() {
         backup_file(dir, "Ethernet-2"),
         backup_file(dir, "Ethernet_2")
     );
+    let path = backup_file(Path::new(""), "0/9:@AZ[`az{");
+    let name = path.to_str().unwrap();
+    assert!(name.starts_with("dns-backup-0_9__AZ__az_-"), "{name}");
 }
 
 #[test]

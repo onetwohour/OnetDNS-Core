@@ -1,13 +1,15 @@
 use std::cell::Cell;
 use std::mem::replace;
 
+use onetdns_core::from_decimal;
+
 use super::{
     STATUS_BAD_REQUEST, STATUS_CONTENT_TOO_LARGE, STATUS_METHOD_NOT_ALLOWED,
     STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use crate::line::{Kind, Line, Method};
 use crate::media::{Media, MAX_DNS_MESSAGE};
-use crate::{decimal, Fields};
+use crate::Fields;
 
 /// RFC 9113: before the regular fields, once each. Leniency here smuggles requests.
 pub struct RequestHead {
@@ -93,9 +95,8 @@ impl RequestHead {
             Kind::Authority => fill(&mut self.authority, value),
             Kind::Path => fill(&mut self.path, value),
             Kind::Host => value == self.authority && !replace(&mut self.host_seen, true),
-            Kind::ContentLength => {
-                decimal(value).is_some_and(|length| self.content_length.replace(length).is_none())
-            }
+            Kind::ContentLength => from_decimal(value)
+                .is_some_and(|length| self.content_length.replace(length).is_none()),
             // A second one could smuggle a request, so that is 400; another type is 415.
             Kind::ContentType(media) => self.media.replace(media).is_none(),
             Kind::Te { trailers } => trailers,

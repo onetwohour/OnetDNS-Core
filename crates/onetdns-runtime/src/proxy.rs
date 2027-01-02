@@ -2,6 +2,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use onetdns_core::from_decimal;
+
 /// Chosen to match no DNS message.
 const V2_SIG: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
@@ -71,11 +73,11 @@ fn parse_v1(buf: &[u8]) -> ProxyParse {
     ) else {
         return ProxyParse::NotProxy;
     };
-    let (Ok(src), Ok(dst), Ok(sport), Ok(_dport)) = (
+    let (Ok(src), Ok(dst), Some(sport), Some(_)) = (
         src.parse::<IpAddr>(),
         dst.parse::<IpAddr>(),
-        sport.parse::<u16>(),
-        dport.parse::<u16>(),
+        from_decimal(sport),
+        from_decimal::<u16>(dport),
     ) else {
         return ProxyParse::NotProxy;
     };

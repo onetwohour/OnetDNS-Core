@@ -6,8 +6,8 @@ use std::str::FromStr;
 
 use onetdns_core::date::{digits_from_unix, unix_from_digits};
 use onetdns_core::{
-    base32hex_digits, push_ascii, push_base64, push_decimal, push_hex, read_base32hex, read_base64,
-    read_hex,
+    base32hex_digits, from_decimal, push_ascii, push_base64, push_decimal, push_hex,
+    read_base32hex, read_base64, read_hex,
 };
 use onetdns_dnssec::sign::push_type_bitmap;
 use onetdns_proto::labels::{split_name, MAX_NAME_LEN};
@@ -185,7 +185,7 @@ fn read_generic(fields: &[&str], out: &mut Vec<u8>) -> Result<(), &'static str> 
     let start = out.len();
     read_hex(hex, out).ok_or("is not valid hex")?;
     let written = out.len() - start;
-    let matches = len.parse() == Ok(written);
+    let matches = from_decimal(len) == Some(written);
     matches
         .then_some(())
         .ok_or("does not have the length written after \\#")
@@ -193,9 +193,9 @@ fn read_generic(fields: &[&str], out: &mut Vec<u8>) -> Result<(), &'static str> 
 
 fn read_one(field: Field, text: &str, origin: &[u8], out: &mut Vec<u8>) -> Option<()> {
     match field {
-        Field::Byte => out.push(number(text)?),
-        Field::Short => out.extend(number::<u16>(text)?.to_be_bytes()),
-        Field::Long => out.extend(number::<u32>(text)?.to_be_bytes()),
+        Field::Byte => out.push(from_decimal(text)?),
+        Field::Short => out.extend(from_decimal::<u16>(text)?.to_be_bytes()),
+        Field::Long => out.extend(from_decimal::<u32>(text)?.to_be_bytes()),
         Field::Seconds => out.extend(seconds(text)?.to_be_bytes()),
         Field::Time => out.extend(time(text)?.to_be_bytes()),
         Field::Ipv4 => out.extend(Ipv4Addr::from_str(text).ok()?.octets()),
@@ -219,12 +219,8 @@ fn read_one(field: Field, text: &str, origin: &[u8], out: &mut Vec<u8>) -> Optio
     Some(())
 }
 
-fn number<T: FromStr>(text: &str) -> Option<T> {
-    text.parse().ok().filter(|_| !text.starts_with('+'))
-}
-
 pub(super) fn seconds(text: &str) -> Option<u32> {
-    if !text.starts_with(|first: char| first.is_ascii_digit()) {
+    if text.is_empty() {
         return None;
     }
     let (mut total, mut number, mut digits) = (0u32, 0u32, false);
@@ -254,7 +250,7 @@ pub(super) fn seconds(text: &str) -> Option<u32> {
 fn time(text: &str) -> Option<u32> {
     match text.as_bytes().try_into() {
         Ok(digits) => u32::try_from(unix_from_digits(digits)?).ok(),
-        Err(_) => number(text),
+        Err(_) => from_decimal(text),
     }
 }
 

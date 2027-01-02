@@ -140,7 +140,9 @@ fn the_age_of_a_cached_response_comes_with_it() {
     assert_eq!(age_of(&[]), 0);
     assert_eq!(age_of(&["250"]), 250);
     assert_eq!(age_of(&["30", "250", "7"]), 250);
-    assert_eq!(age_of(&["-5"]), 0);
+    for no_number in ["-5", "", "5/", "5:"] {
+        assert_eq!(age_of(&[no_number]), 0, "{no_number}");
+    }
     assert_eq!(age_of(&["99999999999"]), u32::MAX);
 }
 

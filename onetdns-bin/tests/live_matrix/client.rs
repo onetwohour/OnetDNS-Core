@@ -148,14 +148,13 @@ pub fn plain_exchange(
 
 /// Silence counts as bound: a row's ACL or rate limit may leave the probe unanswered.
 pub fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
-    let Ok(socket) = onetdns_core::udp::bind((probe_source(&addr), 0)) else {
+    let Ok(socket) = onetdns_core::udp::connect(addr) else {
         return false;
     };
     let mut reply = [0u8; 512];
     socket
         .set_read_timeout(Some(Duration::from_millis(200)))
         .is_ok()
-        && socket.connect(addr).is_ok()
         && socket.send(packet).is_ok()
         && match socket.recv(&mut reply) {
             Ok(_) => true,

@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_core::signal::RESUME_LAG;
+use onetdns_core::test_time::wait_until;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const ON_REQUEST: Pace = Pace {
@@ -36,19 +37,23 @@ impl Worker {
             let (deferred, shutdown) = (deferred.clone(), shutdown.clone());
             std::thread::spawn(move || deferred.run(&rebuild, &stale, &shutdown, &pace))
         };
-        std::thread::sleep(Duration::from_millis(100));
         Self { shutdown, thread }
     }
 
+    fn rested(self) -> Self {
+        std::thread::sleep(Duration::from_millis(100));
+        self
+    }
+
     fn stop_when(self, done: impl Fn() -> bool) {
-        onetdns_core::test_time::wait_until("작업자가 요청을 처리하지 못했습니다", done);
+        wait_until("작업자가 요청을 처리하지 못했습니다", done);
         self.stop();
     }
 
     fn stop(self) -> Duration {
         let stopping = std::time::Instant::now();
         self.shutdown.raise();
-        onetdns_core::test_time::wait_until(
+        wait_until(
             "멈추라는 신호가 작업자를 깨우지 않았습니다",
             || self.thread.is_finished(),
         );
@@ -66,6 +71,17 @@ fn counted(
     move || {
         builds.fetch_add(1, Ordering::SeqCst);
         result.clone()
+    }
+}
+
+fn asked(
+    times: &Arc<AtomicUsize>,
+    stale: impl Fn() -> bool + Send + 'static,
+) -> impl Fn() -> bool + Send + 'static {
+    let times = times.clone();
+    move || {
+        times.fetch_add(1, Ordering::SeqCst);
+        stale()
     }
 }
 
@@ -127,7 +143,12 @@ fn a_failed_build_runs_again_without_a_request() {
             _ => Ok((0, 0)),
         }
     };
-    let worker = Worker::spawn(&deferred, EAGER, rebuild);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let worker = Worker::following(&deferred, EAGER, asked(&checks, || false), rebuild);
+    wait_until(
+        "작업자가 일정을 다시 보지 않았습니다",
+        || checks.load(Ordering::SeqCst) > 1,
+    );
     assert_eq!(
         builds.load(Ordering::SeqCst),
         0,
@@ -159,9 +180,9 @@ fn a_filter_behind_the_schedule_is_built_once() {
         let behind = behind.clone();
         move || behind.load(Ordering::SeqCst)
     };
-    let worker = Worker::following(&deferred, EAGER, stale, rebuild);
-    std::thread::sleep(Duration::from_millis(50));
-    worker.stop();
+    let checks = Arc::new(AtomicUsize::new(0));
+    Worker::following(&deferred, EAGER, asked(&checks, stale), rebuild)
+        .stop_when(|| checks.load(Ordering::SeqCst) > 2);
     assert_eq!(builds.load(Ordering::SeqCst), 1);
 }
 
@@ -201,16 +222,15 @@ fn a_panicking_build_does_not_stay_pending() {
 fn a_request_or_a_stop_wakes_the_idle_worker_at_once() {
     let deferred = Arc::new(DeferredRebuild::default());
     let builds = Arc::new(AtomicUsize::new(0));
-    let worker = Worker::spawn(&deferred, ON_REQUEST, counted(&builds, Ok((0, 0))));
+    let worker = Worker::spawn(&deferred, ON_REQUEST, counted(&builds, Ok((0, 0)))).rested();
     let requested = std::time::Instant::now();
     deferred.request();
-    onetdns_core::test_time::wait_until(
+    wait_until(
         "요청이 쉬던 작업자를 깨우지 않았습니다",
         || builds.load(Ordering::SeqCst) == 1 && !pending(&deferred),
     );
     let built = requested.elapsed();
-    std::thread::sleep(Duration::from_millis(100));
-    let stopped = worker.stop();
+    let stopped = worker.rested().stop();
     assert!(
         built.max(stopped) < RESUME_LAG / 2,
         "요청과 멈추라는 신호는 쉬던 작업자를 바로 깨워야 합니다: {built:?}, {stopped:?}"
@@ -227,7 +247,7 @@ fn a_stop_drops_the_request_the_worker_is_waiting_out() {
     };
     let worker = Worker::spawn(&deferred, pace, counted(&builds, Ok((0, 0))));
     deferred.request();
-    std::thread::sleep(Duration::from_millis(100));
+    let worker = worker.rested();
     assert!(
         pending(&deferred),
         "요청을 모으는 동안에도 반영할 변경이 남았다고 알려야 합니다"
@@ -248,7 +268,9 @@ fn a_stop_drops_the_request_the_worker_is_waiting_out() {
 fn the_worker_stops_on_shutdown_without_a_request() {
     let deferred = Arc::new(DeferredRebuild::default());
     let builds = Arc::new(AtomicUsize::new(0));
-    Worker::spawn(&deferred, ON_REQUEST, counted(&builds, Ok((0, 0)))).stop();
+    Worker::spawn(&deferred, ON_REQUEST, counted(&builds, Ok((0, 0))))
+        .rested()
+        .stop();
     assert_eq!(builds.load(Ordering::SeqCst), 0);
     assert!(!pending(&deferred));
 }

@@ -4,8 +4,9 @@ use onetdns_tls::aead::{Aead, AeadKey, TAG_LEN};
 use onetdns_tls::kdf::{Hash, Kdf};
 
 use crate::cid::{Cid, MAX_CID_LEN};
-use crate::packet::{ptype, VERSION_1};
+use crate::packet::{is_initial_packet, LongHeader, VERSION_1};
 use crate::sizes::MAX_RETRY_TOKEN;
+use crate::varint;
 
 /// Bump when the token format changes.
 const TOKEN_VERSION: u8 = 1;
@@ -109,36 +110,18 @@ impl RetryKey {
 }
 
 pub fn parse_initial_header(packet: &[u8]) -> Option<InitialHeader<'_>> {
-    let first = *packet.first()?;
-    if first & 0xc0 != 0xc0 || ((first & 0x30) >> 4) != ptype::INITIAL {
-        return None;
-    }
-    if packet.get(1..5)? != VERSION_1.to_be_bytes() {
-        return None;
-    }
-    let mut pos = 5;
-    let dcid_len = *packet.get(pos)? as usize;
-    pos += 1;
-    if dcid_len == 0 || dcid_len > MAX_CID_LEN {
-        return None;
-    }
-    let dcid = packet.get(pos..pos + dcid_len)?;
-    pos += dcid_len;
-    let scid_len = *packet.get(pos)? as usize;
-    pos += 1;
+    let header = LongHeader::parse(packet).filter(|_| is_initial_packet(packet))?;
+    let LongHeader { dcid, scid, .. } = header;
     // msquic sends a zero-length source ID by default.
-    if scid_len > MAX_CID_LEN {
+    if dcid.is_empty() || dcid.len().max(scid.len()) > MAX_CID_LEN {
         return None;
     }
-    let scid = packet.get(pos..pos + scid_len)?;
-    pos += scid_len;
-    let (token_len, used) = crate::varint::read(packet.get(pos..)?)?;
+    let (token_len, used) = varint::read(header.rest)?;
     let token_len = usize::try_from(token_len).ok()?;
     if token_len > MAX_RETRY_TOKEN {
         return None;
     }
-    pos += used;
-    let token = packet.get(pos..pos + token_len)?;
+    let token = header.rest.get(used..used + token_len)?;
     Some(InitialHeader { dcid, scid, token })
 }
 

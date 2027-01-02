@@ -35,6 +35,11 @@ fn anything_but_a_bare_https_origin_is_rejected() {
         "https://admin.example.com:70000",
         "https://",
         "https://-bad.example.com",
+        "https://a[b.example.com",
+        "https://a`b.example.com",
+        "https://a{b.example.com",
+        "https://admin.example.com:+443",
+        "https://admin.example.com:44:",
         "admin.example.com",
     ] {
         assert!(HttpsOrigin::parse(value).is_none(), "{value}");

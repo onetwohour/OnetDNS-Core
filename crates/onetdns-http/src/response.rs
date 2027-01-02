@@ -1,13 +1,15 @@
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 
+use onetdns_core::from_decimal;
+use onetdns_core::http_field::{is_field_value, is_token};
 use onetdns_core::json::{self, Json};
 #[cfg(any(test, feature = "resp-test-parse"))]
 use onetdns_core::memory::Holder;
 use onetdns_core::memory::{Buffer, Paid, Share};
 use onetdns_core::signal::Signal;
 
-use super::{is_raised, valid_header_name, HttpError};
+use super::{is_raised, HttpError};
 
 pub struct Resp {
     pub status: u16,
@@ -310,12 +312,8 @@ fn body_framing<'a>(
             if length.is_some() {
                 return Err(HttpError::Protocol("Duplicate Content-Length".into()));
             }
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(HttpError::Protocol("Invalid Content-Length".into()));
-            }
-            let parsed = value
-                .parse()
-                .map_err(|_| HttpError::Protocol("Invalid Content-Length".into()))?;
+            let parsed = from_decimal(value)
+                .ok_or_else(|| HttpError::Protocol("Invalid Content-Length".into()))?;
             length = Some(parsed);
         }
     }
@@ -353,14 +351,11 @@ fn parse_header_line(line: &[u8]) -> Result<(&str, &str), HttpError> {
         .ok_or_else(|| HttpError::Protocol("Malformed HTTP header".into()))?;
     let name = std::str::from_utf8(&line[..index])
         .map_err(|_| HttpError::Protocol("Header name encoding".into()))?;
-    if !valid_header_name(name) {
+    if !is_token(name.as_bytes()) {
         return Err(HttpError::Protocol("Invalid HTTP header name".into()));
     }
     let value = &line[index + 1..];
-    if value
-        .iter()
-        .any(|&byte| byte != b'\t' && (byte < b' ' || byte == 0x7f))
-    {
+    if !is_field_value(value) {
         return Err(HttpError::Protocol(
             "HTTP header value contains a character that is not allowed".into(),
         ));
@@ -386,10 +381,8 @@ fn parse_status(line: &[u8]) -> Result<u16, HttpError> {
         return Err(HttpError::Protocol("Unsupported HTTP version".into()));
     }
     let code = rest.split_once(' ').map_or(rest, |(code, _)| code);
-    (code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| code.parse::<u16>().ok())
-        .flatten()
-        .filter(|code| (100..=599).contains(code))
+    from_decimal(code)
+        .filter(|status| code.len() == 3 && (100..=599).contains(status))
         .ok_or_else(|| HttpError::Protocol("Could not parse the status code".into()))
 }
 

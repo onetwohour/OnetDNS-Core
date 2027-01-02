@@ -392,6 +392,7 @@ fn state_roundtrips() {
         "phase stable\nsince 1\nsince 2\nttl 1\n",
         "phase retire\nsince 1\nttl 1\n",
         "phase stable\nsince +1\nttl 1\n",
+        "phase stable\nsince 1\nttl +1\n",
         "phase stable\nsince 1\nttl \n",
     ] {
         assert!(RollState::parse(broken).is_none(), "{broken}");

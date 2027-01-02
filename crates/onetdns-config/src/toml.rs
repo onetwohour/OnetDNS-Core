@@ -322,20 +322,19 @@ impl<'a> Parser<'a> {
     }
 
     fn push_unicode_escape(&mut self, digits: usize, out: &mut Vec<u8>) -> PResult<()> {
-        let end = self
-            .i
-            .checked_add(digits)
-            .filter(|end| *end <= self.s.len())
-            .ok_or_else(|| "Unicode escape is truncated".to_string())?;
-        let raw = std::str::from_utf8(&self.s[self.i..end])
-            .map_err(|_| "Unicode escape is not ASCII".to_string())?;
-        let value =
-            u32::from_str_radix(raw, 16).map_err(|_| format!("Invalid Unicode escape: {raw}"))?;
+        let escape = self.s[self.i..]
+            .get(..digits)
+            .ok_or("Unicode escape is truncated")?;
+        let value = escape
+            .iter()
+            .try_fold(0u32, |value, &digit| {
+                Some(value << 4 | char::from(digit).to_digit(16)?)
+            })
+            .ok_or("Unicode escape is not hexadecimal")?;
         let ch = char::from_u32(value)
             .ok_or_else(|| format!("Unicode scalar not allowed: U+{value:04X}"))?;
-        let mut encoded = [0u8; 4];
-        out.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
-        self.i = end;
+        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        self.i += digits;
         Ok(())
     }
 

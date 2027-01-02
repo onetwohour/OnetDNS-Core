@@ -4,6 +4,7 @@ use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
 #[cfg(target_os = "linux")]
 use onetdns_core::test_sockets::tcp_udp_pair;
+use onetdns_core::test_time::wait_until;
 use onetdns_forward::{Forwarder, Message, TrustStore, Upstream};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -1229,17 +1230,21 @@ fn an_update_hands_over_without_failing_a_query() {
     server.wait_for_own("update.trial_started");
     let counted_before = handoff.total_queries();
     server.wait_for_own(SUPERVISING_THE_SUCCESSOR);
-    let children = children_of(server.pid());
+    let mut children = Vec::new();
+    wait_until(
+        "이전 작업 프로세스가 감독자의 자식으로 남았습니다",
+        || {
+            children = children_of(server.pid());
+            !children.contains(&first)
+        },
+    );
     server.children.extend(&children);
     let counted_after = handoff.total_queries();
     std::thread::sleep(Duration::from_secs(1));
     assert_no_query_failed(load, &server);
     handoff.assert_quic_reconnected();
 
-    assert!(
-        children.len() == 1 && children[0] != first,
-        "감독자의 자식 {children:?}, 이전 작업 프로세스 {first}"
-    );
+    assert_eq!(children.len(), 1, "감독자의 자식 {children:?}");
     assert!(
         counted_after >= counted_before,
         "인계 전 질의 수 {counted_before}, 인계 뒤 {counted_after}"
@@ -1290,7 +1295,10 @@ fn a_successor_that_dies_during_the_handoff_fails_no_query() {
     assert_no_query_failed(load, &server);
     handoff.assert_quic_reconnected();
 
-    assert_eq!(children_of(server.pid()), vec![first]);
+    wait_until(
+        "후속 프로세스가 감독자의 자식으로 남았습니다",
+        || children_of(server.pid()) == [first],
+    );
     let record = handoff.swapped.record_text();
     assert!(record.contains("state=reverted\n"), "{record}");
     assert!(

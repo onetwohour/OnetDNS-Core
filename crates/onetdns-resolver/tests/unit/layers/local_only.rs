@@ -131,6 +131,18 @@ fn each_switch_keeps_its_own_names_here() {
 }
 
 #[test]
+fn a_reverse_name_is_of_an_address_only_in_decimal_octets() {
+    let below = |label: &str| {
+        let name = format!("{label}.168.192.in-addr.arpa");
+        is_below_an_address(&Name::from_str(&name).unwrap())
+    };
+    assert!(!below("0") && !below("255"));
+    for label in ["256", "+1", "1/", "1:", "_tcp"] {
+        assert!(below(label), "{label}");
+    }
+}
+
+#[test]
 fn the_loopback_and_the_unspecified_address_have_empty_zones() {
     let empty = blocked_by(LocalOnlyNames::new(false, false, true));
     let reverse = |address: std::net::Ipv6Addr| {

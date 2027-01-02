@@ -266,4 +266,8 @@ fn fallback_event_code_is_stable_and_machine_readable() {
         fallback_event_code("onetdns_control::metrics", Level::Warn),
         "onetdns_control.metrics.warn"
     );
+    for dropped in "/@`[{".chars() {
+        let event = fallback_event_code(&format!("a{dropped}b"), Level::Warn);
+        assert_eq!(event, "ab.warn", "{dropped}");
+    }
 }

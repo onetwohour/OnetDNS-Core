@@ -10,7 +10,7 @@ use onetdns_config::{Config, ZoneConfig};
 use onetdns_core::fs::{atomic_write_private, read_regular_text, replace_file};
 use onetdns_core::jobs::{JobGroup, ReadyThread};
 use onetdns_core::signal::Signal;
-use onetdns_core::unix_now;
+use onetdns_core::{from_decimal, unix_now};
 use onetdns_dnssec::sign::{SignAlgorithm, ZoneSigner};
 use onetdns_proto::Name;
 use zeroize::Zeroizing;
@@ -71,8 +71,8 @@ impl RollState {
             let (name, value) = line.split_once(' ')?;
             let repeated = match name {
                 "phase" => phase.replace(Phase::from_str(value)?).is_some(),
-                "since" => since.replace(number(value)?).is_some(),
-                "ttl" => ttl.replace(number(value)?).is_some(),
+                "since" => since.replace(from_decimal(value)?).is_some(),
+                "ttl" => ttl.replace(from_decimal(value)?).is_some(),
                 _ => false,
             };
             if repeated {
@@ -94,14 +94,6 @@ impl RollState {
             Phase::Activate => (interval / 12).max(u64::from(self.ttl)),
         }
     }
-}
-
-/// Digits only; `parse` alone also takes a sign.
-fn number<T: std::str::FromStr>(value: &str) -> Option<T> {
-    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
 }
 
 pub(super) fn next_path(active: &Path) -> PathBuf {

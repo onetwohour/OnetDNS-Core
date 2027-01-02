@@ -42,6 +42,17 @@ fn v1_unknown_ignores_the_rest_of_its_line_up_to_the_longest_line() {
 }
 
 #[test]
+fn v1_ports_are_digits_alone() {
+    for ports in ["+1 53", "1 +53", "1: 53", "65536 53", "1 65536"] {
+        let line = format!("PROXY TCP4 192.168.0.1 10.0.0.1 {ports}\r\n");
+        assert!(
+            matches!(parse(line.as_bytes()), ProxyParse::NotProxy),
+            "{ports}"
+        );
+    }
+}
+
+#[test]
 fn v1_incomplete_then_complete() {
     assert!(matches!(parse(b"PRO"), ProxyParse::Incomplete));
     assert!(matches!(

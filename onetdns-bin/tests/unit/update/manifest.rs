@@ -237,6 +237,23 @@ fn signed_but_malformed_manifests_are_rejected() {
 }
 
 #[test]
+fn an_asset_target_keeps_to_the_characters_of_a_file_name() {
+    let listed = |target: &char| {
+        let file = asset_file_name("1.0.0", &target.to_string());
+        let text = format!(
+            "format = 1\nproduct = \"OnetDNS\"\nversion = \"1.0.0\"\n\n[[asset]]\ntarget = \"{target}\"\nfile = \"{file}\"\nsize = 1\nsha256 = \"{}\"\n",
+            "ab".repeat(32)
+        );
+        parse(text.as_bytes()).is_ok()
+    };
+    let taken: String = (0..=127).map(char::from).filter(listed).collect();
+    assert_eq!(
+        taken,
+        "-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
+}
+
+#[test]
 fn repository_key_list_parses() {
     trusted_keys().expect("onetdns-bin/release-keys.txt");
 }

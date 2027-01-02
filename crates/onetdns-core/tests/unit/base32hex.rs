@@ -34,6 +34,15 @@ fn every_byte_string_has_one_spelling() {
 }
 
 #[test]
+fn a_digit_is_one_of_the_alphabet_in_either_case() {
+    let taken: Vec<u8> = (0..=255).filter(|&digit| value(digit).is_some()).collect();
+    assert_eq!(
+        taken,
+        b"0123456789ABCDEFGHIJKLMNOPQRSTUVabcdefghijklmnopqrstuv"
+    );
+}
+
+#[test]
 fn an_array_takes_exactly_its_length() {
     let hash = [0xa5; 20];
     let text = to_base32hex(&hash);

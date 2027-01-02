@@ -122,6 +122,18 @@ analytics.bad
 }
 
 #[test]
+fn a_pattern_is_a_domain_only_in_the_characters_of_a_host() {
+    let taken: String = (0..=127)
+        .map(char::from)
+        .filter(|c| looks_like_domain(&format!("a.{c}")))
+        .collect();
+    assert_eq!(
+        taken,
+        "-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
+}
+
+#[test]
 fn important_modifier() {
     let eng = build_from_str(
         "||ads.example.com^$important\n",

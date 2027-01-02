@@ -1,5 +1,6 @@
 use std::sync::{Arc, LazyLock};
 
+use onetdns_core::from_decimal;
 use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::{Message, Name, RecordType};
 
@@ -117,10 +118,7 @@ static ZONES: LazyLock<SuffixMap<Zone>> = LazyLock::new(|| {
 
 /// DNS-SD asks names below an IPv4 address, which the router upstream may know.
 fn is_below_an_address(name: &Name) -> bool {
-    let is_octet = |label: &[u8]| {
-        let digits = std::str::from_utf8(label).ok();
-        digits.is_some_and(|digits| digits.parse::<u8>().is_ok())
-    };
+    let is_octet = |label: &[u8]| from_decimal::<u8>(label).is_some();
     let mut labels = name.labels().rev().skip(1);
     let family = labels.next();
     family.is_some_and(|family| family.eq_ignore_ascii_case(b"in-addr")) && !labels.all(is_octet)

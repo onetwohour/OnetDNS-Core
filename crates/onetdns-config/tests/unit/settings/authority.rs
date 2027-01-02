@@ -49,6 +49,10 @@ fn unusable_authority_values_are_rejected() {
     ] {
         assert!(Config::from_toml_str(text).is_err(), "{text:?}");
     }
+    for beside in "/:@[`{".chars() {
+        let text = format!("zones_db_table = \"a{beside}\"\n");
+        assert!(Config::from_toml_str(&text).is_err(), "{text:?}");
+    }
     Config::from_toml_str(
         "zones_sql_table = \"dns.zones\"\ncatalog_serve = \"catalog.example\"\n[[tsig_keys]]\nname = \"k1.\"\nsecret = \"c2VjcmV0LXNlY3JldC1zZWNyZXQtMzItYnl0ZXMhIQ==\"\n[[update_policy]]\naction = \"grant\"\nidentity = \"K1\"\nname = \"*\"\n",
     )

@@ -353,8 +353,18 @@ fn a_request_can_bring_its_own_budget() {
 fn rejects_request_header_injection_and_bad_ports() {
     assert!(parse_url("http://example.com:0/").is_err());
     let url = parse_url("https://example.com/").unwrap();
-    let req = get("https://example.com/", None).header("X-Test", "ok\r\nInjected: yes");
-    assert!(build_request(&req, &url).is_err());
-    let req = get("https://example.com/", None).header("Content-Length", "3");
-    assert!(build_request(&req, &url).is_err());
+    let sends = |name: &str, value: &str| {
+        let req = get("https://example.com/", None).header(name, value);
+        build_request(&req, &url).is_ok()
+    };
+    assert!(sends("X-Test", "a\tb"));
+    for (name, value) in [
+        ("X-Test", "ok\r\nInjected: yes"),
+        ("X-Test", "a\0b"),
+        ("X Test", "ok"),
+        ("", "ok"),
+        ("Content-Length", "3"),
+    ] {
+        assert!(!sends(name, value), "{name:?}: {value:?}");
+    }
 }

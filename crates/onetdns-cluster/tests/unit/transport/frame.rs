@@ -214,6 +214,16 @@ fn keys_refuse_a_weak_secret_and_shared_identities() {
 }
 
 #[test]
+fn a_product_version_is_short_and_printable() {
+    let taken: Vec<u8> = (0..=255)
+        .filter(|&byte| product_version_valid(&[byte]))
+        .collect();
+    assert_eq!(taken, (b'!'..=b'~').collect::<Vec<u8>>());
+    assert!(!product_version_valid(b""));
+    assert!(!product_version_valid(&[b'1'; MAX_VERSION_LEN + 1]));
+}
+
+#[test]
 fn versioned_plaintext_rejects_malformed_versions() {
     assert_eq!(
         split_versioned(b"\x051.0.0rest"),

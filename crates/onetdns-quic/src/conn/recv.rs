@@ -61,6 +61,10 @@ impl Connection {
                 return Ok(());
             }
         }
+        if self.is_refused_by(dg) {
+            self.close_silently(Cause::Version);
+            return Ok(());
+        }
         let mut pos = 0;
         while pos < dg.len() && !self.is_closed() {
             let rest = &mut dg[pos..];

@@ -13,10 +13,12 @@ use super::spaces::INITIAL;
 use super::{Connection, Role};
 use crate::cid::Cid;
 use crate::frame::Frame;
+use crate::packet::{LongHeader, VERSION_1};
 use crate::params::TransportParams;
 use crate::protect::{PacketKeys, Suite};
 use crate::retry::verify_integrity;
 use crate::sizes::MAX_RETRY_TOKEN;
+use crate::version;
 
 #[derive(Default)]
 pub(super) struct Opening {
@@ -64,18 +66,23 @@ impl Opening {
 }
 
 impl Connection {
-    /// RFC 9000: one Retry per connection.
+    /// RFC 9000 takes Version Negotiation and a Retry only before any other packet.
+    fn unanswered(&mut self) -> Option<&mut Opening> {
+        let opening = self.opening.as_deref_mut()?;
+        let unanswered = opening.peer_scid.is_none() && opening.retry_scid.is_none();
+        (self.role == Role::Client && unanswered).then_some(opening)
+    }
+
+    pub(super) fn is_refused_by(&mut self, datagram: &[u8]) -> bool {
+        let client = self.local_cid;
+        let opening = self.unanswered();
+        opening.is_some_and(|opening| version::refuses(datagram, &client, &opening.first_dcid))
+    }
+
     pub(super) fn handle_retry(&mut self, pkt: &[u8]) {
-        if self.role != Role::Client {
-            return;
-        }
-        let Some(opening) = &mut self.opening else {
+        let Some(opening) = self.unanswered() else {
             return;
         };
-        // RFC 9000 drops a Retry once any server Initial has been processed.
-        if opening.retry_scid.is_some() || opening.peer_scid.is_some() {
-            return;
-        }
         let Some((scid, token)) = parse_retry(pkt) else {
             return;
         };
@@ -414,14 +421,12 @@ impl Connection {
 }
 
 fn parse_retry(pkt: &[u8]) -> Option<(Cid, &[u8])> {
-    let body = pkt.len().checked_sub(TAG_LEN)?;
-    let (&dcid_len, rest) = pkt.get(1 + 4..body)?.split_first()?;
-    let (&scid_len, rest) = rest.get(usize::from(dcid_len)..)?.split_first()?;
-    let (scid, token) = rest.split_at_checked(usize::from(scid_len))?;
-    let scid = Cid::new(scid).filter(|scid| !scid.is_empty())?;
+    let (body, _tag) = pkt.split_last_chunk::<TAG_LEN>()?;
+    let header = LongHeader::parse(body).filter(|header| header.version == VERSION_1)?;
+    let scid = Cid::new(header.scid).filter(|scid| !scid.is_empty())?;
     (1..=MAX_RETRY_TOKEN)
-        .contains(&token.len())
-        .then_some((scid, token))
+        .contains(&header.rest.len())
+        .then_some((scid, header.rest))
 }
 
 #[cfg(test)]

@@ -219,15 +219,9 @@ fn policy_rule(entry: &PolicyRule) -> Result<onetdns_policy::Rule, String> {
 }
 
 pub fn qtype_numbers(names: &[String]) -> Vec<u16> {
-    names
-        .iter()
-        .filter_map(|s| {
-            let s = s.trim();
-            onetdns_proto::RecordType::from_name(s)
-                .map(|rtype| rtype.0)
-                .or_else(|| s.parse().ok())
-        })
-        .collect()
+    let read = |name: &String| onetdns_proto::RecordType::from_name_or_number(name.trim());
+    let types = names.iter().filter_map(read);
+    types.map(|rtype| rtype.0).collect()
 }
 
 fn cookie_root(cfg: &Config) -> Option<&str> {

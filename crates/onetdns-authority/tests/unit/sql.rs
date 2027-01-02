@@ -255,6 +255,14 @@ fn a_table_name_cannot_carry_sql() {
     assert!(check_table("zones").is_ok());
     assert!(check_table("schema.zones").is_ok());
     assert!(check_table("").is_err());
+    let taken: String = (0..=127)
+        .map(char::from)
+        .filter(|c| check_table(&c.to_string()).is_ok())
+        .collect();
+    assert_eq!(
+        taken,
+        ".0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
     let mut table = Table::new(&[]);
     assert!(RowCache::default()
         .poll("test", &mut table, &DIALECT, "zones; DROP TABLE x")

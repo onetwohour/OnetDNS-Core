@@ -206,6 +206,22 @@ fn numbers_follow_json_grammar_and_integer_conversion_is_exact() {
 }
 
 #[test]
+fn a_character_beside_the_digits_is_no_part_of_a_number() {
+    for beside in ['/', ':'] {
+        let refusal = |text: String| parse(&text).unwrap_err();
+        assert!(refusal(beside.to_string()).starts_with("Unexpected '"));
+        let integer = "Invalid integer part in JSON number";
+        assert_eq!(refusal(format!("-{beside}")), integer);
+        for number in ["1", "0", "-1", "1.5", "1e5"] {
+            let text = format!("{number}{beside}");
+            assert_eq!(refusal(text), "Trailing data after JSON", "{number}");
+        }
+    }
+    let unprintable = parse("\u{7f}").unwrap_err();
+    assert!(unprintable.starts_with("Unexpected byte 0x7f"));
+}
+
+#[test]
 fn only_a_string_with_an_escape_is_copied() {
     let text = r#"{"이름":"가나","\u0061":"b\nc"}"#;
     let Ok(Json::Obj(fields)) = parse(text) else {

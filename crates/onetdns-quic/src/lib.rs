@@ -12,6 +12,7 @@ pub mod reset;
 pub mod retry;
 mod sizes;
 pub mod varint;
+pub mod version;
 
 #[cfg(test)]
 #[path = "../tests/unit/testing.rs"]

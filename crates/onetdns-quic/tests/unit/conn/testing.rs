@@ -30,7 +30,7 @@ fn server_cfg_with_chain(
     Arc::new(ServerConfig::new(identity.unwrap()).with_alpn(alpn))
 }
 
-pub(super) fn client_cfg(alpn: Vec<Vec<u8>>) -> ClientConfig {
+pub(crate) fn client_cfg(alpn: Vec<Vec<u8>>) -> ClientConfig {
     ClientConfig {
         server_name: "dns.example".to_string(),
         roots: None,

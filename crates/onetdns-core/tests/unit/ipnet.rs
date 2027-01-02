@@ -235,6 +235,8 @@ fn rejects_bad_input() {
     assert!("10.0.0.0/33".parse::<IpNet>().is_err());
     assert!("::1/129".parse::<IpNet>().is_err());
     assert!("10.0.0.0/x".parse::<IpNet>().is_err());
+    assert!("10.0.0.0/+8".parse::<IpNet>().is_err());
+    assert!("10.0.0.0/".parse::<IpNet>().is_err());
 }
 
 #[test]

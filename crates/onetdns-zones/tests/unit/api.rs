@@ -60,6 +60,14 @@ fn safe_zone_key_rejects_path_traversal() {
     ] {
         assert!(safe_zone_key(bad).is_err(), "{bad} 는 거부되어야 함");
     }
+    let taken: String = (0..=127)
+        .map(char::from)
+        .filter(|c| safe_zone_key(&c.to_string()).is_ok())
+        .collect();
+    assert_eq!(
+        taken,
+        "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
 }
 
 fn edit_errors(
@@ -355,11 +363,13 @@ fn a_record_is_deleted_by_its_data_however_it_is_written() {
         Ok(1)
     ));
     assert!(matches!(delete("15", Some("10 MAIL.Data.Test.")), Ok(1)));
-    assert!(matches!(delete("TYPE28", None), Ok(1)));
-    assert!(matches!(
-        delete("NOSUCHTYPE", None),
-        Err(ChangeError::Invalid(_))
-    ));
+    assert!(matches!(delete(" TYPE28 ", None), Ok(1)));
+    for unknown in ["NOSUCHTYPE", "+1", "65536"] {
+        assert!(
+            matches!(delete(unknown, None), Err(ChangeError::Invalid(_))),
+            "{unknown}"
+        );
+    }
     assert!(matches!(
         zones.delete_records(&cfg, "data.test", "@", "SOA", None),
         Err(ChangeError::Refused(_))
@@ -523,7 +533,7 @@ fn a_listed_type_without_a_mnemonic_reads_back_as_itself() {
     let json = onetdns_core::json::parse(&text).unwrap();
     let listed = json.get("type").and_then(|v| v.as_str()).unwrap();
     assert_eq!(
-        record_type(listed),
+        RecordType::from_name(listed),
         Some(record.rtype),
         "목록의 유형 {listed} 이 같은 유형으로 읽히지 않습니다"
     );

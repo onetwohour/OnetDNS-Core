@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use onetdns_core::fs::create_dir_private;
 use onetdns_core::json::{self, Json};
-use onetdns_core::Transport;
+use onetdns_core::{from_decimal, Transport};
 use onetdns_proto::Name;
 
 use crate::anonymize::AnonymizePrefixes;
@@ -503,15 +503,9 @@ fn count(object: &Json, key: &str) -> Result<u64, String> {
 }
 
 pub(crate) fn exact_u64(value: &Json) -> Result<u64, String> {
-    if let Some(text) = value.as_str() {
-        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("Must be a non-negative decimal integer".to_string());
-        }
-        return text
-            .parse::<u64>()
-            .map_err(|_| "Must fit in a non-negative 64-bit integer".to_string());
-    }
-    Err("Must be a non-negative 64-bit integer written as a decimal string".to_string())
+    value.as_str().and_then(from_decimal).ok_or_else(|| {
+        "Must be a non-negative 64-bit integer written as a decimal string".to_string()
+    })
 }
 
 fn parse_pairs<K, F>(top: &Json, key: &str, to_key: F) -> Result<HashMap<K, u64>, String>

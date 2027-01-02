@@ -11,7 +11,7 @@ use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
 use onetdns_quic::retry::{parse_initial_header, RetryKey};
-use onetdns_quic::{packet, Cid, ClosePeriod, Connection, QuicError};
+use onetdns_quic::{packet, version, Cid, ClosePeriod, Connection, QuicError};
 use onetdns_runtime::stream::{
     DatagramService, DatagramSession, Ending, Greeting, Next, Queries, Route,
 };
@@ -208,6 +208,11 @@ impl<P: Protocol> DatagramService for QuicService<P> {
     ) -> Greeting {
         if packet::is_initial_packet(datagram) {
             return self.greet_initial(datagram, client, full, reply);
+        }
+        if let Some(version) = version::negotiate(datagram, reply) {
+            let stage = "unsupported_version";
+            record::<P>(stage, client, format_args!("QUIC version {version:#010x}"));
+            return Greeting::Reply;
         }
         let Some(cid) = packet::destination_connection_id(datagram, CID_LEN) else {
             let detail = "missing destination connection id";

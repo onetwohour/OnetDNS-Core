@@ -1,4 +1,7 @@
 use super::*;
+use crate::conn::testing::client_cfg;
+use crate::conn::Connection;
+use crate::params::TransportParams;
 use crate::testing::build_retry;
 
 impl RetryKey {
@@ -78,6 +81,55 @@ fn retry_packet_integrity_binds_original_destination_cid() {
     assert!(!verify_integrity(b"different", &packet));
     packet[8] ^= 1;
     assert!(!verify_integrity(b"original", &packet));
+}
+
+#[test]
+fn a_client_takes_no_retry_of_another_version() {
+    let mut retry = build_retry(b"INITDCID", b"CLIENTID", b"RETRYCID", b"token");
+    for (version, taken) in [(2_u32, false), (1, true)] {
+        retry[1..5].copy_from_slice(&version.to_be_bytes());
+        let (packet, tag) = retry.split_last_chunk_mut().unwrap();
+        *tag = integrity_tag(&[b"\x08INITDCID", &*packet].concat());
+        let cfg = client_cfg(vec![b"doq".to_vec()]);
+        let params = TransportParams::server_defaults();
+        let mut client = Connection::new_client(cfg, b"INITDCID", b"CLIENTID", params).unwrap();
+        client.flush();
+        client.recv_copy(&retry).unwrap();
+        assert_eq!(client.take_datagram().is_some(), taken, "버전 {version}");
+    }
+}
+
+#[test]
+fn an_initial_header_holds_ids_of_at_most_twenty_bytes() {
+    let packet = |first: u8, dcid: usize, scid: usize| {
+        let lengths = [dcid, scid].map(|len| [len as u8]);
+        let (dcid, scid) = (vec![0xd1; dcid], vec![0x5c; scid]);
+        let fields = [
+            &[first],
+            &VERSION_1.to_be_bytes()[..],
+            &lengths[0],
+            &dcid,
+            &lengths[1],
+            &scid,
+            &[0; 16],
+        ];
+        fields.concat()
+    };
+    const INITIAL: u8 = 0xc0;
+    const HANDSHAKE: u8 = 0xe0;
+    for (first, dcid, scid, read) in [
+        (INITIAL, 1, 0, true),
+        (INITIAL, 20, 20, true),
+        (INITIAL, 0, 20, false),
+        (INITIAL, 21, 0, false),
+        (INITIAL, 20, 21, false),
+        (HANDSHAKE, 20, 20, false),
+    ] {
+        let packet = packet(first, dcid, scid);
+        let lengths = parse_initial_header(&packet).map(|read| (read.dcid.len(), read.scid.len()));
+        let expected = read.then_some((dcid, scid));
+        assert_eq!(lengths, expected, "{first:#x} {dcid} {scid}");
+    }
 }
 
 #[test]

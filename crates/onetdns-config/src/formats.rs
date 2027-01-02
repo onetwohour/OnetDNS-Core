@@ -14,23 +14,6 @@ pub fn configured_suffix(raw: &str) -> Option<onetdns_proto::Name> {
     onetdns_proto::Name::from_str(name.trim_start_matches('.')).ok()
 }
 
-pub(crate) fn valid_qtype(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_uppercase().as_str(),
-        "A" | "NS"
-            | "CNAME"
-            | "SOA"
-            | "PTR"
-            | "MX"
-            | "TXT"
-            | "AAAA"
-            | "SRV"
-            | "SVCB"
-            | "HTTPS"
-            | "ANY"
-    ) || raw.trim().parse::<u16>().is_ok()
-}
-
 /// In a request line these end the path.
 pub(crate) fn valid_doh_path(path: &str) -> bool {
     path.starts_with('/')
@@ -169,3 +152,7 @@ pub(crate) fn valid_base64_secret(raw: &str, min_decoded: usize) -> bool {
     }
     value.len() / 4 * 3 - padding >= min_decoded
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/formats.rs"]
+mod tests;

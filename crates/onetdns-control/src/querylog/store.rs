@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use onetdns_core::fs::{open_private, PrivateOpen};
 use onetdns_core::lock::FileLock;
-use onetdns_core::{Prehashed, SnapshotCell};
+use onetdns_core::{from_lower_hex_array, Prehashed, SnapshotCell};
 use onetdns_security::siphash::SipHasher13;
 
 use super::record::{frames, mask_records, Frame, RecordView};
@@ -413,10 +413,7 @@ fn parse_segment_name(name: &str) -> Option<(u64, bool)> {
         Some(id) => (id, true),
         None => (name.strip_suffix(".qidx")?, false),
     };
-    let id = (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| u64::from_str_radix(id, 16).ok())
-        .flatten()?;
-    Some((id, data))
+    from_lower_hex_array(id).map(|id| (u64::from_be_bytes(id), data))
 }
 
 fn segment_ids(dir: &Path) -> io::Result<Vec<u64>> {

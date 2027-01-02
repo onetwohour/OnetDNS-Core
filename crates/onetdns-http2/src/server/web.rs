@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use onetdns_core::from_decimal;
 use onetdns_core::memory::{Body, Budget};
 
 use super::oblivious::{ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
@@ -58,7 +59,7 @@ pub(super) fn web_reply(response: &[u8]) -> Option<HttpReply<'_>> {
     let head = std::str::from_utf8(&response[..end]).ok()?;
     let mut lines = head.split("\r\n");
     let status = lines.next()?.strip_prefix("HTTP/1.1 ")?.get(..3)?;
-    if !status.bytes().all(|byte| byte.is_ascii_digit()) || status < "200" {
+    if from_decimal::<u16>(status).is_none_or(|code| code < 200) {
         return None;
     }
     let mut fields = Vec::new();
@@ -71,7 +72,7 @@ pub(super) fn web_reply(response: &[u8]) -> Option<HttpReply<'_>> {
             return None;
         }
         match name.as_str() {
-            "content-length" => length = Some(value.parse::<usize>().ok()?),
+            "content-length" => length = Some(from_decimal::<usize>(value)?),
             "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {}
             _ => fields.push((Cow::Owned(name), Cow::Owned(value.to_owned()))),
         }

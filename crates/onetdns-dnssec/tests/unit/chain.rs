@@ -26,6 +26,29 @@ fn colliding_keys(count: usize, algorithm: u8) -> Vec<Dnskey> {
 }
 
 #[test]
+fn a_root_key_sentinel_names_its_tag_in_five_digits() {
+    use RootKeySentinel::{IsTa, NotTa};
+    for (label, sentinel) in [
+        ("root-key-sentinel-is-ta-00042", Some(IsTa(42))),
+        ("Root-Key-Sentinel-NOT-TA-20326", Some(NotTa(20_326))),
+        ("root-key-sentinel-is-ta-0042", None),
+        ("root-key-sentinel-is-ta-000042", None),
+        ("root-key-sentinel-is-ta-65536", None),
+        ("root-key-sentinel-not-ta-0004x", None),
+        ("root-key-sentinel-not-ta-+0042", None),
+        ("a-root-key-sentinel-is-ta-00042", None),
+        ("00042", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            RootKeySentinel::parse(label.as_bytes()),
+            sentinel,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn colliding_key_tags_cannot_force_unbounded_verifications() {
     let keys = colliding_keys(64, 15);
     let tag = keys[0].key_tag();

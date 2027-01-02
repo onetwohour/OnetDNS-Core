@@ -13,6 +13,7 @@ pub mod fs;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 mod hex;
+pub mod http_field;
 pub mod ipnet;
 pub mod isolation;
 pub mod jobs;
@@ -67,7 +68,7 @@ pub mod upstream;
 mod winsock;
 pub mod workers;
 
-pub use ascii::{push_ascii, push_decimal};
+pub use ascii::{from_decimal, push_ascii, push_decimal};
 pub use base32hex::{
     base32hex_digits, from_base32hex, from_base32hex_array, read_base32hex, to_base32hex,
 };

@@ -431,6 +431,7 @@ fn a_reply_no_command_asked_for_ends_the_connection() {
         b"$wat\r\n".as_slice(),
         b"$\r\n",
         b"$-2\r\n",
+        b"$+3\r\nfoo\r\n",
         b"$3\r\nfoobar",
         b"*1\r\n$3\r\nfoo\r\n",
         b":1\r\n",

@@ -921,6 +921,28 @@ fn one_store_holds_the_directory_until_it_closes() {
 }
 
 #[test]
+fn a_segment_goes_by_sixteen_lowercase_hexadecimal_digits() {
+    assert_eq!(
+        parse_segment_name("00000000000000ff.qlog"),
+        Some((255, true))
+    );
+    assert_eq!(
+        parse_segment_name("00000000000000ff.qidx"),
+        Some((255, false))
+    );
+    for name in [
+        "00000000000000FF.qlog",
+        "+0000000000000ff.qlog",
+        "0000000000000ff.qlog",
+        "000000000000000ff.qlog",
+        "00000000000000ff.qlog.tmp",
+        "00000000000000ff",
+    ] {
+        assert_eq!(parse_segment_name(name), None, "{name}");
+    }
+}
+
+#[test]
 fn leftovers_of_interrupted_work_are_removed() {
     let dir = Dir::new();
     let mut store = open(&dir, unlimited());

@@ -326,9 +326,7 @@ fn a_connection_the_server_closed_or_refused_fails() {
     let mut stream = connected(addr, None);
     assert!(turn(&mut stream, &mut Vec::new()).is_err());
 
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap();
-    drop(free);
-    let mut stream = connect(addr, None);
+    let refusing = onetdns_core::test_sockets::refusing_port();
+    let mut stream = connect(refusing.addr, None);
     assert!(turn(&mut stream, &mut Vec::new()).is_err());
 }

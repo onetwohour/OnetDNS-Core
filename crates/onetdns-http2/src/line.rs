@@ -1,6 +1,8 @@
+use onetdns_core::http_field::is_token_byte;
+
 use crate::media::Media;
 use crate::text::same_text;
-use crate::{huffman, token_byte, valid_field_value};
+use crate::{huffman, valid_field_value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -102,7 +104,7 @@ fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name
             .iter()
-            .all(|&byte| !byte.is_ascii_uppercase() && token_byte(byte))
+            .all(|&byte| !byte.is_ascii_uppercase() && is_token_byte(byte))
 }
 
 pub const fn position(table: &[Line<'_>], name: &str, value: &str) -> usize {

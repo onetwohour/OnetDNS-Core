@@ -1,4 +1,5 @@
-use crate::decimal;
+use onetdns_core::from_decimal;
+
 use crate::line::{Kind, Line};
 use crate::media::{
     Media, ObliviousMedia, DNS_MEDIA_TYPE, MAX_DNS_MESSAGE, MAX_ODOH_MESSAGE, ODOH_MEDIA_TYPE,
@@ -149,7 +150,7 @@ impl ResponseHead {
         self.regular_seen = true;
         match kind {
             Kind::ContentLength => {
-                decimal(value).is_some_and(|length| self.length.replace(length).is_none())
+                from_decimal(value).is_some_and(|length| self.length.replace(length).is_none())
             }
             Kind::ContentType(media) => {
                 self.content_types += 1;
@@ -197,8 +198,7 @@ impl Awaited {
 
 /// RFC 9113 has no use for 101.
 fn status_code(value: &[u8]) -> Option<u16> {
-    let code = decimal(value).filter(|_| value.len() == 3)?;
-    matches!(code, 100 | 102..=599).then_some(code as u16)
+    from_decimal(value).filter(|code| value.len() == 3 && matches!(code, 100 | 102..=599))
 }
 
 /// RFC 9111.

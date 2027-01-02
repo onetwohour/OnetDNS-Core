@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use onetdns_core::fs::open_regular;
-use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
+use onetdns_core::{from_decimal, BlockResponse, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
 use onetdns_proto::master_file::split_line;
 use onetdns_proto::{heap_block, Name};
 
@@ -315,18 +315,14 @@ fn rpz_ip_to_net(encoded: &str) -> Option<IpNet> {
         Some(v4) => IpAddr::V4(v4),
         None => IpAddr::V6(reversed_v6(reversed)?),
     };
-    IpNet::new(address, prefix.parse().ok()?)
+    IpNet::new(address, from_decimal(prefix)?)
 }
 
 fn reversed_v4(reversed: &str) -> Option<Ipv4Addr> {
     let mut octets = [0u8; 4];
     let mut labels = reversed.split('.');
     for octet in octets.iter_mut().rev() {
-        let label = labels.next()?;
-        if !label.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *octet = label.parse().ok()?;
+        *octet = from_decimal(labels.next()?)?;
     }
     labels.next().is_none().then_some(Ipv4Addr::from(octets))
 }
@@ -347,7 +343,8 @@ fn reversed_v6(reversed: &str) -> Option<Ipv6Addr> {
             next = next.checked_sub(zeros)?;
         } else {
             next = next.checked_sub(1)?;
-            groups[next] = u16::from_str_radix(label, 16).ok()?;
+            let group = u16::from_str_radix(label, 16).ok();
+            groups[next] = group.filter(|_| !label.starts_with('+'))?;
         }
     }
     (next == 0).then_some(Ipv6Addr::from(groups))

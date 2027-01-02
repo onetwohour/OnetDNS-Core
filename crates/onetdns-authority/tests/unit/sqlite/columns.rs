@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn a_word_ends_at_a_character_no_name_holds() {
+    let words: String = (0..=127).map(char::from).filter(|&c| in_word(c)).collect();
+    assert_eq!(
+        words,
+        "$0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
+    assert!(in_word('\u{80}') && in_word('한'));
+}
+
+#[test]
 fn each_stored_column_counts_once() {
     for (sql, want) in [
         (

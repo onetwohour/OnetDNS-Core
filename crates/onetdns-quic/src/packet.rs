@@ -43,6 +43,34 @@ fn reserved_bits(first: u8) -> u8 {
     first & if first & 0x80 != 0 { 0x0c } else { 0x18 }
 }
 
+/// What RFC 8999 keeps in the long headers of every version.
+pub(crate) struct LongHeader<'a> {
+    pub(crate) version: u32,
+    pub(crate) dcid: &'a [u8],
+    pub(crate) scid: &'a [u8],
+    pub(crate) rest: &'a [u8],
+}
+
+impl<'a> LongHeader<'a> {
+    pub(crate) fn parse(packet: &'a [u8]) -> Option<Self> {
+        let (&first, rest) = packet.split_first()?;
+        let (&version, rest) = rest.split_first_chunk()?;
+        let (dcid, rest) = split_cid(rest)?;
+        let (scid, rest) = split_cid(rest)?;
+        (first & 0x80 != 0).then_some(Self {
+            version: u32::from_be_bytes(version),
+            dcid,
+            scid,
+            rest,
+        })
+    }
+}
+
+fn split_cid(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&len, rest) = bytes.split_first()?;
+    rest.split_at_checked(usize::from(len))
+}
+
 /// A short header carries no length for its ID.
 pub fn destination_connection_id(pkt: &[u8], short_cid_len: usize) -> Option<&[u8]> {
     let first = *pkt.first()?;
@@ -244,14 +272,14 @@ pub fn unprotect_long<'a>(
     })
 }
 
-struct LongHeader {
+struct ProtectedHeader {
     scid: Range<usize>,
     token: Range<usize>,
     pn_offset: usize,
     end: usize,
 }
 
-fn parse_long_header(pkt: &[u8]) -> Option<LongHeader> {
+fn parse_long_header(pkt: &[u8]) -> Option<ProtectedHeader> {
     let first = *pkt.first()?;
     let ptype_val = (first & 0x30) >> 4;
     if first & 0x80 == 0 || ptype_val == ptype::RETRY || pkt.get(1..5)? != VERSION_1.to_be_bytes() {
@@ -277,7 +305,7 @@ fn parse_long_header(pkt: &[u8]) -> Option<LongHeader> {
     if end > pkt.len() {
         return None;
     }
-    Some(LongHeader {
+    Some(ProtectedHeader {
         scid,
         token,
         pn_offset: pos,

@@ -147,6 +147,18 @@ fn rewrite_config_kv_handles_bracket_in_string() {
 }
 
 #[test]
+fn a_key_goes_bare_only_in_the_characters_toml_allows() {
+    let bare: String = (0..=127)
+        .map(char::from)
+        .filter(|c| bare_key(&c.to_string()))
+        .collect();
+    assert_eq!(
+        bare,
+        "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    );
+}
+
+#[test]
 fn only_setting_names_are_written() {
     for key in ["cache_size = 1\nlisten", "cache size", ""] {
         assert!(rewrite_config_kv("", key, "1").is_err(), "{key:?}");

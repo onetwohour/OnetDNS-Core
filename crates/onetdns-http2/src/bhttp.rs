@@ -1,11 +1,14 @@
 use std::borrow::Cow;
 
+use onetdns_core::from_decimal;
+use onetdns_core::http_field::is_token;
+
 use crate::media::{Media, MAX_DNS_MESSAGE};
 use crate::server::{
     get_dns_param, Content, DohCacheControl, ALLOWED_METHODS, STATUS_BAD_GATEWAY,
     STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
-use crate::{decimal, token_byte, valid_field_value, Fields, Method};
+use crate::{valid_field_value, Fields, Method};
 
 /// RFC 9458: the encapsulation cannot carry an interim response.
 const STATUS_EXPECTATION_FAILED: &str = "417";
@@ -167,7 +170,8 @@ pub fn doh_query(request: &[u8], doh_path: &str) -> Result<Vec<u8>, &'static str
                 refused = Some(STATUS_BAD_REQUEST);
             }
         } else if name.eq_ignore_ascii_case(b"content-length")
-            && decimal(value).is_none_or(|length| *declared.get_or_insert(length) != length)
+            && from_decimal::<usize>(value)
+                .is_none_or(|length| *declared.get_or_insert(length) != length)
         {
             refused = Some(STATUS_BAD_REQUEST);
         }
@@ -358,8 +362,7 @@ fn check_line(
             name
         }
     };
-    if token.is_empty() || !token.iter().all(|&byte| token_byte(byte)) || !valid_field_value(value)
-    {
+    if !is_token(token) || !valid_field_value(value) {
         return Err(Malformed);
     }
     Ok(())

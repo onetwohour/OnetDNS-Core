@@ -394,6 +394,7 @@ fn the_stats_line_skips_unknown_names_and_rejects_malformed_known_ones() {
         "[]".to_string(),
         current.replacen(r#""total":"0""#, r#""total":0"#, 1),
         current.replacen(r#""total":"0""#, r#""total":"-1""#, 1),
+        current.replacen(r#""total":"0""#, r#""total":"+1""#, 1),
         current.replacen(r#""metrics":{"#, r#""metrics":[],"old":{"#, 1),
         current.replacen(r#""by_transport":{"#, r#""by_transport":[],"old":{"#, 1),
         current.replacen(r#""clients":[]"#, r#""clients":{}"#, 1),

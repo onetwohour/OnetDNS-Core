@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::fs::read_regular;
 use onetdns_core::memory::{Budget, Holder, Share};
 use onetdns_core::tcp::{time_left, DeadlineTcp, INITIAL_TIMEOUT, SUSPECT_AFTER};
-use onetdns_core::{upstream, MutexExt, SecretString};
+use onetdns_core::{from_decimal, upstream, MutexExt, SecretString};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore, MAX_FRAGMENT};
 use zeroize::Zeroizing;
@@ -588,9 +588,7 @@ fn read_reply<R: Read>(stream: &mut R) -> std::io::Result<Reply> {
         Some((b'-', text)) => Ok(Reply::Error(String::from_utf8_lossy(text).into_owned())),
         Some((b'$', b"-1")) => Ok(Reply::Missing),
         Some((b'$', length)) => {
-            let length = std::str::from_utf8(length)
-                .ok()
-                .and_then(|length| length.parse::<usize>().ok())
+            let length = from_decimal::<usize>(length)
                 .filter(|length| *length <= LONGEST_SHARED_VALUE)
                 .ok_or(ErrorKind::InvalidData)?;
             let mut value = vec![0u8; length];

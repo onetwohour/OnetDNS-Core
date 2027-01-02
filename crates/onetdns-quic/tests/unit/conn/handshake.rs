@@ -9,8 +9,9 @@ use crate::conn::error::CRYPTO_BUFFER_EXCEEDED;
 use crate::conn::recovery::ack_ranges;
 use crate::conn::spaces::{APP, HANDSHAKE, INITIAL};
 use crate::conn::testing::{
-    cid, client_cfg, datagrams, deliver, encode_frames, established_doq_pair, forge_packet,
-    packet_kinds, preferred_address, pump, sent_frames, sent_packets, server_cfg,
+    cid, client_cfg, datagrams, deliver, doq_client, doq_server, encode_frames,
+    established_doq_pair, forge_packet, packet_kinds, preferred_address, pump, sent_frames,
+    sent_packets, server_cfg,
 };
 use crate::packet::ptype;
 use crate::sizes::{MAX_RETRY_TOKEN, MIN_INITIAL_DATAGRAM};
@@ -391,6 +392,48 @@ fn a_server_takes_no_retry() {
     let retry = crate::testing::build_retry(b"", b"SERVERID", b"RETRYCID", b"token");
     server.recv_copy(&retry).unwrap();
     assert!(server.destination().is_empty());
+}
+
+const REFUSAL: &[u8] = b"\x80\0\0\0\0\x08CLIENTID\x08INITDCID\x6b\x33\x43\xcf";
+
+#[test]
+fn a_client_gives_up_on_a_server_without_its_version() {
+    let mut client = doq_client();
+    client.flush();
+    client.recv_copy(REFUSAL).unwrap();
+    let why = client.close_detail();
+    assert_eq!(
+        why.as_deref(),
+        Some("Server does not support QUIC version 1")
+    );
+    assert!(client.is_terminated());
+    assert_eq!(client.take_datagram(), None);
+}
+
+#[test]
+fn a_client_that_heard_from_the_server_ignores_version_negotiation() {
+    let mut retried = doq_client();
+    let retry = crate::testing::build_retry(b"INITDCID", b"CLIENTID", b"RETRYCID", b"token");
+    retried.recv_copy(&retry).unwrap();
+
+    let (mut answered, mut server) = (doq_client(), doq_server());
+    deliver(&datagrams(&mut answered), &mut server);
+    let first = server.take_datagram().unwrap();
+    answered.recv_copy(&first).unwrap();
+
+    let (opened, _) = established_doq_pair();
+    for (after, mut client) in [("Retry", retried), ("Initial", answered), ("완료", opened)] {
+        client.recv_copy(REFUSAL).unwrap();
+        assert!(!client.is_closed(), "{after}");
+    }
+}
+
+#[test]
+fn a_server_takes_no_version_negotiation() {
+    let mut server = doq_server();
+    let refusal = b"\x80\0\0\0\0\x08SERVERID\0\x6b\x33\x43\xcf";
+    server.recv_copy(refusal).unwrap();
+    assert!(!server.is_closed());
 }
 
 #[test]

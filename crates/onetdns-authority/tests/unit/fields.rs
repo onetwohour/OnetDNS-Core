@@ -72,6 +72,13 @@ fn every_type_is_written_as_it_is_read() {
 }
 
 #[test]
+fn quoted_text_escapes_what_does_not_print() {
+    let mut out = String::new();
+    push_quoted(b"\x1f ~\x7f\xff", &mut out);
+    assert_eq!(out, r#""\031 ~\127\255""#);
+}
+
+#[test]
 fn any_bytes_read_back_as_they_were() {
     let mut rng = Rng::new(0x4649_454c_4453_0001);
     let mut generic = 0;
@@ -118,7 +125,6 @@ fn text_out_of_form_is_refused() {
     for line in [
         "A 192.0.2",
         "A +1.2.3.4",
-        "MX +10 mail",
         "MX 65536 mail",
         "MX 10",
         "NS \"ns1\"",
@@ -139,7 +145,6 @@ fn text_out_of_form_is_refused() {
         r"A \# 4",
         r"A \# 5 c0000201",
         r"A \# 4 c000020",
-        r"A \# +4 c0000201x",
         r"TYPE65280 abcdef",
     ] {
         let (rtype, text) = line.split_once(' ').unwrap_or((line, ""));
@@ -150,6 +155,22 @@ fn text_out_of_form_is_refused() {
     let (rtype, text) = typed(&long);
     assert!(wire_of(rtype, text).is_err());
     assert!(wire_of(rtype, &text[1..]).is_ok());
+}
+
+#[test]
+fn no_number_has_a_sign() {
+    let times_as_seconds = "RRSIG A 13 2 1 4294967295 0 3 . AQID";
+    for line in WRITTEN.into_iter().chain([times_as_seconds]) {
+        let (rtype, text) = typed(line);
+        let words: Vec<&str> = text.split(' ').collect();
+        for (at, word) in words.iter().enumerate() {
+            if word.bytes().all(|byte| byte.is_ascii_digit()) {
+                let (before, after) = (words[..at].join(" "), words[at + 1..].join(" "));
+                let read = |sign| wire_of(rtype, &format!("{before} {sign}{word} {after}"));
+                assert!(read("").is_ok() && read("+").is_err(), "{line}: {word}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -170,6 +191,8 @@ fn seconds_take_units_and_no_overflow() {
         ("h", None),
         ("1hh", None),
         ("+5", None),
+        ("1/", None),
+        ("1:", None),
         ("1x", None),
         ("AAAA", None),
     ] {

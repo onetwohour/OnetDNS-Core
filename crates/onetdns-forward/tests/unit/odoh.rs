@@ -202,6 +202,15 @@ mod client {
             proxy_request_path("/p", "[2001:db8::1]", "/a~b_c.d-e"),
             "/p?targethost=%5B2001%3Adb8%3A%3A1%5D&targetpath=%2Fa~b_c.d-e"
         );
+        let bare = |c: &char| {
+            proxy_request_path("/p", &c.to_string(), "/")
+                == format!("/p?targethost={c}&targetpath=%2F")
+        };
+        let unreserved: String = (0..=127).map(char::from).filter(bare).collect();
+        assert_eq!(
+            unreserved,
+            "-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~"
+        );
     }
 }
 

@@ -403,6 +403,23 @@ fn an_initial_below_the_minimum_gets_no_answer() {
 }
 
 #[test]
+fn a_client_of_another_version_is_told_ours_with_or_without_room() {
+    let service = doq_service(&ResetKey::derive(b"private key"));
+    let mut initial = first_datagram(&mut doq_client());
+    initial[1..5].copy_from_slice(&0x6b33_43cf_u32.to_be_bytes());
+    let small = &initial[..onetdns_quic::MIN_INITIAL_DATAGRAM - 1];
+    for full in [false, true] {
+        for (datagram, told) in [(&initial[..], true), (small, false)] {
+            let mut reply = Vec::new();
+            let greeting = service.greet(SOCKET, datagram, PEER, full, &mut reply);
+            assert_eq!(matches!(greeting, Greeting::Reply), told);
+            assert_eq!(matches!(greeting, Greeting::Ignore), !told);
+            assert_eq!(reply.ends_with(&1_u32.to_be_bytes()), told);
+        }
+    }
+}
+
+#[test]
 fn a_retry_gives_an_id_no_one_can_foretell() {
     let service = doq_service(&ResetKey::derive(b"private key"));
     let [one, another] = [(); 2].map(|()| {

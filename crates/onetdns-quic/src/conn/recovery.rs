@@ -1,4 +1,4 @@
-use super::close::{ClosePeriod, Closed};
+use super::close::{Cause, ClosePeriod};
 use super::error::QuicError;
 use super::queue::{OutFrame, SentPackets};
 use super::spaces::{APP, HANDSHAKE, INITIAL};
@@ -283,8 +283,7 @@ impl Connection {
             return false;
         }
         if self.idle_deadline_ms().is_some_and(|due| now_ms >= due) {
-            self.closed = Some(Box::new(Closed::idle()));
-            self.discard_unsent_frames();
+            self.close_silently(Cause::Idle);
             return false;
         }
 

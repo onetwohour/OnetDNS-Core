@@ -207,6 +207,7 @@ fn malformed_proxy_variables_are_request_errors() {
         "targethost=odoh%zz.example&targetpath=/q",
         "targethost=odoh%2.example&targetpath=/q",
         "targethost=odoh%20.example&targetpath=/q",
+        "targethost=odoh%7f.example&targetpath=/q",
         "targethost=&targetpath=/q",
     ] {
         let response = h1_oblivious_post(&format!("/dns-query?{query}"), b"abc");
