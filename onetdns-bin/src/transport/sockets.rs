@@ -95,13 +95,18 @@ impl Sockets {
         }
     }
 
-    pub(super) fn release_udp_streams(&self) {
-        self.udp_streams.lock_recover().take();
+    pub(super) fn release_udp_streams(&self) -> Option<Streams> {
+        released(&self.udp_streams)
     }
 
-    pub(super) fn release_streams(&self) {
-        self.streams.lock_recover().take();
+    pub(super) fn release_streams(&self) -> Option<Streams> {
+        released(&self.streams)
     }
+}
+
+fn released(streams: &Mutex<Option<(usize, Streams)>>) -> Option<Streams> {
+    let (_, streams) = streams.lock_recover().take()?;
+    Some(streams)
 }
 
 fn running(

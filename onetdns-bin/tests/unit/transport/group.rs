@@ -3,6 +3,7 @@ use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 impl<L> Listeners<L> {
     pub(in crate::transport) fn keys(&self) -> Vec<Key> {
@@ -44,12 +45,12 @@ impl Drop for Logged {
 struct Told {
     name: u8,
     drained: bool,
-    calls: Arc<Mutex<Vec<String>>>,
+    calls: Arc<Mutex<Vec<(String, Instant)>>>,
 }
 
 impl Told {
     fn note(&self, call: &str) {
-        let call = format!("{call} {}", self.name);
+        let call = (format!("{call} {}", self.name), Instant::now());
         self.calls.lock().unwrap().push(call);
     }
 }
@@ -65,10 +66,6 @@ impl Listener for Told {
 
     fn drained(&self) -> bool {
         self.drained
-    }
-
-    fn drain(&mut self) {
-        self.note("drain");
     }
 }
 
@@ -125,7 +122,7 @@ fn a_change_opens_what_is_new_before_it_closes_what_is_left_out() {
 
 #[test]
 fn every_listener_is_told_before_any_is_waited_for() {
-    let calls = Arc::<Mutex<Vec<String>>>::default();
+    let calls = Arc::<Mutex<Vec<(String, Instant)>>>::default();
     let group = |told: &[(u8, bool)]| {
         let listeners = told.iter().map(|&(name, drained)| {
             let key = wanted("", &[u16::from(name)]).remove(0);
@@ -147,11 +144,21 @@ fn every_listener_is_told_before_any_is_waited_for() {
     }
 
     let groups = [group(&[(1, true), (2, true)]), group(&[(3, true)])];
-    stop_together(&[&groups[0], &groups[1]]);
-    let taken = groups.iter().flat_map(Group::take_all);
-    drop(Closed(taken.collect()));
+    let drained_by = stop_together(&[&groups[0], &groups[1]]);
+    let calls = std::mem::take(&mut *calls.lock().unwrap());
+    let (calls, times): (Vec<_>, Vec<_>) = calls.into_iter().unzip();
+    let told = ["signal", "stop"].map(|call| [1, 2, 3].map(|name| format!("{call} {name}")));
+    assert_eq!(calls, told.concat());
+    assert!(
+        times[2] + DRAIN_LIMIT <= drained_by,
+        "먼저 멈춘 리스너부터 셌습니다"
+    );
+    assert!(
+        drained_by <= times[3] + DRAIN_LIMIT,
+        "기다린 시간을 셌습니다"
+    );
+
+    let taken: Vec<_> = groups.iter().flat_map(Group::take_all).collect();
+    assert_eq!(taken.len(), 3);
     assert!(groups.iter().all(Group::is_empty));
-    let told = ["signal", "stop", "drain"];
-    let told = told.map(|call| [1, 2, 3].map(|name| format!("{call} {name}")));
-    assert_eq!(*calls.lock().unwrap(), told.concat());
 }

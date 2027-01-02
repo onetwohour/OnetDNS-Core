@@ -51,6 +51,11 @@ fn close_idle() -> bool {
     std::iter::successors(IDLE.get(), |idle| idle.next.get()).any(|idle| (idle.close_one)())
 }
 
+/// Before the process ends: a QUIC server learns only from a packet that its client is gone.
+pub fn close_all_idle() {
+    while close_idle() {}
+}
+
 pub fn udp(source: SocketAddr) -> io::Result<Socket<UdpSocket>> {
     Socket::open(|| crate::udp::outgoing(source))
 }

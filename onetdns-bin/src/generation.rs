@@ -177,6 +177,7 @@ fn run_generations(
         }
     };
     dashboard.close();
+    onetdns_core::upstream::close_all_idle();
     result
 }
 

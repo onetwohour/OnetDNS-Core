@@ -2,8 +2,10 @@ use super::*;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
+use std::sync::Mutex;
 use std::time::Instant;
 
+use onetdns_core::log::{set_level, set_sink, Level};
 use onetdns_core::test_sockets::udp_server;
 use onetdns_core::test_time::WAIT;
 use onetdns_proto::{Name, RData, Record, ResponseCode};
@@ -95,6 +97,49 @@ fn a_lost_query_goes_out_again_by_what_the_upstream_took_before() {
         .resolve_by(&query("lost.test"), |reactor| reactor.pass(patience))
         .unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn why_an_upstream_failed_is_logged_at_powers_of_two() {
+    const SERVER: &str = "192.0.2.77:53";
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let log = logged.clone();
+    set_level(Level::Info);
+    set_sink(Some(Box::new(move |record| {
+        if record.fields.contains(SERVER) {
+            let line = format!("{} {}", record.event, record.fields);
+            log.lock().unwrap().push(line);
+        }
+    })));
+    let forwarder = Forwarder::new(vec![SERVER.parse().unwrap()], WAIT);
+    let empty = answer_for(&query("a.example"), Ipv4Addr::UNSPECIFIED);
+    let [mut servfail, mut refers] = [(); 2].map(|()| empty.clone());
+    servfail.header.rcode = ResponseCode::ServFail.0;
+    refers.answers.clear();
+    let failures = [
+        Ok(servfail),
+        Ok(refers),
+        Err(ForwardError::Io("status 429".into())),
+        Err(ForwardError::Busy),
+    ];
+    for result in std::iter::repeat_n(failures, 5).flatten() {
+        let _ = account(&forwarder, 0, Duration::ZERO, Waited::Alone, result);
+    }
+    set_sink(None);
+    let logged = logged.lock().unwrap();
+    for (event, reason) in [
+        ("forward.upstream_response_anomaly", "Retryable"),
+        ("forward.upstream_response_anomaly", "Incomplete"),
+        ("forward.upstream_query_failed", "status 429"),
+    ] {
+        let of = |line: &&String| line.starts_with(event) && line.contains(reason);
+        let lines: Vec<_> = logged.iter().filter(of).collect();
+        assert_eq!(lines.len(), 3, "{reason}: {logged:?}");
+        for (line, count) in lines.iter().zip([1, 2, 4]) {
+            assert!(line.contains(&format!("count={count}")), "{line}");
+        }
+    }
+    assert_eq!(logged.len(), 9, "{logged:?}");
 }
 
 #[test]

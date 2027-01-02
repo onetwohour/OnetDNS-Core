@@ -77,11 +77,23 @@ fn files_stay_within_their_length() {
 
 #[test]
 fn each_length_rule_catches_its_case() {
-    let lengths: BTreeMap<String, usize> = [("fits.rs", 10), ("long.rs", 11), ("data.js", 99)]
-        .into_iter()
-        .map(|(file, lines)| (file.to_string(), lines))
-        .collect();
-    let expected = [("long.rs", Breach::Long(11)), ("gone.js", Breach::Gone)]
-        .map(|(file, breach)| (file.to_string(), breach));
-    assert_eq!(breaches(&lengths, 10, &["data.js", "gone.js"]), expected);
+    let lengths: BTreeMap<String, usize> = [
+        ("fits.rs", 10),
+        ("listed/data.js", 99),
+        ("long.rs", 11),
+        ("longer.rs", 23),
+        ("other/data.js", 99),
+    ]
+    .into_iter()
+    .map(|(file, lines)| (file.to_string(), lines))
+    .collect();
+    let expected = [
+        ("long.rs", Breach::Long(11)),
+        ("longer.rs", Breach::Long(23)),
+        ("other/data.js", Breach::Long(99)),
+        ("gone.js", Breach::Gone),
+    ]
+    .map(|(file, breach)| (file.to_string(), breach));
+    let data = ["listed/data.js", "gone.js"];
+    assert_eq!(breaches(&lengths, 10, &data), expected);
 }

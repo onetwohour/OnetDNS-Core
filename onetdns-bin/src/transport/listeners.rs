@@ -1,6 +1,7 @@
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Instant;
 
 use onetdns_config::Config;
 use onetdns_core::Transport;
@@ -87,8 +88,8 @@ impl ListenerSet {
         self.dnscrypt.last(dnscrypt::Listener::identity)
     }
 
-    pub(crate) fn stop_reading(&self) {
-        stop_together(&[&self.quic()[..], &self.handed_over_while_reading()].concat());
+    pub(crate) fn stop_reading(&self) -> Instant {
+        stop_together(&[&self.quic()[..], &self.handed_over_while_reading()].concat())
     }
 
     pub(crate) fn stop_reading_quic(&self) {
@@ -102,18 +103,22 @@ impl ListenerSet {
     }
 
     pub(crate) fn close_all(&self) {
-        drop(self.take_all());
+        drop(self.take_all(self.stop_reading()));
     }
 
-    pub(crate) fn take_all(&self) -> Closed {
-        self.stop_reading();
-        self.sockets.release_udp_streams();
-        self.sockets.release_streams();
+    pub(crate) fn take_all(&self, drained_by: Instant) -> Closed {
         for group in self.quic() {
             drop(group.take_all());
         }
         let others = self.handed_over_while_reading().into_iter();
-        Closed(others.flat_map(|group| group.take_all()).collect())
+        Closed {
+            _listeners: others.flat_map(|group| group.take_all()).collect(),
+            loops: [
+                self.sockets.release_udp_streams(),
+                self.sockets.release_streams(),
+            ],
+            drained_by,
+        }
     }
 
     /// A new listener could not bind while an old one holds the port.

@@ -1,17 +1,19 @@
 use super::*;
 
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::test_sockets::free_addr;
+use onetdns_core::test_sockets::{free_addr, held_upstream};
 use onetdns_core::test_time::{wait_until, WAIT};
 
 use crate::generation::testing::Running;
 use crate::link::testing::link;
 use crate::link::Links;
-use crate::testing::QueryLoad;
+use crate::testing::{framed_query, send_tcp, QueryLoad};
 
 const OLD_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const NEW_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -133,42 +135,48 @@ fn a_failed_successor_hands_the_service_back() {
 
 struct AskingConnection {
     stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<u64>,
+    answered: Arc<AtomicU64>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl AskingConnection {
     fn open(dns: SocketAddr) -> Self {
-        use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(dns).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut ask = move |id: u16| -> std::io::Result<()> {
-            let wire = onetdns_core::test_sockets::query(id, "asking.handover.test");
-            let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
-            framed.extend_from_slice(&wire);
-            stream.write_all(&framed)?;
+            stream.write_all(&framed_query(id, "asking.handover.test"))?;
             let mut len = [0u8; 2];
             stream.read_exact(&mut len)?;
             stream.read_exact(&mut vec![0u8; usize::from(u16::from_be_bytes(len))])
         };
         ask(0).expect("the running generation did not answer over TCP");
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, answered) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(1)),
+        );
         let thread = {
-            let stop = stop.clone();
+            let (stop, answered) = (stop.clone(), answered.clone());
             std::thread::spawn(move || {
-                let mut answered = 1;
                 let mut id = 0u16;
                 while !stop.load(Ordering::Acquire) {
                     id = id.wrapping_add(1);
                     if ask(id).is_err() {
                         break;
                     }
-                    answered += 1;
+                    answered.fetch_add(1, Ordering::SeqCst);
                     std::thread::sleep(PACE);
                 }
-                answered
             })
         };
-        Self { stop, thread }
+        Self {
+            stop,
+            answered,
+            thread,
+        }
+    }
+
+    fn answered(&self) -> u64 {
+        self.answered.load(Ordering::SeqCst)
     }
 
     fn ended(&self) -> bool {
@@ -177,7 +185,8 @@ impl AskingConnection {
 
     fn close(self) -> u64 {
         self.stop.store(true, Ordering::Release);
-        self.thread.join().unwrap()
+        self.thread.join().unwrap();
+        self.answered.load(Ordering::SeqCst)
     }
 }
 
@@ -209,12 +218,52 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
         "인계가 실패하면 이전 세대가 다시 답해야 합니다",
         || crate::testing::ask_udp(dns, 2, "q2.handover.test") == Ok(OLD_ANSWER),
     );
+    let answered = asking.answered();
+    wait_until(
+        "이전 연결에 답하지도 끊지도 않습니다",
+        || asking.ended() || asking.answered() >= answered + 3,
+    );
     let drained = asking.ended();
 
     asking.close();
     assert!(new.join().is_err(), "the successor started");
     old.stop().expect("the running generation failed");
-    assert!(!drained, "연결을 비운 뒤에야 다시 답했습니다");
+    assert!(
+        !drained,
+        "연결을 비운 뒤에야 다시 답했거나 다시 답하자마자 끊었습니다"
+    );
+}
+
+#[test]
+fn a_generation_closes_its_connections_before_its_successor_is_ready() {
+    let _serial = one_at_a_time();
+    let (upstream, asked, _release) = held_upstream(OLD_ANSWER);
+    let dns = free_addr();
+    let old_shared = crate::generation::ServeShared::default();
+    let old_links = old_shared.links.clone();
+    let cfg = Config {
+        upstream_urls: vec![format!("udp://{upstream}")],
+        query_timeout_secs: 2 * WAIT.as_secs(),
+        ..config(dns, OLD_ANSWER, "")
+    };
+    let old = Running::serving(cfg, None, None, old_shared);
+    let mut client = send_tcp(dns, 1, "held.test").unwrap();
+    asked.recv_timeout(WAIT).unwrap();
+
+    let new = start_successor(
+        config(dns, NEW_ANSWER, ""),
+        None,
+        &old_links,
+        crate::generation::ServeShared::default(),
+    );
+    wait_until("the running generation did not hand over", || {
+        new.is_ready() || new.is_finished()
+    });
+    client.set_read_timeout(Some(DRAIN_IDLE / 10)).unwrap();
+    let closed = matches!(client.read(&mut [0; 1]), Ok(0));
+    old.join().expect("the running generation failed");
+    new.stop().expect("the successor failed");
+    assert!(closed, "연결을 남겨 두고 넘겼습니다");
 }
 
 #[test]
@@ -529,10 +578,8 @@ fn ask_dot(
         ..Default::default()
     };
     let mut conn = onetdns_tls::client_handshake(&mut socket, client).unwrap();
-    let wire = onetdns_core::test_sockets::query(7, "dot.handover.test");
-    let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
-    framed.extend_from_slice(&wire);
-    conn.write_app(&mut socket, &framed).unwrap();
+    conn.write_app(&mut socket, &framed_query(7, "dot.handover.test"))
+        .unwrap();
     assert!(!conn.read_app(&mut socket).unwrap().is_empty());
     (conn.is_resumed(), conn.take_session())
 }

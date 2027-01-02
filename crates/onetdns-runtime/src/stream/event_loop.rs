@@ -99,6 +99,7 @@ pub(super) fn run(setup: &Setup, started: Sender<io::Result<()>>) {
         },
     );
     while serving.turn(&mut engine) {}
+    serving.close_all();
 }
 
 /// The flags outlive a connection, so none enters a queue twice.
@@ -133,6 +134,7 @@ struct Loop<'a> {
     accept_at: Option<Instant>,
     stopping: bool,
     open: bool,
+    cut: bool,
     asked_for_room: bool,
 }
 
@@ -159,6 +161,7 @@ impl<'a> Loop<'a> {
             accept_at: None,
             stopping: false,
             open: true,
+            cut: false,
             asked_for_room: false,
         }
     }
@@ -210,7 +213,8 @@ impl<'a> Loop<'a> {
             self.end_sources();
         }
         engine.lane.end_round();
-        self.open || self.stopping || self.free.len() < self.slots.len()
+        let busy = self.open || self.stopping || self.free.len() < self.slots.len();
+        busy && !self.cut
     }
 
     fn patience(&self, engine: &mut Engine<'a>) -> Option<Duration> {
@@ -255,6 +259,7 @@ impl<'a> Loop<'a> {
                     then,
                 } => self.answer(tag, &mut wire, then),
                 Event::End => self.open = false,
+                Event::Cut => self.cut = true,
             }
         }
         if let Some(room) = room {
@@ -292,13 +297,7 @@ impl<'a> Loop<'a> {
             if let Some(mut source) = place.take_if(|source| source.is_over(now)) {
                 source.unfollow(self.cx.poller);
                 let owed = source.port().map_or(0, |port| port.intake.owes());
-                if owed > 0 {
-                    source.listener().record(
-                        "drain",
-                        None,
-                        format_args!("{owed} queries had no answer by the end"),
-                    );
-                }
+                source.listener().record_unanswered(owed);
             }
             let left = place.as_ref();
             self.stopping |= left.is_some_and(|source| source.listener().is_stopped());
@@ -553,6 +552,16 @@ impl<'a> Loop<'a> {
         let place = catch_request(move || connection.close(cx));
         self.vacate(slot, route);
         place.ok()
+    }
+
+    fn close_all(&mut self) {
+        for slot in 0..self.slots.len() {
+            if let Some(connection) = &self.slots[slot].connection {
+                connection.record_unanswered();
+                self.close(slot as u32);
+            }
+        }
+        self.cx.outgoing.flush();
     }
 
     fn forget(&mut self, slot: u32) {

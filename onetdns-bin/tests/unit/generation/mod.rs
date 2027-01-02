@@ -3,11 +3,14 @@ mod answering;
 use super::*;
 
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use onetdns_core::test_process::{in_child, run_alone};
 use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::free_addr;
 use onetdns_core::test_time::WAIT;
+use onetdns_core::upstream::IdleSockets;
 use onetdns_core::MutexExt;
 
 use super::testing::{control_request, QueryHandler, Running};
@@ -125,6 +128,36 @@ fn the_loop_gives_up_when_nothing_else_can_start() {
         assert_eq!(calls, attempts, "{last:?}");
         assert!(message.ends_with(error), "{message}");
     }
+}
+
+#[test]
+fn the_loop_closes_idle_upstream_sockets_when_no_generation_follows() {
+    static IDLE: AtomicUsize = AtomicUsize::new(2);
+    static SOCKETS: IdleSockets = IdleSockets::new(|| {
+        let one_less = |idle: usize| idle.checked_sub(1);
+        let order = Ordering::Relaxed;
+        IDLE.fetch_update(order, order, one_less).is_ok()
+    });
+    if !in_child() {
+        return run_alone(
+            "generation::tests::the_loop_closes_idle_upstream_sockets_when_no_generation_follows",
+        );
+    }
+    SOCKETS.close_on_shortage();
+    let mut idle = Vec::new();
+    run_generations_over(
+        ASKED,
+        None,
+        &StartFailureSlot::default(),
+        &ControlListeners::default(),
+        |_, _| {
+            idle.push(IDLE.load(Ordering::Relaxed));
+            Ok(idle.len() < 2)
+        },
+    )
+    .unwrap();
+    assert_eq!(idle, [2, 2], "다음 세대가 쓸 소켓을 닫았습니다");
+    assert_eq!(IDLE.load(Ordering::Relaxed), 0);
 }
 
 #[test]

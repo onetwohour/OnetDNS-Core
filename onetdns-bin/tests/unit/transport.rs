@@ -2,26 +2,27 @@ use super::*;
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::admission::CONNECTION_BYTES;
 use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::test_scratch::ScratchDir;
-use onetdns_core::test_sockets::{free_addr, tcp_udp_pair};
+use onetdns_core::test_sockets::{free_addr, held_upstream, tcp_udp_pair};
 use onetdns_core::IpNet;
 
 use super::testing::memory_per_connection;
 use crate::link::{ListeningSocket, SocketPool};
 use crate::testing::{
-    ask_tcp, ask_udp, dnscrypt_resolver_key, handler_answering, handler_over, QueryLoad,
+    ask_tcp, ask_udp, dnscrypt_resolver_key, framed_query, handler_answering, handler_over,
+    send_tcp, QueryLoad,
 };
 use crate::tls_material::slots::TlsSlots;
 use crate::CONFIG_FILE_NAME;
 
 #[cfg(target_os = "linux")]
 use onetdns_core::test_process::{in_child, run_alone};
-use onetdns_core::test_sockets::{held_upstream, query};
 use onetdns_core::test_time::{wait_until, WAIT};
 
 struct Generation {
@@ -65,6 +66,10 @@ impl Generation {
         self.set.close_all();
     }
 
+    fn loops_holding_the_handler(&self) -> usize {
+        Arc::strong_count(&self.handler) - 1
+    }
+
     fn open_kinds(&self) -> Vec<&'static str> {
         let open = self.set.open_addresses();
         open.iter().map(|open| open.transport.name()).collect()
@@ -80,11 +85,8 @@ fn answered_connection(addr: SocketAddr, prefix: &[u8]) -> TcpStream {
 }
 
 fn answered(mut stream: TcpStream, prefix: &[u8]) -> TcpStream {
-    let query = query(1, "open.test");
-    let length = (query.len() as u16).to_be_bytes();
-    stream
-        .write_all(&[prefix, &length, &query].concat())
-        .unwrap();
+    let query = framed_query(1, "open.test");
+    stream.write_all(&[prefix, &query].concat()).unwrap();
     let mut length = [0; 2];
     stream.read_exact(&mut length).expect("답하지 않았습니다");
     let mut answer = vec![0; usize::from(u16::from_be_bytes(length))];
@@ -279,7 +281,7 @@ fn every_listener_hands_its_sockets_over_and_stops() {
     type Stop = fn(&ListenerSet);
     let stops: [(Stop, bool); 2] = [
         (ListenerSet::stop_reading_quic, false),
-        (ListenerSet::stop_reading, true),
+        (|set| drop(set.take_all(set.stop_reading())), true),
     ];
     for (stop, stops_all) in stops {
         assert_eq!((quic(), others()), ([false; 2], [false; 4]));
@@ -481,10 +483,50 @@ fn each_protocol_holds_the_loops_until_its_connections_have_closed() {
         let mut client = TcpStream::connect(addr).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         generation.close();
+        assert_eq!(generation.loops_holding_the_handler(), 0, "{at}");
         client.set_read_timeout(Some(DRAIN_IDLE / 10)).unwrap();
         let closed = matches!(client.read(&mut [0; 1]), Ok(0));
         assert!(closed, "{at}: 연결을 남겨 두고 돌아왔습니다");
     }
+}
+
+fn with_a_query_unanswered() -> (Generation, TcpStream, Sender<()>) {
+    let (upstream, asked, release) = held_upstream(Ipv4Addr::new(192, 0, 2, 1));
+    let generation = Generation::over(handler_over(upstream));
+    let cfg = Config {
+        listen: vec![free_addr()],
+        workers: 2,
+        ..Config::default()
+    };
+    generation.open(&cfg);
+    let client = send_tcp(cfg.listen[0], 1, "held.test").unwrap();
+    asked.recv_timeout(WAIT).unwrap();
+    (generation, client, release)
+}
+
+#[test]
+fn a_query_without_an_answer_does_not_keep_the_loops_past_the_drain_limit() {
+    let (generation, mut client, _release) = with_a_query_unanswered();
+    generation.close();
+    assert_eq!(generation.loops_holding_the_handler(), 0);
+    let read = client.read(&mut [0; 1]).unwrap();
+    assert_eq!(read, 0, "답할 때까지 기다렸습니다");
+}
+
+#[test]
+fn an_answer_within_the_drain_limit_still_goes_out() {
+    wait_until("닫는 동안 온 답을 보내지 않았습니다", || {
+        let (generation, mut client, release) = with_a_query_unanswered();
+        std::thread::scope(|scope| {
+            scope.spawn(|| generation.close());
+            wait_until("루프를 끝내지 않았습니다", || {
+                generation.set.loops() == [None, None]
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            release.send(()).unwrap();
+            client.read(&mut [0; 1]).unwrap() == 1
+        })
+    });
 }
 
 #[cfg(target_os = "linux")]

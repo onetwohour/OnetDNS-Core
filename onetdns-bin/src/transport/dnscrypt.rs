@@ -159,12 +159,6 @@ impl group::Listener for Listener {
     fn drained(&self) -> bool {
         self.udp.drained() && self.tcp.drained()
     }
-
-    fn drain(&mut self) {
-        self.stop_reading();
-        self.udp.drain();
-        self.tcp.drain();
-    }
 }
 
 impl Drop for Listener {

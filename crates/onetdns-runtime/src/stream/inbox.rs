@@ -25,6 +25,7 @@ pub(super) enum Event {
         then: Then,
     },
     End,
+    Cut,
 }
 
 pub(super) struct Listen {

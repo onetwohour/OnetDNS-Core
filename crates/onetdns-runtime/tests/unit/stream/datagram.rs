@@ -423,15 +423,25 @@ mod stop {
 
     #[test]
     fn a_stopped_listener_does_not_wait_forever() {
-        let (_letters, mut listener) = serve_letters();
-        let client = Correspondent::opened(listener.addr(), 1);
-        client.send(b'd', b"u!");
-        assert_eq!(client.hears(), "!");
+        let script = Arc::new(Script::new(Finish::Never));
+        let mut listener = serve(script.clone(), &Letters::default());
+        let addr = listener.addr();
+        let [unfinished, unanswered] = [1, 2].map(|route| Correspondent::opened(addr, route));
+        unfinished.send(b'd', b"u!");
+        assert_eq!(unfinished.hears(), "!");
+        unanswered.asks(&query_wire(1, "miss.example"));
+        wait_until("레인이 질의를 받지 않았습니다", || {
+            !seen(&script.taken).is_empty()
+        });
+        let recorded = error_count("letters", "drain");
         let started = Instant::now();
         listener.stop_reading();
         let took = started.elapsed();
         assert!(took >= DRAIN_LIMIT && took < WAIT);
-        assert_eq!([client.hears(), client.hears()], ["stop", "Stopped"]);
+        for client in [unfinished, unanswered] {
+            assert_eq!([client.hears(), client.hears()], ["stop", "Stopped"]);
+        }
+        assert!(error_count("letters", "drain") > recorded);
     }
 
     #[test]

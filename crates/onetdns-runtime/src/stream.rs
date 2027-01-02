@@ -2,12 +2,13 @@ use std::fmt::Display;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ConnectionLimiter;
 use onetdns_core::tcp::DRAIN_LIMIT;
+use onetdns_core::MutexExt;
 
 use crate::{observe, sys, Handler};
 
@@ -139,13 +140,20 @@ struct Loops {
     inboxes: Arc<[Arc<Inbox>]>,
     /// Listeners with fewer sockets than loops would otherwise all be read by the same.
     first: AtomicUsize,
+    running: Mutex<Receiver<()>>,
+}
+
+impl Loops {
+    fn tell(&self, event: impl Fn() -> Event) {
+        for inbox in self.inboxes.iter() {
+            inbox.post(event());
+        }
+    }
 }
 
 impl Drop for Loops {
     fn drop(&mut self) {
-        for inbox in self.inboxes.iter() {
-            inbox.post(Event::End);
-        }
+        self.tell(|| Event::End);
     }
 }
 
@@ -172,6 +180,16 @@ impl Listener {
         observe::record_error(self.name, stage, peer, detail);
     }
 
+    fn record_unanswered(&self, queries: usize) {
+        if queries > 0 {
+            self.record(
+                "drain",
+                None,
+                format_args!("{queries} queries had no answer by the end"),
+            );
+        }
+    }
+
     fn is_stopped(&self) -> bool {
         self.stopped.get().is_some()
     }
@@ -186,9 +204,11 @@ impl Streams {
         let loops = sys::worker_count(config.loops);
         let inboxes = (0..loops).map(|_| Inbox::new().map(Arc::new));
         let inboxes: Arc<[_]> = inboxes.collect::<io::Result<_>>()?;
+        let (running, ended) = mpsc::channel();
         let streams = Self(Arc::new(Loops {
             inboxes: inboxes.clone(),
             first: AtomicUsize::new(0),
+            running: Mutex::new(ended),
         }));
         let (started, outcomes) = mpsc::channel();
         for at in 0..loops {
@@ -199,18 +219,30 @@ impl Streams {
                 handler: handler.clone(),
                 connections: config.connections.clone(),
             };
-            let (pin, started) = (config.pin_cores, started.clone());
+            let (pin, started, running) = (config.pin_cores, started.clone(), running.clone());
             let builder = std::thread::Builder::new().name(format!("{}-{at}", config.name));
             builder.spawn(move || {
                 if pin {
                     sys::pin_to_core(at);
                 }
                 event_loop::run(&setup, started);
+                drop(setup);
+                drop(running);
             })?;
         }
         drop(started);
         every_loop_did(loops, &outcomes)?;
         Ok(streams)
+    }
+
+    pub fn end(&self, drained_by: Instant) {
+        self.0.tell(|| Event::End);
+        let running = self.0.running.lock_recover();
+        let left = drained_by.saturating_duration_since(Instant::now());
+        if running.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+            self.0.tell(|| Event::Cut);
+            let _ = running.recv();
+        }
     }
 
     pub fn wake(&self) {
@@ -390,9 +422,7 @@ impl<S> StreamListener<S> {
             return;
         };
         listener.stopped.get_or_init(Instant::now);
-        for inbox in self.streams.0.inboxes.iter() {
-            inbox.post(Event::Stop(listener.clone()));
-        }
+        self.streams.0.tell(|| Event::Stop(listener.clone()));
     }
 
     pub fn stop_reading(&mut self) {

@@ -1,9 +1,11 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
+use std::time::Instant;
 
+use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::MutexExt;
-use onetdns_runtime::stream::StreamListener;
+use onetdns_runtime::stream::{StreamListener, Streams};
 
 /// Everything fixed when a listener opens, so a change to any of it opens another.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,7 +29,6 @@ pub(super) trait Listener: Send + 'static {
     fn signal_stop(&mut self);
     fn stop_reading(&mut self);
     fn drained(&self) -> bool;
-    fn drain(&mut self);
 }
 
 impl<S: Send + Sync + 'static> Listener for StreamListener<S> {
@@ -41,10 +42,6 @@ impl<S: Send + Sync + 'static> Listener for StreamListener<S> {
 
     fn drained(&self) -> bool {
         self.drained()
-    }
-
-    fn drain(&mut self) {
-        self.drain();
     }
 }
 
@@ -168,18 +165,23 @@ impl<L: Listener> Group for Listeners<L> {
 }
 
 /// All are told before any is waited for, so their waits overlap.
-pub(super) fn stop_together(groups: &[&dyn Group]) {
+pub(super) fn stop_together(groups: &[&dyn Group]) -> Instant {
     groups.iter().for_each(|group| group.signal_stop());
+    let drained_by = Instant::now() + DRAIN_LIMIT;
     groups.iter().for_each(|group| group.stop_reading());
+    drained_by
 }
 
-/// Dropping them waits until their connections are idle, at most DRAIN_LIMIT.
-pub(crate) struct Closed(pub(super) Vec<Box<dyn Listener>>);
+pub(crate) struct Closed {
+    pub(super) _listeners: Vec<Box<dyn Listener>>,
+    pub(super) loops: [Option<Streams>; 2],
+    pub(super) drained_by: Instant,
+}
 
 impl Drop for Closed {
     fn drop(&mut self) {
-        for listener in &mut self.0 {
-            listener.drain();
+        for streams in self.loops.iter().flatten() {
+            streams.end(self.drained_by);
         }
     }
 }

@@ -528,6 +528,24 @@ mod session {
     }
 
     #[test]
+    fn a_connection_cut_at_the_end_has_the_last_word() {
+        let service = Commands::default();
+        let streams = start(Arc::new(EchoA::default()), 1);
+        let listener = listen(&streams, service.clone());
+        let [mut resting, mut asked] = [(); 2].map(|()| Client::of(&listener));
+        let promise = promised(&service, &mut asked);
+        drop(listener);
+        let told = std::thread::scope(|scope| {
+            let _kept_until_told = promise;
+            scope.spawn(|| streams.end(Instant::now()));
+            [&mut resting, &mut asked].map(all)
+        });
+        assert_eq!(told, ["stopbye"; 2]);
+        let recorded = error_count(service.name(), "drain");
+        assert_eq!(recorded, 1, "답하지 못한 질의를 기록하지 않았습니다");
+    }
+
+    #[test]
     fn a_stop_reaches_only_the_connections_of_its_listener() {
         let streams = start(Arc::new(EchoA::default()), 1);
         let [mut stopped, going] = [(); 2].map(|()| listen(&streams, Commands::default()));
@@ -941,6 +959,12 @@ mod sockets {
 mod stop {
     use super::*;
 
+    fn listen_on_its_own_address(streams: &Streams) -> StreamListener {
+        let socket = TcpListener::bind("127.0.0.2:0").unwrap();
+        let service = Patient(PlainDns::new(None));
+        streams.listen(vec![socket], service).unwrap()
+    }
+
     #[test]
     fn stopping_wakes_an_idle_acceptor_at_once() {
         let mut listener = serve(Arc::new(EchoA::default()));
@@ -954,7 +978,8 @@ mod stop {
 
     #[test]
     fn stopping_answers_open_connections_then_closes_them_when_idle() {
-        let mut listener = serve(Arc::new(EchoA::default()));
+        let streams = start(Arc::new(EchoA::default()), 1);
+        let mut listener = listen_on_its_own_address(&streams);
         let (mut client, mut silent) = (Client::of(&listener), Client::of(&listener));
         assert!(silent.asked(1) && client.asked(1));
         listener.stop_reading();
@@ -970,7 +995,7 @@ mod stop {
     #[test]
     fn a_dropped_listener_closes_its_port() {
         let streams = start(Arc::new(EchoA::default()), 1);
-        let addr = listen(&streams, Patient(PlainDns::new(None))).addr();
+        let addr = listen_on_its_own_address(&streams).addr();
         let refused = TcpStream::connect(addr).is_err();
         assert!(refused, "버려진 리스너가 연결을 받고 있습니다");
     }
@@ -1043,6 +1068,65 @@ mod stop {
         });
     }
 
+    fn owing_an_answer() -> (Arc<Script>, Streams, Client) {
+        let handler = Arc::new(Script::new(Finish::Never));
+        let streams = start(handler.clone(), 1);
+        let listener = listen(&streams, Patient(PlainDns::new(None)));
+        let mut client = Client::of(&listener);
+        client.ask([1], "miss.example");
+        wait_until("질의를 받지 않았습니다", || {
+            !seen(&handler.taken).is_empty()
+        });
+        (handler, streams, client)
+    }
+
+    #[test]
+    fn an_end_waits_for_the_answers_still_owed() {
+        let (handler, streams, mut client) = owing_an_answer();
+        let began = Instant::now();
+        let answered = std::thread::scope(|scope| {
+            scope.spawn(|| streams.end(began + 2 * WAIT));
+            std::thread::sleep(Duration::from_millis(50));
+            handler.finish(Finish::Answer);
+            client.answered()
+        });
+        assert_eq!(answered, Some(1), "답하기 전에 끊었습니다");
+        let took = began.elapsed();
+        assert!(took < WAIT, "끝난 루프를 {took:?} 기다렸습니다");
+    }
+
+    #[test]
+    fn an_end_cuts_what_is_not_done_in_time() {
+        let (handler, streams, mut client) = owing_an_answer();
+        let cut = std::thread::scope(|scope| {
+            scope.spawn(|| streams.end(Instant::now()));
+            let cut = client.closed();
+            handler.finish(Finish::Answer);
+            cut
+        });
+        assert!(cut, "때가 지난 연결을 남겨 두었습니다");
+    }
+
+    struct Parting(Arc<AtomicBool>);
+
+    impl Handler for Parting {}
+
+    impl Drop for Parting {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(50));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_end_returns_once_the_loops_have_let_go_of_all() {
+        for left in [Duration::ZERO, 2 * WAIT] {
+            let gone = Arc::<AtomicBool>::default();
+            start(Arc::new(Parting(gone.clone())), 1).end(Instant::now() + left);
+            assert!(gone.load(Ordering::SeqCst), "{left:?}");
+        }
+    }
+
     #[derive(Default)]
     struct Dying(AtomicBool);
 
@@ -1073,6 +1157,7 @@ mod stop {
         let refused = streams.listen(vec![socket], Patient(PlainDns::new(None)));
         assert!(refused.is_err());
         listener.drain();
+        streams.end(Instant::now() + 2 * WAIT);
     }
 }
 

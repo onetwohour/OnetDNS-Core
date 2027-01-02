@@ -47,4 +47,8 @@ fn a_shortage_closes_idle_sockets_of_every_owner_listed() {
         assert_eq!(held(), left);
     }
     assert!(!close_idle(), "닫을 소켓이 없는데 닫았다고 알렸습니다");
+
+    HELD.iter().for_each(|held| held.store(2, Relaxed));
+    close_all_idle();
+    assert_eq!(held(), [0, 0]);
 }

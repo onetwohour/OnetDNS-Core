@@ -86,16 +86,6 @@ impl Listener for PlainListener {
         self.udp.as_ref().is_none_or(StreamListener::drained)
             && self.tcp.as_ref().is_none_or(StreamListener::drained)
     }
-
-    fn drain(&mut self) {
-        self.stop_reading();
-        if let Some(udp) = &mut self.udp {
-            udp.drain();
-        }
-        if let Some(tcp) = &mut self.tcp {
-            tcp.drain();
-        }
-    }
 }
 
 /// A socket that nobody reads would keep getting queries.

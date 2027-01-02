@@ -137,15 +137,14 @@ impl Handoff {
             }
         };
         // On Windows a socket read on both sides cannot be stopped reliably.
-        let mut stopped = None;
+        let mut until = None;
         if cfg!(windows) {
-            stopped = Some(Instant::now());
-            self.listeners.stop_reading();
+            until = Some(self.listeners.stop_reading());
         } else {
             self.listeners.stop_reading_quic();
         }
         let mut released = false;
-        match self.give(link, handed, cfg, stop, stopped, &mut released) {
+        match self.give(link, handed, cfg, stop, until, &mut released) {
             Ok(()) => Given::All(kept),
             Err(error) => {
                 onetdns_core::warn!(event = "handoff.failed", %error, "Could not hand the DNS service over to the new process; this process serves again");
@@ -161,17 +160,15 @@ impl Handoff {
         handed: SocketPool,
         cfg: &Config,
         stop: &[&Signal],
-        stopped: Option<Instant>,
+        until: Option<Instant>,
         released: &mut bool,
     ) -> Result<(), String> {
         link.send(FromPredecessor::Sockets(handed))
             .map_err(|error| error.to_string())?;
         expect(link, FromSuccessor::Reading, stop)?;
-        let stopped = stopped.unwrap_or_else(Instant::now);
-        self.listeners.stop_reading();
-        let until = stopped + onetdns_core::tcp::DRAIN_LIMIT;
+        let until = until.unwrap_or_else(|| self.listeners.stop_reading());
         wait_for_drain(link, until, stop, || self.listeners.drained())?;
-        self.listeners.close_all();
+        drop(self.listeners.take_all(until));
         self.exclusive.release(cfg);
         *released = true;
         link.send(FromPredecessor::Released(self.carry_out()))
@@ -285,7 +282,7 @@ impl Handoff {
     }
 
     fn take_back(&self, kept: SocketPool, cfg: &Config) {
-        let closed = self.listeners.take_all();
+        let closed = self.listeners.take_all(self.listeners.stop_reading());
         self.listeners.sockets.adopt(kept);
         if let Err(error) = run_restart(&self.listeners_slot, cfg) {
             onetdns_core::error!(event = "handoff.listeners_not_restored", %error, "Could not reopen every listening address after the handoff failed");

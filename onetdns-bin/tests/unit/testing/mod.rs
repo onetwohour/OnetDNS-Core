@@ -246,16 +246,7 @@ pub(crate) fn ask_udp_from(
 
 /// Closes with a reset, so a load of these leaves no client port in TIME_WAIT.
 pub(crate) fn ask_tcp(server: SocketAddr, id: u16, name: &str) -> Result<Ipv4Addr, String> {
-    let mut stream =
-        TcpStream::connect_timeout(&server, Duration::from_secs(5)).map_err(failed_at("연결"))?;
-    onetdns_core::tcp::reset_on_close(&stream).map_err(failed_at("RST 종료 설정"))?;
-    stream
-        .set_read_timeout(Some(WAIT))
-        .map_err(failed_at("제한 시간 설정"))?;
-    let wire = query(id, name);
-    let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
-    framed.extend_from_slice(&wire);
-    stream.write_all(&framed).map_err(failed_at("보내기"))?;
+    let mut stream = send_tcp(server, id, name)?;
     let mut len = [0u8; 2];
     stream
         .read_exact(&mut len)
@@ -265,6 +256,25 @@ pub(crate) fn ask_tcp(server: SocketAddr, id: u16, name: &str) -> Result<Ipv4Add
         .read_exact(&mut reply)
         .map_err(failed_at("답 받기"))?;
     answered_address(&reply, id)
+}
+
+pub(crate) fn send_tcp(server: SocketAddr, id: u16, name: &str) -> Result<TcpStream, String> {
+    let mut stream =
+        TcpStream::connect_timeout(&server, Duration::from_secs(5)).map_err(failed_at("연결"))?;
+    onetdns_core::tcp::reset_on_close(&stream).map_err(failed_at("RST 종료 설정"))?;
+    stream
+        .set_read_timeout(Some(WAIT))
+        .map_err(failed_at("제한 시간 설정"))?;
+    stream
+        .write_all(&framed_query(id, name))
+        .map_err(failed_at("보내기"))?;
+    Ok(stream)
+}
+
+pub(crate) fn framed_query(id: u16, name: &str) -> Vec<u8> {
+    let wire = query(id, name);
+    let length = (wire.len() as u16).to_be_bytes();
+    [&length, &wire[..]].concat()
 }
 
 pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Vec<u8> {

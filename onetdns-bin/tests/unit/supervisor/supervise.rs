@@ -38,11 +38,21 @@ fn introduced(protocol: u32) -> (Worker, Stream) {
     (worker, theirs)
 }
 
+fn stop_after(time: Duration) -> Arc<Signal> {
+    let stop = Arc::<Signal>::default();
+    let raised = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        raised.raise();
+    });
+    stop
+}
+
 fn supervisor() -> Supervisor {
     Supervisor {
         config_path: None,
         no_web: true,
-        stop: Arc::default(),
+        stop: stop_after(LONG),
         program: PathBuf::new(),
         console: None,
         ready: None,
@@ -138,19 +148,11 @@ fn a_ready_from_a_successor_that_is_gone_does_not_end_the_running_version() {
 
 #[test]
 fn the_start_is_reported_until_a_worker_is_ready() {
-    let stop = Arc::<Signal>::default();
-    std::thread::spawn({
-        let stop = stop.clone();
-        move || {
-            std::thread::sleep(Duration::from_secs(10));
-            stop.raise();
-        }
-    });
     let mut supervisor = Supervisor {
-        stop: stop.clone(),
         ready: Some(Box::new(|| {})),
         ..supervisor()
     };
+    let stop = supervisor.stop.clone();
     let (child, _theirs, mut stdin) = worker(&WAITS);
     let mut reports = 0;
     let watched = supervisor.watch(child, &mut || {
@@ -217,18 +219,13 @@ fn a_wait_lasts_until_the_nearest_deadline() {
 fn a_wait_ends_at_its_deadline() {
     let (child, _theirs, _stdin) = worker(&WAITS);
     let supervisor = supervisor();
-    let stop = supervisor.stop.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(LONG);
-        stop.raise();
-    });
     let ending = Ending {
         deadline: Instant::now() + Duration::from_millis(50),
         killed: false,
     };
-    let began = Instant::now();
     supervisor.wait(&child, None, Some(&ending), None);
-    assert!(began.elapsed() < LONG);
+    let stopped = supervisor.stop.is_raised();
+    assert!(!stopped, "기한이 지난 뒤에도 기다렸습니다");
 }
 
 #[test]
@@ -274,9 +271,15 @@ fn a_supervisor_behind_its_worker_gives_way_before_starting_another() {
         behind: true,
         ..supervisor()
     };
-    let (child, _theirs) = introduced(PROTOCOL);
+    let (worker, theirs, _) = worker(&EXITS);
+    close(theirs);
+    let adopted = Worker {
+        answered: true,
+        ready: true,
+        ..worker
+    };
     assert!(matches!(
-        supervisor.run(Some(child), &mut || {}).unwrap(),
+        supervisor.run(Some(adopted), &mut || {}).unwrap(),
         Ended::Superseded
     ));
 }

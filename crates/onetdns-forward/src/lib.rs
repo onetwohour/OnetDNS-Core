@@ -172,14 +172,13 @@ pub(crate) fn note_upstream_connect_failure(
     server_name: &str,
     error: &impl std::fmt::Display,
 ) {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     const TRANSPORTS: [&str; 8] = [
         "tcp", "dot", "doh", "doq", "doh3", "dnscrypt", "odoh", "ohttp",
     ];
     static COUNTS: [AtomicU64; TRANSPORTS.len()] = [const { AtomicU64::new(0) }; TRANSPORTS.len()];
     let slot = TRANSPORTS.iter().position(|known| *known == transport);
-    let count = COUNTS[slot.unwrap_or(0)].fetch_add(1, Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
+    if let Some(count) = onetdns_core::log::sampled(&COUNTS[slot.unwrap_or(0)]) {
         onetdns_core::warn!(event = "forward.upstream_connect_failed", transport = transport, addr = %addr, server_name = server_name, count = count, %error, "Could not connect to the upstream DNS server");
     }
 }

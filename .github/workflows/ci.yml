@@ -10,6 +10,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # All test binaries together take less, so one that runs longer hangs; the rest still run.
+  TEST_TIME_LIMIT: "target.'cfg(unix)'.runner = ['perl', '-e', 'alarm 960; exec @ARGV']"
 
 jobs:
   repository-verifiers:
@@ -81,7 +83,7 @@ jobs:
           ifconfig lo0 | grep -c 'inet 127\.'
 
       - name: Test (deny compiler warnings)
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --workspace --no-fail-fast --config "${{ env.TEST_TIME_LIMIT }}"
 
       - name: Build release
         if: ${{ !cancelled() }}
@@ -120,7 +122,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Test 32-bit workspace
-        run: cargo test --workspace --no-fail-fast --target ${{ matrix.target }}
+        run: cargo test --workspace --no-fail-fast --target ${{ matrix.target }} --config "${{ env.TEST_TIME_LIMIT }}"
         env:
           CARGO_BUILD_RUSTFLAGS: "-D warnings"
 

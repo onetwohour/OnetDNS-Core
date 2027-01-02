@@ -168,6 +168,11 @@ impl Connection {
         );
     }
 
+    pub(super) fn record_unanswered(&self) {
+        let queries = self.common.in_flight.count;
+        self.common.listener.record_unanswered(queries as usize);
+    }
+
     pub(super) fn held(&self) -> usize {
         let share = self.common.in_flight.share.as_ref();
         let itself = match &self.link {
@@ -256,7 +261,10 @@ impl Connection {
         let drained = self.drained_by().is_some_and(|by| by <= now);
         match &mut self.link {
             Link::Tcp(tcp) => tcp.on_due(&mut self.common, drained),
-            Link::Udp(_) if drained => false,
+            Link::Udp(_) if drained => {
+                self.record_unanswered();
+                false
+            }
             Link::Udp(udp) => {
                 udp.session.on_timeout(now);
                 true

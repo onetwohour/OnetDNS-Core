@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use onetdns_core::log::sampled;
 use onetdns_proto::Message;
 
 use super::{Forwarder, Strategy};
@@ -201,20 +202,34 @@ pub(crate) fn account(
         Err(ForwardError::Busy) => Err(ForwardError::Busy),
         Err(error) => {
             stat.record(elapsed, Waited::Behind, false);
+            observe_unanswered(&forwarder.upstreams[upstream], stat, &error);
             Err(error)
         }
     }
 }
 
-/// Only powers of two are logged, so an upstream cannot turn the log into load.
+fn observe_unanswered(upstream: &Upstream, stat: &UpstreamStat, error: &ForwardError) {
+    if let Some(count) = sampled(&stat.unanswered) {
+        onetdns_core::warn!(event = "forward.upstream_query_failed",
+            upstream = %upstream.key(),
+            count = count,
+            %error,
+            "A query to the upstream DNS server failed"
+        );
+    }
+}
+
 fn observe_non_final(
     upstream: &Upstream,
     stat: &UpstreamStat,
     class: RespClass,
     response: &Message,
 ) {
-    let count = stat.note_non_final(class);
-    if count.is_power_of_two() {
+    let counter = match class {
+        RespClass::Incomplete => &stat.incomplete,
+        RespClass::Retryable | RespClass::Final => &stat.retryable,
+    };
+    if let Some(count) = sampled(counter) {
         let (qname, qtype) = response
             .question
             .as_ref()
@@ -226,8 +241,7 @@ fn observe_non_final(
             })
             .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
         onetdns_core::warn!(event = "forward.upstream_response_anomaly",
-            upstream = %upstream.endpoint,
-            transport = ?upstream.transport,
+            upstream = %upstream.key(),
             response_class = ?class,
             rcode = response.header.rcode,
             answers = response.answers.len(),

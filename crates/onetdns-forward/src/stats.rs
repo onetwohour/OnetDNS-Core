@@ -2,7 +2,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::classify::RespClass;
 use crate::deadline::{INITIAL_RTO, MIN_PATIENCE};
 use crate::trust::Resumption;
 
@@ -14,8 +13,9 @@ pub struct UpstreamStat {
     pub(crate) failures: AtomicU32,
     ok: AtomicU64,
     fail: AtomicU64,
-    incomplete: AtomicU64,
-    retryable: AtomicU64,
+    pub(crate) incomplete: AtomicU64,
+    pub(crate) retryable: AtomicU64,
+    pub(crate) unanswered: AtomicU64,
     keeps_answering: AtomicBool,
     answers_once: AtomicBool,
     awaited_late: AtomicBool,
@@ -221,14 +221,6 @@ impl UpstreamStat {
     pub(crate) fn note_no_second_answer(&self) {
         let showed = self.keeps_answering.swap(false, Ordering::Relaxed);
         self.answers_once.store(!showed, Ordering::Relaxed);
-    }
-
-    pub(crate) fn note_non_final(&self, class: RespClass) -> u64 {
-        let counter = match class {
-            RespClass::Incomplete => &self.incomplete,
-            RespClass::Retryable | RespClass::Final => &self.retryable,
-        };
-        counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     }
 
     /// One without samples ranks first, in rotating order, so each gets measured.
